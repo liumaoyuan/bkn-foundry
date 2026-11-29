@@ -16,6 +16,7 @@ from app.record_storage import (
     backfill_dedicated_record_keys,
     count_dedicated_records,
     dedicated_record_identity,
+    dedicated_record_snapshot,
     drop_dedicated_table,
     ensure_dataset_table,
     insert_dedicated_records,
@@ -72,6 +73,10 @@ class DedicatedRecordStorageTest(unittest.TestCase):
         )
         self.assertIsNone(
             dedicated_record_identity(engine, table_name, "missing-record")
+        )
+        self.assertEqual(
+            dedicated_record_snapshot(engine, table_name, "record-1")["payload"],
+            {"station": "A1", "value": 22.4},
         )
         inserted_again = insert_dedicated_records(
             engine,

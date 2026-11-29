@@ -13,6 +13,11 @@ from .config import BKN_GATEWAY_URL
 class TargetCheck:
     exists: bool | None
     message: str = ""
+    network_name: str = ""
+    object_type_name: str = ""
+    display_key: str = ""
+    primary_keys: tuple[str, ...] = ()
+    instance_display: str = ""
 
 
 def forwarded_identity_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -66,12 +71,53 @@ def verify_mount_target(
                 None,
                 f"目标对象类型校验失败（HTTP {response.status_code}）",
             )
+        try:
+            object_type_payload = response.json()
+        except ValueError:
+            return TargetCheck(None, "目标对象类型响应不是合法 JSON")
+        object_type = _entry_payload(object_type_payload)
+        raw_primary_keys = object_type.get("primary_keys", [])
+        primary_keys = (
+            tuple(str(item) for item in raw_primary_keys)
+            if isinstance(raw_primary_keys, list)
+            else ()
+        )
+        object_type_name = str(object_type.get("name") or "")
+        display_key = str(object_type.get("display_key") or "")
+        network_name = ""
+        network_response = client.get(
+            f"/api/bkn-backend/v1/knowledge-networks/{kn_id}"
+        )
+        if network_response.is_success:
+            try:
+                network_name = str(
+                    _entry_payload(network_response.json()).get("name") or ""
+                )
+            except ValueError:
+                network_name = ""
         if target_scope == "object_type":
-            return TargetCheck(True)
+            return TargetCheck(
+                True,
+                network_name=network_name,
+                object_type_name=object_type_name,
+                display_key=display_key,
+                primary_keys=primary_keys,
+            )
 
-        properties = [str(key) for key in target_instance_key if str(key)]
-        if not properties:
+        supplied_keys = tuple(str(key) for key in target_instance_key if str(key))
+        if not supplied_keys:
             return TargetCheck(False, "目标实例主键为空")
+        if not primary_keys:
+            return TargetCheck(False, "目标对象类型未配置主键")
+        if set(supplied_keys) != set(primary_keys):
+            return TargetCheck(
+                False,
+                "目标实例主键不完整或包含对象类型未定义的字段",
+                network_name=network_name,
+                object_type_name=object_type_name,
+                display_key=display_key,
+                primary_keys=primary_keys,
+            )
         property_path = (
             f"/api/ontology-query/v1/knowledge-networks/{kn_id}/"
             f"object-types/{object_type_id}/properties"
@@ -80,7 +126,7 @@ def verify_mount_target(
             property_path,
             json={
                 "_instance_identities": [dict(target_instance_key)],
-                "properties": properties,
+                "properties": list(primary_keys),
             },
             headers={"X-HTTP-Method-Override": "GET"},
         )
@@ -107,9 +153,33 @@ def verify_mount_target(
             return TargetCheck(None, "目标实例校验响应缺少 datas")
         if not rows:
             return TargetCheck(False, "目标实例不存在或主键已变化")
-        return TargetCheck(True)
+        row = rows[0] if isinstance(rows[0], dict) else {}
+        display_value = str(row.get(display_key) or "") if display_key else ""
+        if not display_value:
+            display_value = ", ".join(
+                f"{key}={target_instance_key.get(key, '')}"
+                for key in primary_keys
+            )
+        return TargetCheck(
+            True,
+            network_name=network_name,
+            object_type_name=object_type_name,
+            display_key=display_key,
+            primary_keys=primary_keys,
+            instance_display=display_value,
+        )
     except httpx.HTTPError as error:
         return TargetCheck(None, f"目标校验请求失败：{error}")
     finally:
         if owns_client:
             client.close()
+
+
+def _entry_payload(payload: object) -> dict[str, object]:
+    if not isinstance(payload, dict):
+        return {}
+    for key in ("entry", "data"):
+        nested = payload.get(key)
+        if isinstance(nested, dict):
+            return nested
+    return payload

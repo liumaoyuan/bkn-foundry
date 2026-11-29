@@ -371,8 +371,15 @@ class InstanceMountOut(ORMModel):
     updated_at: datetime
 
 
+class InstanceMountPageOut(BaseModel):
+    items: list[InstanceMountOut]
+    total: int
+    page: int
+    page_size: int
+
+
 class InstanceMountReconcileRequest(BaseModel):
-    mount_ids: list[str] = Field(default_factory=list, max_length=500)
+    mount_ids: list[str] = Field(min_length=1, max_length=500)
 
 
 class InstanceMountReconcileIssue(BaseModel):
@@ -386,6 +393,7 @@ class InstanceMountReconcileOut(BaseModel):
     active: int
     stale: int
     orphaned: int
+    missing_asset: int
     skipped: int
     issues: list[InstanceMountReconcileIssue] = Field(default_factory=list)
 

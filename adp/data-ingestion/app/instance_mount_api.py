@@ -14,19 +14,26 @@ from .auth import CallerIdentity
 from .config import INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED
 from .database import SessionLocal, resolve_data_space, session_for_space
 from .instance_mount_service import (
+    canonical_instance_key,
     create_instance_mount,
     list_instance_mounts_by_instance,
     list_instance_mounts_by_object_type,
     list_instance_mounts_by_record,
+    page_instance_mounts_by_record,
+    page_instance_mounts_by_target,
     remove_instance_mount,
     update_instance_mount_status,
 )
 from .instance_mount_target import TargetCheck, verify_mount_target
-from .instance_mount_validation import source_record_matches
+from .instance_mount_validation import (
+    SourceRecordSnapshot,
+    load_source_record_snapshot,
+)
 from .models import Dataset, InstanceMount
 from .schemas import (
     InstanceMountCreate,
     InstanceMountOut,
+    InstanceMountPageOut,
     InstanceMountReconcileIssue,
     InstanceMountReconcileOut,
     InstanceMountReconcileRequest,
@@ -68,6 +75,50 @@ def _resolved_media_type(mount_name: str, media_type: str) -> str:
     return guessed or ""
 
 
+def _string_payload_value(
+    payload: dict[str, Any],
+    key: str,
+) -> str:
+    value = payload.get(key)
+    return str(value) if isinstance(value, str) else ""
+
+
+def _source_title(
+    source: SourceRecordSnapshot,
+    dataset: Dataset,
+) -> str:
+    return (
+        _string_payload_value(source.payload, "filename")
+        or source.source_object
+        or source.stable_record_id
+        or dataset.name
+    )
+
+
+def _source_preview(source: SourceRecordSnapshot) -> str:
+    for key in ("text_preview", "recognized_text"):
+        value = _string_payload_value(source.payload, key)
+        if value:
+            return value[:4000]
+    try:
+        return json.dumps(
+            source.payload,
+            ensure_ascii=False,
+            indent=2,
+            default=str,
+        )[:4000]
+    except (TypeError, ValueError):
+        return ""
+
+
+def _source_file_size(source: SourceRecordSnapshot) -> int:
+    for key in ("size", "file_size"):
+        value = source.payload.get(key)
+        if isinstance(value, (int, float)) and value >= 0:
+            return int(value)
+    return 0
+
+
 def _check_mount_target(
     mount: InstanceMount,
     request: Request,
@@ -88,16 +139,8 @@ def mount_instance(
     payload: InstanceMountCreate,
     request: Request,
 ) -> InstanceMount:
-    payload = payload.model_copy(
-        update={
-            "media_type": _resolved_media_type(
-                payload.source_title or payload.source_object,
-                payload.media_type,
-            )
-        }
-    )
     try:
-        resolve_data_space(payload.source_space_id)
+        space = resolve_data_space(payload.source_space_id)
     except LookupError as error:
         raise HTTPException(status_code=404, detail="数据空间不存在") from error
 
@@ -111,15 +154,29 @@ def mount_instance(
             raise HTTPException(status_code=503, detail="数据空间数据库不可用") from error
         if dataset is None:
             raise HTTPException(status_code=404, detail="数据集不存在")
-        if not source_record_matches(
+        source = load_source_record_snapshot(
             space_db,
             dataset,
             record_id=payload.record_id,
             stable_record_id_value=payload.stable_record_id,
-        ):
+        )
+        if source is None:
             raise HTTPException(
                 status_code=400,
                 detail="数据记录不存在、已失效或不属于该数据集",
+            )
+        try:
+            target_instance_key = (
+                canonical_instance_key(payload.target_instance_key)
+                if payload.target_scope == "instance"
+                else {}
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        if payload.target_scope == "object_type" and payload.target_instance_key:
+            raise HTTPException(
+                status_code=400,
+                detail="对象类型级挂载不能提交实例主键",
             )
         target_check = _check_mount_target(
             InstanceMount(
@@ -130,7 +187,7 @@ def mount_instance(
                 target_kn_id=payload.target_kn_id,
                 target_object_type_id=payload.target_object_type_id,
                 target_scope=payload.target_scope,
-                target_instance_key=payload.target_instance_key,
+                target_instance_key=target_instance_key,
                 target_instance_uk="",
                 mount_kind=payload.mount_kind,
             ),
@@ -140,10 +197,40 @@ def mount_instance(
             raise HTTPException(status_code=400, detail=target_check.message)
         if target_check.exists is None:
             raise HTTPException(status_code=503, detail=target_check.message)
+        if source.asset_path and not storage.exists(source.asset_path):
+            raise HTTPException(status_code=409, detail="源记录关联文件不存在")
+        source_title = _source_title(source, dataset)
+        authoritative_payload = payload.model_copy(
+            update={
+                "source_space_name": space.name,
+                "dataset_name": dataset.name,
+                "record_id": source.record_id,
+                "stable_record_id": source.stable_record_id,
+                "run_id": source.run_id,
+                "source_kind": source.data_type,
+                "source_title": source_title,
+                "source_object": source.source_object,
+                "asset_path": source.asset_path,
+                "media_type": _resolved_media_type(
+                    source_title,
+                    _string_payload_value(source.payload, "media_type"),
+                ),
+                "file_size": _source_file_size(source),
+                "content_preview": _source_preview(source),
+                "target_kn_name": target_check.network_name,
+                "target_object_type_name": target_check.object_type_name,
+                "target_instance_key": target_instance_key,
+                "target_instance_display": (
+                    target_check.instance_display
+                    if payload.target_scope == "instance"
+                    else target_check.object_type_name
+                ),
+            }
+        )
         try:
             return create_instance_mount(
                 db,
-                payload,
+                authoritative_payload,
                 created_by=_actor(request),
             )
         except ValueError as error:
@@ -178,6 +265,38 @@ def mounts_by_record(
         db.close()
 
 
+@router.get("/by-record/page", response_model=InstanceMountPageOut)
+def page_mounts_by_record(
+    source_space_id: str = Query(min_length=1),
+    dataset_id: str = Query(min_length=1),
+    record_id: str = Query(min_length=1),
+    stable_record_id: str = "",
+    include_unhealthy: bool = False,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+) -> InstanceMountPageOut:
+    db = SessionLocal()
+    try:
+        total, items = page_instance_mounts_by_record(
+            db,
+            source_space_id=source_space_id,
+            dataset_id=dataset_id,
+            record_id=record_id,
+            stable_record_id=stable_record_id,
+            include_unhealthy=include_unhealthy,
+            page=page,
+            page_size=page_size,
+        )
+        return InstanceMountPageOut(
+            items=[InstanceMountOut.model_validate(item) for item in items],
+            total=total,
+            page=page,
+            page_size=page_size,
+        )
+    finally:
+        db.close()
+
+
 @router.get("/by-instance", response_model=list[InstanceMountOut])
 def mounts_by_instance(
     target_kn_id: str = Query(min_length=1),
@@ -198,6 +317,37 @@ def mounts_by_instance(
             )
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+    finally:
+        db.close()
+
+
+@router.get("/by-target/page", response_model=InstanceMountPageOut)
+def page_mounts_by_target(
+    target_kn_id: str = Query(min_length=1),
+    target_object_type_id: str = Query(min_length=1),
+    target_instance_key: str = "",
+    include_unhealthy: bool = False,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+) -> InstanceMountPageOut:
+    identity = _parse_instance_key(target_instance_key) if target_instance_key else None
+    db = SessionLocal()
+    try:
+        total, items = page_instance_mounts_by_target(
+            db,
+            target_kn_id=target_kn_id,
+            target_object_type_id=target_object_type_id,
+            target_instance_key=identity,
+            include_unhealthy=include_unhealthy,
+            page=page,
+            page_size=page_size,
+        )
+        return InstanceMountPageOut(
+            items=[InstanceMountOut.model_validate(item) for item in items],
+            total=total,
+            page=page,
+            page_size=page_size,
+        )
     finally:
         db.close()
 
@@ -229,19 +379,23 @@ def reconcile_mounts(
     space_sessions = {}
     datasets = {}
     target_cache: dict[tuple[str, str, str, str], TargetCheck] = {}
-    counts = {"active": 0, "stale": 0, "orphaned": 0, "skipped": 0}
+    counts = {
+        "active": 0,
+        "stale": 0,
+        "orphaned": 0,
+        "missing_asset": 0,
+        "skipped": 0,
+    }
     issues: list[InstanceMountReconcileIssue] = []
     try:
         statement = select(InstanceMount).where(
             InstanceMount.status != "removed"
         )
         requested_ids = list(dict.fromkeys(payload.mount_ids))
-        if requested_ids:
-            statement = statement.where(InstanceMount.id.in_(requested_ids))
+        statement = statement.where(InstanceMount.id.in_(requested_ids))
         mounts = list(
             db.scalars(
                 statement.order_by(InstanceMount.created_at.asc())
-                .limit(500)
             ).all()
         )
         actor = _actor(request)
@@ -299,7 +453,25 @@ def reconcile_mounts(
                         )
                     )
                     continue
-                status = "active" if target_check.exists else "orphaned"
+                if target_check.exists:
+                    if mount.asset_path:
+                        try:
+                            asset_exists = storage.exists(mount.asset_path)
+                        except Exception as error:
+                            counts["skipped"] += 1
+                            issues.append(
+                                InstanceMountReconcileIssue(
+                                    mount_id=mount.id,
+                                    status="skipped",
+                                    message=f"无法检查关联文件：{error}",
+                                )
+                            )
+                            continue
+                        status = "active" if asset_exists else "missing_asset"
+                    else:
+                        status = "active"
+                else:
+                    status = "orphaned"
 
             update_instance_mount_status(
                 db,
@@ -314,6 +486,7 @@ def reconcile_mounts(
             active=counts["active"],
             stale=counts["stale"],
             orphaned=counts["orphaned"],
+            missing_asset=counts["missing_asset"],
             skipped=counts["skipped"],
             issues=issues[:50],
         )

@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session, selectinload
 from .config import APP_NAME, MAX_UPLOAD_BYTES
 from .database import (
     ControlDatabaseNotInitialized,
+    SessionLocal,
     control_database_status,
     current_space_id,
     get_db,
@@ -57,6 +58,10 @@ from .models import (
     utc_now,
 )
 from .pipeline import run_pipeline
+from .instance_mount_service import (
+    mark_dataset_mounts_stale,
+    mark_run_mounts_stale,
+)
 from .record_storage import (
     backfill_dedicated_record_keys,
     backfill_dedicated_provenance,
@@ -645,6 +650,7 @@ def dataset_detail(
 @app.delete("/api/datasets/{dataset_id}", status_code=204)
 def delete_dataset(
     dataset_id: str,
+    request: Request,
     db: Session = Depends(get_db),
 ) -> Response:
     dataset = db.get(Dataset, dataset_id)
@@ -706,6 +712,27 @@ def delete_dataset(
             )
         db.delete(dataset)
         db.commit()
+        mount_db = SessionLocal()
+        try:
+            mark_dataset_mounts_stale(
+                mount_db,
+                source_space_id=current_space_id(request),
+                dataset_id=dataset_id,
+                actor=getattr(
+                    getattr(request.state, "caller", None),
+                    "subject",
+                    "system:dataset-deleted",
+                ),
+            )
+            mount_db.commit()
+        except Exception as error:
+            mount_db.rollback()
+            logger.warning(
+                "Failed to mark dataset mounts stale: %s",
+                error,
+            )
+        finally:
+            mount_db.close()
         for stored_path in stored_paths:
             try:
                 storage.delete(stored_path)
@@ -1408,7 +1435,11 @@ def run_detail(run_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
 
 
 @app.delete("/api/runs/{run_id}", status_code=204)
-def delete_run(run_id: str, db: Session = Depends(get_db)) -> Response:
+def delete_run(
+    run_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> Response:
     run = db.get(IngestionRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="入库任务不存在")
@@ -1451,6 +1482,27 @@ def delete_run(run_id: str, db: Session = Depends(get_db)) -> Response:
                 )
             )
         db.commit()
+        mount_db = SessionLocal()
+        try:
+            mark_run_mounts_stale(
+                mount_db,
+                source_space_id=current_space_id(request),
+                run_id=run_id,
+                actor=getattr(
+                    getattr(request.state, "caller", None),
+                    "subject",
+                    "system:run-deleted",
+                ),
+            )
+            mount_db.commit()
+        except Exception as error:
+            mount_db.rollback()
+            logger.warning(
+                "Failed to mark run mounts stale: %s",
+                error,
+            )
+        finally:
+            mount_db.close()
         for uri in {source_path, artifact_path}:
             if uri:
                 try:

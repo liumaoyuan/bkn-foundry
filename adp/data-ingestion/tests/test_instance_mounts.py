@@ -15,10 +15,17 @@ from app.instance_mount_service import (
     list_instance_mounts_by_instance,
     list_instance_mounts_by_object_type,
     list_instance_mounts_by_record,
+    mark_dataset_mounts_stale,
+    mark_run_mounts_stale,
+    page_instance_mounts_by_record,
+    page_instance_mounts_by_target,
     remove_instance_mount,
     update_instance_mount_status,
 )
-from app.instance_mount_validation import source_record_matches
+from app.instance_mount_validation import (
+    load_source_record_snapshot,
+    source_record_matches,
+)
 from app.models import Dataset, DatasetRecord, IngestionRun, InstanceMount
 from app.schemas import InstanceMountCreate
 
@@ -99,6 +106,26 @@ class InstanceMountTest(unittest.TestCase):
             )
             self.assertEqual([item.id for item in by_record], [first.id])
             self.assertEqual([item.id for item in by_instance], [first.id])
+            page_total, page_items = page_instance_mounts_by_record(
+                control_db,
+                source_space_id="default",
+                dataset_id=dataset.id,
+                record_id=payload.record_id,
+                page=1,
+                page_size=1,
+            )
+            self.assertEqual(page_total, 1)
+            self.assertEqual([item.id for item in page_items], [first.id])
+            target_total, target_items = page_instance_mounts_by_target(
+                control_db,
+                target_kn_id=payload.target_kn_id,
+                target_object_type_id=payload.target_object_type_id,
+                target_instance_key=payload.target_instance_key,
+                page=1,
+                page_size=1,
+            )
+            self.assertEqual(target_total, 1)
+            self.assertEqual([item.id for item in target_items], [first.id])
 
             update_instance_mount_status(
                 control_db,
@@ -172,6 +199,34 @@ class InstanceMountTest(unittest.TestCase):
                 ],
                 [object_type_mount.id],
             )
+            self.assertEqual(
+                mark_run_mounts_stale(
+                    control_db,
+                    source_space_id="default",
+                    run_id=payload.run_id,
+                    actor="source-deleted",
+                ),
+                1,
+            )
+            control_db.commit()
+            self.assertEqual(
+                list_instance_mounts_by_object_type(
+                    control_db,
+                    target_kn_id=payload.target_kn_id,
+                    target_object_type_id=payload.target_object_type_id,
+                ),
+                [],
+            )
+            self.assertEqual(
+                mark_dataset_mounts_stale(
+                    control_db,
+                    source_space_id="default",
+                    dataset_id=dataset.id,
+                    actor="dataset-deleted",
+                ),
+                1,
+            )
+            control_db.commit()
         finally:
             control_db.query(InstanceMount).filter(
                 InstanceMount.dataset_id == dataset.id
@@ -214,6 +269,14 @@ class InstanceMountTest(unittest.TestCase):
         db.add(record)
         db.commit()
         try:
+            snapshot = load_source_record_snapshot(
+                db,
+                dataset,
+                record_id=record.id,
+                stable_record_id_value=record.stable_record_id,
+            )
+            self.assertIsNotNone(snapshot)
+            self.assertEqual(snapshot.payload["device_code"], "EQ-001")
             self.assertTrue(
                 source_record_matches(
                     db,

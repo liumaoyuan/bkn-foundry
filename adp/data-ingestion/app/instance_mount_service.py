@@ -4,7 +4,7 @@ import hashlib
 import json
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -138,7 +138,7 @@ def list_instance_mounts_by_record(
     include_unhealthy: bool = False,
 ) -> list[InstanceMount]:
     visible_statuses = (
-        ("active", "stale", "orphaned")
+        ("active", "stale", "orphaned", "asset_missing")
         if include_unhealthy
         else ("active",)
     )
@@ -163,6 +163,50 @@ def list_instance_mounts_by_record(
     )
 
 
+def page_instance_mounts_by_record(
+    db: Session,
+    *,
+    source_space_id: str,
+    dataset_id: str,
+    record_id: str = "",
+    stable_record_id: str = "",
+    include_unhealthy: bool = False,
+    page: int = 1,
+    page_size: int = 20,
+) -> tuple[int, list[InstanceMount]]:
+    visible_statuses = (
+        ("active", "stale", "orphaned", "asset_missing")
+        if include_unhealthy
+        else ("active",)
+    )
+    filters = [
+        InstanceMount.source_space_id == source_space_id,
+        InstanceMount.dataset_id == dataset_id,
+        InstanceMount.status.in_(visible_statuses),
+    ]
+    if record_id:
+        filters.append(InstanceMount.record_id == record_id)
+    elif stable_record_id:
+        filters.append(InstanceMount.stable_record_id == stable_record_id)
+    total = int(
+        db.scalar(select(func.count(InstanceMount.id)).where(*filters))
+        or 0
+    )
+    items = list(
+        db.scalars(
+            select(InstanceMount)
+            .where(*filters)
+            .order_by(
+                InstanceMount.created_at.desc(),
+                InstanceMount.id.desc(),
+            )
+            .offset(max(page - 1, 0) * page_size)
+            .limit(page_size)
+        ).all()
+    )
+    return total, items
+
+
 def list_instance_mounts_by_instance(
     db: Session,
     *,
@@ -173,7 +217,7 @@ def list_instance_mounts_by_instance(
 ) -> list[InstanceMount]:
     target_instance_uk = instance_identity_uk(target_instance_key)
     visible_statuses = (
-        ("active", "stale", "orphaned")
+        ("active", "stale", "orphaned", "asset_missing")
         if include_unhealthy
         else ("active",)
     )
@@ -204,7 +248,7 @@ def list_instance_mounts_by_object_type(
     include_unhealthy: bool = False,
 ) -> list[InstanceMount]:
     visible_statuses = (
-        ("active", "stale", "orphaned")
+        ("active", "stale", "orphaned", "asset_missing")
         if include_unhealthy
         else ("active",)
     )
@@ -224,6 +268,58 @@ def list_instance_mounts_by_object_type(
             )
         ).all()
     )
+
+
+def page_instance_mounts_by_target(
+    db: Session,
+    *,
+    target_kn_id: str,
+    target_object_type_id: str,
+    target_instance_key: dict[str, Any] | None = None,
+    include_unhealthy: bool = False,
+    page: int = 1,
+    page_size: int = 20,
+) -> tuple[int, list[InstanceMount]]:
+    visible_statuses = (
+        ("active", "stale", "orphaned", "asset_missing")
+        if include_unhealthy
+        else ("active",)
+    )
+    filters = [
+        InstanceMount.target_kn_id == target_kn_id,
+        InstanceMount.target_object_type_id == target_object_type_id,
+        InstanceMount.status.in_(visible_statuses),
+    ]
+    if target_instance_key:
+        target_instance_uk = instance_identity_uk(target_instance_key)
+        filters.append(
+            or_(
+                and_(
+                    InstanceMount.target_scope == "instance",
+                    InstanceMount.target_instance_uk == target_instance_uk,
+                ),
+                InstanceMount.target_scope == "object_type",
+            )
+        )
+    else:
+        filters.append(InstanceMount.target_scope == "object_type")
+    total = int(
+        db.scalar(select(func.count(InstanceMount.id)).where(*filters))
+        or 0
+    )
+    items = list(
+        db.scalars(
+            select(InstanceMount)
+            .where(*filters)
+            .order_by(
+                InstanceMount.created_at.desc(),
+                InstanceMount.id.desc(),
+            )
+            .offset(max(page - 1, 0) * page_size)
+            .limit(page_size)
+        ).all()
+    )
+    return total, items
 
 
 def remove_instance_mount(
@@ -247,7 +343,7 @@ def update_instance_mount_status(
     status: str,
     actor: str,
 ) -> bool:
-    if status not in {"active", "stale", "orphaned"}:
+    if status not in {"active", "stale", "orphaned", "asset_missing"}:
         raise ValueError(f"不支持的挂载状态：{status}")
     changed = mount.status != status
     mount.status = status
@@ -255,3 +351,55 @@ def update_instance_mount_status(
     mount.updated_at = utc_now()
     db.flush()
     return changed
+
+
+def mark_dataset_mounts_stale(
+    db: Session,
+    *,
+    source_space_id: str,
+    dataset_id: str,
+    actor: str,
+) -> int:
+    mounts = list(
+        db.scalars(
+            select(InstanceMount).where(
+                InstanceMount.source_space_id == source_space_id,
+                InstanceMount.dataset_id == dataset_id,
+                InstanceMount.status != "removed",
+            )
+        ).all()
+    )
+    for mount in mounts:
+        update_instance_mount_status(
+            db,
+            mount,
+            status="stale",
+            actor=actor,
+        )
+    return len(mounts)
+
+
+def mark_run_mounts_stale(
+    db: Session,
+    *,
+    source_space_id: str,
+    run_id: str,
+    actor: str,
+) -> int:
+    mounts = list(
+        db.scalars(
+            select(InstanceMount).where(
+                InstanceMount.source_space_id == source_space_id,
+                InstanceMount.run_id == run_id,
+                InstanceMount.status != "removed",
+            )
+        ).all()
+    )
+    for mount in mounts:
+        update_instance_mount_status(
+            db,
+            mount,
+            status="stale",
+            actor=actor,
+        )
+    return len(mounts)
