@@ -84,6 +84,7 @@ HYDRA_ADMIN_URL = os.getenv(
     "http://bkn-safe-hydra-admin:4445",
 ).rstrip("/")
 BKN_SAFE_URL = os.getenv("BKN_SAFE_URL", "http://bkn-safe:3000").rstrip("/")
+BKN_GATEWAY_URL = os.getenv("BKN_GATEWAY_URL", "http://gateway").rstrip("/")
 AUTHZ_RESOURCE_TYPE = os.getenv("DATA_INGESTION_AUTHZ_RESOURCE_TYPE", "data_ingestion")
 AUTHZ_RESOURCE_ID = os.getenv("DATA_INGESTION_AUTHZ_RESOURCE_ID", "platform")
 INTERNAL_SERVICE_TOKEN = os.getenv("DATA_INGESTION_INTERNAL_TOKEN", "").strip()
@@ -118,6 +119,10 @@ DATA_SOURCE_SECRET_KEY = (
     or os.getenv("AGENT_SETTINGS_SECRET", "").strip()
     or "change-me-data-source-secret"
 )
+INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED = os.getenv(
+    "INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED",
+    "true",
+).lower() in {"1", "true", "yes"}
 if APP_ENV == "production" and DATA_SOURCE_SECRET_KEY == "change-me-data-source-secret":
     raise RuntimeError(
         "生产环境必须设置独立的 DATA_SOURCE_SECRET_KEY，不能使用默认值。"

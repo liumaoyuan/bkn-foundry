@@ -371,6 +371,25 @@ class InstanceMountOut(ORMModel):
     updated_at: datetime
 
 
+class InstanceMountReconcileRequest(BaseModel):
+    mount_ids: list[str] = Field(default_factory=list, max_length=500)
+
+
+class InstanceMountReconcileIssue(BaseModel):
+    mount_id: str
+    status: str
+    message: str
+
+
+class InstanceMountReconcileOut(BaseModel):
+    checked: int
+    active: int
+    stale: int
+    orphaned: int
+    skipped: int
+    issues: list[InstanceMountReconcileIssue] = Field(default_factory=list)
+
+
 class SheetPreview(BaseModel):
     name: str
     index: int

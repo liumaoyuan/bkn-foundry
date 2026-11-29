@@ -15,6 +15,7 @@ from app.models import Base, Dataset, DatasetRecord
 from app.record_storage import (
     backfill_dedicated_record_keys,
     count_dedicated_records,
+    dedicated_record_identity,
     drop_dedicated_table,
     ensure_dataset_table,
     insert_dedicated_records,
@@ -61,6 +62,17 @@ class DedicatedRecordStorageTest(unittest.TestCase):
             ],
         )
         self.assertEqual(count_dedicated_records(engine, table_name), 2)
+        self.assertEqual(
+            dedicated_record_identity(engine, table_name, "record-1"),
+            {
+                "id": "record-1",
+                "fingerprint": "fp-1",
+                "record_key": "",
+            },
+        )
+        self.assertIsNone(
+            dedicated_record_identity(engine, table_name, "missing-record")
+        )
         inserted_again = insert_dedicated_records(
             engine,
             table_name,

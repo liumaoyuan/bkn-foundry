@@ -820,6 +820,29 @@ def sample_dedicated_records(
         ]
 
 
+def dedicated_record_identity(
+    engine: Engine,
+    table_name: str,
+    record_id: str,
+) -> dict[str, str] | None:
+    """Return the fields needed to validate one mount's source record."""
+    with engine.connect() as connection:
+        row = connection.execute(
+            text(
+                f"SELECT id, fingerprint, record_key "
+                f"FROM {_quote_table(table_name, engine)} WHERE id = :record_id"
+            ),
+            {"record_id": record_id},
+        ).mappings().first()
+    if row is None:
+        return None
+    return {
+        "id": str(row["id"]),
+        "fingerprint": str(row["fingerprint"] or ""),
+        "record_key": str(row["record_key"] or ""),
+    }
+
+
 def iter_dedicated_payloads(
     engine: Engine,
     table_name: str,

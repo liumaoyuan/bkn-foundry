@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import unittest
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from app.database import SessionLocal, init_database, session_for_space
@@ -15,8 +16,10 @@ from app.instance_mount_service import (
     list_instance_mounts_by_object_type,
     list_instance_mounts_by_record,
     remove_instance_mount,
+    update_instance_mount_status,
 )
-from app.models import Dataset, InstanceMount
+from app.instance_mount_validation import source_record_matches
+from app.models import Dataset, DatasetRecord, IngestionRun, InstanceMount
 from app.schemas import InstanceMountCreate
 
 
@@ -97,6 +100,43 @@ class InstanceMountTest(unittest.TestCase):
             self.assertEqual([item.id for item in by_record], [first.id])
             self.assertEqual([item.id for item in by_instance], [first.id])
 
+            update_instance_mount_status(
+                control_db,
+                first,
+                status="stale",
+                actor="reconciler",
+            )
+            control_db.commit()
+            self.assertEqual(
+                list_instance_mounts_by_instance(
+                    control_db,
+                    target_kn_id=payload.target_kn_id,
+                    target_object_type_id=payload.target_object_type_id,
+                    target_instance_key=payload.target_instance_key,
+                ),
+                [],
+            )
+            self.assertEqual(
+                [
+                    item.id
+                    for item in list_instance_mounts_by_instance(
+                        control_db,
+                        target_kn_id=payload.target_kn_id,
+                        target_object_type_id=payload.target_object_type_id,
+                        target_instance_key=payload.target_instance_key,
+                        include_unhealthy=True,
+                    )
+                ],
+                [first.id],
+            )
+            update_instance_mount_status(
+                control_db,
+                first,
+                status="active",
+                actor="reconciler",
+            )
+            control_db.commit()
+
             remove_instance_mount(control_db, first, actor="reviewer")
             self.assertEqual(
                 list_instance_mounts_by_instance(
@@ -141,6 +181,69 @@ class InstanceMountTest(unittest.TestCase):
             space_db.delete(dataset)
             space_db.commit()
             space_db.close()
+
+    def test_source_record_must_belong_to_dataset_and_keep_identity(self) -> None:
+        suffix = uuid4().hex[:10]
+        db = session_for_space("default")
+        dataset = Dataset(
+            name=f"Mount source test {suffix}",
+            slug=f"mount-source-test-{suffix}",
+            description="",
+            data_type="tabular",
+            target_table="mount_source_test",
+        )
+        db.add(dataset)
+        db.flush()
+        run = IngestionRun(
+            dataset_id=dataset.id,
+            template_code="tabular_standard",
+            status="success",
+            original_name="source.csv",
+        )
+        db.add(run)
+        db.flush()
+        record = DatasetRecord(
+            dataset_id=dataset.id,
+            run_id=run.id,
+            fingerprint=f"fingerprint-{suffix}",
+            record_key=f"key-{suffix}",
+            data_type="tabular",
+            payload={"device_code": "EQ-001"},
+            created_at=datetime.now(UTC),
+        )
+        db.add(record)
+        db.commit()
+        try:
+            self.assertTrue(
+                source_record_matches(
+                    db,
+                    dataset,
+                    record_id=record.id,
+                    stable_record_id_value=record.stable_record_id,
+                )
+            )
+            self.assertFalse(
+                source_record_matches(
+                    db,
+                    dataset,
+                    record_id=record.id,
+                    stable_record_id_value="wrong-stable-id",
+                )
+            )
+            self.assertFalse(
+                source_record_matches(
+                    db,
+                    dataset,
+                    record_id=f"missing-{suffix}",
+                    stable_record_id_value=record.stable_record_id,
+                )
+            )
+        finally:
+            db.delete(record)
+            db.delete(run)
+            db.delete(dataset)
+            db.commit()
+            db.close()
 
     def test_instance_identity_ignores_key_order(self) -> None:
         self.assertEqual(

@@ -5,6 +5,7 @@ import json
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .models import InstanceMount, utc_now
@@ -55,18 +56,16 @@ def create_instance_mount(
         if payload.target_scope == "instance"
         else instance_identity_uk({"__scope__": "object_type"})
     )
-    existing = db.scalar(
-        select(InstanceMount).where(
-            InstanceMount.source_space_id == payload.source_space_id,
-            InstanceMount.stable_record_id == payload.stable_record_id,
-            InstanceMount.target_kn_id == payload.target_kn_id,
-            InstanceMount.target_object_type_id
-            == payload.target_object_type_id,
-            InstanceMount.target_instance_uk == target_instance_uk,
-            InstanceMount.target_scope == payload.target_scope,
-            InstanceMount.mount_kind == payload.mount_kind,
-        )
+    identity_filter = (
+        InstanceMount.source_space_id == payload.source_space_id,
+        InstanceMount.stable_record_id == payload.stable_record_id,
+        InstanceMount.target_kn_id == payload.target_kn_id,
+        InstanceMount.target_object_type_id == payload.target_object_type_id,
+        InstanceMount.target_instance_uk == target_instance_uk,
+        InstanceMount.target_scope == payload.target_scope,
+        InstanceMount.mount_kind == payload.mount_kind,
     )
+    existing = db.scalar(select(InstanceMount).where(*identity_filter))
     values = {
         "source_space_name": payload.source_space_name,
         "dataset_id": payload.dataset_id,
@@ -110,7 +109,21 @@ def create_instance_mount(
         **values,
     )
     db.add(mount)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Two identical requests may both miss the initial lookup. The
+        # database unique constraint is the final arbiter; replay the request
+        # as an update after the losing transaction rolls back.
+        db.rollback()
+        existing = db.scalar(select(InstanceMount).where(*identity_filter))
+        if existing is None:
+            raise
+        for key, value in values.items():
+            setattr(existing, key, value)
+        db.commit()
+        db.refresh(existing)
+        return existing
     db.refresh(mount)
     return mount
 
@@ -122,11 +135,17 @@ def list_instance_mounts_by_record(
     dataset_id: str,
     record_id: str = "",
     stable_record_id: str = "",
+    include_unhealthy: bool = False,
 ) -> list[InstanceMount]:
+    visible_statuses = (
+        ("active", "stale", "orphaned")
+        if include_unhealthy
+        else ("active",)
+    )
     statement = select(InstanceMount).where(
         InstanceMount.source_space_id == source_space_id,
         InstanceMount.dataset_id == dataset_id,
-        InstanceMount.status == "active",
+        InstanceMount.status.in_(visible_statuses),
     )
     if record_id:
         statement = statement.where(InstanceMount.record_id == record_id)
@@ -150,8 +169,14 @@ def list_instance_mounts_by_instance(
     target_kn_id: str,
     target_object_type_id: str,
     target_instance_key: dict[str, Any],
+    include_unhealthy: bool = False,
 ) -> list[InstanceMount]:
     target_instance_uk = instance_identity_uk(target_instance_key)
+    visible_statuses = (
+        ("active", "stale", "orphaned")
+        if include_unhealthy
+        else ("active",)
+    )
     return list(
         db.scalars(
             select(InstanceMount)
@@ -161,7 +186,7 @@ def list_instance_mounts_by_instance(
                 == target_object_type_id,
                 InstanceMount.target_instance_uk == target_instance_uk,
                 InstanceMount.target_scope == "instance",
-                InstanceMount.status == "active",
+                InstanceMount.status.in_(visible_statuses),
             )
             .order_by(
                 InstanceMount.created_at.desc(),
@@ -176,7 +201,13 @@ def list_instance_mounts_by_object_type(
     *,
     target_kn_id: str,
     target_object_type_id: str,
+    include_unhealthy: bool = False,
 ) -> list[InstanceMount]:
+    visible_statuses = (
+        ("active", "stale", "orphaned")
+        if include_unhealthy
+        else ("active",)
+    )
     return list(
         db.scalars(
             select(InstanceMount)
@@ -185,7 +216,7 @@ def list_instance_mounts_by_object_type(
                 InstanceMount.target_object_type_id
                 == target_object_type_id,
                 InstanceMount.target_scope == "object_type",
-                InstanceMount.status == "active",
+                InstanceMount.status.in_(visible_statuses),
             )
             .order_by(
                 InstanceMount.created_at.desc(),
@@ -207,3 +238,20 @@ def remove_instance_mount(
     db.commit()
     db.refresh(mount)
     return mount
+
+
+def update_instance_mount_status(
+    db: Session,
+    mount: InstanceMount,
+    *,
+    status: str,
+    actor: str,
+) -> bool:
+    if status not in {"active", "stale", "orphaned"}:
+        raise ValueError(f"不支持的挂载状态：{status}")
+    changed = mount.status != status
+    mount.status = status
+    mount.verified_by = actor
+    mount.updated_at = utc_now()
+    db.flush()
+    return changed
