@@ -91,6 +91,7 @@ from .auto_scan import auto_scan_scheduler
 from .auto_scan_api import router as auto_scan_router
 from .bootstrap_api import router as bootstrap_router
 from .capability_api import router as capability_router
+from .instance_mount_api import router as instance_mount_router
 from .space_api import router as space_router
 from .auth import PlatformAuthMiddleware
 from .config import CORS_ALLOW_ORIGINS
@@ -357,6 +358,7 @@ if CORS_ALLOW_ORIGINS:
 app.add_middleware(PlatformAuthMiddleware)
 app.include_router(bootstrap_router)
 app.include_router(capability_router)
+app.include_router(instance_mount_router)
 app.include_router(agent_router)
 app.include_router(auto_scan_router)
 app.include_router(space_router)

@@ -592,6 +592,250 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/instance-mounts:
+    post:
+      tags:
+      - instance-mounts
+      summary: Mount Instance
+      operationId: mount_instance_api_instance_mounts_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InstanceMountCreate'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstanceMountOut'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/instance-mounts/by-record:
+    get:
+      tags:
+      - instance-mounts
+      summary: Mounts By Record
+      operationId: mounts_by_record_api_instance_mounts_by_record_get
+      parameters:
+      - name: source_space_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Source Space Id
+      - name: dataset_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Dataset Id
+      - name: record_id
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Record Id
+      - name: stable_record_id
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Stable Record Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/InstanceMountOut'
+                title: Response Mounts By Record Api Instance Mounts By Record Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/instance-mounts/by-instance:
+    get:
+      tags:
+      - instance-mounts
+      summary: Mounts By Instance
+      operationId: mounts_by_instance_api_instance_mounts_by_instance_get
+      parameters:
+      - name: target_kn_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Target Kn Id
+      - name: target_object_type_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Target Object Type Id
+      - name: target_instance_key
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 2
+          title: Target Instance Key
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/InstanceMountOut'
+                title: Response Mounts By Instance Api Instance Mounts By Instance Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/instance-mounts/by-object-type:
+    get:
+      tags:
+      - instance-mounts
+      summary: Mounts By Object Type
+      operationId: mounts_by_object_type_api_instance_mounts_by_object_type_get
+      parameters:
+      - name: target_kn_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Target Kn Id
+      - name: target_object_type_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Target Object Type Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/InstanceMountOut'
+                title: Response Mounts By Object Type Api Instance Mounts By Object Type Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/instance-mounts/{mount_id}:
+    delete:
+      tags:
+      - instance-mounts
+      summary: Unmount Instance
+      operationId: unmount_instance_api_instance_mounts__mount_id__delete
+      parameters:
+      - name: mount_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Mount Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: boolean
+                title: Response Unmount Instance Api Instance Mounts  Mount Id  Delete
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/instance-mounts/{mount_id}/asset:
+    get:
+      tags:
+      - instance-mounts
+      summary: Download Instance Mount Asset
+      operationId: download_instance_mount_asset_api_instance_mounts__mount_id__asset_get
+      parameters:
+      - name: mount_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Mount Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/instance-mounts/{mount_id}/asset/preview:
+    get:
+      tags:
+      - instance-mounts
+      summary: Preview Instance Mount Asset
+      operationId: preview_instance_mount_asset_api_instance_mounts__mount_id__asset_preview_get
+      parameters:
+      - name: mount_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Mount Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/data-ingestion/agent/status:
     get:
       tags:
@@ -1253,6 +1497,20 @@ paths:
         schema:
           type: string
           title: Job Id
+      - name: drain
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: Drain
+      - name: wait
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: true
+          title: Wait
       - $ref: '#/components/parameters/DataIngestionSpace'
       responses:
         '200':
@@ -2455,6 +2713,8 @@ components:
       properties:
         name:
           type: string
+          maxLength: 160
+          minLength: 1
           title: Name
         source_id:
           type: string
@@ -2523,6 +2783,8 @@ components:
         name:
           anyOf:
           - type: string
+            maxLength: 160
+            minLength: 1
           - type: 'null'
           title: Name
         dataset_id:
@@ -2606,7 +2868,7 @@ components:
         storage_mode:
           type: string
           title: Storage Mode
-          default: auto
+          default: dedicated
         upsert_keys:
           type: string
           title: Upsert Keys
@@ -2750,6 +3012,8 @@ components:
       properties:
         name:
           type: string
+          maxLength: 120
+          minLength: 1
           title: Name
         source_type:
           type: string
@@ -2759,7 +3023,6 @@ components:
           additionalProperties: true
           type: object
           title: Config
-          default: {}
       type: object
       required:
       - name
@@ -2769,6 +3032,8 @@ components:
         name:
           anyOf:
           - type: string
+            maxLength: 120
+            minLength: 1
           - type: 'null'
           title: Name
         source_type:
@@ -3174,6 +3439,275 @@ components:
       - metadata
       - warnings
       title: InspectionOut
+    InstanceMountCreate:
+      properties:
+        source_space_id:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Source Space Id
+        source_space_name:
+          type: string
+          maxLength: 120
+          title: Source Space Name
+          default: ''
+        dataset_id:
+          type: string
+          maxLength: 32
+          minLength: 1
+          title: Dataset Id
+        dataset_name:
+          type: string
+          maxLength: 120
+          title: Dataset Name
+          default: ''
+        record_id:
+          type: string
+          maxLength: 32
+          minLength: 1
+          title: Record Id
+        stable_record_id:
+          type: string
+          maxLength: 96
+          minLength: 1
+          title: Stable Record Id
+        run_id:
+          type: string
+          maxLength: 32
+          title: Run Id
+          default: ''
+        source_kind:
+          type: string
+          maxLength: 32
+          title: Source Kind
+          default: record
+        source_title:
+          type: string
+          maxLength: 255
+          title: Source Title
+          default: ''
+        source_object:
+          type: string
+          maxLength: 255
+          title: Source Object
+          default: ''
+        asset_path:
+          type: string
+          title: Asset Path
+          default: ''
+        media_type:
+          type: string
+          maxLength: 120
+          title: Media Type
+          default: ''
+        file_size:
+          type: integer
+          minimum: 0.0
+          title: File Size
+          default: 0
+        content_preview:
+          type: string
+          title: Content Preview
+          default: ''
+        target_kn_id:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Target Kn Id
+        target_kn_name:
+          type: string
+          maxLength: 120
+          title: Target Kn Name
+          default: ''
+        target_object_type_id:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Target Object Type Id
+        target_object_type_name:
+          type: string
+          maxLength: 120
+          title: Target Object Type Name
+          default: ''
+        target_scope:
+          type: string
+          pattern: ^(object_type|instance)$
+          title: Target Scope
+          default: instance
+        target_instance_key:
+          additionalProperties: true
+          type: object
+          title: Target Instance Key
+        target_instance_display:
+          type: string
+          maxLength: 255
+          title: Target Instance Display
+          default: ''
+        mount_kind:
+          type: string
+          pattern: ^(evidence|supporting_data)$
+          title: Mount Kind
+          default: evidence
+        origin:
+          type: string
+          pattern: ^(manual|auto|ai)$
+          title: Origin
+          default: manual
+        confidence:
+          type: number
+          maximum: 1.0
+          minimum: 0.0
+          title: Confidence
+          default: 1.0
+        reason:
+          type: string
+          title: Reason
+          default: ''
+      type: object
+      required:
+      - source_space_id
+      - dataset_id
+      - record_id
+      - stable_record_id
+      - target_kn_id
+      - target_object_type_id
+      title: InstanceMountCreate
+    InstanceMountOut:
+      properties:
+        id:
+          type: string
+          title: Id
+        source_space_id:
+          type: string
+          title: Source Space Id
+        source_space_name:
+          type: string
+          title: Source Space Name
+        dataset_id:
+          type: string
+          title: Dataset Id
+        dataset_name:
+          type: string
+          title: Dataset Name
+        record_id:
+          type: string
+          title: Record Id
+        stable_record_id:
+          type: string
+          title: Stable Record Id
+        run_id:
+          type: string
+          title: Run Id
+        source_kind:
+          type: string
+          title: Source Kind
+        source_title:
+          type: string
+          title: Source Title
+        source_object:
+          type: string
+          title: Source Object
+        asset_path:
+          type: string
+          title: Asset Path
+        media_type:
+          type: string
+          title: Media Type
+        file_size:
+          type: integer
+          title: File Size
+        content_preview:
+          type: string
+          title: Content Preview
+        target_kn_id:
+          type: string
+          title: Target Kn Id
+        target_kn_name:
+          type: string
+          title: Target Kn Name
+        target_object_type_id:
+          type: string
+          title: Target Object Type Id
+        target_object_type_name:
+          type: string
+          title: Target Object Type Name
+        target_scope:
+          type: string
+          title: Target Scope
+        target_instance_key:
+          additionalProperties: true
+          type: object
+          title: Target Instance Key
+        target_instance_uk:
+          type: string
+          title: Target Instance Uk
+        target_instance_display:
+          type: string
+          title: Target Instance Display
+        mount_kind:
+          type: string
+          title: Mount Kind
+        origin:
+          type: string
+          title: Origin
+        status:
+          type: string
+          title: Status
+        confidence:
+          type: number
+          title: Confidence
+        reason:
+          type: string
+          title: Reason
+        created_by:
+          type: string
+          title: Created By
+        verified_by:
+          type: string
+          title: Verified By
+        created_at:
+          type: string
+          format: date-time
+          title: Created At
+        updated_at:
+          type: string
+          format: date-time
+          title: Updated At
+      type: object
+      required:
+      - id
+      - source_space_id
+      - source_space_name
+      - dataset_id
+      - dataset_name
+      - record_id
+      - stable_record_id
+      - run_id
+      - source_kind
+      - source_title
+      - source_object
+      - asset_path
+      - media_type
+      - file_size
+      - content_preview
+      - target_kn_id
+      - target_kn_name
+      - target_object_type_id
+      - target_object_type_name
+      - target_scope
+      - target_instance_key
+      - target_instance_uk
+      - target_instance_display
+      - mount_kind
+      - origin
+      - status
+      - confidence
+      - reason
+      - created_by
+      - verified_by
+      - created_at
+      - updated_at
+      title: InstanceMountOut
     McpToolCreate:
       properties:
         name:

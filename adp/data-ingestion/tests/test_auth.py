@@ -53,6 +53,19 @@ class DataIngestionAuthTest(unittest.TestCase):
             "task_manage",
         )
         self.assertEqual(
+            required_operation(request("POST", "/api/instance-mounts")),
+            "modify",
+        )
+        self.assertEqual(
+            required_operation(
+                request(
+                    "GET",
+                    "/api/instance-mounts/by-instance",
+                )
+            ),
+            "view",
+        )
+        self.assertEqual(
             required_operation(request("GET", "/api/bootstrap/status")),
             "view",
         )

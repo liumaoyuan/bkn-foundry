@@ -89,6 +89,8 @@ def required_operation(request: Request) -> str:
         return "agent_use"
     if path.startswith("/api/auto-scan/jobs"):
         return "view" if method == "GET" else "task_manage"
+    if path.startswith("/api/instance-mounts"):
+        return "view" if method == "GET" else "modify"
     if path == "/api/runs" and method == "POST":
         return "create"
     if path.startswith("/api/runs/") and path.endswith("/retry"):

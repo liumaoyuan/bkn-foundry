@@ -230,6 +230,7 @@ def init_database() -> None:
     _ensure_agent_message_columns(configured_engine)
     _ensure_dataset_storage_columns(configured_engine)
     _ensure_ingestion_columns(configured_engine)
+    _ensure_instance_mount_columns(configured_engine)
     _ensure_default_space()
     global _control_database_initialized, _control_database_error
     _control_database_initialized = True
@@ -238,6 +239,7 @@ def init_database() -> None:
             space_engine = initialize_space_database(space)
             _ensure_dataset_storage_columns(space_engine)
             _ensure_ingestion_columns(space_engine)
+            _ensure_instance_mount_columns(space_engine)
             from .data_source_service import (
                 migrate_plaintext_mcp_headers,
                 migrate_plaintext_source_headers,
@@ -583,6 +585,25 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
                             f"ALTER TABLE {table_name} ADD COLUMN {column} {definition}"
                         )
                     )
+
+
+def _ensure_instance_mount_columns(target_engine: Engine) -> None:
+    inspector = inspect(target_engine)
+    if "instance_mounts" not in inspector.get_table_names():
+        return
+    existing = {
+        column["name"]
+        for column in inspector.get_columns("instance_mounts")
+    }
+    if "target_scope" in existing:
+        return
+    with target_engine.begin() as connection:
+        connection.execute(
+            text(
+                "ALTER TABLE instance_mounts "
+                "ADD COLUMN target_scope VARCHAR(24) NOT NULL DEFAULT 'instance'"
+            )
+        )
 
 
 def get_db(request: Request) -> Generator[Session, None, None]:

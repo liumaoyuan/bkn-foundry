@@ -306,6 +306,71 @@ class DatasetRecordChangesOut(BaseModel):
     has_more: bool
 
 
+class InstanceMountCreate(BaseModel):
+    source_space_id: str = Field(min_length=1, max_length=64)
+    source_space_name: str = Field(default="", max_length=120)
+    dataset_id: str = Field(min_length=1, max_length=32)
+    dataset_name: str = Field(default="", max_length=120)
+    record_id: str = Field(min_length=1, max_length=32)
+    stable_record_id: str = Field(min_length=1, max_length=96)
+    run_id: str = Field(default="", max_length=32)
+    source_kind: str = Field(default="record", max_length=32)
+    source_title: str = Field(default="", max_length=255)
+    source_object: str = Field(default="", max_length=255)
+    asset_path: str = ""
+    media_type: str = Field(default="", max_length=120)
+    file_size: int = Field(default=0, ge=0)
+    content_preview: str = ""
+
+    target_kn_id: str = Field(min_length=1, max_length=64)
+    target_kn_name: str = Field(default="", max_length=120)
+    target_object_type_id: str = Field(min_length=1, max_length=64)
+    target_object_type_name: str = Field(default="", max_length=120)
+    target_scope: str = Field(default="instance", pattern=r"^(object_type|instance)$")
+    target_instance_key: dict[str, Any] = Field(default_factory=dict)
+    target_instance_display: str = Field(default="", max_length=255)
+
+    mount_kind: str = Field(default="evidence", pattern=r"^(evidence|supporting_data)$")
+    origin: str = Field(default="manual", pattern=r"^(manual|auto|ai)$")
+    confidence: float = Field(default=1.0, ge=0, le=1)
+    reason: str = ""
+
+
+class InstanceMountOut(ORMModel):
+    id: str
+    source_space_id: str
+    source_space_name: str
+    dataset_id: str
+    dataset_name: str
+    record_id: str
+    stable_record_id: str
+    run_id: str
+    source_kind: str
+    source_title: str
+    source_object: str
+    asset_path: str
+    media_type: str
+    file_size: int
+    content_preview: str
+    target_kn_id: str
+    target_kn_name: str
+    target_object_type_id: str
+    target_object_type_name: str
+    target_scope: str
+    target_instance_key: dict[str, Any]
+    target_instance_uk: str
+    target_instance_display: str
+    mount_kind: str
+    origin: str
+    status: str
+    confidence: float
+    reason: str
+    created_by: str
+    verified_by: str
+    created_at: datetime
+    updated_at: datetime
+
+
 class SheetPreview(BaseModel):
     name: str
     index: int

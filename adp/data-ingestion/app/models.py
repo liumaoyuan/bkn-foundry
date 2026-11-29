@@ -9,6 +9,7 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     String,
@@ -418,6 +419,67 @@ class DatasetRecord(Base):
         return hashlib.sha256(
             f"{self.dataset_id}:{identity}".encode("utf-8")
         ).hexdigest()[:32]
+
+
+class InstanceMount(Base):
+    """An independent link from a data record to an ontology object instance."""
+
+    __tablename__ = "instance_mounts"
+    __table_args__ = (
+        UniqueConstraint(
+            "source_space_id",
+            "stable_record_id",
+            "target_kn_id",
+            "target_object_type_id",
+            "target_instance_uk",
+            "mount_kind",
+            name="uq_instance_mount_target",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    source_space_id: Mapped[str] = mapped_column(String(64), index=True)
+    source_space_name: Mapped[str] = mapped_column(String(120), default="")
+    dataset_id: Mapped[str] = mapped_column(String(32), index=True)
+    dataset_name: Mapped[str] = mapped_column(String(120), default="")
+    record_id: Mapped[str] = mapped_column(String(32), index=True)
+    stable_record_id: Mapped[str] = mapped_column(String(96), index=True)
+    run_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    source_kind: Mapped[str] = mapped_column(String(32), default="record")
+    source_title: Mapped[str] = mapped_column(String(255), default="")
+    source_object: Mapped[str] = mapped_column(String(255), default="")
+    asset_path: Mapped[str] = mapped_column(Text, default="")
+    media_type: Mapped[str] = mapped_column(String(120), default="")
+    file_size: Mapped[int] = mapped_column(BigInteger, default=0)
+    content_preview: Mapped[str] = mapped_column(Text, default="")
+
+    target_kn_id: Mapped[str] = mapped_column(String(64), index=True)
+    target_kn_name: Mapped[str] = mapped_column(String(120), default="")
+    target_object_type_id: Mapped[str] = mapped_column(String(64), index=True)
+    target_object_type_name: Mapped[str] = mapped_column(String(120), default="")
+    target_scope: Mapped[str] = mapped_column(String(24), default="instance")
+    target_instance_key: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    target_instance_uk: Mapped[str] = mapped_column(String(64), index=True)
+    target_instance_display: Mapped[str] = mapped_column(String(255), default="")
+
+    mount_kind: Mapped[str] = mapped_column(String(24), default="evidence")
+    origin: Mapped[str] = mapped_column(String(24), default="manual")
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    confidence: Mapped[float] = mapped_column(Float, default=1.0)
+    reason: Mapped[str] = mapped_column(Text, default="")
+
+    created_by: Mapped[str] = mapped_column(String(128), default="")
+    verified_by: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        index=True,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        onupdate=utc_now,
+    )
 
 
 class DataAsset(Base):
