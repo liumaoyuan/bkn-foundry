@@ -143,8 +143,9 @@ class AutoScanScheduler:
     @staticmethod
     def _reset_interrupted_jobs() -> None:
         for space in list_data_spaces():
-            db = session_for_space(space.id)
+            db = None
             try:
+                db = session_for_space(space.id)
                 db.query(AutoScanJob).filter(
                     AutoScanJob.status == "running"
                 ).update(
@@ -156,8 +157,14 @@ class AutoScanScheduler:
                     synchronize_session=False,
                 )
                 db.commit()
+            except Exception:
+                logger.exception(
+                    "Unable to reset interrupted scan jobs for data space %s",
+                    space.id,
+                )
             finally:
-                db.close()
+                if db is not None:
+                    db.close()
 
     async def stop(self) -> None:
         if not self.task:
