@@ -11,7 +11,10 @@ from fastapi.responses import Response
 from sqlalchemy import select
 
 from .auth import CallerIdentity
-from .config import INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED
+from .config import (
+    INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED,
+    MEDIA_EVIDENCE_SYNC_ENABLED,
+)
 from .database import SessionLocal, resolve_data_space, session_for_space
 from .instance_mount_service import (
     canonical_instance_key,
@@ -28,6 +31,11 @@ from .instance_mount_target import TargetCheck, verify_mount_target
 from .instance_mount_validation import (
     SourceRecordSnapshot,
     load_source_record_snapshot,
+)
+from .media_evidence_service import (
+    MediaEvidenceSyncResult,
+    delete_media_evidence,
+    sync_media_evidence,
 )
 from .models import Dataset, InstanceMount
 from .schemas import (
@@ -134,6 +142,33 @@ def _check_mount_target(
     )
 
 
+def _sync_mount_media(
+    db,
+    mount: InstanceMount,
+    request: Request,
+) -> InstanceMount:
+    if not MEDIA_EVIDENCE_SYNC_ENABLED:
+        result = MediaEvidenceSyncResult(status="disabled")
+    else:
+        try:
+            result = sync_media_evidence(mount, request.headers)
+        except Exception as error:
+            result = MediaEvidenceSyncResult(
+                status="failed",
+                error=f"{type(error).__name__}: {error}",
+            )
+    mount.media_instance_id = result.media_instance_id
+    mount.media_object_type_id = result.media_object_type_id
+    mount.media_relation_type_id = result.relation_type_id
+    mount.media_sync_status = result.status
+    mount.media_sync_error = result.error[:4000]
+    mount.media_synced_at = result.synced_at
+    db.add(mount)
+    db.commit()
+    db.refresh(mount)
+    return mount
+
+
 @router.post("", response_model=InstanceMountOut)
 def mount_instance(
     payload: InstanceMountCreate,
@@ -228,11 +263,12 @@ def mount_instance(
             }
         )
         try:
-            return create_instance_mount(
+            mount = create_instance_mount(
                 db,
                 authoritative_payload,
                 created_by=_actor(request),
             )
+            return _sync_mount_media(db, mount, request)
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
     finally:
@@ -496,11 +532,40 @@ def reconcile_mounts(
             space_db.close()
 
 
+@router.get("/{mount_id}", response_model=InstanceMountOut)
+def get_instance_mount(mount_id: str) -> InstanceMount:
+    db = SessionLocal()
+    try:
+        return _mount_or_404(db, mount_id)
+    finally:
+        db.close()
+
+
+@router.post("/{mount_id}/media-evidence/sync", response_model=InstanceMountOut)
+def retry_media_evidence_sync(
+    mount_id: str,
+    request: Request,
+) -> InstanceMount:
+    db = SessionLocal()
+    try:
+        mount = _mount_or_404(db, mount_id)
+        return _sync_mount_media(db, mount, request)
+    finally:
+        db.close()
+
+
 @router.delete("/{mount_id}")
 def unmount_instance(mount_id: str, request: Request) -> dict[str, bool]:
     db = SessionLocal()
     try:
         mount = _mount_or_404(db, mount_id)
+        try:
+            delete_media_evidence(mount, request.headers)
+        except Exception as error:
+            mount.media_sync_status = "delete_failed"
+            mount.media_sync_error = f"{type(error).__name__}: {error}"[:4000]
+            db.add(mount)
+            db.commit()
         remove_instance_mount(db, mount, actor=_actor(request))
         return {"deleted": True}
     finally:

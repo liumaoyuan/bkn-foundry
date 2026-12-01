@@ -365,6 +365,12 @@ class InstanceMountOut(ORMModel):
     status: str
     confidence: float
     reason: str
+    media_instance_id: str
+    media_object_type_id: str
+    media_relation_type_id: str
+    media_sync_status: str
+    media_sync_error: str
+    media_synced_at: datetime | None
     created_by: str
     verified_by: str
     created_at: datetime

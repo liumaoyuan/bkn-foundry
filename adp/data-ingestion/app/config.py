@@ -123,6 +123,10 @@ INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED = os.getenv(
     "INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED",
     "true",
 ).lower() in {"1", "true", "yes"}
+MEDIA_EVIDENCE_SYNC_ENABLED = os.getenv(
+    "MEDIA_EVIDENCE_SYNC_ENABLED",
+    "true",
+).lower() in {"1", "true", "yes"}
 if APP_ENV == "production" and DATA_SOURCE_SECRET_KEY == "change-me-data-source-secret":
     raise RuntimeError(
         "生产环境必须设置独立的 DATA_SOURCE_SECRET_KEY，不能使用默认值。"

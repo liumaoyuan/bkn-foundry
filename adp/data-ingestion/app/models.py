@@ -467,6 +467,16 @@ class InstanceMount(Base):
     status: Mapped[str] = mapped_column(String(24), default="active", index=True)
     confidence: Mapped[float] = mapped_column(Float, default=1.0)
     reason: Mapped[str] = mapped_column(Text, default="")
+    media_instance_id: Mapped[str] = mapped_column(String(96), default="")
+    media_object_type_id: Mapped[str] = mapped_column(String(64), default="")
+    media_relation_type_id: Mapped[str] = mapped_column(String(64), default="")
+    media_sync_status: Mapped[str] = mapped_column(
+        String(24),
+        default="not_applicable",
+        index=True,
+    )
+    media_sync_error: Mapped[str] = mapped_column(Text, default="")
+    media_synced_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
     created_by: Mapped[str] = mapped_column(String(128), default="")
     verified_by: Mapped[str] = mapped_column(String(128), default="")

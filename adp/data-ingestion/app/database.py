@@ -595,15 +595,24 @@ def _ensure_instance_mount_columns(target_engine: Engine) -> None:
         column["name"]
         for column in inspector.get_columns("instance_mounts")
     }
-    if "target_scope" in existing:
-        return
+    columns = {
+        "target_scope": "VARCHAR(24) NOT NULL DEFAULT 'instance'",
+        "media_instance_id": "VARCHAR(96) NOT NULL DEFAULT ''",
+        "media_object_type_id": "VARCHAR(64) NOT NULL DEFAULT ''",
+        "media_relation_type_id": "VARCHAR(64) NOT NULL DEFAULT ''",
+        "media_sync_status": "VARCHAR(24) NOT NULL DEFAULT 'not_applicable'",
+        "media_sync_error": "TEXT NOT NULL DEFAULT ''",
+        "media_synced_at": "DATETIME NULL",
+    }
     with target_engine.begin() as connection:
-        connection.execute(
-            text(
-                "ALTER TABLE instance_mounts "
-                "ADD COLUMN target_scope VARCHAR(24) NOT NULL DEFAULT 'instance'"
-            )
-        )
+        for column, definition in columns.items():
+            if column not in existing:
+                connection.execute(
+                    text(
+                        f"ALTER TABLE instance_mounts "
+                        f"ADD COLUMN {column} {definition}"
+                    )
+                )
 
 
 def get_db(request: Request) -> Generator[Session, None, None]:
