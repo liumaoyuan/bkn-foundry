@@ -5,6 +5,7 @@ import {
   buildSchemaFromMetadata,
   normalizeIntrospectTarget,
   sanitizeDbError,
+  selectTableNames,
 } from "../introspect.js";
 
 describe("normalizeIntrospectTarget", () => {
@@ -59,11 +60,86 @@ describe("normalizeIntrospectTarget", () => {
     if (result.ok) {
       return;
     }
-    expect(result.errors).toContain("请选择数据库类型：MySQL 或 PostgreSQL");
     expect(result.errors).toContain("请填写数据库地址");
-    expect(result.errors).toContain("请填写数据库名");
+    expect(result.errors).toContain("请填写 Oracle 服务名（SERVICE_NAME）");
     expect(result.errors).toContain("请填写数据库用户名");
     expect(result.errors).toContain("请填写数据库密码");
+  });
+
+  it("未知类型给出明确提示", () => {
+    const result = normalizeIntrospectTarget({ dialect: "foobar", host: "h", database: "d", user: "u", password: "p" });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      return;
+    }
+    expect(result.errors).toContain("请选择数据库类型");
+  });
+
+  it("国产库按产品补全默认端口（金仓 54321 / GBase 5258）", () => {
+    const kingbase = normalizeIntrospectTarget({
+      dialect: "postgres",
+      flavor: "kingbase",
+      host: "10.0.0.9",
+      database: "erp",
+      user: "reader",
+      password: "x",
+    });
+    expect(kingbase.ok).toBe(true);
+    if (kingbase.ok) {
+      expect(kingbase.target).toMatchObject({ dialect: "postgres", flavor: "kingbase", port: 54321 });
+    }
+
+    const gbase = normalizeIntrospectTarget({
+      dialect: "mysql",
+      flavor: "gbase",
+      host: "10.0.0.9",
+      database: "erp",
+      user: "reader",
+      password: "x",
+    });
+    expect(gbase.ok).toBe(true);
+    if (gbase.ok) {
+      expect(gbase.target.port).toBe(5258);
+    }
+  });
+
+  it("产品与协议不匹配时报错", () => {
+    const result = normalizeIntrospectTarget({
+      dialect: "mysql",
+      flavor: "oracle",
+      host: "h",
+      database: "d",
+      user: "u",
+      password: "p",
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      return;
+    }
+    expect(result.errors.join(" ")).toContain("不属于 MySQL 协议");
+  });
+
+  it("达梦与 HANA 允许不填数据库名，并按方言补默认端口", () => {
+    const dm = normalizeIntrospectTarget({ dialect: "dameng", host: "10.0.0.9", user: "SYSDBA", password: "x" });
+    expect(dm.ok).toBe(true);
+    if (dm.ok) {
+      expect(dm.target).toMatchObject({ dialect: "dameng", port: 5236 });
+      expect(dm.target.database).toBeUndefined();
+    }
+
+    const hana = normalizeIntrospectTarget({
+      dialect: "hana",
+      host: "10.0.0.9",
+      user: "SYSTEM",
+      password: "x",
+      schema: "ERP",
+    });
+    expect(hana.ok).toBe(true);
+    if (hana.ok) {
+      expect(hana.target).toMatchObject({ dialect: "hana", port: 30015, schema: "ERP" });
+    }
   });
 });
 
@@ -173,5 +249,22 @@ describe("buildAlignmentViewSql", () => {
       "mysql",
     );
     expect("error" in duplicated).toBe(true);
+  });
+});
+describe("selectTableNames", () => {
+  const rows = [
+    { name: "t_equip" },
+    { name: "t_fault" },
+    { name: "t_log" },
+  ];
+
+  it("未勾选时原样返回", () => {
+    expect(selectTableNames(rows, (row) => row.name)).toEqual(rows);
+    expect(selectTableNames(rows, (row) => row.name, [])).toEqual(rows);
+  });
+
+  it("按勾选的表名过滤（大小写不敏感）", () => {
+    const kept = selectTableNames(rows, (row) => row.name, [" T_EQUIP ", "t_fault"]);
+    expect(kept.map((row) => row.name)).toEqual(["t_equip", "t_fault"]);
   });
 });

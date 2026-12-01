@@ -9,6 +9,7 @@ import { buildIndexPlan } from "../index-plan.js";
 import {
   createAlignmentViews,
   introspectSchema,
+  listIntrospectTables,
   normalizeIntrospectTarget,
   testIntrospectConnection,
 } from "../introspect.js";
@@ -1106,6 +1107,27 @@ export async function copilotRoutes(app: FastifyInstance) {
         }
       }
 
+      if (raw === null && settings?.mode === "manual" && isLlmConfigured()) {
+        const label = schemaMode ? "调用大模型解析数据库结构" : "调用大模型抽取对象与关系";
+        send({ type: "step", id: "llm", status: "running", label });
+        const startedAt = Date.now();
+        const result = schemaMode ? await extractIrFromSchema(sourceText) : await extractIrWithLlm(sourceText);
+        if ("raw" in result) {
+          raw = result.raw;
+          mode = "llm";
+        } else {
+          llmError = result.error;
+        }
+        send({
+          type: "step",
+          id: "llm",
+          status: "done",
+          label,
+          ms: Date.now() - startedAt,
+          ...(llmError ? { error: llmError } : {}),
+        });
+      }
+
       if (raw === null) {
         send({ type: "step", id: "heuristic", status: "running", label: "规则模式生成草案" });
         const schemaFallback = schemaMode ? schemaToIr(mergedSchema, networkName || fileNames[0] || "数据库知识网络") : null;
@@ -1427,6 +1449,20 @@ export async function copilotRoutes(app: FastifyInstance) {
       return { ok: false, errors: [result.error] };
     }
     return { ok: true, serverVersion: result.serverVersion, tables: result.tables };
+  });
+
+  app.post("/introspect/tables", async (request, reply) => {
+    const normalized = normalizeIntrospectTarget(request.body);
+    if (!normalized.ok) {
+      reply.code(400);
+      return { ok: false, errors: normalized.errors };
+    }
+    const listed = await listIntrospectTables(normalized.target);
+    if (!listed.ok) {
+      reply.code(400);
+      return { ok: false, errors: [listed.error] };
+    }
+    return { ok: true, serverVersion: listed.serverVersion, tables: listed.tables };
   });
 
   app.post("/introspect", async (request, reply) => {

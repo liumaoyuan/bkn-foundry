@@ -1,6 +1,11 @@
 /**
- * 直连数据库内省（P3）：只读连接 MySQL / PostgreSQL，读取 information_schema 与少量样例数据，
+ * 直连数据库内省（P3）：只读连接主流与国产数据库，读取数据字典与少量样例数据，
  * 组装成与 DDL 解析同构的 Schema，复用后续「结构 → 本体」的分析链路。
+ *
+ * 支持范围：
+ * - MySQL 协议族：MySQL / MariaDB / GBase 8a / OceanBase / TiDB
+ * - PostgreSQL 协议族：PostgreSQL / KingbaseES / HighGo / GaussDB / UXDB / Vastbase
+ * - 独立协议：SQL Server / Oracle / 达梦（DM）/ SAP HANA
  *
  * 安全约束：
  * - 只执行固定的元数据查询与 `LIMIT n` 抽样，不接受用户 SQL；
@@ -11,20 +16,46 @@
 import { createConnection, type RowDataPacket } from "mysql2/promise";
 import { Client } from "pg";
 
-import type { Schema, SchemaColumn, SchemaForeignKey, SchemaTable } from "./schema.js";
+import type { Schema, SchemaColumn, SchemaDialect, SchemaForeignKey, SchemaTable } from "./schema.js";
+import { introspectDameng, introspectHana, introspectOracle, introspectSqlServer } from "./introspect-adapters.js";
 
-export type IntrospectDialect = "mysql" | "postgres";
+export type IntrospectDialect = "mysql" | "postgres" | "sqlserver" | "oracle" | "dameng" | "hana";
+
+/** 同一协议下的具体产品，用于默认端口与界面展示。 */
+export type IntrospectFlavor =
+  | "mysql"
+  | "mariadb"
+  | "gbase"
+  | "oceanbase"
+  | "tidb"
+  | "postgresql"
+  | "kingbase"
+  | "highgo"
+  | "gaussdb"
+  | "uxdb"
+  | "vastbase"
+  | "sqlserver"
+  | "oracle"
+  | "dameng"
+  | "hana";
 
 export type IntrospectTarget = {
   dialect: IntrospectDialect;
+  /** 可选：具体产品名，仅影响默认端口与展示，不影响驱动选择。 */
+  flavor?: IntrospectFlavor;
   host: string;
   port: number;
-  database: string;
+  /** 数据库/服务名；达梦与 HANA 可留空（使用 schema 或登录用户默认空间）。 */
+  database?: string;
   user: string;
   password: string;
-  /** PostgreSQL 的 schema，默认 public。 */
+  /** PostgreSQL/Oracle/达梦/HANA 的 schema；SQL Server 的 schema 默认 dbo。 */
   schema?: string;
   maxTables?: number;
+  /** 只读取这些表（大小写不敏感）；留空表示按 maxTables 全量读取。 */
+  tables?: string[];
+  /** 只取结构、不抽样数据（用于先列出可选表的轻量读取）。 */
+  skipSamples?: boolean;
 };
 
 export type IntrospectResult = {
@@ -39,7 +70,71 @@ const SAMPLE_ROWS = 5;
 const CONNECT_TIMEOUT_MS = 8_000;
 const QUERY_TIMEOUT_MS = 15_000;
 
-const DEFAULT_PORTS: Record<IntrospectDialect, number> = { mysql: 3306, postgres: 5432 };
+const DIALECTS: IntrospectDialect[] = ["mysql", "postgres", "sqlserver", "oracle", "dameng", "hana"];
+
+const DIALECT_LABELS: Record<IntrospectDialect, string> = {
+  mysql: "MySQL",
+  postgres: "PostgreSQL",
+  sqlserver: "SQL Server",
+  oracle: "Oracle",
+  dameng: "达梦",
+  hana: "SAP HANA",
+};
+
+const FLAVOR_DIALECT: Record<IntrospectFlavor, IntrospectDialect> = {
+  mysql: "mysql",
+  mariadb: "mysql",
+  gbase: "mysql",
+  oceanbase: "mysql",
+  tidb: "mysql",
+  postgresql: "postgres",
+  kingbase: "postgres",
+  highgo: "postgres",
+  gaussdb: "postgres",
+  uxdb: "postgres",
+  vastbase: "postgres",
+  sqlserver: "sqlserver",
+  oracle: "oracle",
+  dameng: "dameng",
+  hana: "hana",
+};
+
+const DEFAULT_PORTS: Record<IntrospectFlavor, number> = {
+  mysql: 3306,
+  mariadb: 3306,
+  gbase: 5258,
+  oceanbase: 2881,
+  tidb: 4000,
+  postgresql: 5432,
+  kingbase: 54321,
+  highgo: 5866,
+  gaussdb: 8000,
+  uxdb: 5432,
+  vastbase: 5432,
+  sqlserver: 1433,
+  oracle: 1521,
+  dameng: 5236,
+  hana: 30015,
+};
+
+const DIALECT_DEFAULT_PORT: Record<IntrospectDialect, number> = {
+  mysql: 3306,
+  postgres: 5432,
+  sqlserver: 1433,
+  oracle: 1521,
+  dameng: 5236,
+  hana: 30015,
+};
+
+/** 需要填写数据库/服务名的方言（达梦、HANA 可省略）。 */
+const DATABASE_REQUIRED: Record<IntrospectDialect, boolean> = {
+  mysql: true,
+  postgres: true,
+  sqlserver: true,
+  oracle: true,
+  dameng: false,
+  hana: false,
+};
 
 function readText(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
@@ -51,10 +146,25 @@ export function normalizeIntrospectTarget(
 ): { ok: true; target: IntrospectTarget } | { ok: false; errors: string[] } {
   const body = (raw ?? {}) as Record<string, unknown>;
   const errors: string[] = [];
-  const dialect = readText(body.dialect).toLowerCase();
+  const dialectInput = readText(body.dialect).toLowerCase();
+  const dialect = DIALECTS.find((item) => item === dialectInput);
+  const dialectLabel = dialect ? DIALECT_LABELS[dialect] : "";
 
-  if (dialect !== "mysql" && dialect !== "postgres") {
-    errors.push("请选择数据库类型：MySQL 或 PostgreSQL");
+  if (!dialect) {
+    errors.push("请选择数据库类型");
+  }
+
+  const flavorInput = readText(body.flavor).toLowerCase();
+  let flavor: IntrospectFlavor | undefined;
+  if (flavorInput) {
+    const matched = (Object.keys(FLAVOR_DIALECT) as IntrospectFlavor[]).find((item) => item === flavorInput);
+    if (!matched) {
+      errors.push(`未知的数据库产品：${flavorInput}`);
+    } else if (dialect && FLAVOR_DIALECT[matched] !== dialect) {
+      errors.push(`${matched} 不属于 ${dialectLabel} 协议，请检查数据库类型`);
+    } else {
+      flavor = matched;
+    }
   }
 
   const host = readText(body.host);
@@ -63,8 +173,8 @@ export function normalizeIntrospectTarget(
   }
 
   const database = readText(body.database);
-  if (!database) {
-    errors.push("请填写数据库名");
+  if (!database && dialect && DATABASE_REQUIRED[dialect]) {
+    errors.push(dialect === "oracle" ? "请填写 Oracle 服务名（SERVICE_NAME）" : "请填写数据库名");
   }
 
   const user = readText(body.user);
@@ -78,7 +188,11 @@ export function normalizeIntrospectTarget(
   }
 
   const portInput = Number(body.port);
-  const fallbackPort = dialect === "postgres" ? DEFAULT_PORTS.postgres : DEFAULT_PORTS.mysql;
+  const fallbackPort = flavor
+    ? DEFAULT_PORTS[flavor]
+    : dialect
+      ? DIALECT_DEFAULT_PORT[dialect]
+      : 3306;
   const port = Number.isFinite(portInput) && portInput > 0 && portInput < 65536 ? Math.trunc(portInput) : fallbackPort;
 
   const maxTablesInput = Number(body.maxTables);
@@ -92,24 +206,67 @@ export function normalizeIntrospectTarget(
   }
 
   const schema = readText(body.schema) || undefined;
+  const tables = readTableSelection(body.tables);
   return {
     ok: true,
     target: {
       dialect: dialect as IntrospectDialect,
+      flavor,
       host,
       port,
-      database,
+      database: database || undefined,
       user,
       password,
       schema,
       maxTables,
+      tables,
     },
   };
 }
 
+/** 解析"只读取这些表"：去空白、去重（大小写不敏感）、最多 300 个。 */
+function readTableSelection(input: unknown): string[] | undefined {
+  if (!Array.isArray(input)) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of input) {
+    const name = readText(item).trim();
+    if (!name) {
+      continue;
+    }
+    const key = name.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    result.push(name);
+    if (result.length >= 300) {
+      break;
+    }
+  }
+  return result.length > 0 ? result : undefined;
+}
+
+/**
+ * 按用户勾选的表名过滤元数据行（大小写不敏感）。未勾选时原样返回。
+ * 只影响"读哪些表"，不改任何查询语句的结构，因此仍然只做只读元数据查询。
+ */
+export function selectTableNames<T>(rows: T[], nameOf: (row: T) => string, only?: string[]): T[] {
+  if (!only || only.length === 0) {
+    return rows;
+  }
+  const wanted = new Set(only.map((name) => name.trim().toLowerCase()).filter(Boolean));
+  if (wanted.size === 0) {
+    return rows;
+  }
+  return rows.filter((row) => wanted.has(nameOf(row).trim().toLowerCase()));
+}
+
 /** 把元数据行组装成 Schema（导出以便单测，不依赖真实数据库）。 */
 export function buildSchemaFromMetadata(input: {
-  dialect: IntrospectDialect;
+  dialect: SchemaDialect;
   tables: Array<{ name: string; comment?: string; samples?: string[][] }>;
   columns: Array<{
     table: string;
@@ -227,9 +384,10 @@ async function introspectMySql(target: IntrospectTarget): Promise<IntrospectResu
       [target.database],
     );
 
-    const tableNames = tableRows.map((row) => String(row.tableName));
+    const keptTables = selectTableNames(tableRows, (row) => String(row.tableName), target.tables);
+    const tableNames = keptTables.map((row) => String(row.tableName));
     const samples = new Map<string, string[][]>();
-    for (const tableName of tableNames.slice(0, MAX_SAMPLED_TABLES)) {
+    for (const tableName of target.skipSamples ? [] : tableNames.slice(0, MAX_SAMPLED_TABLES)) {
       const columns = columnRows.filter((row) => String(row.tableName) === tableName).map((row) => String(row.columnName));
       const escaped = tableName.split("`").join("``");
       try {
@@ -245,7 +403,7 @@ async function introspectMySql(target: IntrospectTarget): Promise<IntrospectResu
 
     const schema = buildSchemaFromMetadata({
       dialect: "mysql",
-      tables: tableRows.map((row) => ({
+      tables: keptTables.map((row) => ({
         name: String(row.tableName),
         comment: String(row.tableComment ?? ""),
         samples: samples.get(String(row.tableName)) ?? [],
@@ -347,9 +505,10 @@ async function introspectPostgres(target: IntrospectTarget): Promise<IntrospectR
     );
 
     const primaryKeys = new Set(pkResult.rows.map((row) => `${row.table_name}.${row.column_name}`));
-    const tableNames = tableResult.rows.map((row) => row.table_name);
+    const keptTables = selectTableNames(tableResult.rows, (row) => row.table_name, target.tables);
+    const tableNames = keptTables.map((row) => row.table_name);
     const samples = new Map<string, string[][]>();
-    for (const tableName of tableNames.slice(0, MAX_SAMPLED_TABLES)) {
+    for (const tableName of target.skipSamples ? [] : tableNames.slice(0, MAX_SAMPLED_TABLES)) {
       const columns = columnResult.rows
         .filter((row) => row.table_name === tableName)
         .map((row) => row.column_name);
@@ -367,7 +526,7 @@ async function introspectPostgres(target: IntrospectTarget): Promise<IntrospectR
 
     const schema = buildSchemaFromMetadata({
       dialect: "postgres",
-      tables: tableResult.rows.map((row) => ({
+      tables: keptTables.map((row) => ({
         name: row.table_name,
         comment: row.comment ?? "",
         samples: samples.get(row.table_name) ?? [],
@@ -394,13 +553,59 @@ async function introspectPostgres(target: IntrospectTarget): Promise<IntrospectR
   }
 }
 
+/** 按方言分派到具体的内省实现。 */
+async function runIntrospect(target: IntrospectTarget): Promise<IntrospectResult> {
+  switch (target.dialect) {
+    case "mysql":
+      return introspectMySql(target);
+    case "postgres":
+      return introspectPostgres(target);
+    case "sqlserver":
+      return introspectSqlServer(target);
+    case "oracle":
+      return introspectOracle(target);
+    case "dameng":
+      return introspectDameng(target);
+    case "hana":
+      return introspectHana(target);
+    default:
+      throw new Error(`暂不支持的数据库类型：${String(target.dialect)}`);
+  }
+}
+
 /** 只连一次、跑一条查询，用于界面上的「测试连接」。 */
+export type IntrospectTableSummary = { name: string; comment?: string; columns: number };
+
+/**
+ * Light-weight table listing (metadata only, no sampling) used to let the user
+ * pick tables before generating the ontology.
+ */
+export async function listIntrospectTables(
+  target: IntrospectTarget,
+): Promise<
+  { ok: true; tables: IntrospectTableSummary[]; serverVersion: string } | { ok: false; error: string }
+> {
+  try {
+    const result = await runIntrospect({ ...target, skipSamples: true });
+    return {
+      ok: true,
+      serverVersion: result.serverVersion,
+      tables: result.schema.tables.map((table) => ({
+        name: table.name,
+        comment: table.comment,
+        columns: table.columns.length,
+      })),
+    };
+  } catch (error) {
+    return { ok: false, error: sanitizeDbError(error) };
+  }
+}
+
 export async function testIntrospectConnection(
   target: IntrospectTarget,
 ): Promise<{ ok: true; serverVersion: string; tables: number } | { ok: false; error: string }> {
   try {
-    const result =
-      target.dialect === "mysql" ? await introspectMySql(target) : await introspectPostgres(target);
+    const result = await runIntrospect(target);
     return { ok: true, serverVersion: result.serverVersion, tables: result.scannedTables };
   } catch (error) {
     return { ok: false, error: sanitizeDbError(error) };
@@ -411,8 +616,7 @@ export async function introspectSchema(
   target: IntrospectTarget,
 ): Promise<{ ok: true; result: IntrospectResult } | { ok: false; error: string }> {
   try {
-    const result =
-      target.dialect === "mysql" ? await introspectMySql(target) : await introspectPostgres(target);
+    const result = await runIntrospect(target);
     return { ok: true, result };
   } catch (error) {
     return { ok: false, error: sanitizeDbError(error) };
@@ -448,7 +652,9 @@ export type AlignmentViewResult = {
 const SAFE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
 
 function quoteIdentifier(raw: string, dialect: IntrospectDialect): string {
-  return dialect === "mysql" ? `\`${raw}\`` : `"${raw}"`;
+  if (dialect === "mysql") return `\`${raw.split("`").join("``")}\``;
+  if (dialect === "sqlserver") return `[${raw.split("]").join("]]")}]`;
+  return `"${raw.split('"').join('""')}"`;
 }
 
 /**
@@ -510,6 +716,17 @@ export async function createAlignmentViews(
     statements.push({ viewName: view.viewName, ...built });
   }
   if (statements.length === 0) return { created, failed };
+
+  if (target.dialect !== "mysql" && target.dialect !== "postgres") {
+    // 其余数据库的对齐视图需要专门语法（DBA 手工执行或后续版本支持），先给出明确提示。
+    for (const statement of statements) {
+      failed.push({
+        viewName: statement.viewName,
+        error: `${DIALECT_LABELS[target.dialect]} 暂不支持自动创建对齐视图，请手工建视图或用「数据接入包」`,
+      });
+    }
+    return { created, failed };
+  }
 
   if (target.dialect === "mysql") {
     const connection = await createConnection({

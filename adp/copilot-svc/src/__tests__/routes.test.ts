@@ -171,4 +171,36 @@ describe("copilot routes", () => {
     expect(lines.at(-1)).toContain('"type":"done"');
     expect(res.body).toContain("模型连接");
   });
+
+  it("analyze/stream tries the env configured model before falling back to rules", async () => {
+    // Regression: the streaming endpoint used to ignore env-configured models and jump
+    // straight to the heuristic extractor, while POST /analyze used the model.
+    process.env.COPILOT_LLM_BASE_URL = "http://127.0.0.1:1/v1";
+    process.env.COPILOT_LLM_MODEL = "test-model";
+    process.env.COPILOT_LLM_API_KEY = "sk-test";
+    try {
+      const app = buildApp();
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/copilot/analyze/stream",
+        payload: { text: sampleText, networkName: "设备运维网络" },
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toContain('"id":"llm"');
+      const resultLine = res.body
+        .split("\n")
+        .filter((line) => line.includes('"type":"result"'))
+        .pop();
+      expect(resultLine).toBeTruthy();
+      const result = JSON.parse(resultLine ?? "{}");
+      expect(result.mode).toBe("heuristic");
+      expect(result.llmError).toBeTruthy();
+      expect(result.ir.objectTypes.length).toBeGreaterThan(0);
+    } finally {
+      delete process.env.COPILOT_LLM_BASE_URL;
+      delete process.env.COPILOT_LLM_MODEL;
+      delete process.env.COPILOT_LLM_API_KEY;
+    }
+  });
 });
