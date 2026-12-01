@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { transformRecords, type ImportMapping } from "../data-import.js";
+import {
+  transformRecords,
+  validateImportMapping,
+  type ImportMapping,
+} from "../data-import.js";
 
 const mapping: ImportMapping = {
   objects: [
@@ -9,7 +13,11 @@ const mapping: ImportMapping = {
       primaryKeyColumn: "ship_id",
       fields: [
         { sourceColumn: "ship_id", propertyName: "ship_id", type: "string" },
-        { sourceColumn: "ship_class", propertyName: "ship_class", type: "string" },
+        {
+          sourceColumn: "ship_class",
+          propertyName: "ship_class",
+          type: "string",
+        },
       ],
     },
     {
@@ -17,7 +25,11 @@ const mapping: ImportMapping = {
       objectTypeName: "军官",
       primaryKeyColumn: "officer_id",
       fields: [
-        { sourceColumn: "officer_id", propertyName: "officer_id", type: "string" },
+        {
+          sourceColumn: "officer_id",
+          propertyName: "officer_id",
+          type: "string",
+        },
         { sourceColumn: "name", propertyName: "name", type: "string" },
       ],
     },
@@ -54,5 +66,116 @@ describe("transformRecords row routing", () => {
     const result = transformRecords(rows, mapping);
     expect(result.documents.ship).toHaveLength(1);
     expect(result.stats.deduped).toBe(1);
+  });
+
+  it("skips rows with a missing declared primary key", () => {
+    const result = transformRecords([{ ship_id: "", ship_class: "驱逐舰" }], {
+      objects: [mapping.objects[0]],
+    });
+    expect(result.documents.ship).toEqual([]);
+    expect(result.stats.skipped).toBe(1);
+    expect(result.stats.skippedReasons?.missing_primary_key).toBe(1);
+  });
+});
+
+describe("validateImportMapping", () => {
+  const objectTypes = [
+    {
+      id: "device",
+      name: "设备",
+      primary_keys: ["device_code"],
+      data_properties: [
+        { name: "device_code", type: "string" },
+        { name: "device_name", type: "string" },
+      ],
+    },
+  ];
+
+  it("accepts manual mappings with different source and target names", () => {
+    expect(
+      validateImportMapping(
+        {
+          objects: [
+            {
+              objectTypeId: "device",
+              objectTypeName: "设备",
+              primaryKeyColumn: "设备编号",
+              fields: [
+                {
+                  sourceColumn: "设备编号",
+                  propertyName: "device_code",
+                  type: "string",
+                },
+                {
+                  sourceColumn: "设备名称",
+                  propertyName: "device_name",
+                  type: "string",
+                },
+              ],
+            },
+          ],
+        },
+        objectTypes,
+        [{ 设备编号: "EQ-001", 设备名称: "一号设备" }],
+      ),
+    ).toEqual([]);
+  });
+
+  it("rejects unknown and duplicate target properties", () => {
+    const errors = validateImportMapping(
+      {
+        objects: [
+          {
+            objectTypeId: "device",
+            objectTypeName: "设备",
+            primaryKeyColumn: "id",
+            fields: [
+              {
+                sourceColumn: "id",
+                propertyName: "device_code",
+                type: "string",
+              },
+              {
+                sourceColumn: "name",
+                propertyName: "device_code",
+                type: "string",
+              },
+              {
+                sourceColumn: "unknown",
+                propertyName: "not_exists",
+                type: "string",
+              },
+            ],
+          },
+        ],
+      },
+      objectTypes,
+      [{ id: "EQ-001", name: "一号设备", unknown: "x" }],
+    );
+    expect(errors).toContain("属性 device_code 被多个源字段重复映射");
+    expect(errors).toContain("对象类型 设备 不存在属性 not_exists");
+  });
+
+  it("rejects a missing primary-key mapping", () => {
+    const errors = validateImportMapping(
+      {
+        objects: [
+          {
+            objectTypeId: "device",
+            objectTypeName: "设备",
+            fields: [
+              {
+                sourceColumn: "name",
+                propertyName: "device_name",
+                type: "string",
+              },
+            ],
+          },
+        ],
+      },
+      objectTypes,
+      [{ name: "一号设备" }],
+    );
+    expect(errors).toContain("对象类型 设备 必须映射主键属性 device_code");
   });
 });
