@@ -1,33 +1,35 @@
-﻿{
-    "name":  "copilot-svc",
-    "private":  true,
-    "type":  "module",
-    "scripts":  {
-                    "dev":  "tsx watch src/server.ts",
-                    "start":  "tsx src/server.ts",
-                    "test":  "vitest run",
-                    "typecheck":  "tsc --noEmit"
-                },
-    "dependencies":  {
-                         "@fastify/cors":  "^10.0.1",
-                         "@fastify/multipart":  "^9.0.1",
-                         "fastify":  "^5.2.0",
-                         "fflate":  "^0.8.3",
-                         "mammoth":  "^1.13.0",
-                         "mysql2":  "^3.24.6",
-                         "pdf-parse":  "^2.4.5",
-                         "pg":  "^8.23.1",
-                         "xlsx":  "^0.18.5",
-                         "dmdb":  "^1.0.52452",
-                         "hdb":  "^2.30.1",
-                         "mssql":  "^12.8.3",
-                         "oracledb":  "^26.0.0"
-                     },
-    "devDependencies":  {
-                            "@types/node":  "^24.19.2",
-                            "@types/pg":  "^8.23.1",
-                            "tsx":  "^4.19.2",
-                            "typescript":  "^5.7.2",
-                            "vitest":  "^2.1.8"
-                        }
+{
+  "name": "copilot-svc",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "start": "tsx src/server.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fastify/cors": "^10.0.1",
+    "@fastify/multipart": "^9.0.1",
+    "dmdb": "^1.0.52452",
+    "fastify": "^5.2.0",
+    "fflate": "^0.8.3",
+    "hdb": "^2.30.1",
+    "mammoth": "^1.13.0",
+    "mssql": "^12.8.3",
+    "mysql2": "^3.24.6",
+    "oracledb": "^26.0.0",
+    "pdf-parse": "^2.4.5",
+    "pg": "^8.23.1",
+    "ssh2": "^1.17.0",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "@types/pg": "^8.23.1",
+    "@types/ssh2": "^1.15.6",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
 }

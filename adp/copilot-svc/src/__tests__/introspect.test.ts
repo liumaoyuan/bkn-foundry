@@ -268,3 +268,96 @@ describe("selectTableNames", () => {
     expect(kept.map((row) => row.name)).toEqual(["t_equip", "t_fault"]);
   });
 });
+describe("normalizeIntrospectTarget 多 schema", () => {
+  const base = {
+    dialect: "postgres",
+    host: "127.0.0.1",
+    port: 5432,
+    database: "erp",
+    user: "reader",
+    password: "secret",
+  };
+
+  it("接受数组形式的多 schema 并去重", () => {
+    const result = normalizeIntrospectTarget({ ...base, schemas: ["public", "sales", " public "] });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    expect(result.target.schemas).toEqual(["public", "sales"]);
+    expect(result.target.database).toBe("erp");
+  });
+
+  it("接受逗号分隔字符串，并支持中文逗号", () => {
+    const result = normalizeIntrospectTarget({ ...base, schemas: "public, sales，ops" });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    expect(result.target.schemas).toEqual(["public", "sales", "ops"]);
+  });
+
+  it("未传 schemas 时不设置该字段", () => {
+    const result = normalizeIntrospectTarget(base);
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    expect(result.target.schemas).toBeUndefined();
+  });
+});
+describe("SSL 与跳板机参数", () => {
+  const base = {
+    dialect: "mysql",
+    host: "10.0.0.8",
+    port: 3306,
+    database: "erp",
+    user: "reader",
+    password: "secret",
+  };
+
+  it("sslMode 缺省为 prefer，非法值回退 prefer", () => {
+    const fallback = normalizeIntrospectTarget(base);
+    expect(fallback.ok).toBe(true);
+    if (!fallback.ok) {
+      return;
+    }
+    expect(fallback.target.sslMode).toBe("prefer");
+    expect(fallback.target.sslCa).toBeUndefined();
+  });
+
+  it("接受合法 sslMode 与 CA 证书", () => {
+    const result = normalizeIntrospectTarget({
+      ...base,
+      sslMode: "verify-full",
+      sslCa: "  -----BEGIN CERTIFICATE-----abc-----END CERTIFICATE-----  ",
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    expect(result.target.sslMode).toBe("verify-full");
+    expect(result.target.sslCa).toContain("BEGIN CERTIFICATE");
+  });
+
+  it("跳板机参数完整时解析出 ssh", () => {
+    const result = normalizeIntrospectTarget({
+      ...base,
+      ssh: { host: "10.0.0.9", port: 2222, user: "ops", password: "jump-pass" },
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    expect(result.target.ssh).toMatchObject({ host: "10.0.0.9", port: 2222, user: "ops" });
+  });
+
+  it("跳板机参数不完整时报错", () => {
+    const result = normalizeIntrospectTarget({ ...base, ssh: { host: "10.0.0.9" } });
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      return;
+    }
+    expect(result.errors.join("；")).toContain("跳板机参数不完整");
+  });
+});

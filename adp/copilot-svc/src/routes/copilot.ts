@@ -16,6 +16,8 @@ import {
 import { attachEvidence, type EvidenceSource } from "../evidence.js";
 import { dedupeRelations, dedupeWarning } from "../relations.js";
 import { checkAndRepairIr, summarizeIssues } from "../ir-check.js";
+import { findSynonymGroups, mergeSynonymGroups, type SynonymMerge } from "../synonyms.js";
+import { mergeIrMaterial } from "../merge-material.js";
 import { extractIrStagedWithPlatform } from "../llm-staged.js";
 import {
   applyNetworkEdit,
@@ -1417,6 +1419,90 @@ export async function copilotRoutes(app: FastifyInstance) {
     };
   });
 
+  app.post("/ir/merge-material", async (request, reply) => {
+    const body = (request.body ?? {}) as { base?: unknown; incoming?: unknown };
+    if (!body.base || typeof body.base !== "object" || !body.incoming || typeof body.incoming !== "object") {
+      reply.code(400);
+      return { ok: false, error: "缺少 base 或 incoming" };
+    }
+    const base = normalizeIr(body.base);
+    if (!base.ok) {
+      reply.code(422);
+      return { ok: false, errors: base.errors };
+    }
+    const incoming = normalizeIr(body.incoming);
+    if (!incoming.ok) {
+      reply.code(422);
+      return { ok: false, errors: incoming.errors };
+    }
+    const merged = mergeIrMaterial(base.ir, incoming.ir);
+    const result = normalizeIr(merged.ir);
+    if (!result.ok) {
+      reply.code(422);
+      return { ok: false, errors: result.errors };
+    }
+    return { ok: true, ir: result.ir, summary: merged.summary, warnings: result.warnings };
+  });
+
+  app.post("/ir/synonyms", async (request, reply) => {
+    const body = (request.body ?? {}) as { ir?: unknown };
+    if (!body.ir || typeof body.ir !== "object") {
+      reply.code(400);
+      return { ok: false, error: "缺少 ir" };
+    }
+    const normalized = normalizeIr(body.ir);
+    if (!normalized.ok) {
+      reply.code(422);
+      return { ok: false, errors: normalized.errors };
+    }
+    const groups = findSynonymGroups(normalized.ir);
+    return { ok: true, groups, ir: normalized.ir };
+  });
+
+  app.post("/ir/merge-synonyms", async (request, reply) => {
+    const body = (request.body ?? {}) as { ir?: unknown; merges?: unknown };
+    if (!body.ir || typeof body.ir !== "object") {
+      reply.code(400);
+      return { ok: false, error: "缺少 ir" };
+    }
+    const rawMerges = Array.isArray(body.merges) ? body.merges : [];
+    const merges: SynonymMerge[] = [];
+    for (const entry of rawMerges) {
+      const record = (entry ?? {}) as { objectIds?: unknown; canonicalId?: unknown };
+      const objectIds = Array.isArray(record.objectIds)
+        ? record.objectIds.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        : [];
+      const canonicalId = typeof record.canonicalId === "string" ? record.canonicalId.trim() : "";
+      if (objectIds.length >= 2 && canonicalId && objectIds.includes(canonicalId)) {
+        merges.push({ objectIds, canonicalId });
+      }
+    }
+    if (merges.length === 0) {
+      reply.code(400);
+      return { ok: false, error: "没有可执行的合并项" };
+    }
+    const normalized = normalizeIr(body.ir);
+    if (!normalized.ok) {
+      reply.code(422);
+      return { ok: false, errors: normalized.errors };
+    }
+    const merged = mergeSynonymGroups(normalized.ir, merges);
+    const result = normalizeIr(merged);
+    if (!result.ok) {
+      reply.code(422);
+      return { ok: false, errors: result.errors };
+    }
+    const removed =
+      (normalized.ir.objectTypes?.length ?? 0) - (result.ir.objectTypes?.length ?? 0);
+    return {
+      ok: true,
+      ir: result.ir,
+      mergedCount: merges.length,
+      removedObjects: removed,
+      warnings: result.warnings,
+    };
+  });
+
   app.post("/ir/check", async (request, reply) => {
     const body = (request.body ?? {}) as { ir?: unknown };
     if (!body.ir || typeof body.ir !== "object") {
@@ -1501,6 +1587,7 @@ export async function copilotRoutes(app: FastifyInstance) {
         summary: analysis.summary,
         scannedTables: introspected.result.scannedTables,
         serverVersion: introspected.result.serverVersion,
+        sampling: introspected.result.sampling,
       };
     } catch (error) {
       reply.code(422);

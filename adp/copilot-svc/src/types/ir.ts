@@ -36,12 +36,16 @@ export type IrObjectType = {
   evidence?: IrEvidence[];
 };
 
+export type IrRelationCardinality = "1:1" | "1:N" | "N:1" | "N:N";
+
 export type IrRelation = {
   id: string;
   name: string;
   source: string;
   target: string;
   description?: string;
+  /** 关系基数（人工设定或模型推断）；仅用于草案展示与导出注释。 */
+  cardinality?: IrRelationCardinality;
   /**
    * 数据表键映射（由数据表外键推断）。
    * 例如：设备包含部件 → 部件表.equipment_id = 设备表.equipment_id。
@@ -100,6 +104,8 @@ export type NormalizeResult =
   | { ok: false; errors: string[] };
 
 const PROPERTY_TYPES: IrPropertyType[] = ["string", "integer", "number", "boolean", "datetime"];
+
+const RELATION_CARDINALITIES: IrRelationCardinality[] = ["1:1", "1:N", "N:1", "N:N"];
 
 const IDENTIFIER = /^[a-z][a-z0-9_]*$/;
 
@@ -242,6 +248,11 @@ export function normalizeIr(input: unknown): NormalizeResult {
       return;
     }
     const name = asString(raw.name) || `${source}->${target}`;
+    const cardinalityRaw = asString(raw.cardinality ?? raw.cardinality_type)
+      .toUpperCase()
+      .replace(/\s+/g, "")
+      .replace("：", ":");
+    const cardinality = RELATION_CARDINALITIES.find((item) => item === cardinalityRaw);
     // 数据表外键推断出的键映射（sourceProperty -> targetProperty），无则不带。
     const mapping = asArray(raw.mapping)
       .map((item) => {
@@ -257,6 +268,7 @@ export function normalizeIr(input: unknown): NormalizeResult {
       source,
       target,
       description: asString(raw.description) || undefined,
+      ...(cardinality ? { cardinality } : {}),
       ...(mapping.length > 0 ? { mapping } : {}),
       evidence: readEvidence(raw.evidence),
     });

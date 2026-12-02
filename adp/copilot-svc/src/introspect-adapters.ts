@@ -93,8 +93,9 @@ export async function introspectSqlServer(target: IntrospectTarget): Promise<Int
     user: target.user,
     password: target.password,
     options: {
-      encrypt: false,
-      trustServerCertificate: true,
+      encrypt: target.sslMode !== "disable",
+      trustServerCertificate: !(target.sslMode ?? "prefer").startsWith("verify"),
+      cryptoCredentialsDetails: target.sslCa ? { ca: target.sslCa } : undefined,
       connectTimeout: CONNECT_TIMEOUT_MS,
       requestTimeout: 15_000,
     },
