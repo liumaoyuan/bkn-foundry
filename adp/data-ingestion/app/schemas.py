@@ -389,6 +389,22 @@ class InstanceMountPageOut(BaseModel):
     page_size: int
 
 
+class InstanceMountBatchCreate(BaseModel):
+    mounts: list[InstanceMountCreate] = Field(min_length=1, max_length=200)
+
+
+class InstanceMountBatchItemOut(BaseModel):
+    index: int
+    mount: InstanceMountOut | None = None
+    error: str = ""
+
+
+class InstanceMountBatchOut(BaseModel):
+    items: list[InstanceMountBatchItemOut]
+    succeeded: int
+    failed: int
+
+
 class InstanceMountReconcileRequest(BaseModel):
     mount_ids: list[str] = Field(min_length=1, max_length=500)
 

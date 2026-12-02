@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from typing import Mapping
 from urllib.parse import quote
 
@@ -175,6 +176,222 @@ def verify_mount_target(
             client.close()
 
 
+def verify_mount_targets_same_object_type(
+    *,
+    target_kn_id: str,
+    target_object_type_id: str,
+    target_scope: str,
+    target_instance_keys: Mapping[str, Mapping[str, object]],
+    request_headers: Mapping[str, str],
+    gateway_url: str = BKN_GATEWAY_URL,
+    client: httpx.Client | None = None,
+) -> dict[str, TargetCheck]:
+    """Verify many instance keys while loading object metadata only once."""
+    owns_client = client is None
+    if client is None:
+        client = httpx.Client(
+            base_url=gateway_url,
+            headers=forwarded_identity_headers(request_headers),
+            timeout=httpx.Timeout(20, connect=4),
+            follow_redirects=True,
+        )
+
+    kn_id = quote(target_kn_id, safe="")
+    object_type_id = quote(target_object_type_id, safe="")
+    object_type_path = (
+        f"/api/bkn-backend/v1/knowledge-networks/{kn_id}/"
+        f"object-types/{object_type_id}"
+    )
+    results: dict[str, TargetCheck] = {}
+    try:
+        response = client.get(object_type_path)
+        if response.status_code == 404:
+            return {
+                key: TargetCheck(False, "目标对象类型不存在")
+                for key in target_instance_keys
+            }
+        if response.status_code in {401, 403}:
+            return {
+                key: TargetCheck(
+                    None,
+                    f"无权验证目标对象类型（HTTP {response.status_code}）",
+                )
+                for key in target_instance_keys
+            }
+        if not response.is_success:
+            return {
+                key: TargetCheck(
+                    None,
+                    f"目标对象类型校验失败（HTTP {response.status_code}）",
+                )
+                for key in target_instance_keys
+            }
+        object_type = _entry_payload(response.json())
+        primary_keys = tuple(
+            str(item)
+            for item in (
+                object_type.get("primary_keys", [])
+                if isinstance(object_type.get("primary_keys"), list)
+                else []
+            )
+        )
+        object_type_name = str(object_type.get("name") or "")
+        display_key = str(object_type.get("display_key") or "")
+        network_response = client.get(
+            f"/api/bkn-backend/v1/knowledge-networks/{kn_id}"
+        )
+        network_name = ""
+        if network_response.is_success:
+            try:
+                network_name = str(
+                    _entry_payload(network_response.json()).get("name") or ""
+                )
+            except ValueError:
+                network_name = ""
+        common = {
+            "network_name": network_name,
+            "object_type_name": object_type_name,
+            "display_key": display_key,
+            "primary_keys": primary_keys,
+        }
+        if target_scope == "object_type":
+            return {
+                key: TargetCheck(True, **common)
+                for key in target_instance_keys
+            }
+        if not primary_keys:
+            return {
+                key: TargetCheck(False, "目标对象类型未配置主键", **common)
+                for key in target_instance_keys
+            }
+
+        valid_keys: dict[str, Mapping[str, object]] = {}
+        for key, identity in target_instance_keys.items():
+            supplied_keys = tuple(str(name) for name in identity if str(name))
+            if not supplied_keys:
+                results[key] = TargetCheck(False, "目标实例主键为空", **common)
+            elif set(supplied_keys) != set(primary_keys):
+                results[key] = TargetCheck(
+                    False,
+                    "目标实例主键不完整或包含对象类型未定义的字段",
+                    **common,
+                )
+            else:
+                valid_keys[key] = identity
+
+        property_path = (
+            f"/api/ontology-query/v1/knowledge-networks/{kn_id}/"
+            f"object-types/{object_type_id}/properties"
+        )
+        entries = list(valid_keys.items())
+        for offset in range(0, len(entries), 100):
+            chunk = entries[offset : offset + 100]
+            response = client.post(
+                property_path,
+                json={
+                    "_instance_identities": [
+                        dict(identity) for _, identity in chunk
+                    ],
+                    "properties": list(primary_keys),
+                },
+                headers={"X-HTTP-Method-Override": "GET"},
+            )
+            if response.status_code == 404:
+                for key, _ in chunk:
+                    results[key] = TargetCheck(
+                        False,
+                        "目标对象类型或实例不存在",
+                        **common,
+                    )
+                continue
+            if response.status_code == 400:
+                for key, _ in chunk:
+                    results[key] = TargetCheck(
+                        False,
+                        "目标实例主键已失效",
+                        **common,
+                    )
+                continue
+            if response.status_code in {401, 403}:
+                for key, _ in chunk:
+                    results[key] = TargetCheck(
+                        None,
+                        f"无权验证目标实例（HTTP {response.status_code}）",
+                        **common,
+                    )
+                continue
+            if not response.is_success:
+                for key, _ in chunk:
+                    results[key] = TargetCheck(
+                        None,
+                        f"目标实例校验失败（HTTP {response.status_code}）",
+                        **common,
+                    )
+                continue
+            try:
+                payload = response.json()
+            except ValueError:
+                for key, _ in chunk:
+                    results[key] = TargetCheck(
+                        None,
+                        "目标实例校验响应不是合法 JSON",
+                        **common,
+                    )
+                continue
+            rows = payload.get("datas") if isinstance(payload, dict) else None
+            if not isinstance(rows, list):
+                for key, _ in chunk:
+                    results[key] = TargetCheck(
+                        None,
+                        "目标实例校验响应缺少 datas",
+                        **common,
+                    )
+                continue
+            existing: set[str] = set()
+            row_by_identity: dict[str, dict[str, object]] = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                identity = {
+                    name: str(row.get(name) or "")
+                    for name in primary_keys
+                }
+                signature = _identity_signature(identity)
+                existing.add(signature)
+                row_by_identity[signature] = row
+            for key, identity in chunk:
+                signature = _identity_signature(
+                    {name: identity.get(name) for name in primary_keys}
+                )
+                row = row_by_identity.get(signature)
+                display_value = str(
+                    row.get(display_key) if row and display_key else ""
+                )
+                if not display_value:
+                    display_value = ", ".join(
+                        f"{name}={identity.get(name, '')}"
+                        for name in primary_keys
+                    )
+                results[key] = (
+                    TargetCheck(True, instance_display=display_value, **common)
+                    if signature in existing
+                    else TargetCheck(
+                        False,
+                        "目标实例不存在或主键已变化",
+                        **common,
+                    )
+                )
+        return results
+    except (httpx.HTTPError, ValueError) as error:
+        return {
+            key: TargetCheck(None, f"目标校验请求失败：{error}")
+            for key in target_instance_keys
+        }
+    finally:
+        if owns_client:
+            client.close()
+
+
 def _entry_payload(payload: object) -> dict[str, object]:
     if not isinstance(payload, dict):
         return {}
@@ -183,3 +400,16 @@ def _entry_payload(payload: object) -> dict[str, object]:
         if isinstance(nested, dict):
             return nested
     return payload
+
+
+def _identity_signature(identity: Mapping[str, object]) -> str:
+    canonical = {
+        str(name): str(value).strip()
+        for name, value in identity.items()
+    }
+    return json.dumps(
+        canonical,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )

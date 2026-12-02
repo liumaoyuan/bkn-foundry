@@ -17,7 +17,11 @@ from .ingestion_service import (
     find_duplicate_ingestion_run,
 )
 from .models import Dataset, IngestionRun
-from .record_storage import drop_dedicated_table, ensure_dataset_table
+from .record_storage import (
+    drop_dedicated_table,
+    ensure_dataset_table,
+    lock_dataset_for_write,
+)
 from .storage import storage
 
 
@@ -255,6 +259,7 @@ def prepare_excel_sheet_runs(
                 sheet_row_count=int(metadata.get("row_count") or 0),
                 sheet_column_count=int(metadata.get("column_count") or 0),
             )
+            dataset = lock_dataset_for_write(db, dataset.id) or dataset
             duplicate = find_duplicate_ingestion_run(
                 db,
                 dataset_id=dataset.id,

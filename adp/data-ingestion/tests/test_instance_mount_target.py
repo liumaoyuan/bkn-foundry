@@ -5,7 +5,10 @@ import unittest
 
 import httpx
 
-from app.instance_mount_target import verify_mount_target
+from app.instance_mount_target import (
+    verify_mount_target,
+    verify_mount_targets_same_object_type,
+)
 
 
 class InstanceMountTargetTest(unittest.TestCase):
@@ -168,6 +171,78 @@ class InstanceMountTargetTest(unittest.TestCase):
         result = self._verify(handler)
         self.assertFalse(result.exists)
         self.assertIn("主键", result.message)
+
+    def test_batch_validation_loads_object_metadata_once(self) -> None:
+        calls: dict[str, int] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls[request.url.path] = calls.get(request.url.path, 0) + 1
+            if request.url.path.endswith("/properties"):
+                body = json.loads(request.content)
+                return httpx.Response(
+                    200,
+                    json={
+                        "datas": [
+                            {"device_code": identity["device_code"]}
+                            for identity in body["_instance_identities"]
+                        ]
+                    },
+                    request=request,
+                )
+            if request.url.path.endswith("/object-types/device"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "entry": {
+                            "name": "设备",
+                            "primary_keys": ["device_code"],
+                            "display_key": "device_code",
+                        }
+                    },
+                    request=request,
+                )
+            return httpx.Response(
+                200,
+                json={"entry": {"name": "设备网络"}},
+                request=request,
+            )
+
+        client = self._client(handler)
+        try:
+            results = verify_mount_targets_same_object_type(
+                target_kn_id="kn-1",
+                target_object_type_id="device",
+                target_scope="instance",
+                target_instance_keys={
+                    "one": {"device_code": "EQ-001"},
+                    "two": {"device_code": "EQ-002"},
+                },
+                request_headers={"Authorization": "Bearer test"},
+                client=client,
+            )
+        finally:
+            client.close()
+
+        self.assertTrue(results["one"].exists)
+        self.assertTrue(results["two"].exists)
+        self.assertEqual(
+            calls[
+                "/api/bkn-backend/v1/knowledge-networks/kn-1/"
+                "object-types/device"
+            ],
+            1,
+        )
+        self.assertEqual(
+            calls["/api/bkn-backend/v1/knowledge-networks/kn-1"],
+            1,
+        )
+        self.assertEqual(
+            calls[
+                "/api/ontology-query/v1/knowledge-networks/kn-1/"
+                "object-types/device/properties"
+            ],
+            1,
+        )
 
 
 if __name__ == "__main__":

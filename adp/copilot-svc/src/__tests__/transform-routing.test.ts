@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   instanceKeyFromDocument,
-  instanceKeysFromDocuments,
   transformRecords,
   validateImportMapping,
   type ImportMapping,
@@ -70,6 +69,34 @@ describe("transformRecords row routing", () => {
     expect(result.stats.deduped).toBe(1);
   });
 
+  it("uses the last source row for the mount target when a business key repeats", () => {
+    const result = transformRecords(
+      [
+        {
+          __record_id: "record-1",
+          __stable_record_id: "stable-1",
+          ship_id: "S1",
+          ship_class: "旧值",
+        },
+        {
+          __record_id: "record-2",
+          __stable_record_id: "stable-2",
+          ship_id: "S1",
+          ship_class: "新值",
+        },
+      ],
+      { objects: [mapping.objects[0]] },
+    );
+
+    expect(result.mountTargets?.ship).toEqual([
+      {
+        instanceKey: "S1",
+        recordId: "record-2",
+        stableRecordId: "stable-2",
+      },
+    ]);
+  });
+
   it("skips rows with a missing declared primary key", () => {
     const result = transformRecords([{ ship_id: "", ship_class: "驱逐舰" }], {
       objects: [mapping.objects[0]],
@@ -80,23 +107,7 @@ describe("transformRecords row routing", () => {
   });
 });
 
-describe("instanceKeysFromDocuments", () => {
-  it("returns the mapped ontology primary keys written by the import", () => {
-    expect(
-      instanceKeysFromDocuments(
-        [
-          { device_code: " EQ-001 ", id: "EQ-001" },
-          { device_code: "EQ-002", id: "EQ-002" },
-        ],
-        "device_code",
-      ),
-    ).toEqual(["EQ-001", "EQ-002"]);
-  });
-
-  it("falls back to the document id when no primary-key property is available", () => {
-    expect(instanceKeysFromDocuments([{ id: "row-1" }])).toEqual(["row-1"]);
-  });
-
+describe("instanceKeyFromDocument", () => {
   it("can derive one instance key for a successfully written row", () => {
     expect(
       instanceKeyFromDocument(

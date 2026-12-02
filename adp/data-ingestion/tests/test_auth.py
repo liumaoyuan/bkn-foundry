@@ -61,6 +61,10 @@ class DataIngestionAuthTest(unittest.TestCase):
             "modify",
         )
         self.assertEqual(
+            required_operation(request("POST", "/api/instance-mounts/batch")),
+            "modify",
+        )
+        self.assertEqual(
             required_operation(
                 request(
                     "GET",

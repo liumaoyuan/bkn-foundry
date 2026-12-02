@@ -27,7 +27,11 @@ from .instance_mount_service import (
     remove_instance_mount,
     update_instance_mount_status,
 )
-from .instance_mount_target import TargetCheck, verify_mount_target
+from .instance_mount_target import (
+    TargetCheck,
+    verify_mount_target,
+    verify_mount_targets_same_object_type,
+)
 from .instance_mount_validation import (
     SourceRecordSnapshot,
     load_source_record_snapshot,
@@ -40,6 +44,9 @@ from .media_evidence_service import (
 from .models import Dataset, InstanceMount
 from .schemas import (
     InstanceMountCreate,
+    InstanceMountBatchCreate,
+    InstanceMountBatchItemOut,
+    InstanceMountBatchOut,
     InstanceMountOut,
     InstanceMountPageOut,
     InstanceMountReconcileIssue,
@@ -532,6 +539,157 @@ def reconcile_mounts(
             space_db.close()
 
 
+@router.post("/batch", response_model=InstanceMountBatchOut)
+def mount_instances_batch(
+    payload: InstanceMountBatchCreate,
+    request: Request,
+) -> InstanceMountBatchOut:
+    first = payload.mounts[0]
+    results = [
+        InstanceMountBatchItemOut(index=index)
+        for index in range(len(payload.mounts))
+    ]
+    valid_indexes: list[int] = []
+    target_keys: dict[str, dict[str, Any]] = {}
+    for index, item in enumerate(payload.mounts):
+        if (
+            item.source_space_id != first.source_space_id
+            or item.dataset_id != first.dataset_id
+            or item.target_kn_id != first.target_kn_id
+            or item.target_object_type_id != first.target_object_type_id
+            or item.target_scope != first.target_scope
+        ):
+            results[index].error = "批量挂载的记录必须属于同一数据集和本体目标"
+            continue
+        try:
+            identity = (
+                canonical_instance_key(item.target_instance_key)
+                if item.target_scope == "instance"
+                else {}
+            )
+        except ValueError as error:
+            results[index].error = str(error)
+            continue
+        if item.target_scope == "object_type" and item.target_instance_key:
+            results[index].error = "对象类型级挂载不能提交实例主键"
+            continue
+        valid_indexes.append(index)
+        target_keys[str(index)] = identity
+
+    target_checks: dict[str, TargetCheck] = {}
+    if valid_indexes:
+        if INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED:
+            target_checks = verify_mount_targets_same_object_type(
+                target_kn_id=first.target_kn_id,
+                target_object_type_id=first.target_object_type_id,
+                target_scope=first.target_scope,
+                target_instance_keys=target_keys,
+                request_headers=request.headers,
+            )
+        else:
+            target_checks = {
+                key: TargetCheck(None, "挂载目标校验已关闭")
+                for key in target_keys
+            }
+
+    db = SessionLocal()
+    space_sessions: dict[str, Any] = {}
+    datasets: dict[tuple[str, str], Dataset | None] = {}
+    try:
+        for index in valid_indexes:
+            item = payload.mounts[index]
+            result_key = str(index)
+            target_check = target_checks.get(
+                result_key,
+                TargetCheck(None, "未返回目标校验结果"),
+            )
+            if target_check.exists is False:
+                results[index].error = target_check.message
+                continue
+            if (
+                INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED
+                and target_check.exists is None
+            ):
+                results[index].error = target_check.message
+                continue
+            try:
+                space = resolve_data_space(item.source_space_id)
+                space_db = space_sessions.get(item.source_space_id)
+                if space_db is None:
+                    space_db = session_for_space(item.source_space_id)
+                    space_sessions[item.source_space_id] = space_db
+                dataset_key = (item.source_space_id, item.dataset_id)
+                dataset = datasets.get(dataset_key)
+                if dataset_key not in datasets:
+                    dataset = space_db.get(Dataset, item.dataset_id)
+                    datasets[dataset_key] = dataset
+                if dataset is None:
+                    results[index].error = "数据集不存在"
+                    continue
+                source = load_source_record_snapshot(
+                    space_db,
+                    dataset,
+                    record_id=item.record_id,
+                    stable_record_id_value=item.stable_record_id,
+                )
+                if source is None:
+                    results[index].error = "数据记录不存在、已失效或不属于该数据集"
+                    continue
+                if source.asset_path and not storage.exists(source.asset_path):
+                    results[index].error = "源记录关联文件不存在"
+                    continue
+                source_title = _source_title(source, dataset)
+                authoritative = item.model_copy(
+                    update={
+                        "source_space_name": space.name,
+                        "dataset_name": dataset.name,
+                        "record_id": source.record_id,
+                        "stable_record_id": source.stable_record_id,
+                        "run_id": source.run_id,
+                        "source_kind": source.data_type,
+                        "source_title": source_title,
+                        "source_object": source.source_object,
+                        "asset_path": source.asset_path,
+                        "media_type": _resolved_media_type(
+                            source_title,
+                            _string_payload_value(source.payload, "media_type"),
+                        ),
+                        "file_size": _source_file_size(source),
+                        "content_preview": _source_preview(source),
+                        "target_kn_name": target_check.network_name,
+                        "target_object_type_name": target_check.object_type_name,
+                        "target_instance_key": target_keys[result_key],
+                        "target_instance_display": (
+                            target_check.instance_display
+                            if item.target_scope == "instance"
+                            else target_check.object_type_name
+                        ),
+                    }
+                )
+                mount = create_instance_mount(
+                    db,
+                    authoritative,
+                    created_by=_actor(request),
+                )
+                results[index].mount = InstanceMountOut.model_validate(
+                    _sync_mount_media(db, mount, request)
+                )
+            except HTTPException as error:
+                results[index].error = str(error.detail)
+            except Exception as error:
+                results[index].error = f"{type(error).__name__}: {error}"
+        succeeded = sum(1 for item in results if item.mount is not None)
+        return InstanceMountBatchOut(
+            items=results,
+            succeeded=succeeded,
+            failed=len(results) - succeeded,
+        )
+    finally:
+        db.close()
+        for space_db in space_sessions.values():
+            space_db.close()
+
+
 @router.get("/{mount_id}", response_model=InstanceMountOut)
 def get_instance_mount(mount_id: str) -> InstanceMount:
     db = SessionLocal()
@@ -566,6 +724,10 @@ def unmount_instance(mount_id: str, request: Request) -> dict[str, bool]:
             mount.media_sync_error = f"{type(error).__name__}: {error}"[:4000]
             db.add(mount)
             db.commit()
+            raise HTTPException(
+                status_code=409,
+                detail="媒体实例清理失败，挂载关系已保留，请稍后重试",
+            ) from error
         remove_instance_mount(db, mount, actor=_actor(request))
         return {"deleted": True}
     finally:

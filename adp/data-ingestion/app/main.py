@@ -75,6 +75,7 @@ from .record_storage import (
     delete_dedicated_run,
     drop_dedicated_table,
     iter_dedicated_payloads,
+    lock_dataset_for_write,
     page_dedicated_records,
     sample_dedicated_records,
     scope_record_key,
@@ -1555,6 +1556,8 @@ async def create_run(
     content = await read_upload_bytes(file)
     source = db.get(DataSource, source_id) if source_id else None
     fingerprint = content_fingerprint(content)
+    if lock_dataset_for_write(db, dataset_id) is None:
+        raise HTTPException(status_code=404, detail="目标数据集不存在")
     duplicate = find_duplicate_ingestion_run(
         db,
         dataset_id=dataset_id,
