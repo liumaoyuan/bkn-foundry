@@ -50,6 +50,9 @@ func (rs *ruleService) EvaluateRule(ctx context.Context, knID string, ruleID str
 	if branch == "" {
 		branch = interfaces.MAIN_BRANCH
 	}
+	if err := rs.checkKNPermission(ctx, knID, interfaces.OPERATION_TYPE_VIEW_DETAIL); err != nil {
+		return nil, err
+	}
 	evaluation, err := rs.runEvaluation(ctx, knID, branch, ruleID, request.Limit)
 	if err != nil {
 		return nil, err
@@ -80,6 +83,9 @@ func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID stri
 	evaluationTime := request.EvaluationTime
 	if evaluationTime <= 0 {
 		evaluationTime = time.Now().UnixMilli()
+	}
+	if err = rs.checkKNPermission(ctx, knID, interfaces.OPERATION_TYPE_MODIFY); err != nil {
+		return nil, err
 	}
 
 	evaluation, err := rs.runEvaluation(ctx, knID, branch, ruleID, 0)

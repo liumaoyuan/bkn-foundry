@@ -40,6 +40,7 @@ type ruleService struct {
 	ra         interfaces.RuleAccess
 	ota        interfaces.ObjectTypeAccess
 	osa        interfaces.OpenSearchAccess
+	ps         interfaces.PermissionService
 }
 
 func NewRuleService(appSetting *common.AppSetting) interfaces.RuleService {
@@ -50,9 +51,22 @@ func NewRuleService(appSetting *common.AppSetting) interfaces.RuleService {
 			ra:         logics.RA,
 			ota:        logics.OTA,
 			osa:        logics.OSA,
+			ps:         permission.NewPermissionService(appSetting),
 		}
 	})
 	return rules
+}
+
+// checkKNPermission enforces knowledge-network level authorization. Fine-grained per-rule
+// resource grants are reserved for a later iteration; rules inherit the network's operations.
+func (rs *ruleService) checkKNPermission(ctx context.Context, knID string, operations ...string) error {
+	if rs.ps == nil {
+		return nil
+	}
+	return rs.ps.CheckPermission(ctx, interfaces.PermissionResource{
+		Type: interfaces.RESOURCE_TYPE_KN,
+		ID:   knID,
+	}, operations)
 }
 
 func ruleInvalidParameterDetail(ctx context.Context, name string, templateData map[string]any) string {
@@ -189,6 +203,11 @@ func (rs *ruleService) CreateRules(ctx context.Context, tx *sql.Tx,
 	if mode != interfaces.ImportMode_Normal && mode != interfaces.ImportMode_Ignore && mode != interfaces.ImportMode_Overwrite {
 		return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_InvalidParameter_ImportMode).
 			WithErrorDetails(i18n.Translate(rest.GetLanguageByCtx(ctx), "BknBackend.Validation.Detail.ImportMode", nil))
+	}
+	if len(ruleDefs) > 0 {
+		if err = rs.checkKNPermission(ctx, ruleDefs[0].KNID, interfaces.OPERATION_TYPE_MODIFY); err != nil {
+			return nil, err
+		}
 	}
 
 	currentTime := time.Now().UnixMilli()
@@ -353,6 +372,10 @@ func (rs *ruleService) UpdateRule(ctx context.Context, tx *sql.Tx, rule *interfa
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "UpdateRule")
 	defer span.End()
 
+	if err = rs.checkKNPermission(ctx, rule.KNID, interfaces.OPERATION_TYPE_MODIFY); err != nil {
+		return err
+	}
+
 	existingList, getErr := rs.ra.GetRulesByIDs(ctx, rule.KNID, rule.Branch, []string{rule.RuleID})
 	if getErr != nil {
 		return rest.NewHTTPError(ctx, http.StatusInternalServerError,
@@ -417,6 +440,9 @@ func (rs *ruleService) DeleteRulesByIDs(ctx context.Context, tx *sql.Tx, knID st
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "DeleteRulesByIDs")
 	defer span.End()
 
+	if err = rs.checkKNPermission(ctx, knID, interfaces.OPERATION_TYPE_MODIFY); err != nil {
+		return err
+	}
 	for _, ruleID := range ruleIDs {
 		_, exist, checkErr := rs.ra.CheckRuleExistByID(ctx, knID, branch, ruleID)
 		if checkErr != nil {
