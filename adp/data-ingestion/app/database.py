@@ -540,6 +540,11 @@ def _ensure_dataset_storage_columns(target_engine: Engine) -> None:
         "physical_table": "VARCHAR(80) NOT NULL DEFAULT ''",
         "partition_mode": "VARCHAR(24) NOT NULL DEFAULT ''",
         "upsert_keys": "VARCHAR(1000) NOT NULL DEFAULT '[]'",
+        "source_metadata": (
+            "JSON NULL"
+            if target_engine.dialect.name != "sqlite"
+            else "TEXT NULL"
+        ),
     }
     with target_engine.begin() as connection:
         for column, definition in additions.items():

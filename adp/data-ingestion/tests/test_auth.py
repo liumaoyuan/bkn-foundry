@@ -33,6 +33,10 @@ class DataIngestionAuthTest(unittest.TestCase):
         self.assertEqual(required_operation(request("GET", "/api/datasets")), "view")
         self.assertEqual(required_operation(request("POST", "/api/runs")), "create")
         self.assertEqual(
+            required_operation(request("POST", "/api/runs/excel-sheets")),
+            "create",
+        )
+        self.assertEqual(
             required_operation(request("POST", "/api/agent/sessions")),
             "agent_use",
         )

@@ -401,6 +401,7 @@ export function profileRecords(
   for (const item of items) {
     for (const key of Object.keys(item)) {
       if (key === "dataset_id") continue;
+      if (key.startsWith("__")) continue;
       if (seen.has(key)) continue;
       seen.add(key);
       fieldNames.push(key);

@@ -133,7 +133,7 @@ def inspect_excel(content: bytes) -> dict[str, Any]:
         if not columns:
             sheet_warnings.append("工作表为空或未检测到表头。")
         if worksheet.sheet_state != "visible":
-            sheet_warnings.append("该工作表在 Excel 中被隐藏，但仍会参与预览和入库。")
+            sheet_warnings.append("该工作表在 Excel 中被隐藏；默认不参与入库，可手动勾选。")
         if row_count > 100_000:
             sheet_warnings.append("工作表记录较多，正式入库将按批次处理。")
         metadata = {
@@ -169,7 +169,7 @@ def inspect_excel(content: bytes) -> dict[str, Any]:
     }
     warnings = list(active_preview["warnings"])
     if len(sheet_previews) > 1:
-        warnings.append("文件包含多个工作表，全部工作表都会单独预览并参与入库。")
+        warnings.append("文件包含多个工作表；全部工作表可预览，入库时按勾选的工作表拆分。")
     return {
         "preview_type": "table",
         "columns": active_preview["columns"],

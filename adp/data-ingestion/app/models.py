@@ -96,6 +96,7 @@ class Dataset(Base):
     target_table: Mapped[str] = mapped_column(String(120), default="")
     storage_mode: Mapped[str] = mapped_column(String(24), default="auto")
     upsert_keys: Mapped[list[str]] = mapped_column(JSON, default=list)
+    source_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     physical_table: Mapped[str] = mapped_column(String(80), default="")
     partition_mode: Mapped[str] = mapped_column(String(24), default="")
     record_count: Mapped[int] = mapped_column(Integer, default=0)

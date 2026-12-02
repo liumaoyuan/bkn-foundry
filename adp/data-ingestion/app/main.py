@@ -44,6 +44,11 @@ from .downstream_contract import (
     stable_record_id,
 )
 from .file_inspector import inspect_file
+from .dataset_service import (
+    create_dataset_record,
+    prepare_excel_sheet_runs,
+)
+from .dataset_naming import dataset_slug
 from .models import (
     AutoScanJob,
     DataAsset,
@@ -515,52 +520,37 @@ def create_dataset(
     data_type: Annotated[str, Form()] = "mixed",
     storage_mode: Annotated[str, Form()] = "dedicated",
     upsert_keys: Annotated[str, Form()] = "",
+    source_metadata: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> Dataset:
     # A dataset is the durable unit exposed to downstream consumers. Keep one
     # physical table per dataset so source bindings cannot mix tables together.
-    storage_mode = "dedicated"
-    slug = "-".join(name.lower().split()) or f"dataset-{int(datetime.now().timestamp())}"
-    if db.scalar(select(Dataset.id).where(Dataset.slug == slug)):
-        raise HTTPException(status_code=409, detail="同名数据集已存在")
-    dataset = Dataset(
-        name=name,
-        slug=slug,
-        description=description,
-        data_type=data_type,
-        target_table=slug.replace("-", "_"),
-        storage_mode=storage_mode,
-        upsert_keys=[
-            item.strip()
-            for item in upsert_keys.split(",")
-            if item.strip()
-        ],
-    )
-    db.add(dataset)
-    db.commit()
-    db.refresh(dataset)
-    from .record_storage import ensure_dataset_table
-
     try:
-        dataset.physical_table = ensure_dataset_table(
-            db.get_bind(),
-            dataset,
+        metadata = json.loads(source_metadata) if source_metadata.strip() else {}
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=400, detail="source_metadata 不是合法 JSON") from error
+    if not isinstance(metadata, dict):
+        raise HTTPException(status_code=400, detail="source_metadata 必须是 JSON 对象")
+    try:
+        return create_dataset_record(
+            db,
+            name=name,
+            description=description,
+            data_type=data_type,
+            upsert_keys=[
+                item.strip()
+                for item in upsert_keys.split(",")
+                if item.strip()
+            ],
+            source_metadata=metadata,
         )
-        dataset.partition_mode = (
-            "month"
-            if db.get_bind().dialect.name in {"mysql", "mariadb"}
-            else ""
-        )
-        db.commit()
-        db.refresh(dataset)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except Exception as error:
-        db.delete(dataset)
-        db.commit()
         raise HTTPException(
             status_code=503,
             detail="独立数据表创建失败",
         ) from error
-    return dataset
 
 
 @app.put("/api/datasets/{dataset_id}", response_model=DatasetOut)
@@ -575,7 +565,7 @@ def update_dataset(
     values = payload.model_dump(exclude_unset=True)
     if "name" in values and values["name"] is not None:
         name = str(values["name"]).strip()
-        slug = "-".join(name.lower().split()) or dataset.slug
+        slug = dataset_slug(name, fallback=dataset.slug)
         duplicate = db.scalar(
             select(Dataset.id).where(
                 Dataset.slug == slug,
@@ -586,6 +576,7 @@ def update_dataset(
             raise HTTPException(status_code=409, detail="同名数据集已存在")
         dataset.name = name
         dataset.slug = slug
+        dataset.target_table = slug.replace("-", "_")[:120]
     if "description" in values and values["description"] is not None:
         dataset.description = str(values["description"])
     if "data_type" in values and values["data_type"] is not None:
@@ -733,7 +724,16 @@ def delete_dataset(
             )
         finally:
             mount_db.close()
+        referenced_paths = set(
+            db.scalars(
+                select(IngestionRun.source_path).where(
+                    IngestionRun.source_path.in_(stored_paths),
+                )
+            ).all()
+        ) if stored_paths else set()
         for stored_path in stored_paths:
+            if stored_path in referenced_paths:
+                continue
             try:
                 storage.delete(stored_path)
             except Exception:
@@ -1468,6 +1468,14 @@ def delete_run(
             )
         db.delete(run)
         db.flush()
+        source_path_still_referenced = bool(
+            source_path
+            and db.scalar(
+                select(IngestionRun.id)
+                .where(IngestionRun.source_path == source_path)
+                .limit(1)
+            )
+        )
         if dataset is not None:
             dataset.record_count = (
                 count_dedicated_records(db.get_bind(), dataset.physical_table)
@@ -1504,13 +1512,16 @@ def delete_run(
         finally:
             mount_db.close()
         for uri in {source_path, artifact_path}:
-            if uri:
+            if uri and not (
+                uri == source_path and source_path_still_referenced
+            ):
                 try:
                     storage.delete(uri)
                 except Exception:
                     logger.warning("Failed to delete stored object: %s", uri)
     except Exception as error:
         db.rollback()
+        logger.exception("Failed to delete ingestion run: %s", run_id)
         raise HTTPException(status_code=409, detail="入库任务删除失败") from error
     return Response(status_code=204)
 
@@ -1577,6 +1588,90 @@ async def create_run(
         ) from error
     background_tasks.add_task(run_pipeline, run.id, current_space_id(request))
     return serialize_run(run)
+
+
+@app.post("/api/runs/excel-sheets")
+async def create_excel_sheet_runs(
+    background_tasks: BackgroundTasks,
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    dataset_id: Annotated[str, Form()],
+    template_code: Annotated[str, Form()] = "tabular_standard",
+    source_id: Annotated[str | None, Form()] = None,
+    sheet_names: Annotated[str, Form()] = "[]",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    filename = Path(file.filename or "unnamed").name
+    content = await read_upload_bytes(file)
+    base_dataset = db.get(Dataset, dataset_id)
+    if base_dataset is None:
+        raise HTTPException(status_code=404, detail="命名基准数据集不存在")
+    try:
+        inspection = inspect_file(filename, content)
+        if inspection["file_type"] != "excel":
+            raise ValueError("当前文件不是 Excel 工作簿")
+        try:
+            parsed_sheet_names = json.loads(sheet_names)
+        except (TypeError, ValueError) as error:
+            raise ValueError("sheet_names 不是合法 JSON") from error
+        if not isinstance(parsed_sheet_names, list):
+            raise ValueError("sheet_names 必须是数组")
+        requested_names = [
+            str(item).strip()
+            for item in parsed_sheet_names
+            if str(item).strip()
+        ]
+        source = db.get(DataSource, source_id) if source_id else None
+        plans = prepare_excel_sheet_runs(
+            db,
+            base_dataset=base_dataset,
+            filename=filename,
+            content=content,
+            template_code=template_code,
+            source_id=source_id,
+            space_id=current_space_id(request),
+            source_object=source.name if source is not None else filename,
+            sheet_names=requested_names,
+            source_context={
+                "kind": "file",
+                "filename": filename,
+                "source_id": source_id,
+            },
+            inspection=inspection,
+        )
+    except IngestionValidationError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail=str(error),
+        ) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Excel 工作表拆分失败：{type(error).__name__}: {error}",
+        ) from error
+
+    for plan in plans:
+        if not plan.duplicate:
+            background_tasks.add_task(
+                run_pipeline,
+                plan.run.id,
+                current_space_id(request),
+            )
+    return {
+        "items": [
+            {
+                "dataset": DatasetOut.model_validate(plan.dataset),
+                "run": {
+                    **serialize_run(plan.run),
+                    "duplicate": plan.duplicate,
+                },
+                "duplicate": plan.duplicate,
+            }
+            for plan in plans
+        ]
+    }
 
 
 @app.post("/api/runs/{run_id}/retry")

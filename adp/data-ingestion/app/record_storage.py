@@ -22,7 +22,7 @@ from .config import DEDICATED_RECORD_THRESHOLD
 from .models import Dataset, DatasetRecord, new_id
 
 
-_TABLE_NAME = re.compile(r"^di_records_[a-zA-Z0-9_]+$")
+_TABLE_NAME = re.compile(r"^di_(?:records|excel)_[a-zA-Z0-9_]+$")
 _LOOKUP_CHUNK_SIZE = 500
 _T = TypeVar("_T")
 

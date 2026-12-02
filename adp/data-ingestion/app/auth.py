@@ -93,6 +93,8 @@ def required_operation(request: Request) -> str:
         return "view" if method == "GET" else "modify"
     if path == "/api/runs" and method == "POST":
         return "create"
+    if path == "/api/runs/excel-sheets" and method == "POST":
+        return "create"
     if path.startswith("/api/runs/") and path.endswith("/retry"):
         return "task_manage"
     if path.startswith("/api/uploads"):

@@ -135,6 +135,11 @@ def record_source_locator(
             "row_number": index + 1,
             "source_uri": run.source_path,
         }
+        source_context = run.source_context or {}
+        if source_context.get("sheet_name") is not None:
+            locator["sheet_name"] = source_context["sheet_name"]
+        if source_context.get("sheet_index") is not None:
+            locator["sheet_index"] = source_context["sheet_index"]
         if payload.get("__sheet_name") is not None:
             locator["sheet_name"] = payload["__sheet_name"]
         if payload.get("__sheet_index") is not None:
@@ -151,6 +156,32 @@ def _bounded_json(value: Any, limit: int = 12000) -> str:
     if len(rendered) <= limit:
         return rendered
     return rendered[:limit] + "..."
+
+
+def _excel_with_selected_sheets(
+    content: bytes,
+    sheet_names: set[str],
+) -> bytes:
+    from openpyxl import load_workbook
+
+    source = None
+    output = io.BytesIO()
+    try:
+        source = load_workbook(
+            io.BytesIO(content),
+            read_only=False,
+            data_only=False,
+        )
+        for sheet in list(source.worksheets):
+            if sheet.title not in sheet_names:
+                source.remove(sheet)
+        if not source.worksheets:
+            raise ValueError("选中的工作表不存在或为空")
+        source.save(output)
+        return output.getvalue()
+    finally:
+        if source is not None:
+            source.close()
 
 
 def _result_count(value: Any) -> int:
@@ -215,6 +246,9 @@ def set_stage(
 def extract_rows(
     file_type: str,
     content: bytes,
+    *,
+    sheet_names: set[str] | None = None,
+    include_sheet_markers: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
     if file_type == "csv":
         reader = csv.DictReader(io.StringIO(decode_text(content)))
@@ -232,6 +266,8 @@ def extract_rows(
         rows: list[dict[str, Any]] = []
         sheet_summaries: list[dict[str, Any]] = []
         for sheet_index, sheet in enumerate(workbook.worksheets):
+            if sheet_names is not None and sheet.title not in sheet_names:
+                continue
             iterator = sheet.iter_rows(values_only=True)
             first_row = next(iterator, ())
             columns = unique_columns(first_row)
@@ -240,8 +276,9 @@ def extract_rows(
                 if not any(value is not None and str(value).strip() for value in values):
                     continue
                 row = normalize_row(dict(zip(columns, values, strict=False)))
-                row["__sheet_name"] = sheet.title
-                row["__sheet_index"] = sheet_index
+                if include_sheet_markers:
+                    row["__sheet_name"] = sheet.title
+                    row["__sheet_index"] = sheet_index
                 rows.append(row)
                 sheet_row_count += 1
             sheet_summaries.append(
@@ -465,6 +502,24 @@ def run_pipeline(
                 summary={"filename": run.original_name, "phase": "reading"},
             )
         content = storage.read_bytes(run.source_path)
+        source_context = run.source_context or {}
+        selected_sheet_names = {
+            str(item)
+            for item in source_context.get("sheet_names", [])
+            if str(item).strip()
+        }
+        if not selected_sheet_names and source_context.get("sheet_name"):
+            selected_sheet_names = {str(source_context["sheet_name"])}
+        filtered_sheet_content = content
+        if (
+            file_type == "excel"
+            and selected_sheet_names
+            and run.template_code.startswith("user-")
+        ):
+            filtered_sheet_content = _excel_with_selected_sheets(
+                content,
+                selected_sheet_names,
+            )
 
         active_stage = stages.get("fingerprint")
         if active_stage:
@@ -485,7 +540,7 @@ def run_pipeline(
                 db,
                 run,
                 template,
-                content,
+                filtered_sheet_content,
                 stages,
                 activate_stage,
             )
@@ -589,7 +644,12 @@ def run_pipeline(
                 input_count=1,
                 summary={"phase": "extracting"},
             )
-        rows, metadata, extracted_text = extract_rows(file_type, content)
+        rows, metadata, extracted_text = extract_rows(
+            file_type,
+            content,
+            sheet_names=selected_sheet_names or None,
+            include_sheet_markers=not selected_sheet_names,
+        )
         extracted_count = len(rows) if rows else (1 if extracted_text.strip() else 0)
         run.fetched_count = extracted_count
         artifact_path = ""

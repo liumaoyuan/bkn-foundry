@@ -138,6 +138,7 @@ class DatasetOut(ORMModel):
     target_table: str
     storage_mode: str
     upsert_keys: list[str]
+    source_metadata: dict[str, Any] | None = None
     physical_table: str
     partition_mode: str
     record_count: int
@@ -252,6 +253,7 @@ class RunListItem(ORMModel):
     original_name: str
     file_type: str
     source_object: str
+    source_context: dict[str, Any] | None
     file_size: int
     fetched_count: int
     inserted_count: int
