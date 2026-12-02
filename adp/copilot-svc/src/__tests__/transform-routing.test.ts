@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  instanceKeyFromDocument,
+  instanceKeysFromDocuments,
   transformRecords,
   validateImportMapping,
   type ImportMapping,
@@ -75,6 +77,33 @@ describe("transformRecords row routing", () => {
     expect(result.documents.ship).toEqual([]);
     expect(result.stats.skipped).toBe(1);
     expect(result.stats.skippedReasons?.missing_primary_key).toBe(1);
+  });
+});
+
+describe("instanceKeysFromDocuments", () => {
+  it("returns the mapped ontology primary keys written by the import", () => {
+    expect(
+      instanceKeysFromDocuments(
+        [
+          { device_code: " EQ-001 ", id: "EQ-001" },
+          { device_code: "EQ-002", id: "EQ-002" },
+        ],
+        "device_code",
+      ),
+    ).toEqual(["EQ-001", "EQ-002"]);
+  });
+
+  it("falls back to the document id when no primary-key property is available", () => {
+    expect(instanceKeysFromDocuments([{ id: "row-1" }])).toEqual(["row-1"]);
+  });
+
+  it("can derive one instance key for a successfully written row", () => {
+    expect(
+      instanceKeyFromDocument(
+        { device_code: "EQ-003", id: "EQ-003" },
+        "device_code",
+      ),
+    ).toBe("EQ-003");
   });
 });
 

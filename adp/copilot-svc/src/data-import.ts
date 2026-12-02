@@ -126,6 +126,7 @@ export type ImportReport = {
     failed: number;
     bound: boolean;
     watermark?: string;
+    instanceKeys?: string[];
     error?: string;
   }>;
   relations?: ReportRelation[];
@@ -595,6 +596,22 @@ export function transformRecords(
       skippedReasons,
     },
   };
+}
+
+export function instanceKeysFromDocuments(
+  documents: Array<Record<string, unknown>>,
+  primaryKeyProperty?: string,
+): string[] {
+  return documents
+    .map((document) => instanceKeyFromDocument(document, primaryKeyProperty))
+    .filter(Boolean);
+}
+
+export function instanceKeyFromDocument(
+  document: Record<string, unknown>,
+  primaryKeyProperty?: string,
+): string {
+  return String(document[primaryKeyProperty ?? "id"] ?? document.id ?? "").trim();
 }
 
 type PlatformObjectTypeProperty = {
@@ -1385,6 +1402,10 @@ async function runImport(
       };
       report.objects.push(entry);
       const docs = transformed.documents[objectMapping.objectTypeId] ?? [];
+      const primaryKeyProperty = report.mappingSummary?.find(
+        (item) => item.objectTypeId === objectMapping.objectTypeId,
+      )?.primaryKeyProperty;
+      entry.instanceKeys = [];
       if (docs.length === 0) {
         continue;
       }
@@ -1432,8 +1453,15 @@ async function runImport(
               writeDocument(token, resource.id as string, doc),
             ),
           );
-          results.forEach((result) => {
-            if (result.status === "fulfilled") entry.written += 1;
+          results.forEach((result, resultIndex) => {
+            if (result.status === "fulfilled") {
+              entry.written += 1;
+              const instanceKey = instanceKeyFromDocument(
+                chunk[resultIndex],
+                primaryKeyProperty,
+              );
+              if (instanceKey) entry.instanceKeys?.push(instanceKey);
+            }
             else {
               entry.failed += 1;
               if (!entry.error) {
