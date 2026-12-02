@@ -132,10 +132,93 @@ func Test_runEvaluation_HappyPath(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, "idx-ot1", evaluation.indexName)
 	assert.Equal(t, 10, evaluation.scanned)
-	assert.Len(t, evaluation.hits, 1)
-	assert.Len(t, evaluation.trace, 1)
-	assert.Equal(t, "o1", evaluation.trace[0].InstanceID)
-	assert.True(t, evaluation.trace[0].Matched)
+	assert.Len(t, evaluation.instances, 1)
+	trace := buildRuleTrace(evaluation.instances)
+	assert.Len(t, trace, 1)
+	assert.Equal(t, "o1", trace[0].InstanceID)
+	assert.True(t, trace[0].Matched)
+}
+
+func Test_runEvaluation_EnumBranchesFirstMatchWins(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ruleAccess := mock.NewMockRuleAccess(ctrl)
+	objectTypeAccess := mock.NewMockObjectTypeAccess(ctrl)
+	openSearchAccess := mock.NewMockOpenSearchAccess(ctrl)
+
+	rule := &interfaces.RuleDefinition{
+		RuleID:         "rule-enum",
+		RuleName:       "风险分级",
+		KNID:           "kn1",
+		Branch:         "main",
+		ObjectTypeID:   "ot1",
+		Status:         interfaces.RULE_STATUS_ENABLED,
+		ConclusionType: interfaces.RULE_CONCLUSION_TYPE_ENUM,
+		EnumOptions: []*interfaces.RuleEnumOption{
+			{Value: "high", Label: "高风险"},
+			{Value: "medium", Label: "中风险"},
+			{Value: "low", Label: "低风险"},
+		},
+		Branches: []*interfaces.RuleBranch{
+			{
+				Condition: &cond.CondCfg{Field: "amount", Operation: cond.OperationGt,
+					ValueOptCfg: cond.ValueOptCfg{ValueFrom: cond.ValueFrom_Const, Value: 1000}},
+				Result: "high",
+			},
+			{
+				Condition: &cond.CondCfg{Field: "amount", Operation: cond.OperationGte,
+					ValueOptCfg: cond.ValueOptCfg{ValueFrom: cond.ValueFrom_Const, Value: 500}},
+				Result: "medium",
+			},
+		},
+		DefaultResult: "low",
+		RuleVersion:   1,
+	}
+	objectType := &interfaces.ObjectType{
+		ObjectTypeWithKeyField: interfaces.ObjectTypeWithKeyField{
+			OTID:           "ot1",
+			DataProperties: []*interfaces.DataProperty{{Name: "amount", Type: "double"}, {Name: "order_id", Type: "string"}},
+			PrimaryKeys:    []string{"order_id"},
+			DisplayKey:     "order_id",
+		},
+		Status: &interfaces.ObjectTypeStatus{Index: "idx-ot1", DocCount: 10},
+	}
+
+	ruleAccess.EXPECT().GetRulesByIDs(gomock.Any(), "kn1", "main", []string{"rule-enum"}).
+		Return([]*interfaces.RuleDefinition{rule}, nil)
+	objectTypeAccess.EXPECT().GetObjectTypesByIDs(gomock.Any(), nil, "kn1", "main", []string{"ot1"}).
+		Return([]*interfaces.ObjectType{objectType}, nil)
+	gomock.InOrder(
+		openSearchAccess.EXPECT().SearchData(gomock.Any(), "idx-ot1", gomock.Any()).
+			Return([]interfaces.Hit{{Source: map[string]any{"order_id": "o1", "amount": 1500}}}, nil),
+		openSearchAccess.EXPECT().SearchData(gomock.Any(), "idx-ot1", gomock.Any()).
+			Return([]interfaces.Hit{
+				{Source: map[string]any{"order_id": "o1", "amount": 1500}},
+				{Source: map[string]any{"order_id": "o2", "amount": 600}},
+			}, nil),
+		openSearchAccess.EXPECT().SearchData(gomock.Any(), "idx-ot1", gomock.Any()).
+			Return([]interfaces.Hit{
+				{Source: map[string]any{"order_id": "o2", "amount": 600}},
+				{Source: map[string]any{"order_id": "o3", "amount": 100}},
+			}, nil),
+	)
+
+	service := &ruleService{ra: ruleAccess, ota: objectTypeAccess, osa: openSearchAccess}
+	evaluation, err := service.runEvaluation(context.Background(), "kn1", "main", "rule-enum", 0)
+
+	assert.NoError(t, err)
+	assert.Len(t, evaluation.instances, 3)
+	assert.Equal(t, "o1", evaluation.instances[0].InstanceID)
+	assert.Equal(t, "high", evaluation.instances[0].Result)
+	assert.Equal(t, 0, evaluation.instances[0].BranchIndex)
+	assert.Equal(t, "o2", evaluation.instances[1].InstanceID)
+	assert.Equal(t, "medium", evaluation.instances[1].Result)
+	assert.Equal(t, 1, evaluation.instances[1].BranchIndex)
+	assert.Equal(t, "o3", evaluation.instances[2].InstanceID)
+	assert.Equal(t, "low", evaluation.instances[2].Result)
+	assert.Equal(t, -1, evaluation.instances[2].BranchIndex)
+	assert.False(t, evaluation.instances[2].Matched)
 }
 
 func Test_runEvaluation_RejectsDisabledRule(t *testing.T) {

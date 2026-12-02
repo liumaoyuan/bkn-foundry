@@ -30,15 +30,24 @@ import (
 
 var ruleTemplatePlaceholder = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_.]+)\s*\}\}`)
 
+// ruleInstanceResult is one evaluated object instance and its conclusion.
+type ruleInstanceResult struct {
+	InstanceID  string
+	Display     string
+	Source      map[string]any
+	Matched     bool
+	Result      string
+	BranchIndex int
+}
+
 // ruleEvaluationContext carries everything one evaluation pass needs.
 type ruleEvaluationContext struct {
 	rule       *interfaces.RuleDefinition
 	objectType *interfaces.ObjectType
 	indexName  string
 	mapping    map[string]string
-	hits       []interfaces.Hit
+	instances  []*ruleInstanceResult
 	scanned    int
-	trace      []*interfaces.RuleEvaluateTraceEntry
 }
 
 func (rs *ruleService) EvaluateRule(ctx context.Context, knID string, ruleID string,
@@ -64,8 +73,8 @@ func (rs *ruleService) EvaluateRule(ctx context.Context, knID string, ruleID str
 		ObjectTypeID: evaluation.rule.ObjectTypeID,
 		IndexName:    evaluation.indexName,
 		Scanned:      evaluation.scanned,
-		Matched:      len(evaluation.hits),
-		Trace:        evaluation.trace,
+		Matched:      countMatchedInstances(evaluation.instances),
+		Trace:        buildRuleTrace(evaluation.instances),
 	}
 	span.SetStatus(codes.Ok, "")
 	return result, nil
@@ -94,8 +103,8 @@ func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID stri
 	}
 	rule := evaluation.rule
 
-	instanceIDs := make([]string, 0, len(evaluation.hits))
-	for _, entry := range evaluation.trace {
+	instanceIDs := make([]string, 0, len(evaluation.instances))
+	for _, entry := range evaluation.instances {
 		instanceIDs = append(instanceIDs, entry.InstanceID)
 	}
 
@@ -105,11 +114,15 @@ func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID stri
 		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
 			berrors.BknBackend_Rule_InternalError_ExecuteFailed).WithErrorDetails(err.Error())
 	}
-	existingAlerts, err := rs.ra.FindRuleAlertKeys(ctx, knID, branch, rule.RuleID,
-		rule.RuleVersion, evaluationTime, instanceIDs)
-	if err != nil {
-		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
-			berrors.BknBackend_Rule_InternalError_ExecuteFailed).WithErrorDetails(err.Error())
+
+	var existingAlerts map[string]struct{}
+	if rule.ConclusionType == interfaces.RULE_CONCLUSION_TYPE_ALERT {
+		existingAlerts, err = rs.ra.FindRuleAlertKeys(ctx, knID, branch, rule.RuleID,
+			rule.RuleVersion, evaluationTime, instanceIDs)
+		if err != nil {
+			return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
+				berrors.BknBackend_Rule_InternalError_ExecuteFailed).WithErrorDetails(err.Error())
+		}
 	}
 
 	batchID, err := uuid.NewV7()
@@ -119,12 +132,14 @@ func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID stri
 	}
 	currentTime := time.Now().UnixMilli()
 	accountInfo := ruleAccountInfo(ctx)
+	labels := ruleEnumLabels(rule)
 
 	executions := make([]*interfaces.RuleExecution, 0, len(instanceIDs))
 	alerts := make([]*interfaces.RuleAlert, 0, len(instanceIDs))
+	resultCounts := map[string]int{}
 	skipped := 0
 
-	for index, entry := range evaluation.trace {
+	for _, entry := range evaluation.instances {
 		if _, exist := existingExecutions[entry.InstanceID]; exist {
 			skipped++
 			continue
@@ -145,20 +160,25 @@ func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID stri
 			EvaluationTime: evaluationTime,
 			TriggerSource:  interfaces.RULE_TRIGGER_SOURCE_MANUAL,
 			Matched:        entry.Matched,
+			Result:         entry.Result,
+			ResultLabel:    labels[entry.Result],
+			BranchIndex:    entry.BranchIndex,
 			Status:         interfaces.RULE_EXECUTION_STATUS_SUCCEEDED,
 			Creator:        accountInfo,
 			Updater:        accountInfo,
 			CreateTime:     currentTime,
 			UpdateTime:     currentTime,
 		})
+		if entry.Result != "" {
+			resultCounts[entry.Result]++
+		}
 
-		if !entry.Matched {
+		if rule.ConclusionType != interfaces.RULE_CONCLUSION_TYPE_ALERT || !entry.Matched {
 			continue
 		}
 		if _, exist := existingAlerts[entry.InstanceID]; exist {
 			continue
 		}
-		source := evaluation.hits[index].Source
 		alertID, idErr := uuid.NewV7()
 		if idErr != nil {
 			return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
@@ -173,11 +193,11 @@ func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID stri
 			ExecutionID:     executionID.String(),
 			ObjectTypeID:    rule.ObjectTypeID,
 			InstanceID:      entry.InstanceID,
-			InstanceDisplay: entry.InstanceDisplay,
+			InstanceDisplay: entry.Display,
 			RiskTypeID:      rule.RiskTypeID,
 			Level:           rule.Level,
-			Title:           renderRuleTemplate(rule.TitleTemplate, source, evaluation.mapping, rule.RuleName),
-			Message:         renderRuleTemplate(rule.MessageTemplate, source, evaluation.mapping, ""),
+			Title:           renderRuleTemplate(rule.TitleTemplate, entry.Source, evaluation.mapping, rule.RuleName),
+			Message:         renderRuleTemplate(rule.MessageTemplate, entry.Source, evaluation.mapping, ""),
 			AlertTime:       evaluationTime,
 			Status:          interfaces.RULE_ALERT_STATUS_NEW,
 			Creator:         accountInfo,
@@ -221,17 +241,20 @@ func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID stri
 		BatchID:        batchID.String(),
 		EvaluationTime: evaluationTime,
 		Scanned:        evaluation.scanned,
-		Matched:        len(evaluation.hits),
+		Matched:        countMatchedInstances(evaluation.instances),
 		AlertsCreated:  len(alerts),
 		Skipped:        skipped,
-		Trace:          evaluation.trace,
+		Trace:          buildRuleTrace(evaluation.instances),
+	}
+	if rule.ConclusionType == interfaces.RULE_CONCLUSION_TYPE_ENUM {
+		result.ResultCounts = resultCounts
 	}
 	span.SetStatus(codes.Ok, "")
 	return result, nil
 }
 
-// runEvaluation loads the rule and object type, converts the condition tree into an OpenSearch
-// query, and returns the matched instances together with a per-instance trace.
+// runEvaluation loads the rule and object type and evaluates either the single alert condition or
+// the ordered enum branches against the object type's instance index.
 func (rs *ruleService) runEvaluation(ctx context.Context, knID string, branch string,
 	ruleID string, limit int) (*ruleEvaluationContext, error) {
 	if limit <= 0 {
@@ -275,49 +298,31 @@ func (rs *ruleService) runEvaluation(ctx context.Context, knID string, branch st
 	}
 
 	fieldsMap, mapping := buildRuleConditionFields(objectType)
-	rewriteConditionFields(rule.Condition, mapping)
-
-	condition, err := cond.NewCondition(ctx, rule.Condition, cond.CUSTOM, fieldsMap)
-	if err != nil {
-		return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_ConditionInvalid).
-			WithErrorDetails(ruleInvalidParameterDetail(ctx, "ConditionInvalid", map[string]any{"reason": err.Error()}))
-	}
-	query := map[string]any{"size": limit, "_source": true}
-	if condition == nil {
-		query["query"] = map[string]any{"match_all": map[string]any{}}
-	} else {
-		dsl, convertErr := condition.Convert(ctx, nil)
-		if convertErr != nil {
-			return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_ConditionInvalid).
-				WithErrorDetails(ruleInvalidParameterDetail(ctx, "ConditionInvalid", map[string]any{"reason": convertErr.Error()}))
-		}
-		if strings.TrimSpace(dsl) == "" || strings.TrimSpace(dsl) == "{}" {
-			query["query"] = map[string]any{"match_all": map[string]any{}}
-		} else {
-			var dslValue map[string]any
-			if unmarshalErr := json.Unmarshal([]byte(dsl), &dslValue); unmarshalErr != nil {
-				return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_ConditionInvalid).
-					WithErrorDetails(ruleInvalidParameterDetail(ctx, "ConditionInvalid", map[string]any{"reason": unmarshalErr.Error()}))
-			}
-			query["query"] = dslValue
-		}
-	}
-
-	hits, err := rs.osa.SearchData(ctx, indexName, query)
-	if err != nil {
-		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
-			berrors.BknBackend_Rule_InternalError_EvaluateFailed).WithErrorDetails(err.Error())
-	}
-
 	evaluation := &ruleEvaluationContext{
 		rule:       rule,
 		objectType: objectType,
 		indexName:  indexName,
 		mapping:    mapping,
-		hits:       hits,
-		scanned:    len(hits),
-		trace:      make([]*interfaces.RuleEvaluateTraceEntry, 0, len(hits)),
 	}
+
+	switch rule.ConclusionType {
+	case interfaces.RULE_CONCLUSION_TYPE_ENUM:
+		instances, enumErr := rs.evaluateEnumBranches(ctx, rule, objectType, indexName, fieldsMap, mapping, limit)
+		if enumErr != nil {
+			return nil, enumErr
+		}
+		evaluation.instances = instances
+	default:
+		rewriteConditionFields(rule.Condition, mapping)
+		instances, alertErr := rs.searchRuleInstances(ctx, objectType, indexName, mapping,
+			rule.Condition, fieldsMap, limit)
+		if alertErr != nil {
+			return nil, alertErr
+		}
+		evaluation.instances = instances
+	}
+
+	evaluation.scanned = len(evaluation.instances)
 	if objectType.Status != nil && objectType.Status.DocCount > 0 {
 		scanned := objectType.Status.DocCount
 		if scanned > int64(limit) {
@@ -325,15 +330,167 @@ func (rs *ruleService) runEvaluation(ctx context.Context, knID string, branch st
 		}
 		evaluation.scanned = int(scanned)
 	}
+	return evaluation, nil
+}
+
+// evaluateEnumBranches applies the ordered branches; the first matching branch wins and instances
+// that match no branch receive the configured default value.
+func (rs *ruleService) evaluateEnumBranches(ctx context.Context, rule *interfaces.RuleDefinition,
+	objectType *interfaces.ObjectType, indexName string, fieldsMap map[string]*cond.ViewField,
+	mapping map[string]string, limit int) ([]*ruleInstanceResult, error) {
+	instances := make([]*ruleInstanceResult, 0)
+	seen := make(map[string]struct{})
+	remaining := limit
+
+	for index, branch := range rule.Branches {
+		if remaining <= 0 {
+			break
+		}
+		if branch == nil || branch.Condition == nil {
+			continue
+		}
+		rewriteConditionFields(branch.Condition, mapping)
+		matches, err := rs.searchRuleInstances(ctx, objectType, indexName, mapping,
+			branch.Condition, fieldsMap, remaining)
+		if err != nil {
+			return nil, err
+		}
+		for _, match := range matches {
+			if _, duplicate := seen[match.InstanceID]; duplicate {
+				continue
+			}
+			seen[match.InstanceID] = struct{}{}
+			match.Result = branch.Result
+			match.BranchIndex = index
+			instances = append(instances, match)
+			remaining--
+			if remaining == 0 {
+				break
+			}
+		}
+	}
+
+	if remaining > 0 {
+		matches, err := rs.searchRuleInstances(ctx, objectType, indexName, mapping,
+			nil, fieldsMap, remaining)
+		if err != nil {
+			return nil, err
+		}
+		for _, match := range matches {
+			if _, duplicate := seen[match.InstanceID]; duplicate {
+				continue
+			}
+			seen[match.InstanceID] = struct{}{}
+			match.Matched = false
+			match.Result = rule.DefaultResult
+			match.BranchIndex = -1
+			instances = append(instances, match)
+			remaining--
+			if remaining == 0 {
+				break
+			}
+		}
+	}
+	return instances, nil
+}
+
+// searchRuleInstances converts one condition tree into an OpenSearch query and maps the hits to
+// instance results. A nil condition queries every instance.
+func (rs *ruleService) searchRuleInstances(ctx context.Context, objectType *interfaces.ObjectType,
+	indexName string, mapping map[string]string, cfg *cond.CondCfg,
+	fieldsMap map[string]*cond.ViewField, size int) ([]*ruleInstanceResult, error) {
+	query, err := buildRuleSearchQuery(ctx, cfg, fieldsMap, size)
+	if err != nil {
+		return nil, err
+	}
+	hits, err := rs.osa.SearchData(ctx, indexName, query)
+	if err != nil {
+		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
+			berrors.BknBackend_Rule_InternalError_EvaluateFailed).WithErrorDetails(err.Error())
+	}
+	instances := make([]*ruleInstanceResult, 0, len(hits))
 	for _, hit := range hits {
 		instanceID, display := ruleInstanceIdentity(objectType, hit.Source, mapping)
-		evaluation.trace = append(evaluation.trace, &interfaces.RuleEvaluateTraceEntry{
-			InstanceID:      instanceID,
-			InstanceDisplay: display,
-			Matched:         true,
+		instances = append(instances, &ruleInstanceResult{
+			InstanceID:  instanceID,
+			Display:     display,
+			Source:      hit.Source,
+			Matched:     true,
+			BranchIndex: -1,
 		})
 	}
-	return evaluation, nil
+	return instances, nil
+}
+
+func buildRuleSearchQuery(ctx context.Context, cfg *cond.CondCfg,
+	fieldsMap map[string]*cond.ViewField, size int) (map[string]any, error) {
+	query := map[string]any{"size": size, "_source": true, "query": map[string]any{"match_all": map[string]any{}}}
+	if cfg == nil {
+		return query, nil
+	}
+
+	condition, err := cond.NewCondition(ctx, cfg, cond.CUSTOM, fieldsMap)
+	if err != nil {
+		return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_ConditionInvalid).
+			WithErrorDetails(ruleInvalidParameterDetail(ctx, "ConditionInvalid", map[string]any{"reason": err.Error()}))
+	}
+	if condition == nil {
+		return query, nil
+	}
+	dsl, err := condition.Convert(ctx, nil)
+	if err != nil {
+		return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_ConditionInvalid).
+			WithErrorDetails(ruleInvalidParameterDetail(ctx, "ConditionInvalid", map[string]any{"reason": err.Error()}))
+	}
+	if strings.TrimSpace(dsl) == "" || strings.TrimSpace(dsl) == "{}" {
+		return query, nil
+	}
+	var dslValue map[string]any
+	if err = json.Unmarshal([]byte(dsl), &dslValue); err != nil {
+		return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_ConditionInvalid).
+			WithErrorDetails(ruleInvalidParameterDetail(ctx, "ConditionInvalid", map[string]any{"reason": err.Error()}))
+	}
+	query["query"] = dslValue
+	return query, nil
+}
+
+func buildRuleTrace(instances []*ruleInstanceResult) []*interfaces.RuleEvaluateTraceEntry {
+	trace := make([]*interfaces.RuleEvaluateTraceEntry, 0, len(instances))
+	for _, instance := range instances {
+		trace = append(trace, &interfaces.RuleEvaluateTraceEntry{
+			InstanceID:      instance.InstanceID,
+			InstanceDisplay: instance.Display,
+			Matched:         instance.Matched,
+			Result:          instance.Result,
+			BranchIndex:     instance.BranchIndex,
+		})
+	}
+	return trace
+}
+
+func countMatchedInstances(instances []*ruleInstanceResult) int {
+	matched := 0
+	for _, instance := range instances {
+		if instance.Matched {
+			matched++
+		}
+	}
+	return matched
+}
+
+func ruleEnumLabels(rule *interfaces.RuleDefinition) map[string]string {
+	labels := make(map[string]string, len(rule.EnumOptions))
+	for _, option := range rule.EnumOptions {
+		if option == nil || option.Value == "" {
+			continue
+		}
+		label := option.Label
+		if label == "" {
+			label = option.Value
+		}
+		labels[option.Value] = label
+	}
+	return labels
 }
 
 // buildRuleConditionFields maps every data property to a condition view field. The returned

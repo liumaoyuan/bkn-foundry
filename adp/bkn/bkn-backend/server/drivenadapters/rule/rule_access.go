@@ -57,14 +57,16 @@ func NewRuleAccess(appSetting *common.AppSetting) interfaces.RuleAccess {
 var ruleDefinitionColumns = []string{
 	"f_id", "f_name", "f_comment", "f_tags", "f_icon", "f_color",
 	"f_kn_id", "f_branch", "f_object_type_id", "f_risk_type_id",
-	"f_trigger_condition", "f_condition", "f_conclusion_type", "f_action_config",
+	"f_trigger_condition", "f_condition", "f_conclusion_type",
+	"f_enum_options", "f_branches", "f_default_result", "f_action_config",
 	"f_title_template", "f_message_template", "f_level", "f_status", "f_rule_version",
 	"f_creator", "f_creator_type", "f_create_time", "f_updater", "f_updater_type", "f_update_time",
 }
 
 var ruleExecutionColumns = []string{
 	"f_id", "f_kn_id", "f_branch", "f_batch_id", "f_rule_id", "f_rule_version",
-	"f_instance_id", "f_evaluation_time", "f_trigger_source", "f_matched", "f_status",
+	"f_instance_id", "f_evaluation_time", "f_trigger_source", "f_matched",
+	"f_result", "f_result_label", "f_branch_index", "f_status",
 	"f_error_message", "f_trace",
 	"f_creator", "f_creator_type", "f_create_time", "f_updater", "f_updater_type", "f_update_time",
 }
@@ -172,10 +174,19 @@ func ruleDefinitionInsertValues(rule *interfaces.RuleDefinition) ([]any, error) 
 	if err != nil {
 		return nil, err
 	}
+	enumOptions, err := encodeRuleEnumOptions(rule.EnumOptions)
+	if err != nil {
+		return nil, err
+	}
+	branches, err := encodeRuleBranches(rule.Branches)
+	if err != nil {
+		return nil, err
+	}
 	return []any{
 		rule.RuleID, rule.RuleName, rule.Comment, libCommon.TagSlice2TagString(rule.Tags),
 		rule.Icon, rule.Color, rule.KNID, rule.Branch, rule.ObjectTypeID,
-		rule.RiskTypeID, rule.TriggerCondition, condition, rule.ConclusionType, actionConfig,
+		rule.RiskTypeID, rule.TriggerCondition, condition, rule.ConclusionType,
+		enumOptions, branches, rule.DefaultResult, actionConfig,
 		rule.TitleTemplate, rule.MessageTemplate, rule.Level, rule.Status, rule.RuleVersion,
 		rule.Creator.ID, rule.Creator.Type, rule.CreateTime,
 		rule.Updater.ID, rule.Updater.Type, rule.UpdateTime,
@@ -312,6 +323,16 @@ func (ra *ruleAccess) UpdateRule(ctx context.Context, tx *sql.Tx, rule *interfac
 		span.SetStatus(codes.Error, "Encode rule action config failed")
 		return err
 	}
+	enumOptions, err := encodeRuleEnumOptions(rule.EnumOptions)
+	if err != nil {
+		span.SetStatus(codes.Error, "Encode rule enum options failed")
+		return err
+	}
+	branches, err := encodeRuleBranches(rule.Branches)
+	if err != nil {
+		span.SetStatus(codes.Error, "Encode rule branches failed")
+		return err
+	}
 
 	sqlStr, vals, err := sq.Update(RULE_DEFINITION_TABLE_NAME).
 		SetMap(map[string]any{
@@ -325,6 +346,9 @@ func (ra *ruleAccess) UpdateRule(ctx context.Context, tx *sql.Tx, rule *interfac
 			"f_trigger_condition": rule.TriggerCondition,
 			"f_condition":         condition,
 			"f_conclusion_type":   rule.ConclusionType,
+			"f_enum_options":      enumOptions,
+			"f_branches":          branches,
+			"f_default_result":    rule.DefaultResult,
 			"f_action_config":     actionConfig,
 			"f_title_template":    rule.TitleTemplate,
 			"f_message_template":  rule.MessageTemplate,
@@ -419,7 +443,9 @@ func ruleExecutionInsertValues(execution *interfaces.RuleExecution) []any {
 	return []any{
 		execution.ExecutionID, execution.KNID, execution.Branch, execution.BatchID,
 		execution.RuleID, execution.RuleVersion, execution.InstanceID, execution.EvaluationTime,
-		execution.TriggerSource, matched, execution.Status, execution.ErrorMessage, execution.Trace,
+		execution.TriggerSource, matched,
+		execution.Result, execution.ResultLabel, execution.BranchIndex,
+		execution.Status, execution.ErrorMessage, execution.Trace,
 		execution.Creator.ID, execution.Creator.Type, execution.CreateTime,
 		execution.Updater.ID, execution.Updater.Type, execution.UpdateTime,
 	}
@@ -471,7 +497,9 @@ func (ra *ruleAccess) ListRuleExecutions(ctx context.Context, query interfaces.R
 		if err = rows.Scan(
 			&execution.ExecutionID, &execution.KNID, &execution.Branch, &execution.BatchID,
 			&execution.RuleID, &execution.RuleVersion, &execution.InstanceID, &execution.EvaluationTime,
-			&execution.TriggerSource, &matched, &execution.Status, &errorMessage, &trace,
+			&execution.TriggerSource, &matched,
+			&execution.Result, &execution.ResultLabel, &execution.BranchIndex,
+			&execution.Status, &errorMessage, &trace,
 			&execution.Creator.ID, &execution.Creator.Type, &execution.CreateTime,
 			&execution.Updater.ID, &execution.Updater.Type, &execution.UpdateTime,
 		); err != nil {
@@ -848,13 +876,16 @@ func scanRuleDefinition(row rowScanner) (*interfaces.RuleDefinition, error) {
 	var tagsStr string
 	var triggerCondition sql.NullString
 	var conditionJSON []byte
+	var enumOptionsJSON []byte
+	var branchesJSON []byte
 	var actionConfigJSON []byte
 	var messageTemplate sql.NullString
 
 	if err := row.Scan(
 		&rule.RuleID, &rule.RuleName, &rule.Comment, &tagsStr, &rule.Icon, &rule.Color,
 		&rule.KNID, &rule.Branch, &rule.ObjectTypeID, &rule.RiskTypeID,
-		&triggerCondition, &conditionJSON, &rule.ConclusionType, &actionConfigJSON,
+		&triggerCondition, &conditionJSON, &rule.ConclusionType,
+		&enumOptionsJSON, &branchesJSON, &rule.DefaultResult, &actionConfigJSON,
 		&rule.TitleTemplate, &messageTemplate, &rule.Level, &rule.Status, &rule.RuleVersion,
 		&rule.Creator.ID, &rule.Creator.Type, &rule.CreateTime,
 		&rule.Updater.ID, &rule.Updater.Type, &rule.UpdateTime,
@@ -872,6 +903,16 @@ func scanRuleDefinition(row rowScanner) (*interfaces.RuleDefinition, error) {
 			return nil, err
 		}
 		rule.Condition = &condition
+	}
+	if len(enumOptionsJSON) > 0 {
+		if err := json.Unmarshal(enumOptionsJSON, &rule.EnumOptions); err != nil {
+			return nil, err
+		}
+	}
+	if len(branchesJSON) > 0 {
+		if err := json.Unmarshal(branchesJSON, &rule.Branches); err != nil {
+			return nil, err
+		}
 	}
 	if len(actionConfigJSON) > 0 {
 		var actionConfig map[string]any
@@ -923,6 +964,28 @@ func encodeRuleActionConfig(actionConfig map[string]any) (any, error) {
 		return nil, nil
 	}
 	encoded, err := json.Marshal(actionConfig)
+	if err != nil {
+		return nil, err
+	}
+	return string(encoded), nil
+}
+
+func encodeRuleEnumOptions(options []*interfaces.RuleEnumOption) (any, error) {
+	if len(options) == 0 {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(options)
+	if err != nil {
+		return nil, err
+	}
+	return string(encoded), nil
+}
+
+func encodeRuleBranches(branches []*interfaces.RuleBranch) (any, error) {
+	if len(branches) == 0 {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(branches)
 	if err != nil {
 		return nil, err
 	}

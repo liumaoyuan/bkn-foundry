@@ -83,9 +83,19 @@ func ValidateRule(ctx context.Context, rule *interfaces.RuleDefinition) error {
 			WithErrorDetails(ruleInvalidDetail(ctx, "ObjectTypeRequired", nil))
 	}
 
-	if rule.Condition == nil {
+	switch rule.ConclusionType {
+	case "", interfaces.RULE_CONCLUSION_TYPE_ALERT:
+		if rule.Condition == nil {
+			return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+				WithErrorDetails(ruleInvalidDetail(ctx, "ConditionRequired", nil))
+		}
+	case interfaces.RULE_CONCLUSION_TYPE_ENUM:
+		if err := validateRuleEnumConclusion(ctx, rule); err != nil {
+			return err
+		}
+	default:
 		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
-			WithErrorDetails(ruleInvalidDetail(ctx, "ConditionRequired", nil))
+			WithErrorDetails(ruleInvalidDetail(ctx, "ConclusionTypeInvalid", nil))
 	}
 
 	if rule.Level != "" {
@@ -106,5 +116,52 @@ func ValidateRule(ctx context.Context, rule *interfaces.RuleDefinition) error {
 		}
 	}
 
+	return nil
+}
+
+func validateRuleEnumConclusion(ctx context.Context, rule *interfaces.RuleDefinition) error {
+	invalid := func(key string, data map[string]any) error {
+		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidDetail(ctx, key, data))
+	}
+
+	if len(rule.EnumOptions) == 0 {
+		return invalid("EnumOptionsRequired", nil)
+	}
+	options := make(map[string]struct{}, len(rule.EnumOptions))
+	for _, option := range rule.EnumOptions {
+		if option == nil || strings.TrimSpace(option.Value) == "" {
+			return invalid("EnumOptionValueRequired", nil)
+		}
+		value := strings.TrimSpace(option.Value)
+		if _, duplicate := options[value]; duplicate {
+			return invalid("EnumOptionDuplicated", map[string]any{"value": value})
+		}
+		options[value] = struct{}{}
+	}
+
+	if len(rule.Branches) == 0 {
+		return invalid("BranchRequired", nil)
+	}
+	for _, branch := range rule.Branches {
+		if branch == nil || branch.Condition == nil {
+			return invalid("BranchConditionRequired", nil)
+		}
+		result := strings.TrimSpace(branch.Result)
+		if result == "" {
+			return invalid("BranchResultRequired", nil)
+		}
+		if _, exist := options[result]; !exist {
+			return invalid("BranchResultInvalid", map[string]any{"result": result})
+		}
+	}
+
+	defaultResult := strings.TrimSpace(rule.DefaultResult)
+	if defaultResult == "" {
+		return invalid("DefaultResultRequired", nil)
+	}
+	if _, exist := options[defaultResult]; !exist {
+		return invalid("DefaultResultInvalid", map[string]any{"result": defaultResult})
+	}
 	return nil
 }

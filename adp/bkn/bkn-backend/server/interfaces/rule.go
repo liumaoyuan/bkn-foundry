@@ -17,9 +17,10 @@ const (
 	RULE_STATUS_DISABLED = "disabled"
 )
 
-// Rule conclusion types. Only alert is evaluated in the simplified engine.
+// Rule conclusion types. Alert rules raise alerts; enum rules return an enum value per instance.
 const (
 	RULE_CONCLUSION_TYPE_ALERT = "alert"
+	RULE_CONCLUSION_TYPE_ENUM  = "enum"
 )
 
 // Rule execution states.
@@ -54,24 +55,40 @@ const RuleEvaluationLimitDefault = 1000
 // RuleEvaluationLimitMax is the hard upper bound of instances one evaluation scans.
 const RuleEvaluationLimitMax = 10000
 
+// RuleEnumOption is one selectable value of an enum-conclusion rule.
+type RuleEnumOption struct {
+	Value string `json:"value" mapstructure:"value"`
+	Label string `json:"label" mapstructure:"label"`
+	Color string `json:"color,omitempty" mapstructure:"color"`
+}
+
+// RuleBranch maps one ordered condition to an enum result. The first matching branch wins.
+type RuleBranch struct {
+	Condition *cond.CondCfg `json:"condition" mapstructure:"condition"`
+	Result    string        `json:"result" mapstructure:"result"`
+}
+
 // RuleDefinition is a rule bound to one object type.
 type RuleDefinition struct {
 	RuleID           string `json:"id" mapstructure:"id"`
 	RuleName         string `json:"name" mapstructure:"name"`
 	CommonInfo       `mapstructure:",squash"`
-	KNID             string         `json:"kn_id" mapstructure:"kn_id"`
-	Branch           string         `json:"branch" mapstructure:"branch"`
-	ObjectTypeID     string         `json:"object_type_id" mapstructure:"object_type_id"`
-	RiskTypeID       string         `json:"risk_type_id" mapstructure:"risk_type_id"`
-	TriggerCondition string         `json:"trigger_condition" mapstructure:"trigger_condition"`
-	Condition        *cond.CondCfg  `json:"condition,omitempty" mapstructure:"condition"`
-	ConclusionType   string         `json:"conclusion_type" mapstructure:"conclusion_type"`
-	ActionConfig     map[string]any `json:"action_config,omitempty" mapstructure:"action_config"`
-	TitleTemplate    string         `json:"title_template" mapstructure:"title_template"`
-	MessageTemplate  string         `json:"message_template" mapstructure:"message_template"`
-	Level            string         `json:"level" mapstructure:"level"`
-	Status           string         `json:"status" mapstructure:"status"`
-	RuleVersion      int            `json:"rule_version" mapstructure:"rule_version"`
+	KNID             string            `json:"kn_id" mapstructure:"kn_id"`
+	Branch           string            `json:"branch" mapstructure:"branch"`
+	ObjectTypeID     string            `json:"object_type_id" mapstructure:"object_type_id"`
+	RiskTypeID       string            `json:"risk_type_id" mapstructure:"risk_type_id"`
+	TriggerCondition string            `json:"trigger_condition" mapstructure:"trigger_condition"`
+	Condition        *cond.CondCfg     `json:"condition,omitempty" mapstructure:"condition"`
+	ConclusionType   string            `json:"conclusion_type" mapstructure:"conclusion_type"`
+	EnumOptions      []*RuleEnumOption `json:"enum_options,omitempty" mapstructure:"enum_options"`
+	Branches         []*RuleBranch     `json:"branches,omitempty" mapstructure:"branches"`
+	DefaultResult    string            `json:"default_result,omitempty" mapstructure:"default_result"`
+	ActionConfig     map[string]any    `json:"action_config,omitempty" mapstructure:"action_config"`
+	TitleTemplate    string            `json:"title_template" mapstructure:"title_template"`
+	MessageTemplate  string            `json:"message_template" mapstructure:"message_template"`
+	Level            string            `json:"level" mapstructure:"level"`
+	Status           string            `json:"status" mapstructure:"status"`
+	RuleVersion      int               `json:"rule_version" mapstructure:"rule_version"`
 
 	Creator    AccountInfo `json:"creator" mapstructure:"creator"`
 	CreateTime int64       `json:"create_time" mapstructure:"create_time"`
@@ -128,6 +145,9 @@ type RuleExecution struct {
 	EvaluationTime int64  `json:"evaluation_time" mapstructure:"evaluation_time"`
 	TriggerSource  string `json:"trigger_source" mapstructure:"trigger_source"`
 	Matched        bool   `json:"matched" mapstructure:"matched"`
+	Result         string `json:"result,omitempty" mapstructure:"result"`
+	ResultLabel    string `json:"result_label,omitempty" mapstructure:"result_label"`
+	BranchIndex    int    `json:"branch_index" mapstructure:"branch_index"`
 	Status         string `json:"status" mapstructure:"status"`
 	ErrorMessage   string `json:"error_message,omitempty" mapstructure:"error_message"`
 	Trace          string `json:"trace,omitempty" mapstructure:"trace"`
@@ -214,6 +234,8 @@ type RuleEvaluateTraceEntry struct {
 	InstanceID      string `json:"instance_id"`
 	InstanceDisplay string `json:"instance_display"`
 	Matched         bool   `json:"matched"`
+	Result          string `json:"result,omitempty"`
+	BranchIndex     int    `json:"branch_index"`
 	Detail          string `json:"detail,omitempty"`
 }
 
@@ -235,6 +257,7 @@ type RuleExecuteResult struct {
 	Scanned        int                       `json:"scanned"`
 	Matched        int                       `json:"matched"`
 	AlertsCreated  int                       `json:"alerts_created"`
+	ResultCounts   map[string]int            `json:"result_counts,omitempty"`
 	Skipped        int                       `json:"skipped"`
 	Trace          []*RuleEvaluateTraceEntry `json:"trace"`
 }

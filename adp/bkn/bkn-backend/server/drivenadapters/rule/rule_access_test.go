@@ -36,7 +36,7 @@ func addRuleRow(rows *sqlmock.Rows, id, name string) *sqlmock.Rows {
 		id, name, "test comment", `"tag1"`, "icon1", "color1",
 		"kn1", "main", "ot1", "",
 		"orders over 1000", `{"field":"amount","operation":">","value":1000}`,
-		"alert", nil, "订单金额异常", "订单 {{amount}} 超过阈值", "high", "enabled", 1,
+		"alert", nil, nil, "", nil, "订单金额异常", "订单 {{amount}} 超过阈值", "high", "enabled", 1,
 		"admin", "admin", int64(1735786555379),
 		"admin", "admin", int64(1735786555379),
 	)
