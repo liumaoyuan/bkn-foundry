@@ -175,6 +175,72 @@ class ExcelSheetSplitTest(unittest.TestCase):
             db.commit()
             db.close()
 
+    def test_workbooks_with_same_source_label_use_separate_sheet_datasets(self) -> None:
+        suffix = uuid4().hex[:10]
+        db = SessionLocal()
+        base = create_dataset_record(
+            db,
+            name=f"Excel shared source {suffix}",
+            description="",
+            data_type="tabular",
+            upsert_keys=[],
+        )
+        content = (PROJECT_ROOT / "taiwan_marine_multi_sheet.xlsx").read_bytes()
+        runs: list[IngestionRun] = []
+        datasets: list[Dataset] = []
+        try:
+            first_plans = prepare_excel_sheet_runs(
+                db,
+                base_dataset=base,
+                filename=f"first-{suffix}.xlsx",
+                content=content,
+                template_code="tabular_standard",
+                source_id=None,
+                space_id="default",
+                source_object="Shared source",
+                sheet_names=["站点清单"],
+            )
+            second_plans = prepare_excel_sheet_runs(
+                db,
+                base_dataset=base,
+                filename=f"second-{suffix}.xlsx",
+                content=content,
+                template_code="tabular_standard",
+                source_id=None,
+                space_id="default",
+                source_object="Shared source",
+                sheet_names=["站点清单"],
+            )
+            first_dataset = first_plans[0].dataset
+            second_dataset = second_plans[0].dataset
+            self.assertNotEqual(first_dataset.id, second_dataset.id)
+            self.assertNotEqual(
+                first_dataset.source_metadata["workbook_identity"],
+                second_dataset.source_metadata["workbook_identity"],
+            )
+            datasets.extend([first_dataset, second_dataset])
+            runs.extend([first_plans[0].run, second_plans[0].run])
+        finally:
+            for run in runs:
+                if run.source_path:
+                    storage.delete(run.source_path)
+                db.query(StageRun).filter(StageRun.run_id == run.id).delete(
+                    synchronize_session=False
+                )
+                db.query(IngestionRun).filter(IngestionRun.id == run.id).delete(
+                    synchronize_session=False
+                )
+            db.commit()
+            for dataset in [*datasets, base]:
+                refreshed = db.get(Dataset, dataset.id)
+                if refreshed is None:
+                    continue
+                if refreshed.physical_table:
+                    drop_dedicated_table(db.get_bind(), refreshed.physical_table)
+                db.delete(refreshed)
+            db.commit()
+            db.close()
+
     def test_api_creates_and_ingests_only_selected_sheets(self) -> None:
         suffix = uuid4().hex[:10]
         db = SessionLocal()

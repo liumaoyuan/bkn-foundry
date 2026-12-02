@@ -83,6 +83,7 @@ def ensure_excel_sheet_dataset(
     base_dataset: Dataset,
     workbook_name: str,
     workbook_identity: str,
+    legacy_workbook_identity: str = "",
     sheet_name: str,
     sheet_index: int,
     sheet_row_count: int,
@@ -97,7 +98,10 @@ def ensure_excel_sheet_dataset(
                 metadata.get("workbook_identity")
                 or metadata.get("workbook_name")
             )
-            == workbook_identity
+            in {
+                workbook_identity,
+                legacy_workbook_identity,
+            }
             and metadata.get("sheet_name") == sheet_name
         ):
             if not candidate.physical_table:
@@ -127,6 +131,7 @@ def ensure_excel_sheet_dataset(
         "base_dataset_name": base_dataset.name,
         "workbook_name": workbook_name,
         "workbook_identity": workbook_identity,
+        "legacy_workbook_identity": legacy_workbook_identity,
         "sheet_name": sheet_name,
         "sheet_index": sheet_index,
         "sheet_row_count": sheet_row_count,
@@ -241,6 +246,10 @@ def prepare_excel_sheet_runs(
     workbook_sheet_count = len(
         workbook_sheets(filename, content, inspection=inspection)
     )
+    legacy_workbook_identity = source_object or filename
+    workbook_identity = (
+        f"{source_id or ''}\0{legacy_workbook_identity}\0{filename}"
+    )
     try:
         for sheet in sheets:
             sheet_name = str(sheet.get("name") or "")
@@ -253,7 +262,8 @@ def prepare_excel_sheet_runs(
                 db,
                 base_dataset=base_dataset,
                 workbook_name=filename,
-                workbook_identity=source_object or filename,
+                workbook_identity=workbook_identity,
+                legacy_workbook_identity=legacy_workbook_identity,
                 sheet_name=sheet_name,
                 sheet_index=int(sheet.get("index") or 0),
                 sheet_row_count=int(metadata.get("row_count") or 0),

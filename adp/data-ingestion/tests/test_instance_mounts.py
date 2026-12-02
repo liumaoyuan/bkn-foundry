@@ -6,7 +6,10 @@ from __future__ import annotations
 
 import unittest
 from datetime import UTC, datetime
+from unittest.mock import patch
 from uuid import uuid4
+
+from fastapi.testclient import TestClient
 
 from app.database import SessionLocal, init_database, session_for_space
 from app.instance_mount_service import (
@@ -27,6 +30,8 @@ from app.instance_mount_validation import (
     source_record_matches,
 )
 from app.models import Dataset, DatasetRecord, IngestionRun, InstanceMount
+from app.instance_mount_target import TargetCheck
+from app.main import app
 from app.schemas import InstanceMountCreate
 
 
@@ -333,6 +338,114 @@ class InstanceMountTest(unittest.TestCase):
             db.delete(dataset)
             db.commit()
             db.close()
+
+    def test_batch_api_mounts_multiple_source_records(self) -> None:
+        suffix = uuid4().hex[:10]
+        space_db = session_for_space("default")
+        control_db = SessionLocal()
+        dataset = Dataset(
+            name=f"Batch mount {suffix}",
+            slug=f"batch-mount-{suffix}",
+            description="",
+            data_type="tabular",
+            target_table="batch_mount",
+        )
+        space_db.add(dataset)
+        space_db.commit()
+        space_db.refresh(dataset)
+        run = IngestionRun(
+            dataset_id=dataset.id,
+            template_code="tabular_standard",
+            status="success",
+            original_name="batch.csv",
+        )
+        space_db.add(run)
+        space_db.commit()
+        records = []
+        for index in range(2):
+            record = DatasetRecord(
+                dataset_id=dataset.id,
+                run_id=run.id,
+                fingerprint=f"fingerprint-{suffix}-{index}",
+                record_key=f"key-{suffix}-{index}",
+                data_type="row",
+                payload={"device_code": f"EQ-{index:03d}"},
+                created_at=datetime.now(UTC),
+            )
+            space_db.add(record)
+            records.append(record)
+        space_db.commit()
+        try:
+            target_checks = {
+                str(index): TargetCheck(
+                    True,
+                    network_name="设备网络",
+                    object_type_name="设备",
+                    display_key="device_name",
+                    primary_keys=("device_code",),
+                    instance_display=f"设备 {index}",
+                )
+                for index in range(2)
+            }
+            payload = {
+                "mounts": [
+                    {
+                        "source_space_id": "default",
+                        "dataset_id": dataset.id,
+                        "record_id": record.id,
+                        "stable_record_id": record.stable_record_id,
+                        "target_kn_id": "equipment-network",
+                        "target_object_type_id": "device",
+                        "target_scope": "instance",
+                        "target_instance_key": {
+                            "device_code": f"EQ-{index:03d}"
+                        },
+                        "mount_kind": "supporting_data",
+                        "origin": "auto",
+                    }
+                    for index, record in enumerate(records)
+                ]
+            }
+            with (
+                patch("app.auth.AUTH_ENABLED", False),
+                patch(
+                    "app.instance_mount_api.verify_mount_targets_same_object_type",
+                    return_value=target_checks,
+                ),
+                patch(
+                    "app.instance_mount_api.MEDIA_EVIDENCE_SYNC_ENABLED",
+                    False,
+                ),
+                TestClient(app) as client,
+            ):
+                response = client.post(
+                    "/api/instance-mounts/batch",
+                    headers={"x-data-ingestion-space": "default"},
+                    json=payload,
+                )
+            self.assertEqual(response.status_code, 200, response.text)
+            body = response.json()
+            self.assertEqual(body["succeeded"], 2)
+            self.assertEqual(body["failed"], 0)
+            self.assertEqual(
+                [item["mount"]["origin"] for item in body["items"]],
+                ["auto", "auto"],
+            )
+        finally:
+            control_db.query(InstanceMount).filter(
+                InstanceMount.dataset_id == dataset.id
+            ).delete(synchronize_session=False)
+            control_db.commit()
+            control_db.close()
+            space_db.query(DatasetRecord).filter(
+                DatasetRecord.dataset_id == dataset.id
+            ).delete(synchronize_session=False)
+            space_db.query(IngestionRun).filter(
+                IngestionRun.dataset_id == dataset.id
+            ).delete(synchronize_session=False)
+            space_db.delete(dataset)
+            space_db.commit()
+            space_db.close()
 
     def test_instance_identity_ignores_key_order(self) -> None:
         self.assertEqual(
