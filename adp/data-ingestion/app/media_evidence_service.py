@@ -50,6 +50,8 @@ MEDIA_PROPERTIES: tuple[dict[str, str], ...] = (
     {"name": "business_object_type_name", "display_name": "业务对象类型名称", "type": "string", "comment": "业务对象类型显示名称"},
     {"name": "business_instance_key", "display_name": "业务实例主键", "type": "json", "comment": "业务实例完整主键"},
     {"name": "business_instance_display", "display_name": "业务实例", "type": "string", "comment": "业务实例显示名称"},
+    {"name": "mount_kind", "display_name": "挂载类型", "type": "string", "comment": "媒体数据与业务实例的关系类型"},
+    {"name": "mount_reason", "display_name": "挂载说明", "type": "string", "comment": "人工挂载时填写的业务说明"},
     {"name": "status", "display_name": "关联状态", "type": "string", "comment": "媒体证据当前状态"},
     {"name": "content_preview", "display_name": "内容摘要", "type": "string", "comment": "识别文本或记录摘要"},
 )
@@ -442,6 +444,8 @@ def _write_media_document(
         "business_object_type_name": mount.target_object_type_name,
         "business_instance_key": mount.target_instance_key,
         "business_instance_display": mount.target_instance_display,
+        "mount_kind": mount.mount_kind,
+        "mount_reason": mount.reason,
         "status": mount.status,
         "content_preview": mount.content_preview,
     }

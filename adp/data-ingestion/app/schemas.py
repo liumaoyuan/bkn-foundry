@@ -332,7 +332,10 @@ class InstanceMountCreate(BaseModel):
     target_instance_key: dict[str, Any] = Field(default_factory=dict)
     target_instance_display: str = Field(default="", max_length=255)
 
-    mount_kind: str = Field(default="evidence", pattern=r"^(evidence|supporting_data)$")
+    mount_kind: str = Field(
+        default="evidence",
+        pattern=r"^(evidence|supporting_data|source_attachment|reference)$",
+    )
     origin: str = Field(default="manual", pattern=r"^(manual|auto|ai)$")
     confidence: float = Field(default=1.0, ge=0, le=1)
     reason: str = ""

@@ -227,6 +227,32 @@ class InstanceMountTest(unittest.TestCase):
                 1,
             )
             control_db.commit()
+
+            reference_mount = create_instance_mount(
+                control_db,
+                payload.model_copy(
+                    update={
+                        "mount_kind": "reference",
+                        "reason": "维修记录参考材料",
+                    }
+                ),
+                created_by="tester",
+            )
+            self.assertNotEqual(reference_mount.id, first.id)
+            self.assertEqual(reference_mount.mount_kind, "reference")
+            self.assertEqual(reference_mount.reason, "维修记录参考材料")
+            self.assertEqual(
+                [
+                    item.mount_kind
+                    for item in list_instance_mounts_by_record(
+                        control_db,
+                        source_space_id="default",
+                        dataset_id=dataset.id,
+                        record_id=payload.record_id,
+                    )
+                ],
+                ["reference"],
+            )
         finally:
             control_db.query(InstanceMount).filter(
                 InstanceMount.dataset_id == dataset.id

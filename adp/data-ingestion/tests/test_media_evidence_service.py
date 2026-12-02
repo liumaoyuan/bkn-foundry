@@ -183,6 +183,7 @@ class MediaEvidenceServiceTest(unittest.TestCase):
             with self.subTest(media_type=media_type):
                 gateway = FakeGateway()
                 mount = _mount(media_type=media_type, file_name=file_name)
+                mount.reason = "设备验收现场材料"
 
                 result = sync_media_evidence(
                     mount,
@@ -212,6 +213,8 @@ class MediaEvidenceServiceTest(unittest.TestCase):
                 document = gateway.documents["media_mount_mount123"]
                 self.assertEqual(document["media_kind"], expected_kind)
                 self.assertEqual(document["media_type"], media_type)
+                self.assertEqual(document["mount_kind"], "evidence")
+                self.assertEqual(document["mount_reason"], "设备验收现场材料")
                 self.assertEqual(document["device_code"], "EQ-001")
                 self.assertEqual(
                     gateway.resource["id"],
