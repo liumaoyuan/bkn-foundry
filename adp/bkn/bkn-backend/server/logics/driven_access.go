@@ -30,6 +30,7 @@ var (
 	OSA            interfaces.OpenSearchAccess
 	OTA            interfaces.ObjectTypeAccess
 	PA             interfaces.PermissionAccess
+	RA             interfaces.RuleAccess
 	RTA            interfaces.RelationTypeAccess
 	RiskTypeAccess interfaces.RiskTypeAccess
 	UMA            interfaces.UserMgmtAccess
@@ -103,6 +104,10 @@ func SetPermissionAccess(pa interfaces.PermissionAccess) {
 
 func SetRelationTypeAccess(rta interfaces.RelationTypeAccess) {
 	RTA = rta
+}
+
+func SetRuleAccess(ra interfaces.RuleAccess) {
+	RA = ra
 }
 
 func SetRiskTypeAccess(rta interfaces.RiskTypeAccess) {

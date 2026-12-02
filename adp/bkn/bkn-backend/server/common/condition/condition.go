@@ -90,6 +90,24 @@ func NewCondWithOpr(ctx context.Context, cfg *CondCfg, fieldScope uint8, fieldsM
 		cond, err = NewKnnCond(ctx, cfg, fieldScope, fieldsMap)
 	case OperationMultiMatch:
 		cond, err = NewMultiMatchCond(ctx, cfg, fieldScope, fieldsMap)
+	case OperationGt:
+		cond, err = NewGtCond(ctx, cfg, fieldsMap)
+	case OperationGte:
+		cond, err = NewGteCond(ctx, cfg, fieldsMap)
+	case OperationLt:
+		cond, err = NewLtCond(ctx, cfg, fieldsMap)
+	case OperationLte:
+		cond, err = NewLteCond(ctx, cfg, fieldsMap)
+	case OperationBetween:
+		cond, err = NewBetweenCond(ctx, cfg, fieldsMap)
+	case OperationRange:
+		cond, err = NewRangeCond(ctx, cfg, fieldsMap)
+	case OperationOutRange:
+		cond, err = NewOutRangeCond(ctx, cfg, fieldsMap)
+	case OperationExist:
+		cond, err = NewExistCond(ctx, cfg, fieldsMap)
+	case OperationNotExist:
+		cond, err = NewNotExistCond(ctx, cfg, fieldsMap)
 
 	default:
 		return nil, fmt.Errorf("not support condition's operation: %s", cfg.Operation)

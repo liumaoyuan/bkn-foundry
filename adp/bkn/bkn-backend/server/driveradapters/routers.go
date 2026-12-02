@@ -38,6 +38,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/object_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/relation_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/risk_type"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/rule"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/value_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/version"
 )
@@ -61,6 +62,7 @@ type restHandler struct {
 	ots                     interfaces.ObjectTypeService
 	rts                     interfaces.RelationTypeService
 	rtsRisk                 interfaces.RiskTypeService
+	rules                   interfaces.RuleService
 	vts                     interfaces.ValueTypeService
 	oms                     interfaces.ObjectMetricServiceV1
 	bs                      interfaces.BKNService
@@ -101,6 +103,7 @@ func NewRestHandler(appSetting *common.AppSetting, recorder operationAuditRecord
 		ots:                     object_type.NewObjectTypeService(appSetting),
 		rts:                     relation_type.NewRelationTypeService(appSetting),
 		rtsRisk:                 risk_type.NewRiskTypeService(appSetting),
+		rules:                   rule.NewRuleService(appSetting),
 		vts:                     value_type.NewValueTypeService(appSetting),
 		bs:                      bkn.NewBKNService(appSetting),
 		projectionGrantVerifier: projectionVerifier,
@@ -194,6 +197,19 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 		apiV1.PUT("/knowledge-networks/:kn_id/risk-types/:rt_id", r.verifyJsonContentType(), r.UpdateRiskTypeByEx)
 		apiV1.GET("/knowledge-networks/:kn_id/risk-types", r.ListRiskTypesByEx)
 		apiV1.GET("/knowledge-networks/:kn_id/risk-types/:rt_ids", r.GetRiskTypesByEx)
+
+		// Rules and rule alerts. The path uses the plural rule_ids parameter but single-rule
+		// endpoints accept one ID only, mirroring the object-types convention.
+		apiV1.POST("/knowledge-networks/:kn_id/rules", r.verifyJsonContentType(), r.CreateRulesByEx)
+		apiV1.GET("/knowledge-networks/:kn_id/rules", r.ListRulesByEx)
+		apiV1.PUT("/knowledge-networks/:kn_id/rules/:rule_ids", r.verifyJsonContentType(), r.UpdateRuleByEx)
+		apiV1.DELETE("/knowledge-networks/:kn_id/rules/:rule_ids", r.DeleteRules)
+		apiV1.GET("/knowledge-networks/:kn_id/rules/:rule_ids", r.GetRulesByEx)
+		apiV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/evaluate", r.EvaluateRuleByEx)
+		apiV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/execute", r.ExecuteRuleByEx)
+		apiV1.GET("/knowledge-networks/:kn_id/rules/:rule_ids/executions", r.ListRuleExecutionsByEx)
+		apiV1.GET("/knowledge-networks/:kn_id/rule-alerts", r.ListRuleAlertsByEx)
+		apiV1.PUT("/knowledge-networks/:kn_id/rule-alerts/:alert_id", r.verifyJsonContentType(), r.UpdateRuleAlertByEx)
 
 		// Value types.
 		apiV1.POST("/knowledge-networks/:kn_id/value-types", r.verifyJsonContentType(), r.CreateValueTypesByEx)

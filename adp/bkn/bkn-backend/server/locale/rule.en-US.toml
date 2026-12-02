@@ -1,0 +1,128 @@
+# Rule
+[BknBackend.Rule.Duplicated.IDInFile]
+Description = "Same Rule ID Existed"
+Solution = "Please check whether the parameter is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.Duplicated.Name]
+Description = "Same Rule Name Existed"
+Solution = "Please check whether the parameter is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.InvalidParameter]
+Description = "Invalid Request Parameter"
+Solution = "Please check whether the parameter is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.InvalidParameter.Detail]
+ModuleType = "Rule module type must be 'rule'."
+DuplicatedIDInFile = "Rule ID '{{.ruleID}}' already exists in the request body."
+DuplicatedNameInFile = "Rule name '{{.ruleName}}' already exists in the request body."
+EntriesRequired = "The entries field must not be empty."
+RequestBindingFailed = "The request body is malformed."
+NameRequired = "The rule name must not be empty."
+ObjectTypeRequired = "A rule must be bound to one object type."
+ConditionRequired = "The rule condition must not be empty."
+ConditionInvalid = "The rule condition tree is invalid: {{.reason}}"
+StatusInvalid = "Rule status must be one of: draft, enabled, disabled."
+CategoryInvalid = "Rule category must be one of: quality, compliance, risk."
+LevelInvalid = "Alert level must be one of: low, medium, high, critical."
+RuleNotEnabled = "The rule is not enabled and cannot run."
+ObjectTypeIndexNotFound = "The object type has no data index and cannot be evaluated."
+AlertStatusInvalid = "Alert status must be one of: new, confirmed, ignored."
+EvaluationTimeInvalid = "The evaluation time must be a positive integer."
+
+[BknBackend.Rule.RuleIDExisted]
+Description = "Same Rule ID Existed"
+Solution = "Please check whether the parameter is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.RuleNameExisted]
+Description = "Same Rule Name Existed"
+Solution = "Please check whether the parameter is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.RuleNotEnabled]
+Description = "The Rule Is Not Enabled"
+Solution = "Set the rule status to enabled first."
+ErrorLink = ""
+
+[BknBackend.Rule.ObjectTypeNotFound]
+Description = "The Object Type Bound To The Rule Does Not Exist"
+Solution = "Check whether object_type_id is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.ObjectTypeIndexNotFound]
+Description = "The Object Type Data Index Is Unavailable"
+Solution = "Verify the object type has a bound data resource and a built index."
+ErrorLink = ""
+
+[BknBackend.Rule.ConditionInvalid]
+Description = "Invalid Rule Condition"
+Solution = "Check the fields, operations, and values in the condition tree."
+ErrorLink = ""
+
+[BknBackend.Rule.InvalidAlertStatus]
+Description = "Invalid Alert Status"
+Solution = "Use one of: new, confirmed, ignored."
+ErrorLink = ""
+
+[BknBackend.Rule.NullParameter.Name]
+Description = "Rule Name Is Empty"
+Solution = "Please check whether the parameter is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.LengthExceeded.Name]
+Description = "The Length of Rule Name Out of Limit"
+Solution = "Please check whether the parameter is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.RuleNotFound]
+Description = "The Rule Does Not Exist"
+Solution = "Check whether the rule ID is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.AlertNotFound]
+Description = "The Alert Does Not Exist"
+Solution = "Check whether the alert ID is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError]
+Description = "Internal Error"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.CheckRuleIfExistFailed]
+Description = "Check Rule Exist Failed"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.GetRulesByIDsFailed]
+Description = "Get Rules By IDs Failed"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.EvaluateFailed]
+Description = "Evaluate Rule Failed"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.ExecuteFailed]
+Description = "Execute Rule Failed"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.GetRuleExecutionsFailed]
+Description = "Get Rule Executions Failed"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.GetRuleAlertsFailed]
+Description = "Get Rule Alerts Failed"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.UpdateRuleAlertFailed]
+Description = "Update Rule Alert Failed"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""

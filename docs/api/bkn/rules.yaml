@@ -1,0 +1,1051 @@
+---
+openapi: 3.0.2
+info:
+  title: BKN 知识网络 · 规则 API
+  version: 0.1.0
+  description: |-
+    Rule management and the simplified rule engine. A rule is bound to one object type and carries a
+    structured condition tree (compatible with the shared condition builder) plus a natural-language
+    description. Evaluating a rule runs the condition against the object type's instance index; executing
+    it persists one execution row per matched instance and produces alerts. Alerts are deduplicated by
+    (rule id, rule version, instance id, alert time), so re-executing the same tick is idempotent.
+    All APIs are exposed under /api/bkn-backend/v1 and require OAuth2 authentication; the branch query
+    parameter defaults to main.
+security:
+  - OAuth2: []
+paths:
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rules:
+    post:
+      tags:
+        - Rule
+      summary: Create rules in batch
+      description: Creates one or more rules. Requires an application/json content type.
+      operationId: createRules
+      security:
+        - OAuth2: []
+      parameters:
+        - name: kn_id
+          in: path
+          required: true
+          description: Business knowledge network ID
+          schema:
+            type: string
+        - name: branch
+          in: query
+          description: Branch name. Defaults to main.
+          schema:
+            type: string
+            default: main
+        - name: import_mode
+          in: query
+          description: normal reports existing items; ignore skips them; overwrite replaces them by ID.
+          schema:
+            type: string
+            enum:
+              - normal
+              - ignore
+              - overwrite
+            default: normal
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RuleCreateRequest"
+      responses:
+        "201":
+          description: Creation succeeded
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+        "400":
+          description: Invalid parameters
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+        "404":
+          description: Knowledge network or bound object type not found
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+    get:
+      tags:
+        - Rule
+      summary: List rules
+      description: Lists rules in a knowledge network with pagination and optional filters.
+      operationId: listRules
+      security:
+        - OAuth2: []
+      parameters:
+        - name: kn_id
+          in: path
+          required: true
+          description: Business knowledge network ID
+          schema:
+            type: string
+        - name: branch
+          in: query
+          description: Branch name. Defaults to main.
+          schema:
+            type: string
+            default: main
+        - name: name_pattern
+          in: query
+          description: Fuzzy match by name or ID. Defaults to empty.
+          schema:
+            type: string
+        - name: object_type_id
+          in: query
+          description: Filter by bound object type ID.
+          schema:
+            type: string
+        - name: status
+          in: query
+          description: Filter by rule status.
+          schema:
+            type: string
+            enum:
+              - draft
+              - enabled
+              - disabled
+        - name: rule_category
+          in: query
+          description: Filter by rule category.
+          schema:
+            type: string
+            enum:
+              - quality
+              - compliance
+              - risk
+        - name: offset
+          in: query
+          description: Offset, greater than or equal to 0. Defaults to 0.
+          schema:
+            type: integer
+            format: int64
+            default: 0
+        - name: limit
+          in: query
+          description: Page size in the range [1, 1000]. A value of -1 returns all items without pagination.
+          schema:
+            type: integer
+            format: int64
+            default: 10
+        - name: sort
+          in: query
+          description: Sort field
+          schema:
+            type: string
+            enum:
+              - name
+              - update_time
+              - create_time
+            default: update_time
+        - name: direction
+          in: query
+          description: Sort direction
+          schema:
+            type: string
+            enum:
+              - asc
+              - desc
+            default: desc
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Rule"
+                  total_count:
+                    type: integer
+                    format: int64
+        "400":
+          description: Invalid parameters
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+        "404":
+          description: Knowledge network not found
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rules/{rule_ids}:
+    get:
+      tags:
+        - Rule
+      summary: Batch get rules by ID
+      description: Gets the specified rules by ID in batch. If any ID is missing, the entire request returns 404.
+      operationId: getRules
+      security:
+        - OAuth2: []
+      parameters:
+        - name: kn_id
+          in: path
+          required: true
+          description: Business knowledge network ID
+          schema:
+            type: string
+        - name: rule_ids
+          in: path
+          required: true
+          description: Comma-separated rule ID list
+          schema:
+            type: string
+        - name: branch
+          in: query
+          description: Branch name. Defaults to main.
+          schema:
+            type: string
+            default: main
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Rule"
+        "401":
+          description: Unauthorized
+        "404":
+          description: Knowledge network or one of the rules was not found
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+    delete:
+      tags:
+        - Rule
+      summary: Delete rules in batch
+      description: Deletes one or more rules by ID list. Executions and alerts are kept.
+      operationId: deleteRules
+      security:
+        - OAuth2: []
+      parameters:
+        - name: kn_id
+          in: path
+          required: true
+          description: Business knowledge network ID
+          schema:
+            type: string
+        - name: rule_ids
+          in: path
+          required: true
+          description: Comma-separated rule ID list
+          schema:
+            type: string
+        - name: branch
+          in: query
+          description: Branch name. Defaults to main.
+          schema:
+            type: string
+            default: main
+      responses:
+        "204":
+          description: Deletion succeeded with no response body
+        "401":
+          description: Unauthorized
+        "404":
+          description: Knowledge network or one of the rules was not found
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rules/{rule_id}:
+    put:
+      tags:
+        - Rule
+      summary: Update a rule
+      description: |-
+        Fully updates one rule. Editing increments rule_version, so past executions and alerts keep
+        the version they were produced with.
+      operationId: updateRule
+      security:
+        - OAuth2: []
+      parameters:
+        - name: kn_id
+          in: path
+          required: true
+          description: Business knowledge network ID
+          schema:
+            type: string
+        - name: rule_id
+          in: path
+          required: true
+          description: Rule ID
+          schema:
+            type: string
+        - name: branch
+          in: query
+          description: Branch name. Defaults to main.
+          schema:
+            type: string
+            default: main
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RuleInput"
+      responses:
+        "204":
+          description: Update succeeded with no response body
+        "400":
+          description: Invalid parameters, including an existing name
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+        "404":
+          description: Knowledge network, rule, or bound object type not found
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rules/{rule_id}/evaluate:
+    post:
+      tags:
+        - Rule
+      summary: Dry-run one rule
+      description: |-
+        Evaluates one rule against the object type's instance index and returns a per-instance trace.
+        Nothing is persisted. The rule must be in enabled status. The scanned instance count is capped
+        by limit (default 1000, max 10000).
+      operationId: evaluateRule
+      security:
+        - OAuth2: []
+      parameters:
+        - name: kn_id
+          in: path
+          required: true
+          description: Business knowledge network ID
+          schema:
+            type: string
+        - name: rule_id
+          in: path
+          required: true
+          description: Rule ID
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RuleEvaluateRequest"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RuleEvaluateResult"
+        "400":
+          description: Rule not enabled or condition invalid
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+        "404":
+          description: Knowledge network, rule, or object type index not found
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rules/{rule_id}/execute:
+    post:
+      tags:
+        - Rule
+      summary: Execute one rule and persist results
+      description: |-
+        Evaluates one rule and persists one execution row per scanned instance plus one alert per matched
+        instance. Alerts are deduplicated by (rule id, rule version, instance id, alert time); a repeat
+        execution at the same evaluation_time reports the duplicates as skipped and creates no new alerts.
+      operationId: executeRule
+      security:
+        - OAuth2: []
+      parameters:
+        - name: kn_id
+          in: path
+          required: true
+          description: Business knowledge network ID
+          schema:
+            type: string
+        - name: rule_id
+          in: path
+          required: true
+          description: Rule ID
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RuleExecuteRequest"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RuleExecuteResult"
+        "400":
+          description: Rule not enabled or condition invalid
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+        "404":
+          description: Knowledge network, rule, or object type index not found
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rules/{rule_id}/executions:
+    get:
+      tags:
+        - Rule
+      summary: List executions of one rule
+      description: Lists execution rows newest first, optionally filtered by batch or status.
+      operationId: listRuleExecutions
+      security:
+        - OAuth2: []
+      parameters:
+        - name: kn_id
+          in: path
+          required: true
+          description: Business knowledge network ID
+          schema:
+            type: string
+        - name: rule_id
+          in: path
+          required: true
+          description: Rule ID
+          schema:
+            type: string
+        - name: branch
+          in: query
+          description: Branch name. Defaults to main.
+          schema:
+            type: string
+            default: main
+        - name: batch_id
+          in: query
+          description: Filter by execution batch ID.
+          schema:
+            type: string
+        - name: status
+          in: query
+          description: Filter by execution status.
+          schema:
+            type: string
+            enum:
+              - running
+              - succeeded
+              - failed
+              - skipped
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            format: int64
+            default: 0
+        - name: limit
+          in: query
+          description: Page size in the range [1, 1000]. A value of -1 returns all items without pagination.
+          schema:
+            type: integer
+            format: int64
+            default: 10
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum:
+              - evaluation_time
+              - create_time
+            default: evaluation_time
+        - name: direction
+          in: query
+          schema:
+            type: string
+            enum:
+              - asc
+              - desc
+            default: desc
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/RuleExecution"
+                  total_count:
+                    type: integer
+                    format: int64
+        "401":
+          description: Unauthorized
+        "404":
+          description: Knowledge network or rule not found
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rule-alerts:
+    get:
+      tags:
+        - Rule
+      summary: List rule alerts
+      description: Lists alerts in a knowledge network with pagination and optional filters.
+      operationId: listRuleAlerts
+      security:
+        - OAuth2: []
+      parameters:
+        - name: kn_id
+          in: path
+          required: true
+          description: Business knowledge network ID
+          schema:
+            type: string
+        - name: branch
+          in: query
+          description: Branch name. Defaults to main.
+          schema:
+            type: string
+            default: main
+        - name: rule_id
+          in: query
+          description: Filter by rule ID.
+          schema:
+            type: string
+        - name: object_type_id
+          in: query
+          description: Filter by object type ID.
+          schema:
+            type: string
+        - name: status
+          in: query
+          description: Filter by alert status.
+          schema:
+            type: string
+            enum:
+              - new
+              - confirmed
+              - ignored
+        - name: level
+          in: query
+          description: Filter by alert level.
+          schema:
+            type: string
+            enum:
+              - low
+              - medium
+              - high
+              - critical
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            format: int64
+            default: 0
+        - name: limit
+          in: query
+          description: Page size in the range [1, 1000]. A value of -1 returns all items without pagination.
+          schema:
+            type: integer
+            format: int64
+            default: 10
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum:
+              - alert_time
+              - create_time
+            default: alert_time
+        - name: direction
+          in: query
+          schema:
+            type: string
+            enum:
+              - asc
+              - desc
+            default: desc
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/RuleAlert"
+                  total_count:
+                    type: integer
+                    format: int64
+        "401":
+          description: Unauthorized
+        "404":
+          description: Knowledge network not found
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rule-alerts/{alert_id}:
+    put:
+      tags:
+        - Rule
+      summary: Update an alert status
+      description: Transitions one alert to confirmed or ignored. new is accepted only as a no-op reset.
+      operationId: updateRuleAlert
+      security:
+        - OAuth2: []
+      parameters:
+        - name: kn_id
+          in: path
+          required: true
+          description: Business knowledge network ID
+          schema:
+            type: string
+        - name: alert_id
+          in: path
+          required: true
+          description: Alert ID
+          schema:
+            type: string
+        - name: branch
+          in: query
+          description: Branch name. Defaults to main.
+          schema:
+            type: string
+            default: main
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RuleAlertUpdateRequest"
+      responses:
+        "204":
+          description: Update succeeded with no response body
+        "400":
+          description: Invalid alert status
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+        "404":
+          description: Knowledge network or alert not found
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+components:
+  securitySchemes:
+    OAuth2:
+      $ref: '../_shared/auth.yaml#/components/securitySchemes/OAuth2'
+  schemas:
+    AccountInfo:
+      type: object
+      description: Account information for creators and updaters
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+        name:
+          type: string
+    Rule:
+      type: object
+      description: Rule definition bound to one object type
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+          description: Name, with a maximum length of 40
+        tags:
+          type: array
+          items:
+            type: string
+        comment:
+          type: string
+        icon:
+          type: string
+        color:
+          type: string
+        kn_id:
+          type: string
+        branch:
+          type: string
+        rule_category:
+          type: string
+          enum:
+            - quality
+            - compliance
+            - risk
+        object_type_id:
+          type: string
+        risk_type_id:
+          type: string
+        trigger_condition:
+          type: string
+          description: Natural-language trigger condition
+        condition:
+          $ref: "#/components/schemas/Condition"
+        conclusion_type:
+          type: string
+          description: Always alert in the simplified engine
+        action_config:
+          type: object
+          description: Reserved for non-alert conclusions
+        title_template:
+          type: string
+          description: Alert title template with {{property}} placeholders
+        message_template:
+          type: string
+          description: Alert message template with {{property}} placeholders
+        level:
+          type: string
+          enum:
+            - low
+            - medium
+            - high
+            - critical
+        status:
+          type: string
+          enum:
+            - draft
+            - enabled
+            - disabled
+        rule_version:
+          type: integer
+        module_type:
+          type: string
+          description: Always rule
+        creator:
+          $ref: "#/components/schemas/AccountInfo"
+        create_time:
+          type: integer
+          format: int64
+        updater:
+          $ref: "#/components/schemas/AccountInfo"
+        update_time:
+          type: integer
+          format: int64
+    RuleInput:
+      type: object
+      description: Writable rule fields for create and update requests
+      required:
+        - name
+        - object_type_id
+        - condition
+      properties:
+        id:
+          type: string
+          description: Optional. Generated automatically when empty during creation.
+        name:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        comment:
+          type: string
+        icon:
+          type: string
+        color:
+          type: string
+        rule_category:
+          type: string
+          enum:
+            - quality
+            - compliance
+            - risk
+          default: quality
+        object_type_id:
+          type: string
+        risk_type_id:
+          type: string
+        trigger_condition:
+          type: string
+        condition:
+          $ref: "#/components/schemas/Condition"
+        conclusion_type:
+          type: string
+          default: alert
+        action_config:
+          type: object
+        title_template:
+          type: string
+        message_template:
+          type: string
+        level:
+          type: string
+          enum:
+            - low
+            - medium
+            - high
+            - critical
+          default: medium
+        status:
+          type: string
+          enum:
+            - draft
+            - enabled
+            - disabled
+          default: draft
+    RuleCreateRequest:
+      type: object
+      description: Batch creation request
+      required:
+        - entries
+      properties:
+        entries:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/RuleInput"
+    RuleEvaluateRequest:
+      type: object
+      properties:
+        branch:
+          type: string
+          description: Branch name. Defaults to the branch query parameter.
+        limit:
+          type: integer
+          description: Maximum instances to scan. Defaults to 1000, maximum 10000.
+    RuleEvaluateTraceEntry:
+      type: object
+      properties:
+        instance_id:
+          type: string
+        instance_display:
+          type: string
+        matched:
+          type: boolean
+        detail:
+          type: string
+    RuleEvaluateResult:
+      type: object
+      properties:
+        rule_id:
+          type: string
+        rule_version:
+          type: integer
+        object_type_id:
+          type: string
+        index_name:
+          type: string
+        scanned:
+          type: integer
+        matched:
+          type: integer
+        trace:
+          type: array
+          items:
+            $ref: "#/components/schemas/RuleEvaluateTraceEntry"
+    RuleExecuteRequest:
+      type: object
+      properties:
+        branch:
+          type: string
+        evaluation_time:
+          type: integer
+          format: int64
+          description: Evaluation tick in Unix milliseconds. Defaults to the current time.
+    RuleExecuteResult:
+      type: object
+      properties:
+        batch_id:
+          type: string
+        evaluation_time:
+          type: integer
+          format: int64
+        scanned:
+          type: integer
+        matched:
+          type: integer
+        alerts_created:
+          type: integer
+        skipped:
+          type: integer
+        trace:
+          type: array
+          items:
+            $ref: "#/components/schemas/RuleEvaluateTraceEntry"
+    RuleExecution:
+      type: object
+      properties:
+        id:
+          type: string
+        kn_id:
+          type: string
+        branch:
+          type: string
+        batch_id:
+          type: string
+        rule_id:
+          type: string
+        rule_version:
+          type: integer
+        instance_id:
+          type: string
+        evaluation_time:
+          type: integer
+          format: int64
+        trigger_source:
+          type: string
+          enum:
+            - manual
+            - schedule
+        matched:
+          type: boolean
+        status:
+          type: string
+          enum:
+            - running
+            - succeeded
+            - failed
+            - skipped
+        error_message:
+          type: string
+        trace:
+          type: string
+        creator:
+          $ref: "#/components/schemas/AccountInfo"
+        create_time:
+          type: integer
+          format: int64
+        updater:
+          $ref: "#/components/schemas/AccountInfo"
+        update_time:
+          type: integer
+          format: int64
+    RuleAlert:
+      type: object
+      properties:
+        id:
+          type: string
+        kn_id:
+          type: string
+        branch:
+          type: string
+        rule_id:
+          type: string
+        rule_version:
+          type: integer
+        execution_id:
+          type: string
+        object_type_id:
+          type: string
+        instance_id:
+          type: string
+        instance_display:
+          type: string
+        risk_type_id:
+          type: string
+        level:
+          type: string
+          enum:
+            - low
+            - medium
+            - high
+            - critical
+        title:
+          type: string
+        message:
+          type: string
+        alert_time:
+          type: integer
+          format: int64
+        status:
+          type: string
+          enum:
+            - new
+            - confirmed
+            - ignored
+        longitude:
+          type: number
+          format: double
+        latitude:
+          type: number
+          format: double
+        creator:
+          $ref: "#/components/schemas/AccountInfo"
+        create_time:
+          type: integer
+          format: int64
+        updater:
+          $ref: "#/components/schemas/AccountInfo"
+        update_time:
+          type: integer
+          format: int64
+    RuleAlertUpdateRequest:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum:
+            - new
+            - confirmed
+            - ignored
+    Condition:
+      type: object
+      description: Filter condition tree, compatible with the shared condition builder
+      properties:
+        field:
+          type: string
+        operation:
+          type: string
+        sub_conditions:
+          type: array
+          items:
+            $ref: "#/components/schemas/Condition"
+        value_from:
+          type: string
+        value:
+          description: Type is not fixed

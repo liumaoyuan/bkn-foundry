@@ -46,6 +46,11 @@ var objectNameErrorCode = map[string][]string{
 		berrors.BknBackend_ActionType_LengthExceeded_Name,
 	},
 
+	interfaces.MODULE_TYPE_RULE: {
+		berrors.BknBackend_Rule_NullParameter_Name,
+		berrors.BknBackend_Rule_LengthExceeded_Name,
+	},
+
 	interfaces.MODULE_TYPE_CONCEPT_GROUP: {
 		berrors.BknBackend_ConceptGroup_NullParameter_Name,
 		berrors.BknBackend_ConceptGroup_LengthExceeded_Name,

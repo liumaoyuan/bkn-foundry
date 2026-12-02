@@ -1,0 +1,128 @@
+# Rule
+[BknBackend.Rule.Duplicated.IDInFile]
+Description = "存在重复的规则ID"
+Solution = "请检查参数是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.Duplicated.Name]
+Description = "存在重复的规则名称"
+Solution = "请检查参数是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.InvalidParameter]
+Description = "请求参数无效"
+Solution = "请检查参数是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.InvalidParameter.Detail]
+ModuleType = "规则模块类型必须为 'rule'。"
+DuplicatedIDInFile = "请求体中已存在规则 ID '{{.ruleID}}'。"
+DuplicatedNameInFile = "请求体中已存在规则名称 '{{.ruleName}}'。"
+EntriesRequired = "请求体 entries 不能为空。"
+RequestBindingFailed = "请求体格式不正确。"
+NameRequired = "规则名称不能为空。"
+ObjectTypeRequired = "必须绑定一个对象类。"
+ConditionRequired = "规则条件不能为空。"
+ConditionInvalid = "规则条件树不合法：{{.reason}}"
+StatusInvalid = "规则状态只能为 draft、enabled 或 disabled。"
+CategoryInvalid = "规则分类只能为 quality、compliance 或 risk。"
+LevelInvalid = "预警等级只能为 low、medium、high 或 critical。"
+RuleNotEnabled = "规则未启用，无法执行。"
+ObjectTypeIndexNotFound = "对象类尚未建立数据索引，无法评估。"
+AlertStatusInvalid = "预警状态只能为 new、confirmed 或 ignored。"
+EvaluationTimeInvalid = "评估刻度必须为正整数。"
+
+[BknBackend.Rule.RuleIDExisted]
+Description = "规则ID已存在"
+Solution = "请检查参数是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.RuleNameExisted]
+Description = "规则名称已存在"
+Solution = "请检查参数是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.RuleNotEnabled]
+Description = "规则未启用"
+Solution = "请先将规则状态设置为 enabled。"
+ErrorLink = ""
+
+[BknBackend.Rule.ObjectTypeNotFound]
+Description = "规则绑定的对象类不存在"
+Solution = "请检查 object_type_id 是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.ObjectTypeIndexNotFound]
+Description = "对象类数据索引不可用"
+Solution = "请确认对象类已绑定数据资源并完成索引构建。"
+ErrorLink = ""
+
+[BknBackend.Rule.ConditionInvalid]
+Description = "规则条件不合法"
+Solution = "请检查条件树中的字段、算子与取值。"
+ErrorLink = ""
+
+[BknBackend.Rule.InvalidAlertStatus]
+Description = "预警状态不合法"
+Solution = "请使用 new、confirmed 或 ignored。"
+ErrorLink = ""
+
+[BknBackend.Rule.NullParameter.Name]
+Description = "规则名称为空"
+Solution = "请检查参数是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.LengthExceeded.Name]
+Description = "规则名称长度超出限制"
+Solution = "请检查参数是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.RuleNotFound]
+Description = "规则不存在"
+Solution = "请检查规则ID是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.AlertNotFound]
+Description = "预警不存在"
+Solution = "请检查预警ID是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError]
+Description = "内部错误"
+Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.CheckRuleIfExistFailed]
+Description = "检查规则存在性失败"
+Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.GetRulesByIDsFailed]
+Description = "按ID获取规则失败"
+Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.EvaluateFailed]
+Description = "规则试跑失败"
+Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.ExecuteFailed]
+Description = "规则执行失败"
+Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.GetRuleExecutionsFailed]
+Description = "获取规则执行记录失败"
+Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.GetRuleAlertsFailed]
+Description = "获取预警失败"
+Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.UpdateRuleAlertFailed]
+Description = "更新预警状态失败"
+Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
+ErrorLink = ""
