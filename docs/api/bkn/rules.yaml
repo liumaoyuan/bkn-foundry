@@ -721,9 +721,8 @@ components:
           $ref: "#/components/schemas/Condition"
         conclusion_type:
           type: string
-          description: Alert rules raise alerts; enum rules return an enum value per instance.
+          description: Rules currently only support enum conclusions; each instance gets a value.
           enum:
-            - alert
             - enum
         enum_options:
           type: array
@@ -808,9 +807,8 @@ components:
         conclusion_type:
           type: string
           enum:
-            - alert
             - enum
-          default: alert
+          default: enum
         enum_options:
           type: array
           items:

@@ -84,12 +84,7 @@ func ValidateRule(ctx context.Context, rule *interfaces.RuleDefinition) error {
 	}
 
 	switch rule.ConclusionType {
-	case "", interfaces.RULE_CONCLUSION_TYPE_ALERT:
-		if rule.Condition == nil {
-			return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
-				WithErrorDetails(ruleInvalidDetail(ctx, "ConditionRequired", nil))
-		}
-	case interfaces.RULE_CONCLUSION_TYPE_ENUM:
+	case "", interfaces.RULE_CONCLUSION_TYPE_ENUM:
 		if err := validateRuleEnumConclusion(ctx, rule); err != nil {
 			return err
 		}
