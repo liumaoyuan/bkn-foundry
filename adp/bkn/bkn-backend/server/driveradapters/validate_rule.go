@@ -88,15 +88,6 @@ func ValidateRule(ctx context.Context, rule *interfaces.RuleDefinition) error {
 			WithErrorDetails(ruleInvalidDetail(ctx, "ConditionRequired", nil))
 	}
 
-	if rule.RuleCategory != "" {
-		switch rule.RuleCategory {
-		case interfaces.RULE_CATEGORY_QUALITY, interfaces.RULE_CATEGORY_COMPLIANCE, interfaces.RULE_CATEGORY_RISK:
-		default:
-			return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
-				WithErrorDetails(ruleInvalidDetail(ctx, "CategoryInvalid", nil))
-		}
-	}
-
 	if rule.Level != "" {
 		switch rule.Level {
 		case "low", "medium", "high", "critical":

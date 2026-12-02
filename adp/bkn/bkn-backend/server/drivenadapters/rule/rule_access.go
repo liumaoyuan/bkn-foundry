@@ -56,7 +56,7 @@ func NewRuleAccess(appSetting *common.AppSetting) interfaces.RuleAccess {
 
 var ruleDefinitionColumns = []string{
 	"f_id", "f_name", "f_comment", "f_tags", "f_icon", "f_color",
-	"f_kn_id", "f_branch", "f_rule_category", "f_object_type_id", "f_risk_type_id",
+	"f_kn_id", "f_branch", "f_object_type_id", "f_risk_type_id",
 	"f_trigger_condition", "f_condition", "f_conclusion_type", "f_action_config",
 	"f_title_template", "f_message_template", "f_level", "f_status", "f_rule_version",
 	"f_creator", "f_creator_type", "f_create_time", "f_updater", "f_updater_type", "f_update_time",
@@ -174,7 +174,7 @@ func ruleDefinitionInsertValues(rule *interfaces.RuleDefinition) ([]any, error) 
 	}
 	return []any{
 		rule.RuleID, rule.RuleName, rule.Comment, libCommon.TagSlice2TagString(rule.Tags),
-		rule.Icon, rule.Color, rule.KNID, rule.Branch, rule.RuleCategory, rule.ObjectTypeID,
+		rule.Icon, rule.Color, rule.KNID, rule.Branch, rule.ObjectTypeID,
 		rule.RiskTypeID, rule.TriggerCondition, condition, rule.ConclusionType, actionConfig,
 		rule.TitleTemplate, rule.MessageTemplate, rule.Level, rule.Status, rule.RuleVersion,
 		rule.Creator.ID, rule.Creator.Type, rule.CreateTime,
@@ -320,7 +320,6 @@ func (ra *ruleAccess) UpdateRule(ctx context.Context, tx *sql.Tx, rule *interfac
 			"f_tags":              libCommon.TagSlice2TagString(rule.Tags),
 			"f_icon":              rule.Icon,
 			"f_color":             rule.Color,
-			"f_rule_category":     rule.RuleCategory,
 			"f_object_type_id":    rule.ObjectTypeID,
 			"f_risk_type_id":      rule.RiskTypeID,
 			"f_trigger_condition": rule.TriggerCondition,
@@ -784,9 +783,6 @@ func processRuleDefinitionQueryCondition(query interfaces.RuleDefinitionsQueryPa
 	if query.Status != "" {
 		builder = builder.Where(sq.Eq{"f_status": query.Status})
 	}
-	if query.RuleCategory != "" {
-		builder = builder.Where(sq.Eq{"f_rule_category": query.RuleCategory})
-	}
 	if query.KNID != "" {
 		builder = builder.Where(sq.Eq{"f_kn_id": query.KNID})
 	}
@@ -857,7 +853,7 @@ func scanRuleDefinition(row rowScanner) (*interfaces.RuleDefinition, error) {
 
 	if err := row.Scan(
 		&rule.RuleID, &rule.RuleName, &rule.Comment, &tagsStr, &rule.Icon, &rule.Color,
-		&rule.KNID, &rule.Branch, &rule.RuleCategory, &rule.ObjectTypeID, &rule.RiskTypeID,
+		&rule.KNID, &rule.Branch, &rule.ObjectTypeID, &rule.RiskTypeID,
 		&triggerCondition, &conditionJSON, &rule.ConclusionType, &actionConfigJSON,
 		&rule.TitleTemplate, &messageTemplate, &rule.Level, &rule.Status, &rule.RuleVersion,
 		&rule.Creator.ID, &rule.Creator.Type, &rule.CreateTime,

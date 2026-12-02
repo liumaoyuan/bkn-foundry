@@ -90,15 +90,6 @@ func isValidRuleStatus(status string) bool {
 	}
 }
 
-func isValidRuleCategory(category string) bool {
-	switch category {
-	case interfaces.RULE_CATEGORY_QUALITY, interfaces.RULE_CATEGORY_COMPLIANCE, interfaces.RULE_CATEGORY_RISK:
-		return true
-	default:
-		return false
-	}
-}
-
 func isValidRuleLevel(level string) bool {
 	switch level {
 	case "low", "medium", "high", "critical":
@@ -121,13 +112,6 @@ func applyRuleDefaults(ctx context.Context, rule *interfaces.RuleDefinition) err
 	if rule.Condition == nil {
 		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
 			WithErrorDetails(ruleInvalidParameterDetail(ctx, "ConditionRequired", nil))
-	}
-	if rule.RuleCategory == "" {
-		rule.RuleCategory = interfaces.RULE_CATEGORY_QUALITY
-	}
-	if !isValidRuleCategory(rule.RuleCategory) {
-		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
-			WithErrorDetails(ruleInvalidParameterDetail(ctx, "CategoryInvalid", nil))
 	}
 	if rule.ConclusionType == "" {
 		rule.ConclusionType = interfaces.RULE_CONCLUSION_TYPE_ALERT

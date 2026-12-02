@@ -140,7 +140,6 @@ func (r *restHandler) ListRules(c *gin.Context, visitor hydra.Visitor) {
 		NamePattern:               c.Query("name_pattern"),
 		ObjectTypeID:              c.Query("object_type_id"),
 		Status:                    c.Query("status"),
-		RuleCategory:              c.Query("rule_category"),
 		Branch:                    branch,
 		KNID:                      knID,
 	}

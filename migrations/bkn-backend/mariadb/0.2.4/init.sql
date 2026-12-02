@@ -475,7 +475,6 @@ CREATE TABLE IF NOT EXISTS t_rule_definition (
   f_color VARCHAR(40) NOT NULL DEFAULT '' COMMENT '颜色',
   f_kn_id VARCHAR(40) NOT NULL DEFAULT '' COMMENT '业务知识网络ID',
   f_branch VARCHAR(40) NOT NULL DEFAULT '' COMMENT '分支',
-  f_rule_category VARCHAR(32) NOT NULL DEFAULT 'quality' COMMENT '规则分类 quality|compliance|risk',
   f_object_type_id VARCHAR(40) NOT NULL DEFAULT '' COMMENT '绑定的对象类ID',
   f_risk_type_id VARCHAR(40) NOT NULL DEFAULT '' COMMENT '预警分类，关联t_risk_type',
   f_trigger_condition TEXT DEFAULT NULL COMMENT '自然语言触发条件',

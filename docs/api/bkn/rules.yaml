@@ -118,15 +118,6 @@ paths:
               - draft
               - enabled
               - disabled
-        - name: rule_category
-          in: query
-          description: Filter by rule category.
-          schema:
-            type: string
-            enum:
-              - quality
-              - compliance
-              - risk
         - name: offset
           in: query
           description: Offset, greater than or equal to 0. Defaults to 0.
@@ -719,12 +710,6 @@ components:
           type: string
         branch:
           type: string
-        rule_category:
-          type: string
-          enum:
-            - quality
-            - compliance
-            - risk
         object_type_id:
           type: string
         risk_type_id:
@@ -797,13 +782,6 @@ components:
           type: string
         color:
           type: string
-        rule_category:
-          type: string
-          enum:
-            - quality
-            - compliance
-            - risk
-          default: quality
         object_type_id:
           type: string
         risk_type_id:

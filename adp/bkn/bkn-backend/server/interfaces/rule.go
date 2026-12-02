@@ -17,13 +17,6 @@ const (
 	RULE_STATUS_DISABLED = "disabled"
 )
 
-// Rule categories.
-const (
-	RULE_CATEGORY_QUALITY    = "quality"
-	RULE_CATEGORY_COMPLIANCE = "compliance"
-	RULE_CATEGORY_RISK       = "risk"
-)
-
 // Rule conclusion types. Only alert is evaluated in the simplified engine.
 const (
 	RULE_CONCLUSION_TYPE_ALERT = "alert"
@@ -68,7 +61,6 @@ type RuleDefinition struct {
 	CommonInfo       `mapstructure:",squash"`
 	KNID             string         `json:"kn_id" mapstructure:"kn_id"`
 	Branch           string         `json:"branch" mapstructure:"branch"`
-	RuleCategory     string         `json:"rule_category" mapstructure:"rule_category"`
 	ObjectTypeID     string         `json:"object_type_id" mapstructure:"object_type_id"`
 	RiskTypeID       string         `json:"risk_type_id" mapstructure:"risk_type_id"`
 	TriggerCondition string         `json:"trigger_condition" mapstructure:"trigger_condition"`
@@ -96,7 +88,6 @@ type RuleDefinitionsQueryParams struct {
 	NamePattern  string
 	ObjectTypeID string
 	Status       string
-	RuleCategory string
 	Branch       string
 	KNID         string
 }
