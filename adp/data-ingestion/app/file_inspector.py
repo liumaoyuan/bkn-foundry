@@ -84,16 +84,39 @@ def unique_columns(values: tuple[Any, ...]) -> list[str]:
     return columns
 
 
+def read_csv_rows(content: bytes) -> tuple[list[str], list[dict[str, Any]]]:
+    reader = csv.reader(io.StringIO(decode_text(content)))
+    header = next(reader, None)
+    if header is None:
+        return [], []
+    columns = unique_columns(tuple(header))
+    rows: list[dict[str, Any]] = []
+    for values in reader:
+        if not any(value.strip() for value in values):
+            continue
+        for index in range(len(columns), len(values)):
+            base = f"column_{index + 1}"
+            candidate = base
+            suffix = 2
+            while candidate in columns:
+                candidate = f"{base}_{suffix}"
+                suffix += 1
+            columns.append(candidate)
+        padded = [*values, *([""] * max(0, len(columns) - len(values)))]
+        rows.append(
+            normalize_row(
+                {
+                    column: padded[index]
+                    for index, column in enumerate(columns)
+                }
+            )
+        )
+    return columns, rows
+
+
 def inspect_csv(content: bytes) -> dict[str, Any]:
-    text = decode_text(content)
-    reader = csv.DictReader(io.StringIO(text))
-    columns = [str(column).strip() for column in (reader.fieldnames or [])]
-    rows = []
-    total = 0
-    for row in reader:
-        total += 1
-        if len(rows) < 20:
-            rows.append(normalize_row(row))
+    columns, parsed_rows = read_csv_rows(content)
+    rows = parsed_rows[:20]
     warnings = []
     if not columns:
         warnings.append("未检测到表头，请确认文件第一行是否为字段名称。")
@@ -101,7 +124,7 @@ def inspect_csv(content: bytes) -> dict[str, Any]:
         "preview_type": "table",
         "columns": columns,
         "rows": rows,
-        "metadata": {"row_count": total, "column_count": len(columns)},
+        "metadata": {"row_count": len(parsed_rows), "column_count": len(columns)},
         "warnings": warnings,
     }
 

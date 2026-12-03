@@ -19,6 +19,7 @@ from .file_inspector import (
     decode_text,
     inspect_file,
     normalize_row,
+    read_csv_rows,
     unique_columns,
 )
 from .database import load_pipeline_template
@@ -254,8 +255,7 @@ def extract_rows(
     include_sheet_markers: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
     if file_type == "csv":
-        reader = csv.DictReader(io.StringIO(decode_text(content)))
-        rows = [normalize_row(row) for row in reader]
+        _, rows = read_csv_rows(content)
         return rows, {"row_count": len(rows)}, ""
 
     if file_type == "excel":

@@ -299,6 +299,104 @@ class InstanceMountTest(unittest.TestCase):
             space_db.commit()
             space_db.close()
 
+    def test_same_image_can_be_mounted_to_different_instances(self) -> None:
+        suffix = uuid4().hex[:10]
+        space_db = session_for_space("default")
+        control_db = SessionLocal()
+        dataset = Dataset(
+            name=f"Shared image {suffix}",
+            slug=f"shared-image-{suffix}",
+            description="",
+            data_type="image",
+            target_table="shared_image",
+        )
+        space_db.add(dataset)
+        space_db.commit()
+        space_db.refresh(dataset)
+        try:
+            base = InstanceMountCreate(
+                source_space_id="default",
+                source_space_name="默认数据空间",
+                dataset_id=dataset.id,
+                dataset_name=dataset.name,
+                record_id=f"record-{suffix}",
+                stable_record_id=f"stable-{suffix}",
+                content_fingerprint=f"shared-content-{suffix}",
+                run_id=f"run-{suffix}",
+                source_kind="image",
+                source_title="共享现场照片.png",
+                source_object="共享现场照片.png",
+                asset_path=f"artifacts/{suffix}.png",
+                media_type="image/png",
+                file_size=2048,
+                target_kn_id="equipment-network",
+                target_kn_name="设备知识网络",
+                target_object_type_id="device",
+                target_object_type_name="设备",
+                target_scope="instance",
+                target_instance_key={"device_code": "EQ-1001"},
+                target_instance_display="一号设备",
+                mount_kind="evidence",
+                origin="manual",
+                confidence=1,
+            )
+            first = create_instance_mount(control_db, base, created_by="tester")
+            second = create_instance_mount(
+                control_db,
+                base.model_copy(
+                    update={
+                        "target_instance_key": {"device_code": "EQ-1002"},
+                        "target_instance_display": "二号设备",
+                    }
+                ),
+                created_by="tester",
+            )
+
+            self.assertNotEqual(first.id, second.id)
+            self.assertEqual(
+                [
+                    item.id
+                    for item in list_instance_mounts_by_instance(
+                        control_db,
+                        target_kn_id=base.target_kn_id,
+                        target_object_type_id=base.target_object_type_id,
+                        target_instance_key={"device_code": "EQ-1001"},
+                    )
+                ],
+                [first.id],
+            )
+            self.assertEqual(
+                [
+                    item.id
+                    for item in list_instance_mounts_by_instance(
+                        control_db,
+                        target_kn_id=base.target_kn_id,
+                        target_object_type_id=base.target_object_type_id,
+                        target_instance_key={"device_code": "EQ-1002"},
+                    )
+                ],
+                [second.id],
+            )
+        finally:
+            mount_ids = [
+                item.id
+                for item in control_db.query(InstanceMount)
+                .filter(InstanceMount.dataset_id == dataset.id)
+                .all()
+            ]
+            if mount_ids:
+                control_db.query(InstanceMountSource).filter(
+                    InstanceMountSource.mount_id.in_(mount_ids)
+                ).delete(synchronize_session=False)
+            control_db.query(InstanceMount).filter(
+                InstanceMount.dataset_id == dataset.id
+            ).delete(synchronize_session=False)
+            control_db.commit()
+            control_db.close()
+            space_db.delete(dataset)
+            space_db.commit()
+            space_db.close()
+
     def test_same_content_from_different_spaces_merges_sources(self) -> None:
         suffix = uuid4().hex[:10]
         content_fingerprint = f"content-{suffix}"
