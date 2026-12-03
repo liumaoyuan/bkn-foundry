@@ -256,6 +256,8 @@ def _configure_control_database_from_environment() -> None:
 def init_database() -> None:
     configured_engine = require_control_database()
     create_control_schema(configured_engine)
+    _ensure_instance_mount_columns(configured_engine)
+    _ensure_instance_mount_content_target_unique(configured_engine)
     from .data_source_service import migrate_plaintext_mcp_headers
     from .seed import seed_pipeline_templates
 
@@ -393,6 +395,8 @@ def initialize_space_database(space: DataSpace) -> Engine:
 
 def _migrate_legacy_platform_metadata() -> None:
     """Move platform definitions out of legacy per-space schemas into control."""
+    from .models import InstanceMount, InstanceMountSource
+
     control_db = SessionLocal()
     try:
         existing_template_codes = set(
@@ -462,6 +466,33 @@ def _migrate_legacy_platform_metadata() -> None:
                             )
                         )
                         existing_skill_names.add(item.name)
+                if "instance_mounts" in names:
+                    for item in space_db.scalars(select(InstanceMount)).all():
+                        if control_db.get(InstanceMount, item.id) is not None:
+                            continue
+                        control_db.add(
+                            InstanceMount(
+                                **{
+                                    column.key: getattr(item, column.key)
+                                    for column in InstanceMount.__table__.columns
+                                }
+                            )
+                        )
+                if "instance_mount_sources" in names:
+                    for item in space_db.scalars(select(InstanceMountSource)).all():
+                        if (
+                            control_db.get(InstanceMountSource, item.id) is not None
+                            or control_db.get(InstanceMount, item.mount_id) is None
+                        ):
+                            continue
+                        control_db.add(
+                            InstanceMountSource(
+                                **{
+                                    column.key: getattr(item, column.key)
+                                    for column in InstanceMountSource.__table__.columns
+                                }
+                            )
+                        )
             finally:
                 space_db.close()
         control_db.commit()
@@ -877,57 +908,53 @@ def _ensure_instance_mount_content_target_unique(target_engine: Engine) -> None:
 
 def _backfill_instance_mount_content_fingerprints() -> None:
     from .instance_mount_validation import load_source_record_snapshot
-    from .models import Dataset, InstanceMount, InstanceMountSource
+    from .models import Dataset, InstanceMount
 
-    for space in list_data_spaces():
-        mount_db = session_for_space(space.id)
-        try:
-            mounts = list(
-                mount_db.query(InstanceMount)
-                .filter(
-                    (InstanceMount.content_fingerprint.like("legacy:%"))
-                    | (InstanceMount.content_fingerprint.like("fallback:%"))
-                )
-                .all()
+    db = SessionLocal()
+    try:
+        mounts = list(
+            db.query(InstanceMount)
+            .filter(
+                (InstanceMount.content_fingerprint.like("legacy:%"))
+                | (InstanceMount.content_fingerprint.like("fallback:%"))
             )
-            for mount in mounts:
-                source_link = next(
-                    (
-                        source
-                        for source in mount.sources
-                        if source.status == "active"
-                    ),
-                    None,
-                )
-                if source_link is None:
+            .all()
+        )
+        for mount in mounts:
+            source_link = next(
+                (
+                    source
+                    for source in mount.sources
+                    if source.status == "active"
+                ),
+                None,
+            )
+            if source_link is None:
+                continue
+            source_db = None
+            try:
+                source_db = session_for_space(source_link.source_space_id)
+                dataset = source_db.get(Dataset, source_link.dataset_id)
+                if dataset is None:
                     continue
-                source_db = mount_db
-                owns_source_db = False
-                try:
-                    if source_link.source_space_id != space.id:
-                        source_db = session_for_space(source_link.source_space_id)
-                        owns_source_db = True
-                    dataset = source_db.get(Dataset, source_link.dataset_id)
-                    if dataset is None:
-                        continue
-                    snapshot = load_source_record_snapshot(
-                        source_db,
-                        dataset,
-                        record_id=source_link.record_id,
-                        stable_record_id_value=source_link.stable_record_id,
-                    )
-                    if snapshot is None:
-                        continue
-                    mount.content_fingerprint = snapshot.content_fingerprint
-                    source_link.content_fingerprint = snapshot.content_fingerprint
-                    mount_db.commit()
-                except Exception:
-                    mount_db.rollback()
-                finally:
-                    if owns_source_db:
-                        source_db.close()
-        finally:
-            mount_db.close()
+                snapshot = load_source_record_snapshot(
+                    source_db,
+                    dataset,
+                    record_id=source_link.record_id,
+                    stable_record_id_value=source_link.stable_record_id,
+                )
+                if snapshot is None:
+                    continue
+                mount.content_fingerprint = snapshot.content_fingerprint
+                source_link.content_fingerprint = snapshot.content_fingerprint
+                db.commit()
+            except Exception:
+                db.rollback()
+            finally:
+                if source_db is not None:
+                    source_db.close()
+    finally:
+        db.close()
 
 
 def get_db(request: Request) -> Generator[Session, None, None]:

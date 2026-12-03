@@ -698,6 +698,8 @@ class AgentMemory(Base):
 CONTROL_TABLE_NAMES = frozenset(
     {
         "data_spaces",
+        "instance_mount_sources",
+        "instance_mounts",
         "mcp_tool_definitions",
         "pipeline_templates",
         "skill_definitions",

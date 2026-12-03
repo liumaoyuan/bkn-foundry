@@ -27,6 +27,7 @@ from .models import (
     Dataset,
     DatasetRecord,
     IngestionRun,
+    PipelineTemplate,
     StageRun,
 )
 from .record_storage import (

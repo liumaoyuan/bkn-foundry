@@ -11,6 +11,7 @@ from unittest import mock
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
+from sqlalchemy import inspect
 
 import app.database as database_module
 from app.database import (
@@ -56,10 +57,18 @@ class DataSpaceRoutingTest(unittest.TestCase):
                 target.add(dataset)
                 target.commit()
                 target.refresh(dataset)
+                target_tables = set(inspect(target.get_bind()).get_table_names())
+                self.assertNotIn("pipeline_templates", target_tables)
+                self.assertNotIn("instance_mounts", target_tables)
+                self.assertNotIn("instance_mount_sources", target_tables)
 
                 control = SessionLocal()
                 try:
                     self.assertIsNone(control.get(Dataset, dataset.id))
+                    control_tables = set(inspect(control.get_bind()).get_table_names())
+                    self.assertIn("pipeline_templates", control_tables)
+                    self.assertIn("instance_mounts", control_tables)
+                    self.assertIn("instance_mount_sources", control_tables)
                 finally:
                     control.close()
 

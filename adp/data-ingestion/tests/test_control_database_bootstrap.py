@@ -86,9 +86,13 @@ class ControlDatabaseBootstrapTest(unittest.TestCase):
                 self.assertFalse(control_tables & space_tables)
                 self.assertIn("data_spaces", control_tables)
                 self.assertIn("pipeline_templates", control_tables)
+                self.assertIn("instance_mounts", control_tables)
+                self.assertIn("instance_mount_sources", control_tables)
                 self.assertIn("datasets", space_tables)
                 self.assertNotIn("pipeline_templates", space_tables)
                 self.assertNotIn("data_spaces", space_tables)
+                self.assertNotIn("instance_mounts", space_tables)
+                self.assertNotIn("instance_mount_sources", space_tables)
             finally:
                 control_engine.dispose()
                 space_engine.dispose()
