@@ -354,6 +354,8 @@ def initialize_space_database(space: DataSpace) -> Engine:
         finally:
             seed_session.close()
     _space_engine_cache[space.id] = configured_engine
+    if space.status != "ready" or space.last_error:
+        _set_space_status(space.id, "ready")
     return configured_engine
 
 
@@ -366,6 +368,18 @@ def session_factory_for_space(
     space = resolve_data_space(reference)
     cached = _space_session_cache.get(space.id)
     if cached is not None:
+        if space.status != "ready" or space.last_error:
+            configured_engine = _space_engine_cache.get(space.id)
+            try:
+                if configured_engine is None:
+                    raise RuntimeError("数据空间连接缓存缺失")
+                with configured_engine.connect() as connection:
+                    connection.execute(text("SELECT 1"))
+            except Exception as error:
+                invalidate_space_cache(space.id)
+                _set_space_status(space.id, "error", _safe_error(error))
+                raise
+            _set_space_status(space.id, "ready")
         return cached
     configured_engine = initialize_space_database(space)
     configured_factory = sessionmaker(
