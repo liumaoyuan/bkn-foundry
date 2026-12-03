@@ -428,13 +428,11 @@ class InstanceMount(Base):
     __tablename__ = "instance_mounts"
     __table_args__ = (
         UniqueConstraint(
-            "source_space_id",
-            "stable_record_id",
+            "content_fingerprint",
             "target_kn_id",
             "target_object_type_id",
             "target_instance_uk",
-            "mount_kind",
-            name="uq_instance_mount_target",
+            name="uq_instance_mount_content_target",
         ),
     )
 
@@ -445,6 +443,7 @@ class InstanceMount(Base):
     dataset_name: Mapped[str] = mapped_column(String(120), default="")
     record_id: Mapped[str] = mapped_column(String(32), index=True)
     stable_record_id: Mapped[str] = mapped_column(String(96), index=True)
+    content_fingerprint: Mapped[str] = mapped_column(String(96), default="", index=True)
     run_id: Mapped[str] = mapped_column(String(32), default="", index=True)
     source_kind: Mapped[str] = mapped_column(String(32), default="record")
     source_title: Mapped[str] = mapped_column(String(255), default="")
@@ -491,6 +490,62 @@ class InstanceMount(Base):
         default=utc_now,
         onupdate=utc_now,
     )
+    sources: Mapped[list["InstanceMountSource"]] = relationship(
+        back_populates="mount",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+        order_by="InstanceMountSource.created_at",
+    )
+
+    @property
+    def source_count(self) -> int:
+        return sum(1 for source in self.sources if source.status != "removed")
+
+
+class InstanceMountSource(Base):
+    """One ingestion source contributing content to a logical mount."""
+
+    __tablename__ = "instance_mount_sources"
+    __table_args__ = (
+        UniqueConstraint(
+            "mount_id",
+            "source_space_id",
+            "stable_record_id",
+            name="uq_instance_mount_source_record",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    mount_id: Mapped[str] = mapped_column(
+        ForeignKey("instance_mounts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    source_space_id: Mapped[str] = mapped_column(String(64), index=True)
+    source_space_name: Mapped[str] = mapped_column(String(120), default="")
+    dataset_id: Mapped[str] = mapped_column(String(32), index=True)
+    dataset_name: Mapped[str] = mapped_column(String(120), default="")
+    record_id: Mapped[str] = mapped_column(String(32), index=True)
+    stable_record_id: Mapped[str] = mapped_column(String(96), index=True)
+    content_fingerprint: Mapped[str] = mapped_column(String(96), default="", index=True)
+    run_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    source_kind: Mapped[str] = mapped_column(String(32), default="record")
+    source_title: Mapped[str] = mapped_column(String(255), default="")
+    source_object: Mapped[str] = mapped_column(String(255), default="")
+    asset_path: Mapped[str] = mapped_column(Text, default="")
+    media_type: Mapped[str] = mapped_column(String(120), default="")
+    file_size: Mapped[int] = mapped_column(BigInteger, default=0)
+    content_preview: Mapped[str] = mapped_column(Text, default="")
+    source_locator: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    last_seen_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    mount: Mapped[InstanceMount] = relationship(back_populates="sources")
 
 
 class DataAsset(Base):

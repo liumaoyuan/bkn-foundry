@@ -15,6 +15,7 @@ from fastapi import HTTPException, Request
 import app.database as database_module
 from app.database import (
     SessionLocal,
+    control_database_url,
     get_db,
     init_database,
     invalidate_space_cache,
@@ -24,7 +25,7 @@ from app.database import (
 )
 from app.models import DataSpace, Dataset
 from app.schemas import DataSpaceCreate
-from app.space_api import create_data_space
+from app.space_api import create_data_space, set_default_data_space
 
 
 class DataSpaceRoutingTest(unittest.TestCase):
@@ -172,6 +173,64 @@ class DataSpaceRoutingTest(unittest.TestCase):
         ):
             with self.subTest(database_url=database_url):
                 self.assertEqual(validate_database_url(database_url), database_url)
+
+    def test_user_can_select_the_default_data_space(self) -> None:
+        suffix = uuid4().hex[:8]
+        control = SessionLocal()
+        first = DataSpace(
+            id=f"first-{suffix}",
+            name=f"第一空间 {suffix}",
+            slug=f"first-{suffix}",
+            database_url_encrypted="unused",
+            database_label="mysql://first/db",
+            is_default=True,
+            status="ready",
+        )
+        second = DataSpace(
+            id=f"second-{suffix}",
+            name=f"第二空间 {suffix}",
+            slug=f"second-{suffix}",
+            database_url_encrypted="unused",
+            database_label="mysql://second/db",
+            is_default=False,
+            status="ready",
+        )
+        control.add_all([first, second])
+        control.commit()
+        try:
+            selected = set_default_data_space(second.id)
+            self.assertTrue(selected.is_default)
+            control.expire_all()
+            self.assertFalse(control.get(DataSpace, first.id).is_default)
+            self.assertTrue(control.get(DataSpace, second.id).is_default)
+            self.assertEqual(
+                sum(
+                    1
+                    for item in control.query(DataSpace)
+                    .filter(DataSpace.id.in_([first.id, second.id]))
+                    .all()
+                    if item.is_default
+                ),
+                1,
+            )
+        finally:
+            control.query(DataSpace).filter(
+                DataSpace.id.in_([first.id, second.id])
+            ).delete(synchronize_session=False)
+            control.commit()
+            control.close()
+
+    def test_control_database_cannot_be_registered_as_a_data_space(self) -> None:
+        with self.assertRaises(HTTPException) as caught:
+            create_data_space(
+                DataSpaceCreate(
+                    name="不允许的控制库空间",
+                    slug=f"control-{uuid4().hex[:8]}",
+                    database_url=control_database_url(),
+                )
+            )
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertIn("控制库", caught.exception.detail)
 
     def test_runtime_rejects_sqlite_control_database(self) -> None:
         with mock.patch.object(database_module, "APP_ENV", "development"):

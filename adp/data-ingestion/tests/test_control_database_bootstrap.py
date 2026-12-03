@@ -13,6 +13,7 @@ from unittest.mock import patch
 from sqlalchemy import func, select
 
 from app.control_database_bootstrap import (
+    ControlDatabaseAlreadyInitialized,
     initialize_user_control_database,
     test_control_database,
 )
@@ -25,7 +26,7 @@ from app.database import (
     list_data_spaces,
     reset_control_database,
 )
-from app.models import DataSource, Dataset, PipelineTemplate
+from app.models import DataSource, DataSpace, Dataset, PipelineTemplate
 
 
 class ControlDatabaseBootstrapTest(unittest.TestCase):
@@ -103,7 +104,7 @@ class ControlDatabaseBootstrapTest(unittest.TestCase):
             self.assertEqual(payload["version"], 1)
             reset_control_database()
 
-    def test_user_can_switch_to_a_different_control_database(self) -> None:
+    def test_initialized_control_database_cannot_be_changed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             first_path = root / "first.db"
@@ -117,12 +118,30 @@ class ControlDatabaseBootstrapTest(unittest.TestCase):
                 config_path,
             ):
                 initialize_user_control_database(first_url)
-                initialize_user_control_database(second_url)
+                with self.assertRaises(ControlDatabaseAlreadyInitialized):
+                    initialize_user_control_database(second_url)
 
-            self.assertEqual(control_database_url(), second_url)
+            self.assertEqual(control_database_url(), first_url)
             self.assertTrue(first_path.is_file())
-            self.assertTrue(second_path.is_file())
+            self.assertFalse(second_path.is_file())
             self.assertEqual(control_database_status().source, "user")
+            reset_control_database()
+
+    def test_production_does_not_auto_create_a_control_space(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            database_path = Path(temporary) / "control.db"
+            database_url = f"sqlite+pysqlite:///{database_path.as_posix()}"
+            configure_control_database(database_url, source="test")
+            init_database()
+            db = SessionLocal()
+            try:
+                db.query(DataSpace).delete(synchronize_session=False)
+                db.commit()
+            finally:
+                db.close()
+            with patch("app.database.APP_ENV", "production"):
+                init_database()
+            self.assertEqual(list_data_spaces(), [])
             reset_control_database()
 
 

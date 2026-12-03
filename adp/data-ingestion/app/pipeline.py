@@ -13,7 +13,7 @@ from typing import Any
 from sqlalchemy import func, select
 
 from .config import DATA_DIR, MAX_DOCUMENT_TEXT_CHARS
-from .database import DEFAULT_SPACE_ID, session_for_space
+from .database import session_for_space
 from .document_extraction import extract_document_content
 from .file_inspector import (
     decode_text,
@@ -87,6 +87,7 @@ def build_document_payload(
     metadata: dict[str, Any],
     recognized_text: str,
     artifact_path: str,
+    sha256: str = "",
 ) -> dict[str, Any]:
     saved_text = recognized_text[:MAX_DOCUMENT_TEXT_CHARS]
     return {
@@ -94,6 +95,7 @@ def build_document_payload(
         "file_type": file_type,
         "media_type": media_type,
         "size": size,
+        "sha256": sha256,
         "metadata": metadata,
         "recognized_text": saved_text,
         "text_length": len(recognized_text),
@@ -469,7 +471,7 @@ def _run_configured_pipeline(
 
 def run_pipeline(
     run_id: str,
-    space_id: str = DEFAULT_SPACE_ID,
+    space_id: str,
 ) -> set[str] | None:
     db = session_for_space(space_id)
     active_stage: StageRun | None = None
@@ -775,6 +777,7 @@ def run_pipeline(
                         metadata=metadata,
                         recognized_text=normalized_text,
                         artifact_path=artifact_path,
+                        sha256=run.fingerprint,
                     ),
                 }
             ]

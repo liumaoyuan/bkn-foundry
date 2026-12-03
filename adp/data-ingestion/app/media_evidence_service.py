@@ -42,11 +42,17 @@ MEDIA_PROPERTIES: tuple[dict[str, str], ...] = (
     {"name": "file_size", "display_name": "文件大小", "type": "integer", "comment": "字节数"},
     {"name": "mount_id", "display_name": "挂载 ID", "type": "string", "comment": "数据入库服务的挂载记录 ID"},
     {"name": "source_space_id", "display_name": "数据空间", "type": "string", "comment": "来源数据空间"},
+    {"name": "source_space_name", "display_name": "数据空间名称", "type": "string", "comment": "来源数据空间显示名称"},
     {"name": "dataset_id", "display_name": "数据集", "type": "string", "comment": "来源数据集"},
+    {"name": "dataset_name", "display_name": "数据集名称", "type": "string", "comment": "来源数据集显示名称"},
+    {"name": "source_count", "display_name": "来源数量", "type": "integer", "comment": "相同内容关联的来源记录数量"},
+    {"name": "source_summary", "display_name": "来源列表", "type": "string", "comment": "来源数据空间、数据集和记录汇总"},
+    {"name": "source_records", "display_name": "来源明细", "type": "json", "comment": "相同内容的完整来源记录"},
     {"name": "record_id", "display_name": "记录 ID", "type": "string", "comment": "来源数据记录"},
     {"name": "stable_record_id", "display_name": "稳定记录 ID", "type": "string", "comment": "跨更新的稳定身份"},
     {"name": "mounted_at", "display_name": "挂载时间", "type": "datetime", "comment": "建立关联的时间"},
     {"name": "business_kn_id", "display_name": "业务知识网络", "type": "string", "comment": "业务实例所属知识网络"},
+    {"name": "business_kn_name", "display_name": "业务知识网络名称", "type": "string", "comment": "业务实例所属知识网络显示名称"},
     {"name": "business_object_type_id", "display_name": "业务对象类型", "type": "string", "comment": "业务实例所属对象类型"},
     {"name": "business_object_type_name", "display_name": "业务对象类型名称", "type": "string", "comment": "业务对象类型显示名称"},
     {"name": "business_instance_key", "display_name": "业务实例主键", "type": "json", "comment": "业务实例完整主键"},
@@ -388,6 +394,7 @@ def _ensure_resource(
             "status": str(resource.get("status") or "active"),
             "tags": resource.get("tags") or ["data-ingestion", "media-evidence"],
             "schema_definition": desired_schema,
+            "expected_update_time": _positive_update_time(resource),
         }
         _request_json(
             client,
@@ -400,7 +407,20 @@ def _ensure_resource(
             **body,
             "id": resource_id,
         }
+        resource.pop("expected_update_time", None)
     return resource
+
+
+def _positive_update_time(resource: Mapping[str, Any]) -> int:
+    try:
+        update_time = int(resource.get("update_time") or 0)
+    except (TypeError, ValueError):
+        update_time = 0
+    if update_time <= 0:
+        raise GatewayRequestError(
+            "媒体证据资源缺少有效的 update_time，无法更新资源结构"
+        )
+    return update_time
 
 
 def _bind_object_type(
@@ -461,11 +481,39 @@ def _write_media_document(
         "file_size": int(mount.file_size or 0),
         "mount_id": mount.id,
         "source_space_id": mount.source_space_id,
+        "source_space_name": mount.source_space_name,
         "dataset_id": mount.dataset_id,
+        "dataset_name": mount.dataset_name,
+        "source_count": sum(
+            1 for source in mount.sources if source.status != "removed"
+        ),
+        "source_summary": "；".join(
+            (
+                f"{source.source_space_name or source.source_space_id} / "
+                f"{source.dataset_name or source.dataset_id} / {source.record_id}"
+            )
+            for source in mount.sources
+            if source.status != "removed"
+        ),
+        "source_records": [
+            {
+                "source_space_id": source.source_space_id,
+                "source_space_name": source.source_space_name,
+                "dataset_id": source.dataset_id,
+                "dataset_name": source.dataset_name,
+                "record_id": source.record_id,
+                "stable_record_id": source.stable_record_id,
+                "run_id": source.run_id,
+                "status": source.status,
+            }
+            for source in mount.sources
+            if source.status != "removed"
+        ],
         "record_id": mount.record_id,
         "stable_record_id": mount.stable_record_id,
         "mounted_at": _timestamp(mount.created_at),
         "business_kn_id": mount.target_kn_id,
+        "business_kn_name": mount.target_kn_name,
         "business_object_type_id": mount.target_object_type_id,
         "business_object_type_name": mount.target_object_type_name,
         "business_instance_key": mount.target_instance_key,

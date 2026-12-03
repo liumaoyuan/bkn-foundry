@@ -231,6 +231,7 @@ def init_database() -> None:
     _ensure_dataset_storage_columns(configured_engine)
     _ensure_ingestion_columns(configured_engine)
     _ensure_instance_mount_columns(configured_engine)
+    _ensure_instance_mount_content_target_unique(configured_engine)
     _ensure_default_space()
     global _control_database_initialized, _control_database_error
     _control_database_initialized = True
@@ -266,10 +267,15 @@ def init_database() -> None:
             _set_space_status(space.id, "ready")
         except Exception as error:
             _set_space_status(space.id, "error", _safe_error(error))
+    _backfill_instance_mount_content_fingerprints()
     _control_database_error = ""
 
 
 def _ensure_default_space() -> None:
+    # Production must not silently choose a database for the user. The
+    # built-in space is kept only for isolated test fixtures.
+    if APP_ENV != "test":
+        return
     database_url = control_database_url()
     db = SessionLocal()
     try:
@@ -345,6 +351,8 @@ def initialize_space_database(space: DataSpace) -> Engine:
     _ensure_agent_message_columns(configured_engine)
     _ensure_dataset_storage_columns(configured_engine)
     _ensure_ingestion_columns(configured_engine)
+    _ensure_instance_mount_columns(configured_engine)
+    _ensure_instance_mount_content_target_unique(configured_engine)
     if space.id != DEFAULT_SPACE_ID:
         from .seed import seed_database
 
@@ -615,12 +623,13 @@ def _ensure_instance_mount_columns(target_engine: Engine) -> None:
         for column in inspector.get_columns("instance_mounts")
     }
     columns = {
+        "content_fingerprint": "VARCHAR(96) NOT NULL DEFAULT ''",
         "target_scope": "VARCHAR(24) NOT NULL DEFAULT 'instance'",
         "media_instance_id": "VARCHAR(96) NOT NULL DEFAULT ''",
         "media_object_type_id": "VARCHAR(64) NOT NULL DEFAULT ''",
         "media_relation_type_id": "VARCHAR(64) NOT NULL DEFAULT ''",
         "media_sync_status": "VARCHAR(24) NOT NULL DEFAULT 'not_applicable'",
-        "media_sync_error": "TEXT NOT NULL DEFAULT ''",
+        "media_sync_error": "TEXT NULL",
         "media_synced_at": "DATETIME NULL",
     }
     with target_engine.begin() as connection:
@@ -632,6 +641,180 @@ def _ensure_instance_mount_columns(target_engine: Engine) -> None:
                         f"ADD COLUMN {column} {definition}"
                     )
                 )
+        connection.execute(
+            text(
+                "UPDATE instance_mounts SET media_sync_error = '' "
+                "WHERE media_sync_error IS NULL"
+            )
+        )
+
+
+def _ensure_instance_mount_content_target_unique(target_engine: Engine) -> None:
+    inspector = inspect(target_engine)
+    if "instance_mounts" not in inspector.get_table_names():
+        return
+    target_columns = (
+        "content_fingerprint",
+        "target_kn_id",
+        "target_object_type_id",
+        "target_instance_uk",
+    )
+    unique_definitions = [
+        *inspector.get_unique_constraints("instance_mounts"),
+        *[
+            index
+            for index in inspector.get_indexes("instance_mounts")
+            if index.get("unique")
+        ],
+    ]
+    if any(
+        tuple(definition.get("column_names") or ()) == target_columns
+        for definition in unique_definitions
+    ):
+        return
+    with target_engine.begin() as connection:
+        legacy_mounts = connection.execute(
+            text(
+                "SELECT id, source_space_id, stable_record_id, "
+                "content_fingerprint FROM instance_mounts"
+            )
+        ).mappings()
+        for mount in legacy_mounts:
+            if mount["content_fingerprint"]:
+                continue
+            fingerprint = "legacy:" + sha256(
+                (
+                    f"{mount['source_space_id']}:"
+                    f"{mount['stable_record_id']}"
+                ).encode("utf-8")
+            ).hexdigest()
+            connection.execute(
+                text(
+                    "UPDATE instance_mounts SET content_fingerprint = :fingerprint "
+                    "WHERE id = :mount_id"
+                ),
+                {"fingerprint": fingerprint, "mount_id": mount["id"]},
+            )
+        mount_rows = connection.execute(
+            text("SELECT * FROM instance_mounts")
+        ).mappings()
+        for mount in mount_rows:
+            existing_source = connection.execute(
+                text(
+                    "SELECT 1 FROM instance_mount_sources "
+                    "WHERE mount_id = :mount_id LIMIT 1"
+                ),
+                {"mount_id": mount["id"]},
+            ).first()
+            if existing_source is not None:
+                continue
+            source_id = sha256(
+                f"legacy-source:{mount['id']}".encode("utf-8")
+            ).hexdigest()[:32]
+            connection.execute(
+                text(
+                    "INSERT INTO instance_mount_sources ("
+                    "id, mount_id, source_space_id, source_space_name, "
+                    "dataset_id, dataset_name, record_id, stable_record_id, "
+                    "content_fingerprint, run_id, source_kind, source_title, source_object, "
+                    "asset_path, media_type, file_size, content_preview, "
+                    "source_locator, status, created_at, last_seen_at"
+                    ") VALUES ("
+                    ":id, :mount_id, :source_space_id, :source_space_name, "
+                    ":dataset_id, :dataset_name, :record_id, :stable_record_id, "
+                    ":content_fingerprint, :run_id, :source_kind, :source_title, :source_object, "
+                    ":asset_path, :media_type, :file_size, :content_preview, "
+                    ":source_locator, :status, :created_at, :last_seen_at"
+                    ")"
+                ),
+                {
+                    "id": source_id,
+                    "mount_id": mount["id"],
+                    "source_space_id": mount["source_space_id"],
+                    "source_space_name": mount["source_space_name"],
+                    "dataset_id": mount["dataset_id"],
+                    "dataset_name": mount["dataset_name"],
+                    "record_id": mount["record_id"],
+                    "stable_record_id": mount["stable_record_id"],
+                    "content_fingerprint": mount["content_fingerprint"],
+                    "run_id": mount["run_id"],
+                    "source_kind": mount["source_kind"],
+                    "source_title": mount["source_title"],
+                    "source_object": mount["source_object"],
+                    "asset_path": mount["asset_path"],
+                    "media_type": mount["media_type"],
+                    "file_size": mount["file_size"],
+                    "content_preview": mount["content_preview"],
+                    "source_locator": "{}",
+                    "status": mount["status"],
+                    "created_at": mount["created_at"],
+                    "last_seen_at": mount["updated_at"],
+                },
+            )
+        duplicate = connection.execute(
+            text(
+                "SELECT 1 FROM instance_mounts "
+                "GROUP BY content_fingerprint, target_kn_id, "
+                "target_object_type_id, target_instance_uk "
+                "HAVING COUNT(*) > 1 LIMIT 1"
+            )
+        ).first()
+        if duplicate is None:
+            connection.execute(
+                text(
+                    "CREATE UNIQUE INDEX uq_instance_mount_content_target "
+                    "ON instance_mounts ("
+                    "content_fingerprint, target_kn_id, "
+                    "target_object_type_id, target_instance_uk)"
+                )
+            )
+
+
+def _backfill_instance_mount_content_fingerprints() -> None:
+    from .instance_mount_validation import load_source_record_snapshot
+    from .models import Dataset, InstanceMount, InstanceMountSource
+
+    db = SessionLocal()
+    try:
+        mounts = list(
+            db.query(InstanceMount)
+            .filter(
+                (InstanceMount.content_fingerprint.like("legacy:%"))
+                | (InstanceMount.content_fingerprint.like("fallback:%"))
+            )
+            .all()
+        )
+        for mount in mounts:
+            source_link = next(
+                (
+                    source
+                    for source in mount.sources
+                    if source.status == "active"
+                ),
+                None,
+            )
+            if source_link is None:
+                continue
+            try:
+                space_db = session_for_space(source_link.source_space_id)
+                dataset = space_db.get(Dataset, source_link.dataset_id)
+                if dataset is None:
+                    continue
+                snapshot = load_source_record_snapshot(
+                    space_db,
+                    dataset,
+                    record_id=source_link.record_id,
+                    stable_record_id_value=source_link.stable_record_id,
+                )
+                if snapshot is None:
+                    continue
+                mount.content_fingerprint = snapshot.content_fingerprint
+                source_link.content_fingerprint = snapshot.content_fingerprint
+                db.commit()
+            except Exception:
+                db.rollback()
+    finally:
+        db.close()
 
 
 def get_db(request: Request) -> Generator[Session, None, None]:

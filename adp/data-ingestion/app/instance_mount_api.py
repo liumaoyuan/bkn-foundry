@@ -25,6 +25,7 @@ from .instance_mount_service import (
     list_instance_mounts_by_instance,
     list_instance_mounts_by_object_type,
     list_instance_mounts_by_record,
+    page_instance_mounts_by_media_evidence,
     page_instance_mounts_by_record,
     page_instance_mounts_by_target,
     remove_instance_mount,
@@ -265,6 +266,7 @@ def mount_instance(
                 "dataset_name": dataset.name,
                 "record_id": source.record_id,
                 "stable_record_id": source.stable_record_id,
+                "content_fingerprint": source.content_fingerprint,
                 "run_id": source.run_id,
                 "source_kind": source.data_type,
                 "source_title": source_title,
@@ -276,6 +278,7 @@ def mount_instance(
                 ),
                 "file_size": _source_file_size(source),
                 "content_preview": _source_preview(source),
+                "source_locator": source.source_locator,
                 "target_kn_name": target_check.network_name,
                 "target_object_type_name": target_check.object_type_name,
                 "target_instance_key": target_instance_key,
@@ -460,41 +463,122 @@ def reconcile_mounts(
         )
         actor = _actor(request)
         for mount in mounts:
+            target_key = (
+                mount.target_kn_id,
+                mount.target_object_type_id,
+                mount.target_scope,
+                mount.target_instance_uk,
+            )
             try:
-                space_db = space_sessions.get(mount.source_space_id)
-                if space_db is None:
-                    space_db = session_for_space(mount.source_space_id)
-                    space_sessions[mount.source_space_id] = space_db
-                dataset_key = (mount.source_space_id, mount.dataset_id)
-                dataset = datasets.get(dataset_key)
-                if dataset is None:
-                    dataset = space_db.get(Dataset, mount.dataset_id)
-                    datasets[dataset_key] = dataset
-                source = (
-                    load_source_record_snapshot(
-                        space_db,
-                        dataset,
-                        record_id=mount.record_id,
-                        stable_record_id_value=mount.stable_record_id,
-                    )
-                    if dataset is not None
-                    else None
-                )
+                target_check = target_cache.get(target_key)
+                if target_check is None:
+                    target_check = _check_mount_target(mount, request)
+                    target_cache[target_key] = target_check
             except Exception as error:
                 counts["skipped"] += 1
                 issues.append(
                     InstanceMountReconcileIssue(
                         mount_id=mount.id,
                         status="skipped",
-                        message=f"无法检查源记录：{error}",
+                        message=f"无法检查挂载目标：{error}",
                     )
                 )
                 continue
 
-            if source is None:
-                status = "stale"
-            else:
+            if target_check.exists is None:
+                counts["skipped"] += 1
+                issues.append(
+                    InstanceMountReconcileIssue(
+                        mount_id=mount.id,
+                        status="skipped",
+                        message=target_check.message,
+                    )
+                )
+                continue
+            if target_check.exists is False:
+                update_instance_mount_status(
+                    db,
+                    mount,
+                    status="orphaned",
+                    actor=actor,
+                )
+                counts["orphaned"] += 1
+                continue
+            if target_check.network_name:
+                mount.target_kn_name = target_check.network_name
+            if target_check.object_type_name:
+                mount.target_object_type_name = target_check.object_type_name
+            if target_check.instance_display:
+                mount.target_instance_display = target_check.instance_display
+
+            previous_source = {
+                name: getattr(mount, name)
+                for name in (
+                    "source_title",
+                    "source_object",
+                    "asset_path",
+                    "media_type",
+                    "file_size",
+                    "content_preview",
+                )
+            }
+            active_sources = []
+            has_missing_asset = False
+            for source_link in mount.sources:
+                if source_link.status == "removed":
+                    continue
+                try:
+                    space_db = space_sessions.get(source_link.source_space_id)
+                    if space_db is None:
+                        space_db = session_for_space(source_link.source_space_id)
+                        space_sessions[source_link.source_space_id] = space_db
+                    dataset_key = (
+                        source_link.source_space_id,
+                        source_link.dataset_id,
+                    )
+                    dataset = datasets.get(dataset_key)
+                    if dataset is None:
+                        dataset = space_db.get(Dataset, source_link.dataset_id)
+                        datasets[dataset_key] = dataset
+                    source = (
+                        load_source_record_snapshot(
+                            space_db,
+                            dataset,
+                            record_id=source_link.record_id,
+                            stable_record_id_value=source_link.stable_record_id,
+                        )
+                        if dataset is not None
+                        else None
+                    )
+                except Exception as error:
+                    source_link.status = "stale"
+                    issues.append(
+                        InstanceMountReconcileIssue(
+                            mount_id=mount.id,
+                            status="skipped",
+                            message=f"无法检查来源库 {source_link.source_space_id}：{error}",
+                        )
+                    )
+                    continue
+                if source is None:
+                    source_link.status = "stale"
+                    continue
+                if source_link.content_fingerprint.startswith(
+                    ("legacy:", "fallback:")
+                ):
+                    source_link.content_fingerprint = source.content_fingerprint
+                    if len(mount.sources) == 1:
+                        mount.content_fingerprint = source.content_fingerprint
+                elif (
+                    source.content_fingerprint
+                    != source_link.content_fingerprint
+                ):
+                    source_link.status = "stale"
+                    continue
                 refreshed_source = {
+                    "source_space_name": space_db.info.get(
+                        "data_space_name", source_link.source_space_name
+                    ),
                     "dataset_name": dataset.name,
                     "run_id": source.run_id,
                     "source_kind": source.data_type,
@@ -508,91 +592,82 @@ def reconcile_mounts(
                     "file_size": _source_file_size(source),
                     "content_preview": _source_preview(source),
                 }
-                media_snapshot_changed = any(
-                    getattr(mount, name) != refreshed_source[name]
-                    for name in (
-                        "source_title",
-                        "source_object",
-                        "asset_path",
-                        "media_type",
-                        "file_size",
-                        "content_preview",
-                    )
-                )
                 for name, value in refreshed_source.items():
-                    setattr(mount, name, value)
-                target_key = (
-                    mount.target_kn_id,
-                    mount.target_object_type_id,
-                    mount.target_scope,
-                    mount.target_instance_uk,
-                )
-                target_check = target_cache.get(target_key)
-                if target_check is None:
-                    target_check = _check_mount_target(mount, request)
-                    target_cache[target_key] = target_check
-                if target_check.exists is None:
-                    counts["skipped"] += 1
-                    issues.append(
-                        InstanceMountReconcileIssue(
-                            mount_id=mount.id,
-                            status="skipped",
-                            message=target_check.message,
-                        )
-                    )
-                    continue
-                if target_check.exists:
-                    if target_check.network_name:
-                        mount.target_kn_name = target_check.network_name
-                    if target_check.object_type_name:
-                        mount.target_object_type_name = target_check.object_type_name
-                    if target_check.instance_display:
-                        mount.target_instance_display = target_check.instance_display
-                    if mount.asset_path:
-                        try:
-                            asset_exists = storage.exists(mount.asset_path)
-                        except Exception as error:
-                            counts["skipped"] += 1
-                            issues.append(
-                                InstanceMountReconcileIssue(
-                                    mount_id=mount.id,
-                                    status="skipped",
-                                    message=f"无法检查关联文件：{error}",
-                                )
+                    setattr(source_link, name, value)
+                source_link.last_seen_at = utc_now()
+                if source_link.asset_path:
+                    try:
+                        asset_exists = storage.exists(source_link.asset_path)
+                    except Exception as error:
+                        source_link.status = "asset_missing"
+                        has_missing_asset = True
+                        issues.append(
+                            InstanceMountReconcileIssue(
+                                mount_id=mount.id,
+                                status="skipped",
+                                message=f"无法检查关联文件：{error}",
                             )
-                            continue
-                        status = "active" if asset_exists else "missing_asset"
-                    else:
-                        status = "active"
-                else:
-                    status = "orphaned"
-                expected_relation_type_id = (
-                    media_relation_type_id(
-                        mount.target_object_type_id,
-                        tuple(mount.target_instance_key),
-                    )
-                    if (
-                        mount.target_scope == "instance"
-                        and mount.target_instance_key
-                    )
-                    else ""
-                )
-                media_relation_outdated = bool(
-                    mount.media_instance_id
-                    and mount.media_relation_type_id
-                    and expected_relation_type_id
-                    and mount.media_relation_type_id != expected_relation_type_id
+                        )
+                        continue
+                    if not asset_exists:
+                        source_link.status = "asset_missing"
+                        has_missing_asset = True
+                        continue
+                source_link.status = "active"
+                active_sources.append(source_link)
+
+            if active_sources:
+                primary = active_sources[0]
+                for name in (
+                    "source_space_id",
+                    "source_space_name",
+                    "dataset_id",
+                    "dataset_name",
+                    "record_id",
+                    "stable_record_id",
+                    "run_id",
+                    "source_kind",
+                    "source_title",
+                    "source_object",
+                    "asset_path",
+                    "media_type",
+                    "file_size",
+                    "content_preview",
+                ):
+                    setattr(mount, name, getattr(primary, name))
+                status = "active"
+            else:
+                status = "missing_asset" if has_missing_asset else "stale"
+
+            media_snapshot_changed = any(
+                previous_source[name] != getattr(mount, name)
+                for name in previous_source
+            )
+            expected_relation_type_id = (
+                media_relation_type_id(
+                    mount.target_object_type_id,
+                    tuple(mount.target_instance_key),
                 )
                 if (
-                    status == "active"
-                    and mount.asset_path
-                    and mount.media_instance_id
-                    and (media_snapshot_changed or media_relation_outdated)
-                ):
-                    mount.media_sync_status = "partial"
-                    mount.media_sync_error = (
-                        "源数据或媒体关系定义已更新，请重新同步媒体证据"
-                    )
+                    mount.target_scope == "instance"
+                    and mount.target_instance_key
+                )
+                else ""
+            )
+            media_relation_outdated = bool(
+                mount.media_instance_id
+                and mount.media_relation_type_id
+                and expected_relation_type_id
+                and mount.media_relation_type_id != expected_relation_type_id
+            )
+            if (
+                status == "active"
+                and mount.asset_path
+                and mount.media_instance_id
+                and (media_snapshot_changed or media_relation_outdated)
+            ):
+                mount.media_sync_status = "partial"
+                mount.media_sync_error = "源数据或媒体关系定义已更新，请重新同步媒体证据"
 
             update_instance_mount_status(
                 db,
@@ -822,6 +897,7 @@ def mount_instances_batch(
                         "dataset_name": dataset.name,
                         "record_id": source.record_id,
                         "stable_record_id": source.stable_record_id,
+                        "content_fingerprint": source.content_fingerprint,
                         "run_id": source.run_id,
                         "source_kind": source.data_type,
                         "source_title": source_title,
@@ -833,6 +909,7 @@ def mount_instances_batch(
                         ),
                         "file_size": _source_file_size(source),
                         "content_preview": _source_preview(source),
+                        "source_locator": source.source_locator,
                         "target_kn_name": target_check.network_name,
                         "target_object_type_name": target_check.object_type_name,
                         "target_instance_key": target_keys[result_key],
@@ -865,6 +942,32 @@ def mount_instances_batch(
         db.close()
         for space_db in space_sessions.values():
             space_db.close()
+
+
+@router.get("/media-evidence/page", response_model=InstanceMountPageOut)
+def page_media_evidence_mounts(
+    target_kn_id: str = Query(min_length=1),
+    include_unhealthy: bool = True,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+) -> InstanceMountPageOut:
+    db = SessionLocal()
+    try:
+        total, items = page_instance_mounts_by_media_evidence(
+            db,
+            target_kn_id=target_kn_id,
+            include_unhealthy=include_unhealthy,
+            page=page,
+            page_size=page_size,
+        )
+        return InstanceMountPageOut(
+            items=[InstanceMountOut.model_validate(item) for item in items],
+            total=total,
+            page=page,
+            page_size=page_size,
+        )
+    finally:
+        db.close()
 
 
 @router.get("/{mount_id}", response_model=InstanceMountOut)

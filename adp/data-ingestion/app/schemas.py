@@ -315,6 +315,7 @@ class InstanceMountCreate(BaseModel):
     dataset_name: str = Field(default="", max_length=120)
     record_id: str = Field(min_length=1, max_length=32)
     stable_record_id: str = Field(min_length=1, max_length=96)
+    content_fingerprint: str = Field(default="", max_length=96)
     run_id: str = Field(default="", max_length=32)
     source_kind: str = Field(default="record", max_length=32)
     source_title: str = Field(default="", max_length=255)
@@ -323,6 +324,7 @@ class InstanceMountCreate(BaseModel):
     media_type: str = Field(default="", max_length=120)
     file_size: int = Field(default=0, ge=0)
     content_preview: str = ""
+    source_locator: dict[str, Any] = Field(default_factory=dict)
 
     target_kn_id: str = Field(min_length=1, max_length=64)
     target_kn_name: str = Field(default="", max_length=120)
@@ -341,6 +343,29 @@ class InstanceMountCreate(BaseModel):
     reason: str = ""
 
 
+class InstanceMountSourceOut(ORMModel):
+    id: str
+    source_space_id: str
+    source_space_name: str
+    dataset_id: str
+    dataset_name: str
+    record_id: str
+    stable_record_id: str
+    content_fingerprint: str
+    run_id: str
+    source_kind: str
+    source_title: str
+    source_object: str
+    asset_path: str
+    media_type: str
+    file_size: int
+    content_preview: str
+    source_locator: dict[str, Any]
+    status: str
+    created_at: datetime
+    last_seen_at: datetime
+
+
 class InstanceMountOut(ORMModel):
     id: str
     source_space_id: str
@@ -349,6 +374,7 @@ class InstanceMountOut(ORMModel):
     dataset_name: str
     record_id: str
     stable_record_id: str
+    content_fingerprint: str
     run_id: str
     source_kind: str
     source_title: str
@@ -380,6 +406,8 @@ class InstanceMountOut(ORMModel):
     verified_by: str
     created_at: datetime
     updated_at: datetime
+    source_count: int
+    sources: list[InstanceMountSourceOut]
 
 
 class InstanceMountPageOut(BaseModel):

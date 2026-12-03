@@ -27,7 +27,6 @@ from .config import (
     MCP_ALLOWED_ROOTS,
 )
 from .database import (
-    DEFAULT_SPACE_ID,
     list_data_spaces,
     session_for_space,
 )
@@ -232,7 +231,7 @@ class AutoScanScheduler:
     async def run_job_now(
         self,
         job_id: str,
-        space_id: str = DEFAULT_SPACE_ID,
+        space_id: str,
         *,
         drain: bool = False,
     ) -> None:
@@ -298,7 +297,7 @@ class AutoScanScheduler:
     def _scan_job_sync(
         self,
         job_id: str,
-        space_id: str = DEFAULT_SPACE_ID,
+        space_id: str,
     ) -> None:
         cancel_event = threading.Event()
         done_event = threading.Event()

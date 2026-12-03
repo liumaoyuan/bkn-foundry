@@ -19,11 +19,11 @@ from app.media_evidence_service import (
     media_resource_id,
     sync_media_evidence,
 )
-from app.models import InstanceMount
+from app.models import InstanceMount, InstanceMountSource
 
 
 def _mount(*, media_type: str, file_name: str) -> InstanceMount:
-    return InstanceMount(
+    mount = InstanceMount(
         id="mount123",
         source_space_id="default",
         source_space_name="默认数据空间",
@@ -31,6 +31,7 @@ def _mount(*, media_type: str, file_name: str) -> InstanceMount:
         dataset_name="现场照片",
         record_id="record123",
         stable_record_id="stable123",
+        content_fingerprint="content123",
         run_id="run123",
         source_kind="image" if media_type.startswith("image/") else "video",
         source_title=file_name,
@@ -62,6 +63,28 @@ def _mount(*, media_type: str, file_name: str) -> InstanceMount:
         created_at=datetime(2026, 12, 1, 8, 0, tzinfo=UTC),
         updated_at=datetime(2026, 12, 1, 8, 0, tzinfo=UTC),
     )
+    mount.sources = [
+        InstanceMountSource(
+            id="source123",
+            source_space_id="default",
+            source_space_name="默认数据空间",
+            dataset_id="dataset123",
+            dataset_name="现场照片",
+            record_id="record123",
+            stable_record_id="stable123",
+            content_fingerprint="content123",
+            run_id="run123",
+            source_kind=mount.source_kind,
+            source_title=file_name,
+            source_object=file_name,
+            asset_path=mount.asset_path,
+            media_type=media_type,
+            file_size=128,
+            content_preview="现场取证",
+            status="active",
+        )
+    ]
+    return mount
 
 
 class FakeGateway:
@@ -80,6 +103,7 @@ class FakeGateway:
         }
         self.relation_type = None
         self.resource = None
+        self.resource_updates: list[dict[str, Any]] = []
         self.documents: dict[str, dict[str, Any]] = {}
         self.calls: list[tuple[str, str]] = []
         self.fail_relations = fail_relations
@@ -143,7 +167,7 @@ class FakeGateway:
             )
         if path == "/api/vega-backend/v1/resources":
             if method == "POST":
-                self.resource = json
+                self.resource = {**json, "update_time": 100}
                 return self._response(201, {"id": json["id"]})
         if "/api/vega-backend/v1/resources/" in path and path.endswith("/data"):
             if override == "DELETE":
@@ -157,7 +181,19 @@ class FakeGateway:
             if self.resource is None:
                 return self._response(404, {"message": "not found"})
             if method == "PUT":
-                self.resource = json
+                if json["expected_update_time"] != self.resource["update_time"]:
+                    return self._response(
+                        409,
+                        {"message": "resource update conflict"},
+                    )
+                expected_update_time = json["expected_update_time"]
+                self.resource_updates.append(dict(json))
+                self.resource = {
+                    key: value
+                    for key, value in json.items()
+                    if key != "expected_update_time"
+                }
+                self.resource["update_time"] = expected_update_time + 1
                 return self._response(204)
             return self._response(200, {"entries": [self.resource]})
         raise AssertionError(f"unexpected request: {method} {path}")
@@ -227,6 +263,13 @@ class MediaEvidenceServiceTest(unittest.TestCase):
                 self.assertEqual(document["media_type"], media_type)
                 self.assertEqual(document["mount_kind"], "evidence")
                 self.assertEqual(document["mount_reason"], "设备验收现场材料")
+                self.assertEqual(document["source_space_name"], "默认数据空间")
+                self.assertEqual(document["dataset_name"], "现场照片")
+                self.assertEqual(document["source_count"], 1)
+                self.assertEqual(document["source_records"][0]["record_id"], "record123")
+                self.assertEqual(document["business_kn_name"], "设备网络")
+                self.assertEqual(document["business_object_type_name"], "设备")
+                self.assertEqual(document["business_instance_display"], "一号设备")
                 self.assertEqual(
                     document[media_business_key_property("device_code")],
                     "EQ-001",
@@ -255,6 +298,36 @@ class MediaEvidenceServiceTest(unittest.TestCase):
 
         self.assertEqual(first.media_instance_id, second.media_instance_id)
         self.assertEqual(len(gateway.documents), 1)
+
+    def test_resource_schema_update_sends_current_update_time(self) -> None:
+        gateway = FakeGateway()
+        gateway.resource = {
+            "id": media_resource_id("equipment"),
+            "catalog_id": MEDIA_EVIDENCE_CATALOG_ID,
+            "built_in": False,
+            "category": "dataset",
+            "name": media_resource_id("equipment"),
+            "description": "旧媒体证据资源",
+            "enabled": True,
+            "status": "active",
+            "tags": ["data-ingestion", "media-evidence"],
+            "schema_definition": [{"name": "id", "type": "string"}],
+            "update_time": 123,
+        }
+        mount = _mount(media_type="image/png", file_name="现场截图.png")
+
+        result = sync_media_evidence(mount, {}, client=gateway)  # type: ignore[arg-type]
+
+        self.assertEqual(result.status, "synced")
+        self.assertEqual(len(gateway.resource_updates), 1)
+        self.assertEqual(
+            gateway.resource_updates[0]["expected_update_time"],
+            123,
+        )
+        self.assertGreater(
+            len(gateway.resource_updates[0]["schema_definition"]),
+            1,
+        )
 
     def test_relation_failure_keeps_the_created_media_instance(self) -> None:
         gateway = FakeGateway(fail_relations=True)
