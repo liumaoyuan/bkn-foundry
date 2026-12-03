@@ -316,7 +316,7 @@ DATASETS = [
 ]
 
 
-def seed_database(db: Session, *, include_examples: bool = True) -> None:
+def seed_pipeline_templates(db: Session) -> None:
     existing_templates = {
         item.code: item
         for item in db.scalars(select(PipelineTemplate)).all()
@@ -331,7 +331,11 @@ def seed_database(db: Session, *, include_examples: bool = True) -> None:
             existing.enabled = True
         else:
             db.add(PipelineTemplate(**item))
+    db.commit()
 
+
+def seed_database(db: Session, *, include_examples: bool = True) -> None:
+    seed_pipeline_templates(db)
     if include_examples and not db.scalar(select(Dataset).limit(1)):
         for item in DATASETS:
             db.add(Dataset(**item))

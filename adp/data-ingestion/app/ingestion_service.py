@@ -7,8 +7,9 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .database import load_pipeline_template
 from .file_inspector import inspect_file
-from .models import Dataset, IngestionRun, PipelineTemplate, StageRun
+from .models import Dataset, IngestionRun, StageRun
 from .storage import storage
 
 
@@ -72,12 +73,7 @@ def create_ingestion_run(
                 f"文件无法识别：{type(error).__name__}: {error}",
             ) from error
 
-    template = db.scalar(
-        select(PipelineTemplate).where(
-            PipelineTemplate.code == template_code,
-            PipelineTemplate.enabled.is_(True),
-        )
-    )
+    template = load_pipeline_template(template_code, enabled_only=True)
     if template is None:
         raise IngestionValidationError(404, "入库管线不存在或已停用")
     if inspection["file_type"] not in template.supported_types:

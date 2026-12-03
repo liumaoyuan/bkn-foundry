@@ -21,12 +21,12 @@ from .file_inspector import (
     normalize_row,
     unique_columns,
 )
+from .database import load_pipeline_template
 from .models import (
     DataAsset,
     Dataset,
     DatasetRecord,
     IngestionRun,
-    PipelineTemplate,
     StageRun,
 )
 from .record_storage import (
@@ -486,9 +486,7 @@ def run_pipeline(
 
         stages = {stage.stage_key: stage for stage in run.stages}
         file_type = run.file_type
-        template = db.scalar(
-            select(PipelineTemplate).where(PipelineTemplate.code == run.template_code)
-        )
+        template = load_pipeline_template(run.template_code)
 
         def activate_stage(stage: StageRun | None) -> None:
             nonlocal active_stage

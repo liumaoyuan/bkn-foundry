@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from sqlalchemy import func, select
+from sqlalchemy import create_engine, func, inspect, select
 
 from app.control_database_bootstrap import (
     ControlDatabaseAlreadyInitialized,
@@ -22,11 +22,20 @@ from app.database import (
     configure_control_database,
     control_database_status,
     control_database_url,
+    create_control_schema,
+    create_space_schema,
     init_database,
     list_data_spaces,
     reset_control_database,
 )
-from app.models import DataSource, DataSpace, Dataset, PipelineTemplate
+from app.models import (
+    CONTROL_TABLE_NAMES,
+    DataSource,
+    DataSpace,
+    Dataset,
+    PipelineTemplate,
+    SPACE_TABLES,
+)
 
 
 class ControlDatabaseBootstrapTest(unittest.TestCase):
@@ -55,6 +64,34 @@ class ControlDatabaseBootstrapTest(unittest.TestCase):
             self.assertTrue(result["connected"])
             self.assertFalse(result["database_exists"])
             self.assertEqual(result["database_name"], database_path.as_posix())
+
+    def test_control_and_data_space_schemas_are_separated(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            control_engine = create_engine(
+                f"sqlite+pysqlite:///{(root / 'control.db').as_posix()}"
+            )
+            space_engine = create_engine(
+                f"sqlite+pysqlite:///{(root / 'space.db').as_posix()}"
+            )
+            try:
+                create_control_schema(control_engine)
+                create_space_schema(space_engine)
+
+                control_tables = set(inspect(control_engine).get_table_names())
+                space_tables = set(inspect(space_engine).get_table_names())
+
+                self.assertEqual(control_tables, set(CONTROL_TABLE_NAMES))
+                self.assertEqual(space_tables, {table.name for table in SPACE_TABLES})
+                self.assertFalse(control_tables & space_tables)
+                self.assertIn("data_spaces", control_tables)
+                self.assertIn("pipeline_templates", control_tables)
+                self.assertIn("datasets", space_tables)
+                self.assertNotIn("pipeline_templates", space_tables)
+                self.assertNotIn("data_spaces", space_tables)
+            finally:
+                control_engine.dispose()
+                space_engine.dispose()
 
     def test_user_initialization_creates_schema_and_encrypted_config(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -31,8 +31,10 @@ from .database import (
     SessionLocal,
     control_database_status,
     current_space_id,
+    get_control_db,
     get_db,
     init_database,
+    load_pipeline_template,
     resolve_data_space,
     session_for_space,
 )
@@ -391,10 +393,8 @@ def template_types_text(types: list[str]) -> str:
     return "、".join(labels.get(item, item) for item in types)
 
 
-def get_template_steps(db: Session, template_code: str) -> list[dict[str, str]]:
-    template = db.scalar(
-        select(PipelineTemplate).where(PipelineTemplate.code == template_code)
-    )
+def get_template_steps(template_code: str) -> list[dict[str, str]]:
+    template = load_pipeline_template(template_code)
     if template:
         return template.steps
     fallback = next(
@@ -455,12 +455,12 @@ def storage_info(
 
 
 @app.get("/api/agent/manifest")
-def agent_manifest(db: Session = Depends(get_db)) -> dict[str, Any]:
+def agent_manifest(db: Session = Depends(get_control_db)) -> dict[str, Any]:
     return get_agent_manifest(db)
 
 
 @app.get("/api/agent/skill")
-def agent_skill(db: Session = Depends(get_db)) -> dict[str, Any]:
+def agent_skill(db: Session = Depends(get_control_db)) -> dict[str, Any]:
     return get_skill_content(db)
 
 
@@ -1189,7 +1189,7 @@ def dataset_record_changes(
 
 
 @app.get("/api/templates", response_model=list[TemplateOut])
-def templates(db: Session = Depends(get_db)) -> list[PipelineTemplate]:
+def templates(db: Session = Depends(get_control_db)) -> list[PipelineTemplate]:
     return list(
         db.scalars(
             select(PipelineTemplate)
@@ -1202,7 +1202,7 @@ def templates(db: Session = Depends(get_db)) -> list[PipelineTemplate]:
 @app.get("/api/templates/{template_code}", response_model=TemplateOut)
 def template_detail(
     template_code: str,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_control_db),
 ) -> PipelineTemplate:
     template = db.scalar(
         select(PipelineTemplate).where(PipelineTemplate.code == template_code)
@@ -1683,13 +1683,14 @@ def retry_run(
     background_tasks: BackgroundTasks,
     request: Request,
     db: Session = Depends(get_db),
+    control_db: Session = Depends(get_control_db),
 ) -> dict[str, Any]:
     previous = db.get(IngestionRun, run_id)
     if previous is None:
         raise HTTPException(status_code=404, detail="原任务不存在")
     if not previous.source_path or not storage.exists(previous.source_path):
         raise HTTPException(status_code=409, detail="原始文件已丢失，无法重试")
-    template = db.scalar(
+    template = control_db.scalar(
         select(PipelineTemplate).where(
             PipelineTemplate.code == previous.template_code,
             PipelineTemplate.enabled.is_(True),

@@ -693,3 +693,24 @@ class AgentMemory(Base):
     )
 
     session: Mapped[AgentSession] = relationship(back_populates="memories")
+
+
+CONTROL_TABLE_NAMES = frozenset(
+    {
+        "data_spaces",
+        "mcp_tool_definitions",
+        "pipeline_templates",
+        "skill_definitions",
+    }
+)
+SPACE_TABLE_NAMES = frozenset(Base.metadata.tables) - CONTROL_TABLE_NAMES
+CONTROL_TABLES = tuple(
+    table
+    for table in Base.metadata.sorted_tables
+    if table.name in CONTROL_TABLE_NAMES
+)
+SPACE_TABLES = tuple(
+    table
+    for table in Base.metadata.sorted_tables
+    if table.name not in CONTROL_TABLE_NAMES
+)
