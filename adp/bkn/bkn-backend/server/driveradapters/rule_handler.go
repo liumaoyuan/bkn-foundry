@@ -7,9 +7,9 @@
 package driveradapters
 
 import (
+	"bytes"
 	"context"
-	"errors"
-	"io"
+	"encoding/json"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -19,6 +19,7 @@ import (
 	attr "go.opentelemetry.io/otel/attribute"
 
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common/visitor"
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 )
@@ -319,15 +320,21 @@ func (r *restHandler) DeleteRules(c *gin.Context) {
 	rest.ReplyOK(c, http.StatusNoContent, nil)
 }
 
-func (r *restHandler) EvaluateRuleByEx(c *gin.Context) {
+func (r *restHandler) TestRuleByEx(c *gin.Context) {
 	visitor, err := r.verifyOAuth(rest.GetLanguageCtx(c), c)
 	if err != nil {
 		return
 	}
-	r.EvaluateRule(c, visitor)
+	r.TestRule(c, visitor)
 }
 
-func (r *restHandler) EvaluateRule(c *gin.Context, visitor hydra.Visitor) {
+// TestRuleByIn serves internal callers; the caller identity travels in the forwarded headers
+// instead of an OAuth token.
+func (r *restHandler) TestRuleByIn(c *gin.Context) {
+	r.TestRule(c, visitor.GenerateVisitor(c))
+}
+
+func (r *restHandler) TestRule(c *gin.Context, visitor hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
@@ -336,76 +343,53 @@ func (r *restHandler) EvaluateRule(c *gin.Context, visitor hydra.Visitor) {
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
 
 	knID := c.Param("kn_id")
-	ruleID := c.Param("rule_ids")
+	ruleIDsParam := c.Param("rule_ids")
 	branch := c.DefaultQuery("branch", interfaces.MAIN_BRANCH)
-	span.SetAttributes(attr.Key("kn_id").String(knID), attr.Key("rule_id").String(ruleID), attr.Key("branch").String(branch))
+	span.SetAttributes(attr.Key("kn_id").String(knID), attr.Key("rule_ids").String(ruleIDsParam), attr.Key("branch").String(branch))
 
 	if !r.checkKNExists(ctx, c, knID, branch) {
 		return
 	}
 
-	var request interfaces.RuleEvaluateRequest
-	if err := c.ShouldBindJSON(&request); err != nil && !errors.Is(err, io.EOF) {
+	ruleIDs := common.StringToStringSlice(ruleIDsParam)
+	if len(ruleIDs) != 1 {
+		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidDetail(ctx, "MultipleRuleIDsNotSupported", nil))
+		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		rest.ReplyError(c, httpErr)
+		return
+	}
+
+	var request interfaces.RuleTestRequest
+	raw, readErr := c.GetRawData()
+	if readErr != nil {
 		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
 			WithErrorDetails(ruleInvalidDetail(ctx, "RequestBindingFailed", nil))
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
 		return
 	}
-	if request.Branch == "" {
-		request.Branch = branch
-	}
-
-	result, err := r.rules.EvaluateRule(ctx, knID, ruleID, request)
-	if err != nil {
-		httpErr := err.(*rest.HTTPError)
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
-	rest.ReplyOK(c, http.StatusOK, result)
-}
-
-func (r *restHandler) ExecuteRuleByEx(c *gin.Context) {
-	visitor, err := r.verifyOAuth(rest.GetLanguageCtx(c), c)
-	if err != nil {
-		return
-	}
-	r.ExecuteRule(c, visitor)
-}
-
-func (r *restHandler) ExecuteRule(c *gin.Context, visitor hydra.Visitor) {
-	ctx, span := oteltrace.StartServerSpan(c)
-	defer span.End()
-
-	accountInfo := interfaces.AccountInfo{ID: visitor.ID, Type: string(visitor.Type)}
-	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
-	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
-
-	knID := c.Param("kn_id")
-	ruleID := c.Param("rule_ids")
-	branch := c.DefaultQuery("branch", interfaces.MAIN_BRANCH)
-	span.SetAttributes(attr.Key("kn_id").String(knID), attr.Key("rule_id").String(ruleID), attr.Key("branch").String(branch))
-
-	if !r.checkKNExists(ctx, c, knID, branch) {
-		return
-	}
-
-	var request interfaces.RuleExecuteRequest
-	if err := c.ShouldBindJSON(&request); err != nil && !errors.Is(err, io.EOF) {
-		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
-			WithErrorDetails(ruleInvalidDetail(ctx, "RequestBindingFailed", nil))
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &request); err != nil {
+			httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+				WithErrorDetails(ruleInvalidDetail(ctx, "RequestBindingFailed", nil))
+			oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+			rest.ReplyError(c, httpErr)
+			return
+		}
+		if err := decodeRulePrimaryKeyValues(raw, &request); err != nil {
+			httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+				WithErrorDetails(ruleInvalidDetail(ctx, "RequestBindingFailed", nil))
+			oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+			rest.ReplyError(c, httpErr)
+			return
+		}
 	}
 	if request.Branch == "" {
 		request.Branch = branch
 	}
 
-	result, err := r.rules.ExecuteRule(ctx, knID, ruleID, request)
+	result, err := r.rules.TestRule(ctx, knID, ruleIDs[0], request)
 	if err != nil {
 		httpErr := err.(*rest.HTTPError)
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
@@ -417,71 +401,38 @@ func (r *restHandler) ExecuteRule(c *gin.Context, visitor hydra.Visitor) {
 	rest.ReplyOK(c, http.StatusOK, result)
 }
 
-func (r *restHandler) ListRuleExecutionsByEx(c *gin.Context) {
-	visitor, err := r.verifyOAuth(rest.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+// decodeRulePrimaryKeyValues re-decodes primary key values with json.Number so large numeric keys
+// keep their precision instead of passing through float64.
+func decodeRulePrimaryKeyValues(raw []byte, request *interfaces.RuleTestRequest) error {
+	var envelope struct {
+		PrimaryKeyValues map[string]json.RawMessage `json:"primary_key_values"`
 	}
-	r.ListRuleExecutions(c, visitor)
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return err
+	}
+	if envelope.PrimaryKeyValues == nil {
+		return nil
+	}
+	values := make(map[string]any, len(envelope.PrimaryKeyValues))
+	for key, rawValue := range envelope.PrimaryKeyValues {
+		decoder := json.NewDecoder(bytes.NewReader(rawValue))
+		decoder.UseNumber()
+		var value any
+		if err := decoder.Decode(&value); err != nil {
+			return err
+		}
+		values[key] = value
+	}
+	request.PrimaryKeyValues = values
+	return nil
 }
 
-func (r *restHandler) ListRuleExecutions(c *gin.Context, visitor hydra.Visitor) {
-	ctx, span := oteltrace.StartServerSpan(c)
-	defer span.End()
+func (r *restHandler) ListRulesByIn(c *gin.Context) {
+	r.ListRules(c, visitor.GenerateVisitor(c))
+}
 
-	accountInfo := interfaces.AccountInfo{ID: visitor.ID, Type: string(visitor.Type)}
-	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
-	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
-
-	knID := c.Param("kn_id")
-	ruleID := c.Param("rule_ids")
-	branch := c.DefaultQuery("branch", interfaces.MAIN_BRANCH)
-	span.SetAttributes(attr.Key("kn_id").String(knID), attr.Key("rule_id").String(ruleID), attr.Key("branch").String(branch))
-
-	if !r.checkKNExists(ctx, c, knID, branch) {
-		return
-	}
-	if _, exist, err := r.rules.CheckRuleExistByID(ctx, knID, branch, ruleID); err != nil {
-		httpErr := err.(*rest.HTTPError)
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	} else if !exist {
-		httpErr := rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_Rule_RuleNotFound)
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	offset := c.DefaultQuery("offset", interfaces.DEFAULT_OFFEST)
-	limit := c.DefaultQuery("limit", interfaces.DEFAULT_LIMIT)
-	sort := c.DefaultQuery("sort", "evaluation_time")
-	direction := c.DefaultQuery("direction", interfaces.DESC_DIRECTION)
-	pageParam, err := validatePaginationQueryParameters(ctx, offset, limit, sort, direction, interfaces.RuleExecutionSort)
-	if err != nil {
-		httpErr := err.(*rest.HTTPError)
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	result, err := r.rules.ListRuleExecutions(ctx, interfaces.RuleExecutionsQueryParams{
-		PaginationQueryParameters: pageParam,
-		RuleID:                    ruleID,
-		BatchID:                   c.Query("batch_id"),
-		Status:                    c.Query("status"),
-		Branch:                    branch,
-		KNID:                      knID,
-	})
-	if err != nil {
-		httpErr := err.(*rest.HTTPError)
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
-	rest.ReplyOK(c, http.StatusOK, result)
+func (r *restHandler) GetRulesByIn(c *gin.Context) {
+	r.GetRules(c, visitor.GenerateVisitor(c))
 }
 
 // checkKNExists replies with 404 when the knowledge network does not exist.

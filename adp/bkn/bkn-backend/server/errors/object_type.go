@@ -29,7 +29,11 @@ const (
 
 	// 404
 	BknBackend_ObjectType_ObjectTypeNotFound = "BknBackend.ObjectType.ObjectTypeNotFound"
+	BknBackend_ObjectType_InstanceNotFound   = "BknBackend.ObjectType.InstanceNotFound"
 	BknBackend_ObjectType_SmallModelNotFound = "BknBackend.ObjectType.SmallModelNotFound"
+
+	// 409
+	BknBackend_ObjectType_InstanceConflict = "BknBackend.ObjectType.InstanceConflict"
 
 	// 500
 	BknBackend_ObjectType_InternalError                                  = "BknBackend.ObjectType.InternalError"
@@ -43,6 +47,7 @@ const (
 	BknBackend_ObjectType_InternalError_GetObjectTypesByIDsFailed        = "BknBackend.ObjectType.InternalError.GetObjectTypesByIDsFailed"
 	BknBackend_ObjectType_InternalError_GetSmallModelByIDFailed          = "BknBackend.ObjectType.InternalError.GetSmallModelByIDFailed"
 	BknBackend_ObjectType_InternalError_InsertOpenSearchDataFailed       = "BknBackend.ObjectType.InternalError.InsertOpenSearchDataFailed"
+	BknBackend_ObjectType_InternalError_UpdateInstancePropertyFailed     = "BknBackend.ObjectType.InternalError.UpdateInstancePropertyFailed"
 )
 
 var (
@@ -68,7 +73,11 @@ var (
 
 		// 404
 		BknBackend_ObjectType_ObjectTypeNotFound,
+		BknBackend_ObjectType_InstanceNotFound,
 		BknBackend_ObjectType_SmallModelNotFound,
+
+		// 409
+		BknBackend_ObjectType_InstanceConflict,
 
 		// 500
 		BknBackend_ObjectType_InternalError,
@@ -82,5 +91,6 @@ var (
 		BknBackend_ObjectType_InternalError_GetObjectTypesByIDsFailed,
 		BknBackend_ObjectType_InternalError_GetSmallModelByIDFailed,
 		BknBackend_ObjectType_InternalError_InsertOpenSearchDataFailed,
+		BknBackend_ObjectType_InternalError_UpdateInstancePropertyFailed,
 	}
 )

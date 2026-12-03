@@ -278,6 +278,60 @@ func TestDatasetServiceDocumentOperations(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, httpErr.HTTPCode)
 	})
 
+	t.Run("patches only the fields present in the document", func(t *testing.T) {
+		ds, lim := newDatasetServiceMock(t)
+		lim.EXPECT().GetDocument(gomock.Any(), "dataset-1", "doc-1").
+			Return(map[string]any{"title": "one", "status": "open"}, nil)
+		lim.EXPECT().UpdateDocuments(gomock.Any(), "dataset-1", []map[string]any{
+			{"id": "doc-1", "document": map[string]any{"status": "closed"}},
+		}).Return([]string{"doc-1"}, nil)
+
+		require.NoError(t, ds.UpdateDocument(ctx, resource, "doc-1", map[string]any{"status": "closed"}))
+	})
+
+	t.Run("rejects an empty patch before reading the document", func(t *testing.T) {
+		ds, _ := newDatasetServiceMock(t)
+
+		err := ds.UpdateDocument(ctx, resource, "doc-1", map[string]any{})
+
+		var httpErr *rest.HTTPError
+		require.ErrorAs(t, err, &httpErr)
+		assert.Equal(t, http.StatusBadRequest, httpErr.HTTPCode)
+	})
+
+	t.Run("rejects a patch that tries to change the document id", func(t *testing.T) {
+		ds, _ := newDatasetServiceMock(t)
+
+		err := ds.UpdateDocument(ctx, resource, "doc-1", map[string]any{"_id": "doc-2"})
+
+		var httpErr *rest.HTTPError
+		require.ErrorAs(t, err, &httpErr)
+		assert.Equal(t, http.StatusBadRequest, httpErr.HTTPCode)
+	})
+
+	t.Run("answers 404 when the document does not exist", func(t *testing.T) {
+		ds, lim := newDatasetServiceMock(t)
+		lim.EXPECT().GetDocument(gomock.Any(), "dataset-1", "missing").Return(nil, nil)
+
+		err := ds.UpdateDocument(ctx, resource, "missing", map[string]any{"status": "closed"})
+
+		var httpErr *rest.HTTPError
+		require.ErrorAs(t, err, &httpErr)
+		assert.Equal(t, http.StatusNotFound, httpErr.HTTPCode)
+		assert.Contains(t, httpErr.BaseError.ErrorDetails, "missing")
+	})
+
+	t.Run("wraps an index update failure", func(t *testing.T) {
+		ds, lim := newDatasetServiceMock(t)
+		lim.EXPECT().GetDocument(gomock.Any(), "dataset-1", "doc-1").Return(map[string]any{"status": "open"}, nil)
+		lim.EXPECT().UpdateDocuments(gomock.Any(), "dataset-1", gomock.Any()).Return(nil, errors.New("update failed"))
+
+		err := ds.UpdateDocument(ctx, resource, "doc-1", map[string]any{"status": "closed"})
+
+		assertHTTPError(t, err)
+		assert.Contains(t, err.Error(), "update failed")
+	})
+
 	t.Run("requires data_write permission for document mutations", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		lim := vmock.NewMockLocalIndexManager(ctrl)

@@ -249,6 +249,10 @@ func (lim *localIndexManager) UpsertDocuments(ctx context.Context, indexName str
 	return lim.lic.UpsertDocuments(ctx, indexName, updateRequests)
 }
 
+func (lim *localIndexManager) UpdateDocuments(ctx context.Context, indexName string, updateRequests []map[string]any) ([]string, error) {
+	return lim.lic.UpdateDocuments(ctx, indexName, updateRequests)
+}
+
 func (lim *localIndexManager) DeleteDocument(ctx context.Context, indexName string, docID string) error {
 	return lim.lic.DeleteDocument(ctx, indexName, docID)
 }

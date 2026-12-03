@@ -36,9 +36,16 @@ DefaultResultRequired = "必须设置默认枚举值。"
 DefaultResultInvalid = "默认枚举值 '{{.result}}' 不在候选值中。"
 StatusInvalid = "规则状态只能为 draft、enabled 或 disabled。"
 LevelInvalid = "预警等级只能为 low、medium、high 或 critical。"
-RuleNotEnabled = "规则未启用，无法执行。"
-ObjectTypeIndexNotFound = "对象类尚未建立数据索引，无法评估。"
-EvaluationTimeInvalid = "评估刻度必须为正整数。"
+RuleNotEnabled = "规则未启用，无法测试。"
+ObjectTypeIndexNotFound = "对象类尚未建立数据索引，无法测试。"
+PrimaryKeyValuesRequired = "primary_key_values 不能为空。"
+PrimaryKeyRequired = "必须提供主键 '{{.key}}' 的值。"
+PrimaryKeyInvalid = "主键 '{{.key}}' 无效或不属于该对象类。"
+PrimaryKeyUnsupported = "对象类未定义主键，无法按实例测试。"
+FilterConflictsWithPrimaryKey = "primary_key_values 与 filter 不能同时使用。"
+MultipleRuleIDsNotSupported = "测试接口一次只能测试一条规则。"
+LimitInvalid = "limit 必须为非负整数。"
+TraceLimitInvalid = "trace_limit 必须为非负整数。"
 
 [BknBackend.Rule.RuleIDExisted]
 Description = "规则ID已存在"
@@ -85,6 +92,11 @@ Description = "规则不存在"
 Solution = "请检查规则ID是否正确。"
 ErrorLink = ""
 
+[BknBackend.Rule.InstanceNotFound]
+Description = "测试实例不存在"
+Solution = "请确认主键取值对应的对象实例存在。"
+ErrorLink = ""
+
 [BknBackend.Rule.InternalError]
 Description = "内部错误"
 Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
@@ -100,18 +112,8 @@ Description = "按ID获取规则失败"
 Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
 ErrorLink = ""
 
-[BknBackend.Rule.InternalError.EvaluateFailed]
-Description = "规则试跑失败"
-Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
-ErrorLink = ""
-
-[BknBackend.Rule.InternalError.ExecuteFailed]
-Description = "规则执行失败"
-Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
-ErrorLink = ""
-
-[BknBackend.Rule.InternalError.GetRuleExecutionsFailed]
-Description = "获取规则执行记录失败"
+[BknBackend.Rule.InternalError.TestFailed]
+Description = "规则测试失败"
 Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
 ErrorLink = ""
 

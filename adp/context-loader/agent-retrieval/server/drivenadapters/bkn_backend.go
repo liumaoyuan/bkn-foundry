@@ -112,6 +112,229 @@ func (b *bknBackendAccess) ListKnowledgeNetworks(ctx context.Context, req *inter
 	return resp, nil
 }
 
+// ListRules lists one page of the rules defined on a knowledge network branch.
+//
+// The list endpoint answers with full definitions, but a caller without rule ids
+// needs something to choose by and then name; the ordered branches would turn a
+// page of rules into the network's whole rule book. Each entry is therefore
+// reduced to a summary here, and get_rule returns the definition.
+func (b *bknBackendAccess) ListRules(ctx context.Context, req *interfaces.ListRulesReq) (*interfaces.ListRulesResp, error) {
+	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/rules", b.baseURL, url.PathEscape(req.KnID))
+
+	query := url.Values{}
+	if req.Branch != "" {
+		query.Set("branch", req.Branch)
+	}
+	if req.NamePattern != "" {
+		query.Set("name_pattern", req.NamePattern)
+	}
+	if req.ObjectTypeID != "" {
+		query.Set("object_type_id", req.ObjectTypeID)
+	}
+	if req.Status != "" {
+		query.Set("status", req.Status)
+	}
+	if req.Sort != "" {
+		query.Set("sort", req.Sort)
+	}
+	if req.Direction != "" {
+		query.Set("direction", req.Direction)
+	}
+	query.Set("offset", strconv.Itoa(req.Offset))
+	query.Set("limit", strconv.Itoa(req.Limit))
+
+	page := &knPagedEnvelope[*interfaces.RuleDefinition]{}
+	if err := b.getKnowledgeNetworkJSON(ctx, src, "bkn.rule.list", query, page); err != nil {
+		return nil, err
+	}
+	resp := &interfaces.ListRulesResp{KnID: req.KnID, TotalCount: page.TotalCount}
+	for _, rule := range page.Entries {
+		if rule != nil {
+			resp.Entries = append(resp.Entries, ruleSummaryFrom(rule))
+		}
+	}
+	return resp, nil
+}
+
+// ruleSummaryFrom reduces a definition to the fields list_rules publishes.
+func ruleSummaryFrom(rule *interfaces.RuleDefinition) *interfaces.RuleSummary {
+	return &interfaces.RuleSummary{
+		ID:             rule.ID,
+		Name:           rule.Name,
+		Comment:        rule.Comment,
+		Tags:           rule.Tags,
+		ObjectTypeID:   rule.ObjectTypeID,
+		ConclusionType: rule.ConclusionType,
+		EnumOptions:    rule.EnumOptions,
+		DefaultResult:  rule.DefaultResult,
+		Level:          rule.Level,
+		Status:         rule.Status,
+		RuleVersion:    rule.RuleVersion,
+		UpdateTime:     rule.UpdateTime,
+	}
+}
+
+// GetRuleDetail reads one rule's full definition, including its ordered
+// branches. bkn-backend answers a missing rule with 404, which is carried
+// through as its own error rather than an empty definition.
+func (b *bknBackendAccess) GetRuleDetail(ctx context.Context, req *interfaces.GetRuleReq) (*interfaces.RuleDefinition, error) {
+	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/rules/%s",
+		b.baseURL, url.PathEscape(req.KnID), url.PathEscape(req.RuleID))
+
+	query := url.Values{}
+	if req.Branch != "" {
+		query.Set("branch", req.Branch)
+	}
+
+	envelope := &knListEnvelope[*interfaces.RuleDefinition]{}
+	if err := b.getKnowledgeNetworkJSON(ctx, src, "bkn.rule.get", query, envelope); err != nil {
+		return nil, err
+	}
+	if len(envelope.Entries) == 0 || envelope.Entries[0] == nil {
+		return nil, infraErr.DefaultHTTPError(ctx, http.StatusNotFound,
+			fmt.Sprintf("[BknBackendAccess] rule %s not found in knowledge network %s", req.RuleID, req.KnID))
+	}
+	return envelope.Entries[0], nil
+}
+
+// TestRule asks bkn-backend to evaluate one rule. The caller's identity travels
+// in the forwarded headers, so the rule's view authorization is the caller's
+// own; a test reads data but writes nothing.
+//
+// primary_key_values keeps whatever precision arrived: the MCP argument binder
+// decodes it with json.Number, and the body is written back as a number literal,
+// so a large numeric key still matches the row it names.
+func (b *bknBackendAccess) TestRule(ctx context.Context, req *interfaces.TestRuleReq) (*interfaces.RuleTestResult, error) {
+	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/rules/%s/test",
+		b.baseURL, url.PathEscape(req.KnID), url.PathEscape(req.RuleID))
+	if req.Branch != "" {
+		src = fmt.Sprintf("%s?branch=%s", src, url.QueryEscape(req.Branch))
+	}
+	header := common.GetHeaderForChildOperation(ctx, "bkn.rule.test", 1)
+	header[rest.ContentTypeKey] = rest.ContentTypeJSON
+
+	body := struct {
+		Branch           string          `json:"branch,omitempty"`
+		PrimaryKeyValues map[string]any  `json:"primary_key_values,omitempty"`
+		Filter           json.RawMessage `json:"filter,omitempty"`
+		Limit            int             `json:"limit,omitempty"`
+		TraceLimit       *int            `json:"trace_limit,omitempty"`
+		IncludeSource    bool            `json:"include_source,omitempty"`
+	}{
+		Branch:           req.Branch,
+		PrimaryKeyValues: req.PrimaryKeyValues,
+		Filter:           req.Filter,
+		Limit:            req.Limit,
+		TraceLimit:       req.TraceLimit,
+		IncludeSource:    req.IncludeSource,
+	}
+
+	respCode, respBody, err := b.httpClient.PostNoUnmarshal(ctx, src, header, body)
+	if err != nil {
+		b.logger.WithContext(ctx).Errorf("[BknBackendAccess] TestRule request failed, err: %v", err)
+		return nil, infraErr.DefaultHTTPError(ctx, respCode,
+			fmt.Sprintf("[BknBackendAccess] TestRule request failed, err: %v", err))
+	}
+
+	if (respCode < http.StatusOK) || (respCode >= http.StatusMultipleChoices) {
+		// A 404 names the instance that was not found, and a 400 names the
+		// invalid parameter, so the code and description are carried through:
+		// "instance not found" and "invalid primary key" are different answers.
+		var baseError interfaces.KnBaseError
+		if err := sonic.Unmarshal(respBody, &baseError); err != nil {
+			b.logger.Errorf("[BknBackendAccess] TestRule unmarshal KnBaseError failed: %v\n", err)
+			return nil, infraErr.DefaultHTTPError(ctx, respCode,
+				fmt.Sprintf("[BknBackendAccess] TestRule failed, [%s]", src))
+		}
+		return nil, &infraErr.HTTPError{
+			HTTPCode:     respCode,
+			Code:         baseError.ErrorCode,
+			Description:  baseError.Description,
+			Solution:     baseError.Solution,
+			ErrorLink:    baseError.ErrorLink,
+			ErrorDetails: baseError.ErrorDetails,
+		}
+	}
+
+	resp := &interfaces.RuleTestResult{}
+	if len(respBody) == 0 {
+		return resp, nil
+	}
+	if err := sonic.Unmarshal(respBody, resp); err != nil {
+		b.logger.Errorf("[BknBackendAccess] TestRule unmarshal response failed: %v\n", err)
+		return nil, err
+	}
+	return resp, nil
+}
+
+// UpdateObjectInstanceProperty writes property values back into one instance.
+// It is the only write on this client: the caller's identity travels in the
+// forwarded headers, so bkn-backend authorizes modify on the object type and
+// vega-backend authorizes data_write on the dataset as the same caller.
+//
+// Values keep whatever precision arrived: primary_key_values and property_values
+// are decoded with json.Number and written back as number literals, so a large
+// numeric key or value is not rounded on the way through.
+func (b *bknBackendAccess) UpdateObjectInstanceProperty(ctx context.Context,
+	req *interfaces.UpdateObjectInstancePropertyReq) (*interfaces.UpdateObjectInstancePropertyResult, error) {
+	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/object-types/%s/instances",
+		b.baseURL, url.PathEscape(req.KnID), url.PathEscape(req.OtID))
+	if req.Branch != "" {
+		src = fmt.Sprintf("%s?branch=%s", src, url.QueryEscape(req.Branch))
+	}
+	header := common.GetHeaderForChildOperation(ctx, "bkn.object_instance.update_property", 1)
+	header[rest.ContentTypeKey] = rest.ContentTypeJSON
+
+	body := struct {
+		Branch                string         `json:"branch,omitempty"`
+		PrimaryKeyValues      map[string]any `json:"primary_key_values"`
+		Properties            map[string]any `json:"properties"`
+		ExpectedCurrentValues map[string]any `json:"expected_current_values,omitempty"`
+	}{
+		Branch:                req.Branch,
+		PrimaryKeyValues:      req.PrimaryKeyValues,
+		Properties:            req.PropertyValues,
+		ExpectedCurrentValues: req.ExpectedCurrentValues,
+	}
+
+	respCode, respBody, err := b.httpClient.PatchNoUnmarshal(ctx, src, header, body)
+	if err != nil {
+		b.logger.WithContext(ctx).Errorf("[BknBackendAccess] UpdateObjectInstanceProperty request failed, err: %v", err)
+		return nil, infraErr.DefaultHTTPError(ctx, respCode,
+			fmt.Sprintf("[BknBackendAccess] UpdateObjectInstanceProperty request failed, err: %v", err))
+	}
+
+	if (respCode < http.StatusOK) || (respCode >= http.StatusMultipleChoices) {
+		// 400, 404 and 409 each answer a different question - a bad property,
+		// an instance that does not exist, a primary key that no longer matches
+		// the expected value - so the code and description are carried through.
+		var baseError interfaces.KnBaseError
+		if err := sonic.Unmarshal(respBody, &baseError); err != nil {
+			b.logger.Errorf("[BknBackendAccess] UpdateObjectInstanceProperty unmarshal KnBaseError failed: %v\n", err)
+			return nil, infraErr.DefaultHTTPError(ctx, respCode,
+				fmt.Sprintf("[BknBackendAccess] UpdateObjectInstanceProperty failed, [%s]", src))
+		}
+		return nil, &infraErr.HTTPError{
+			HTTPCode:     respCode,
+			Code:         baseError.ErrorCode,
+			Description:  baseError.Description,
+			Solution:     baseError.Solution,
+			ErrorLink:    baseError.ErrorLink,
+			ErrorDetails: baseError.ErrorDetails,
+		}
+	}
+
+	resp := &interfaces.UpdateObjectInstancePropertyResult{}
+	if len(respBody) == 0 {
+		return resp, nil
+	}
+	if err := sonic.Unmarshal(respBody, resp); err != nil {
+		b.logger.Errorf("[BknBackendAccess] UpdateObjectInstanceProperty unmarshal response failed: %v\n", err)
+		return nil, err
+	}
+	return resp, nil
+}
+
 // GetKnowledgeNetworkDetail assembles the concept model of a knowledge network as the caller may
 // see it: the network record plus its concept groups, object types, relation types and action
 // types.

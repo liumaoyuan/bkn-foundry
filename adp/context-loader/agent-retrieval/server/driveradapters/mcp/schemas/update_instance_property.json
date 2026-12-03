@@ -1,0 +1,73 @@
+{
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "response_format": {
+        "type": "string",
+        "enum": [
+          "json",
+          "toon"
+        ],
+        "default": "toon",
+        "description": "文本格式：json 或 toon，默认 toon"
+      },
+      "kn_id": {
+        "type": "string",
+        "description": "知识网络 ID，取自 list_knowledge_networks"
+      },
+      "ot_id": {
+        "type": "string",
+        "description": "对象类 ID，取自 get_object_types"
+      },
+      "branch": {
+        "type": "string",
+        "description": "知识网络分支，默认 main"
+      },
+      "primary_key_values": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "实例主键属性名到值的映射，例如 {\"order_id\": \"o-1\"}。复合主键须全部提供，服务端按 AND 组合；主键不存在时不会创建实例。"
+      },
+      "property_values": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "要写入的属性名到新值的映射，键为对象类属性名。只更新给出的属性，其余属性保持原值；主键属性不可更新。"
+      },
+      "expected_current_values": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "可选。属性名到期望当前值的映射，键必须是 property_values 的子集。当前值与期望值不一致时返回 409 且不写入。这是尽力而为的并发保护，不是原子比较交换。"
+      }
+    },
+    "required": [
+      "kn_id",
+      "ot_id",
+      "primary_key_values",
+      "property_values"
+    ]
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "instance_id": {
+        "type": "string",
+        "description": "被更新实例的存储文档 ID"
+      },
+      "primary_key_values": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "定位实例所用的主键值"
+      },
+      "updated_properties": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "写入后的属性值（已按声明类型归一化）"
+      },
+      "previous_values": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "写入前的属性值"
+      }
+    }
+  }
+}

@@ -718,6 +718,43 @@ func (vba *vegaBackendAccess) WriteDatasetDocument(ctx context.Context, datasetI
 	return nil
 }
 
+// PatchDatasetDocument applies a partial update to one dataset document. The status is kept in a
+// VegaStatusError so a caller can tell a refused write apart from a missing document or an
+// outage, while the patch values themselves never reach the error.
+func (vba *vegaBackendAccess) PatchDatasetDocument(ctx context.Context, datasetID, docID string, patch map[string]any) error {
+	ctx, span := oteltrace.StartNamedClientSpan(ctx, "driven layer: Patch dataset document")
+	defer span.End()
+
+	span.SetAttributes(attr.Key("dataset_id").String(datasetID))
+	httpURL := fmt.Sprintf("%s/resources/%s/data/%s", vba.baseUrl, url.PathEscape(datasetID), url.PathEscape(docID))
+	oteltrace.AddAttrs4InternalHttp(span, oteltrace.TraceAttrs{
+		HttpUrl:         httpURL,
+		HttpMethod:      http.MethodPatch,
+		HttpContentType: rest.ContentTypeJson,
+	})
+
+	respCode, respData, err := vba.httpClient.PatchNoUnmarshal(ctx, httpURL,
+		vba.buildDatasetDataHeaders(ctx, datasetID), patch)
+	logger.Debugf("PatchDatasetDocument finished, document_id is [%s], response code is [%d], %s",
+		docID, respCode, common.SafeErrorSummary(err))
+	if err != nil {
+		safeErr := fmt.Errorf("vega dependency request failed")
+		common.LogSafeError(ctx, "PatchDatasetDocument failed: "+common.SafeErrorSummary(err), safeErr)
+		oteltrace.AddHttpAttrs4Error(span, respCode, "InternalError", "Http patch dataset document failed")
+		return safeErr
+	}
+	if respCode != http.StatusOK {
+		statusErr := &interfaces.VegaStatusError{Operation: "PatchDatasetDocument", HTTPStatus: respCode}
+		common.LogSafeError(ctx, "PatchDatasetDocument failed", statusErr)
+		logger.Debugf("PatchDatasetDocument response: %s", common.SafeTextSummary("response", string(respData)))
+		oteltrace.AddHttpAttrs4Error(span, respCode, "InternalError", "Http status is not 200")
+		return statusErr
+	}
+
+	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
+	return nil
+}
+
 // buildUserHeaders is buildHeaders without the admin fallback.
 //
 // buildHeaders substitutes the admin account when the context carries no

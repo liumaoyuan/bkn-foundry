@@ -205,9 +205,7 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 		apiV1.PUT("/knowledge-networks/:kn_id/rules/:rule_ids", r.verifyJsonContentType(), r.UpdateRuleByEx)
 		apiV1.DELETE("/knowledge-networks/:kn_id/rules/:rule_ids", r.DeleteRules)
 		apiV1.GET("/knowledge-networks/:kn_id/rules/:rule_ids", r.GetRulesByEx)
-		apiV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/evaluate", r.EvaluateRuleByEx)
-		apiV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/execute", r.ExecuteRuleByEx)
-		apiV1.GET("/knowledge-networks/:kn_id/rules/:rule_ids/executions", r.ListRuleExecutionsByEx)
+		apiV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/test", r.TestRuleByEx)
 
 		// Value types.
 		apiV1.POST("/knowledge-networks/:kn_id/value-types", r.verifyJsonContentType(), r.CreateValueTypesByEx)
@@ -259,6 +257,14 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 	bknApiInV1.POST("/knowledge-networks/:kn_id/proxy-account/deletion/finalize", r.FinalizeKNProxyDeletion)
 	bknApiInV1.POST("/proxy-accounts/reconcile", r.ReconcileKNProxies)
 	bknApiInV1.GET("/authorization-resources", r.ListAuthorizationResources)
+	// Rules are read and tested through internal callers only; the rule tools of the MCP service
+	// are their only consumers.
+	bknApiInV1.GET("/knowledge-networks/:kn_id/rules", r.ListRulesByIn)
+	bknApiInV1.GET("/knowledge-networks/:kn_id/rules/:rule_ids", r.GetRulesByIn)
+	bknApiInV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/test", r.TestRuleByIn)
+	// Instance property write-back is called by the MCP service only: it needs both modify
+	// permission on the object type and data_write on the dataset behind it.
+	bknApiInV1.PATCH("/knowledge-networks/:kn_id/object-types/:ot_id/instances", r.verifyJsonContentType(), r.UpdateObjectInstancePropertiesByIn)
 
 	for _, apiInV1 := range []*gin.RouterGroup{bknApiInV1, otlApiInV1} {
 		// Knowledge networks.

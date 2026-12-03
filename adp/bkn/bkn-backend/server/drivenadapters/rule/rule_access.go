@@ -27,10 +27,8 @@ import (
 
 const (
 	RULE_DEFINITION_TABLE_NAME = "t_rule_definition"
-	RULE_EXECUTION_TABLE_NAME  = "t_rule_execution"
 
-	ruleInsertBatchSize   = 200
-	ruleKeyQueryBatchSize = 500
+	ruleInsertBatchSize = 200
 )
 
 var (
@@ -59,14 +57,6 @@ var ruleDefinitionColumns = []string{
 	"f_trigger_condition", "f_condition", "f_conclusion_type",
 	"f_enum_options", "f_branches", "f_default_result", "f_action_config",
 	"f_title_template", "f_message_template", "f_level", "f_status", "f_rule_version",
-	"f_creator", "f_creator_type", "f_create_time", "f_updater", "f_updater_type", "f_update_time",
-}
-
-var ruleExecutionColumns = []string{
-	"f_id", "f_kn_id", "f_branch", "f_batch_id", "f_rule_id", "f_rule_version",
-	"f_instance_id", "f_evaluation_time", "f_trigger_source", "f_matched",
-	"f_result", "f_result_label", "f_branch_index", "f_status",
-	"f_error_message", "f_trace",
 	"f_creator", "f_creator_type", "f_create_time", "f_updater", "f_updater_type", "f_update_time",
 }
 
@@ -401,208 +391,12 @@ func (ra *ruleAccess) DeleteRulesByIDs(ctx context.Context, tx *sql.Tx, knID str
 	return rowsAffected, nil
 }
 
-func (ra *ruleAccess) BatchInsertRuleExecutions(ctx context.Context, tx *sql.Tx, executions []*interfaces.RuleExecution) error {
-	_, span := oteltrace.StartNamedClientSpan(ctx, "BatchInsertRuleExecutions")
-	defer span.End()
-	span.SetAttributes(attr.Int("execution_count", len(executions)))
-
-	for start := 0; start < len(executions); start += ruleInsertBatchSize {
-		end := min(start+ruleInsertBatchSize, len(executions))
-		builder := sq.Insert(RULE_EXECUTION_TABLE_NAME).Columns(ruleExecutionColumns...)
-		for _, execution := range executions[start:end] {
-			builder = builder.Values(ruleExecutionInsertValues(execution)...)
-		}
-		sqlStr, vals, err := builder.ToSql()
-		if err != nil {
-			span.SetStatus(codes.Error, "Build sql failed")
-			return err
-		}
-		otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
-		if _, err = tx.Exec(sqlStr, vals...); err != nil {
-			span.SetStatus(codes.Error, "Insert data failed")
-			return err
-		}
-	}
-	span.SetStatus(codes.Ok, "")
-	return nil
-}
-
-func ruleExecutionInsertValues(execution *interfaces.RuleExecution) []any {
-	matched := 0
-	if execution.Matched {
-		matched = 1
-	}
-	return []any{
-		execution.ExecutionID, execution.KNID, execution.Branch, execution.BatchID,
-		execution.RuleID, execution.RuleVersion, execution.InstanceID, execution.EvaluationTime,
-		execution.TriggerSource, matched,
-		execution.Result, execution.ResultLabel, execution.BranchIndex,
-		execution.Status, execution.ErrorMessage, execution.Trace,
-		execution.Creator.ID, execution.Creator.Type, execution.CreateTime,
-		execution.Updater.ID, execution.Updater.Type, execution.UpdateTime,
-	}
-}
-
-func (ra *ruleAccess) ListRuleExecutions(ctx context.Context, query interfaces.RuleExecutionsQueryParams) ([]*interfaces.RuleExecution, error) {
-	_, span := oteltrace.StartNamedClientSpan(ctx, "ListRuleExecutions")
-	defer span.End()
-
-	subBuilder := sq.Select(ruleExecutionColumns...).From(RULE_EXECUTION_TABLE_NAME)
-	builder := processRuleExecutionQueryCondition(query, subBuilder)
-	if query.Sort != "" {
-		direction := query.Direction
-		if direction == "" {
-			direction = interfaces.DESC_DIRECTION
-		}
-		orderBy, err := common.SafeOrderBy(query.Sort, direction)
-		if err != nil {
-			return nil, err
-		}
-		builder = builder.OrderBy(orderBy)
-	}
-	if query.Limit > 0 {
-		builder = builder.Limit(uint64(query.Limit))
-		if query.Offset > 0 {
-			builder = builder.Offset(uint64(query.Offset))
-		}
-	}
-
-	sqlStr, vals, err := builder.ToSql()
-	if err != nil {
-		span.SetStatus(codes.Error, "Build sql failed")
-		return nil, err
-	}
-
-	rows, err := ra.db.Query(sqlStr, vals...)
-	if err != nil {
-		span.SetStatus(codes.Error, "Query data failed")
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-
-	executions := []*interfaces.RuleExecution{}
-	for rows.Next() {
-		execution := &interfaces.RuleExecution{}
-		var matched int
-		var errorMessage sql.NullString
-		var trace sql.NullString
-		if err = rows.Scan(
-			&execution.ExecutionID, &execution.KNID, &execution.Branch, &execution.BatchID,
-			&execution.RuleID, &execution.RuleVersion, &execution.InstanceID, &execution.EvaluationTime,
-			&execution.TriggerSource, &matched,
-			&execution.Result, &execution.ResultLabel, &execution.BranchIndex,
-			&execution.Status, &errorMessage, &trace,
-			&execution.Creator.ID, &execution.Creator.Type, &execution.CreateTime,
-			&execution.Updater.ID, &execution.Updater.Type, &execution.UpdateTime,
-		); err != nil {
-			span.SetStatus(codes.Error, "Scan data failed")
-			return nil, err
-		}
-		execution.Matched = matched == 1
-		execution.ErrorMessage = errorMessage.String
-		execution.Trace = trace.String
-		executions = append(executions, execution)
-	}
-	if err = rows.Err(); err != nil {
-		span.SetStatus(codes.Error, "Iterate data failed")
-		return nil, err
-	}
-	span.SetStatus(codes.Ok, "")
-	return executions, nil
-}
-
-func (ra *ruleAccess) GetRuleExecutionsTotal(ctx context.Context, query interfaces.RuleExecutionsQueryParams) (int, error) {
-	_, span := oteltrace.StartNamedClientSpan(ctx, "GetRuleExecutionsTotal")
-	defer span.End()
-
-	builder := processRuleExecutionQueryCondition(query, sq.Select("COUNT(f_id)").From(RULE_EXECUTION_TABLE_NAME))
-	sqlStr, vals, err := builder.ToSql()
-	if err != nil {
-		span.SetStatus(codes.Error, "Build sql failed")
-		return 0, err
-	}
-
-	var total int
-	if err = ra.db.QueryRow(sqlStr, vals...).Scan(&total); err != nil {
-		span.SetStatus(codes.Error, "Query data failed")
-		return 0, err
-	}
-	span.SetStatus(codes.Ok, "")
-	return total, nil
-}
-
-func (ra *ruleAccess) FindRuleExecutionKeys(ctx context.Context, knID string, branch string, ruleID string,
-	ruleVersion int, evaluationTime int64, instanceIDs []string) (map[string]struct{}, error) {
-	_, span := oteltrace.StartNamedClientSpan(ctx, "FindRuleExecutionKeys")
-	defer span.End()
-
-	result := make(map[string]struct{}, len(instanceIDs))
-	for start := 0; start < len(instanceIDs); start += ruleKeyQueryBatchSize {
-		end := min(start+ruleKeyQueryBatchSize, len(instanceIDs))
-		sqlStr, vals, err := sq.Select("f_instance_id").From(RULE_EXECUTION_TABLE_NAME).
-			Where(sq.Eq{"f_kn_id": knID}).
-			Where(sq.Eq{"f_branch": branch}).
-			Where(sq.Eq{"f_rule_id": ruleID}).
-			Where(sq.Eq{"f_rule_version": ruleVersion}).
-			Where(sq.Eq{"f_evaluation_time": evaluationTime}).
-			Where(sq.Eq{"f_instance_id": instanceIDs[start:end]}).
-			ToSql()
-		if err != nil {
-			span.SetStatus(codes.Error, "Build sql failed")
-			return nil, err
-		}
-		rows, err := ra.db.Query(sqlStr, vals...)
-		if err != nil {
-			span.SetStatus(codes.Error, "Query data failed")
-			return nil, err
-		}
-		for rows.Next() {
-			var instanceID string
-			if err = rows.Scan(&instanceID); err != nil {
-				_ = rows.Close()
-				span.SetStatus(codes.Error, "Scan data failed")
-				return nil, err
-			}
-			result[instanceID] = struct{}{}
-		}
-		if err = rows.Err(); err != nil {
-			_ = rows.Close()
-			span.SetStatus(codes.Error, "Iterate data failed")
-			return nil, err
-		}
-		_ = rows.Close()
-	}
-	span.SetStatus(codes.Ok, "")
-	return result, nil
-}
-
 func processRuleDefinitionQueryCondition(query interfaces.RuleDefinitionsQueryParams, builder sq.SelectBuilder) sq.SelectBuilder {
 	if query.NamePattern != "" {
 		builder = builder.Where(sq.Expr("(instr(f_name, ?) > 0 OR instr(f_id, ?) > 0)", query.NamePattern, query.NamePattern))
 	}
 	if query.ObjectTypeID != "" {
 		builder = builder.Where(sq.Eq{"f_object_type_id": query.ObjectTypeID})
-	}
-	if query.Status != "" {
-		builder = builder.Where(sq.Eq{"f_status": query.Status})
-	}
-	if query.KNID != "" {
-		builder = builder.Where(sq.Eq{"f_kn_id": query.KNID})
-	}
-	if query.Branch != "" {
-		builder = builder.Where(sq.Eq{"f_branch": query.Branch})
-	} else {
-		builder = builder.Where(sq.Eq{"f_branch": interfaces.MAIN_BRANCH})
-	}
-	return builder
-}
-
-func processRuleExecutionQueryCondition(query interfaces.RuleExecutionsQueryParams, builder sq.SelectBuilder) sq.SelectBuilder {
-	if query.RuleID != "" {
-		builder = builder.Where(sq.Eq{"f_rule_id": query.RuleID})
-	}
-	if query.BatchID != "" {
-		builder = builder.Where(sq.Eq{"f_batch_id": query.BatchID})
 	}
 	if query.Status != "" {
 		builder = builder.Where(sq.Eq{"f_status": query.Status})

@@ -167,6 +167,8 @@ type IndexConnector interface {
 	DeleteDocument(ctx context.Context, indexName string, docID string) error
 	// UpsertDocuments updates documents using the id and document in each request, creating missing documents and returning successfully processed IDs.
 	UpsertDocuments(ctx context.Context, indexName string, updateRequests []map[string]any) ([]string, error)
+	// UpdateDocuments applies partial updates using the id and document in each request, never creating missing documents.
+	UpdateDocuments(ctx context.Context, indexName string, updateRequests []map[string]any) ([]string, error)
 	// DeleteDocuments deletes documents identified by docIDs from the specified index.
 	DeleteDocuments(ctx context.Context, indexName string, docIDs []string) error
 	// DeleteDocumentsByQuery deletes matching documents from the specified index using the query parameters and field definitions.

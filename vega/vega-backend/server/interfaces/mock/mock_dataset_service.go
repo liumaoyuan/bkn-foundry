@@ -185,3 +185,17 @@ func (mr *MockDatasetServiceMockRecorder) Update(ctx, res any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Update", reflect.TypeOf((*MockDatasetService)(nil).Update), ctx, res)
 }
+
+// UpdateDocument mocks base method.
+func (m *MockDatasetService) UpdateDocument(ctx context.Context, res *interfaces.Resource, docID string, patch map[string]any) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateDocument", ctx, res, docID, patch)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// UpdateDocument indicates an expected call of UpdateDocument.
+func (mr *MockDatasetServiceMockRecorder) UpdateDocument(ctx, res, docID, patch any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateDocument", reflect.TypeOf((*MockDatasetService)(nil).UpdateDocument), ctx, res, docID, patch)
+}

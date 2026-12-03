@@ -56,9 +56,11 @@ var communityTools = []string{
 	"get_logic_properties_values",
 	"get_object_types",
 	"get_relation_types",
+	"get_rule",
 	"get_skill_content",
 	"list_action_executions",
 	"list_knowledge_networks",
+	"list_rules",
 	"list_skills",
 	"query_instance_subgraph",
 	"query_metric",
@@ -74,6 +76,12 @@ var communityTools = []string{
 	"search_capabilities",
 	"search_instance",
 	"search_schema",
+	// Rule tools: read-only listing, detail, and test. They join the community
+	// baseline because rule Q&A is core, not a licensed extension.
+	"test_rule",
+	// Instance write-back is core too: a rule conclusion is only useful once it
+	// can be written back, and the write is authorized per caller.
+	"update_instance_property",
 	// execute_skill is not configured by default (MCP_EXECUTE_SKILL_ENABLED), so it is not included in this baseline.
 	// Watched by TestExecuteSkillOnlyAppearsWhenEnabled alone.
 }

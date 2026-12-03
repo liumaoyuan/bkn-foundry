@@ -355,7 +355,9 @@ func TestShippedCompactInstructionsStayWithinBudget(t *testing.T) {
 			if compact == bundle.ServerInstructions() {
 				t.Fatal("compact instructions are the full-profile instructions")
 			}
-			if size := len(compact); size > compactInstructionsBudget {
+			// The budget is about content, not the checkout: counting CRLF bytes
+			// would make a Windows working tree look 16 bytes heavier than CI.
+			if size := len(strings.ReplaceAll(compact, "\r\n", "\n")); size > compactInstructionsBudget {
 				t.Fatalf("compact instructions are %d bytes, over the %d-byte budget", size, compactInstructionsBudget)
 			}
 		})

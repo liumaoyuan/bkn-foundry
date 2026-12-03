@@ -5,9 +5,9 @@ info:
   version: 0.1.0
   description: |-
     Rule management and the simplified rule engine. A rule is bound to one object type and maps an
-    ordered list of condition branches to enum values. Evaluating a rule runs the branches against the
-    object type's instance index; executing it persists one execution row per instance with the
-    returned enum value. Re-executing the same evaluation tick is idempotent.
+    ordered list of condition branches to enum values. Testing a rule runs the branches against the
+    object type's instance index and returns the resulting enum value per instance; it persists
+    nothing.
     All APIs are exposed under /api/bkn-backend/v1 and require OAuth2 authentication; the branch query
     parameter defaults to main.
 security:
@@ -231,7 +231,7 @@ paths:
       tags:
         - Rule
       summary: Delete rules in batch
-      description: Deletes one or more rules by ID list. Execution records are kept.
+      description: Deletes one or more rules by ID list.
       operationId: deleteRules
       security:
         - OAuth2: []
@@ -271,8 +271,7 @@ paths:
         - Rule
       summary: Update a rule
       description: |-
-        Fully updates one rule. Editing increments rule_version, so past executions keep the version
-        they were produced with.
+        Fully updates one rule. Editing increments rule_version.
       operationId: updateRule
       security:
         - OAuth2: []
@@ -318,16 +317,18 @@ paths:
             application/json:
               schema:
                 $ref: "../_shared/errors.yaml#/components/schemas/Error"
-  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rules/{rule_id}/evaluate:
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rules/{rule_id}/test:
     post:
       tags:
         - Rule
-      summary: Dry-run one rule
+      summary: Test one rule
       description: |-
-        Evaluates one rule against the object type's instance index and returns a per-instance trace.
-        Nothing is persisted. The rule must be in enabled status. The scanned instance count is capped
-        by limit (default 1000, max 10000).
-      operationId: evaluateRule
+        Evaluates one rule against the object type's instance index without persisting anything.
+        Supplying primary_key_values tests a single object instance; omitting it evaluates a batch of
+        instances, optionally narrowed by filter. The batch size is capped by limit (default 1000,
+        max 10000) and the returned trace by trace_limit (default 20, max 100). The rule must be in
+        enabled status.
+      operationId: testRule
       security:
         - OAuth2: []
       parameters:
@@ -340,7 +341,7 @@ paths:
         - name: rule_id
           in: path
           required: true
-          description: Rule ID
+          description: Rule ID. Exactly one ID is accepted.
           schema:
             type: string
       requestBody:
@@ -348,16 +349,16 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/RuleEvaluateRequest"
+              $ref: "#/components/schemas/RuleTestRequest"
       responses:
         "200":
           description: ok
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/RuleEvaluateResult"
+                $ref: "#/components/schemas/RuleTestResult"
         "400":
-          description: Rule not enabled or condition invalid
+          description: Rule not enabled, invalid parameter, or invalid condition
           content:
             application/json:
               schema:
@@ -365,153 +366,7 @@ paths:
         "401":
           description: Unauthorized
         "404":
-          description: Knowledge network, rule, or object type index not found
-          content:
-            application/json:
-              schema:
-                $ref: "../_shared/errors.yaml#/components/schemas/Error"
-  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rules/{rule_id}/execute:
-    post:
-      tags:
-        - Rule
-      summary: Execute one rule and persist results
-      description: |-
-        Evaluates one rule and persists one execution row per instance with the returned enum value.
-        A repeat execution at the same evaluation_time reports the existing rows as skipped.
-      operationId: executeRule
-      security:
-        - OAuth2: []
-      parameters:
-        - name: kn_id
-          in: path
-          required: true
-          description: Business knowledge network ID
-          schema:
-            type: string
-        - name: rule_id
-          in: path
-          required: true
-          description: Rule ID
-          schema:
-            type: string
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/RuleExecuteRequest"
-      responses:
-        "200":
-          description: ok
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/RuleExecuteResult"
-        "400":
-          description: Rule not enabled or condition invalid
-          content:
-            application/json:
-              schema:
-                $ref: "../_shared/errors.yaml#/components/schemas/Error"
-        "401":
-          description: Unauthorized
-        "404":
-          description: Knowledge network, rule, or object type index not found
-          content:
-            application/json:
-              schema:
-                $ref: "../_shared/errors.yaml#/components/schemas/Error"
-  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rules/{rule_id}/executions:
-    get:
-      tags:
-        - Rule
-      summary: List executions of one rule
-      description: Lists execution rows newest first, optionally filtered by batch or status.
-      operationId: listRuleExecutions
-      security:
-        - OAuth2: []
-      parameters:
-        - name: kn_id
-          in: path
-          required: true
-          description: Business knowledge network ID
-          schema:
-            type: string
-        - name: rule_id
-          in: path
-          required: true
-          description: Rule ID
-          schema:
-            type: string
-        - name: branch
-          in: query
-          description: Branch name. Defaults to main.
-          schema:
-            type: string
-            default: main
-        - name: batch_id
-          in: query
-          description: Filter by execution batch ID.
-          schema:
-            type: string
-        - name: status
-          in: query
-          description: Filter by execution status.
-          schema:
-            type: string
-            enum:
-              - running
-              - succeeded
-              - failed
-              - skipped
-        - name: offset
-          in: query
-          schema:
-            type: integer
-            format: int64
-            default: 0
-        - name: limit
-          in: query
-          description: Page size in the range [1, 1000]. A value of -1 returns all items without pagination.
-          schema:
-            type: integer
-            format: int64
-            default: 10
-        - name: sort
-          in: query
-          schema:
-            type: string
-            enum:
-              - evaluation_time
-              - create_time
-            default: evaluation_time
-        - name: direction
-          in: query
-          schema:
-            type: string
-            enum:
-              - asc
-              - desc
-            default: desc
-      responses:
-        "200":
-          description: ok
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  entries:
-                    type: array
-                    items:
-                      $ref: "#/components/schemas/RuleExecution"
-                  total_count:
-                    type: integer
-                    format: int64
-        "401":
-          description: Unauthorized
-        "404":
-          description: Knowledge network or rule not found
+          description: Knowledge network, rule, object type index, or test instance not found
           content:
             application/json:
               schema:
@@ -695,15 +550,30 @@ components:
           minItems: 1
           items:
             $ref: "#/components/schemas/RuleInput"
-    RuleEvaluateRequest:
+    RuleTestRequest:
       type: object
       properties:
         branch:
           type: string
-          description: Branch name. Defaults to the branch query parameter.
+          description: Branch name. Defaults to main.
+        primary_key_values:
+          type: object
+          description: >-
+            Primary key property name to value. Supplying this map tests a single object instance
+            and must not be combined with filter. Every primary key of the object type is required.
+          additionalProperties: true
+        filter:
+          $ref: "#/components/schemas/Condition"
         limit:
           type: integer
-          description: Maximum instances to scan. Defaults to 1000, maximum 10000.
+          description: Maximum instances to scan in batch mode. Defaults to 1000, maximum 10000.
+        trace_limit:
+          type: integer
+          description: >-
+            Maximum trace entries to return. Defaults to 20, maximum 100. 0 returns statistics only.
+        include_source:
+          type: boolean
+          description: Single-instance mode only. Whether to return the instance's raw source document.
     RuleEnumOption:
       type: object
       description: One selectable value of an enum conclusion
@@ -730,7 +600,7 @@ components:
         result:
           type: string
           description: One of the rule's enum option codes
-    RuleEvaluateTraceEntry:
+    RuleTestTraceEntry:
       type: object
       properties:
         instance_id:
@@ -742,14 +612,20 @@ components:
         result:
           type: string
           description: Enum result
+        result_label:
+          type: string
+          description: Enum result display name
         branch_index:
           type: integer
           description: Matched branch index; -1 for the default value
-        detail:
-          type: string
-    RuleEvaluateResult:
+    RuleTestResult:
       type: object
       properties:
+        mode:
+          type: string
+          enum:
+            - single
+            - batch
         rule_id:
           type: string
         rule_version:
@@ -758,103 +634,62 @@ components:
           type: string
         index_name:
           type: string
+        default_result:
+          type: string
+          description: Enum value used when no branch matches
         scanned:
           type: integer
+          description: Number of evaluated instances
         matched:
           type: integer
-        trace:
-          type: array
-          items:
-            $ref: "#/components/schemas/RuleEvaluateTraceEntry"
-    RuleExecuteRequest:
-      type: object
-      properties:
-        branch:
-          type: string
-        evaluation_time:
-          type: integer
-          format: int64
-          description: Evaluation tick in Unix milliseconds. Defaults to the current time.
-    RuleExecuteResult:
-      type: object
-      properties:
-        batch_id:
-          type: string
-        evaluation_time:
-          type: integer
-          format: int64
-        scanned:
-          type: integer
-        matched:
-          type: integer
+          description: Number of instances that matched a real branch (excludes the default value)
         result_counts:
           type: object
-          description: Enum value → instance count, returned for enum rules only
+          description: Enum value to instance count, including the default value
           additionalProperties:
             type: integer
-        skipped:
+        branch_counts:
+          type: object
+          description: Branch index to instance count; -1 counts instances that took the default value
+          additionalProperties:
+            type: integer
+        trace_total:
           type: integer
+        trace_truncated:
+          type: boolean
         trace:
           type: array
           items:
-            $ref: "#/components/schemas/RuleEvaluateTraceEntry"
-    RuleExecution:
+            $ref: "#/components/schemas/RuleTestTraceEntry"
+        instance:
+          $ref: "#/components/schemas/RuleTestInstance"
+    RuleTestInstance:
       type: object
+      description: The single instance inspected by a single-instance test
       properties:
-        id:
-          type: string
-        kn_id:
-          type: string
-        branch:
-          type: string
-        batch_id:
-          type: string
-        rule_id:
-          type: string
-        rule_version:
-          type: integer
         instance_id:
           type: string
-        evaluation_time:
-          type: integer
-          format: int64
-        trigger_source:
+        primary_key_values:
+          type: object
+          additionalProperties: true
+        instance_display:
           type: string
-          enum:
-            - manual
-            - schedule
         matched:
           type: boolean
         result:
           type: string
-          description: Enum result
         result_label:
           type: string
-          description: Enum result display name snapshot
         branch_index:
           type: integer
-          description: Matched branch index; -1 for the default value
-        status:
-          type: string
-          enum:
-            - running
-            - succeeded
-            - failed
-            - skipped
-        error_message:
-          type: string
-        trace:
-          type: string
-        creator:
-          $ref: "#/components/schemas/AccountInfo"
-        create_time:
-          type: integer
-          format: int64
-        updater:
-          $ref: "#/components/schemas/AccountInfo"
-        update_time:
-          type: integer
-          format: int64
+        source:
+          type: object
+          description: Raw instance document; returned only when include_source is true
+          additionalProperties: true
+    Condition:
+      type: object
+      description: Recursive condition tree accepted by rule branches and rule tests.
+      properties:
         field:
           type: string
         operation:

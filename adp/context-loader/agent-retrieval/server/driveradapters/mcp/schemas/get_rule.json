@@ -1,0 +1,159 @@
+{
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "response_format": {
+        "type": "string",
+        "enum": [
+          "json",
+          "toon"
+        ],
+        "default": "toon",
+        "description": "文本格式：json 或 toon，默认 toon"
+      },
+      "kn_id": {
+        "type": "string",
+        "description": "知识网络 ID，取自 list_knowledge_networks"
+      },
+      "rule_id": {
+        "type": "string",
+        "description": "规则 ID，取自 list_rules"
+      },
+      "branch": {
+        "type": "string",
+        "description": "知识网络分支，默认 main"
+      }
+    },
+    "required": [
+      "kn_id",
+      "rule_id"
+    ]
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "id": {
+        "type": "string",
+        "description": "规则 ID"
+      },
+      "name": {
+        "type": "string",
+        "description": "规则名称"
+      },
+      "comment": {
+        "type": "string",
+        "description": "规则说明"
+      },
+      "tags": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "标签"
+      },
+      "object_type_id": {
+        "type": "string",
+        "description": "规则绑定的对象类 ID"
+      },
+      "risk_type_id": {
+        "type": "string",
+        "description": "绑定的风险类型 ID"
+      },
+      "trigger_condition": {
+        "type": "string",
+        "description": "触发条件的文字说明"
+      },
+      "condition": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "规则级前置条件树，结构为 {field, operation, value, value_from, sub_conditions}；与每个分支条件同时生效"
+      },
+      "conclusion_type": {
+        "type": "string",
+        "description": "结论类型，当前为 enum"
+      },
+      "enum_options": {
+        "type": "array",
+        "description": "规则可给出的枚举结论",
+        "items": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": "string",
+              "description": "结论值"
+            },
+            "label": {
+              "type": "string",
+              "description": "结论显示名"
+            },
+            "color": {
+              "type": "string",
+              "description": "展示颜色"
+            }
+          }
+        }
+      },
+      "branches": {
+        "type": "array",
+        "description": "有序分支；对每个实例按顺序判定，第一个命中的分支决定结论",
+        "items": {
+          "type": "object",
+          "properties": {
+            "condition": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "分支条件树，结构为 {field, operation, value, value_from, sub_conditions}"
+            },
+            "result": {
+              "type": "string",
+              "description": "该分支命中时给出的结论值，取自 enum_options"
+            }
+          }
+        }
+      },
+      "default_result": {
+        "type": "string",
+        "description": "所有分支都未命中时的默认结论值"
+      },
+      "title_template": {
+        "type": "string",
+        "description": "结论标题模板"
+      },
+      "message_template": {
+        "type": "string",
+        "description": "结论消息模板"
+      },
+      "level": {
+        "type": "string",
+        "description": "规则级别"
+      },
+      "status": {
+        "type": "string",
+        "description": "规则状态：draft / enabled / disabled"
+      },
+      "rule_version": {
+        "type": "integer",
+        "description": "规则版本号"
+      },
+      "creator": {
+        "type": "object",
+        "description": "创建者",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "账号 ID"
+          },
+          "name": {
+            "type": "string",
+            "description": "账号名称"
+          }
+        }
+      },
+      "update_time": {
+        "type": "integer",
+        "description": "最后更新时间（Unix 毫秒）"
+      }
+    },
+    "additionalProperties": true
+  }
+}

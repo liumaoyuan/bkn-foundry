@@ -744,6 +744,175 @@ type ListKnResp struct {
 	TotalCount int64      `json:"total_count"`
 }
 
+// RuleEnumOption is one selectable value of an enum-conclusion rule, with the
+// label and colour the Studio shows. An agent reads label, calls with value.
+type RuleEnumOption struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+	Color string `json:"color,omitempty"`
+}
+
+// RuleBranch maps one ordered condition to an enum result. The first branch
+// whose condition matches the instance wins; the condition is kept as raw JSON
+// because it is the shared condition tree, not a shape this service owns.
+type RuleBranch struct {
+	Condition json.RawMessage `json:"condition,omitempty"`
+	Result    string          `json:"result"`
+}
+
+// RuleSummary is one entry of list_rules: enough to choose a rule and then name
+// it in get_rule or test_rule. Branch conditions are left out on purpose -- they
+// are the rule's definition and belong to get_rule.
+type RuleSummary struct {
+	ID             string            `json:"id"`
+	Name           string            `json:"name"`
+	Comment        string            `json:"comment,omitempty"`
+	Tags           []string          `json:"tags,omitempty"`
+	ObjectTypeID   string            `json:"object_type_id"`
+	ConclusionType string            `json:"conclusion_type,omitempty"`
+	EnumOptions    []*RuleEnumOption `json:"enum_options,omitempty"`
+	DefaultResult  string            `json:"default_result,omitempty"`
+	Level          string            `json:"level,omitempty"`
+	Status         string            `json:"status"`
+	RuleVersion    int               `json:"rule_version,omitempty"`
+	UpdateTime     int64             `json:"update_time,omitempty"`
+}
+
+// RuleDefinition is one rule in full, as get_rule returns it.
+type RuleDefinition struct {
+	ID               string            `json:"id"`
+	Name             string            `json:"name"`
+	Comment          string            `json:"comment,omitempty"`
+	Tags             []string          `json:"tags,omitempty"`
+	ObjectTypeID     string            `json:"object_type_id"`
+	RiskTypeID       string            `json:"risk_type_id,omitempty"`
+	TriggerCondition string            `json:"trigger_condition,omitempty"`
+	Condition        json.RawMessage   `json:"condition,omitempty"`
+	ConclusionType   string            `json:"conclusion_type,omitempty"`
+	EnumOptions      []*RuleEnumOption `json:"enum_options,omitempty"`
+	Branches         []*RuleBranch     `json:"branches,omitempty"`
+	DefaultResult    string            `json:"default_result,omitempty"`
+	TitleTemplate    string            `json:"title_template,omitempty"`
+	MessageTemplate  string            `json:"message_template,omitempty"`
+	Level            string            `json:"level,omitempty"`
+	Status           string            `json:"status"`
+	RuleVersion      int               `json:"rule_version,omitempty"`
+	Creator          *RuleAccount      `json:"creator,omitempty"`
+	UpdateTime       int64             `json:"update_time,omitempty"`
+}
+
+// RuleAccount is the account that owns a rule, reduced to what a caller reads.
+type RuleAccount struct {
+	ID   string `json:"id,omitempty"`
+	Name string `json:"name,omitempty"`
+}
+
+// ListRulesReq describes a rule listing request.
+type ListRulesReq struct {
+	KnID         string `json:"kn_id"`
+	Branch       string `json:"branch,omitempty"`
+	NamePattern  string `json:"name_pattern,omitempty"`
+	ObjectTypeID string `json:"object_type_id,omitempty"`
+	Status       string `json:"status,omitempty"`
+	Offset       int    `json:"offset,omitempty"`
+	Limit        int    `json:"limit,omitempty"`
+	Sort         string `json:"sort,omitempty"`
+	Direction    string `json:"direction,omitempty"`
+}
+
+// ListRulesResp is one page of rules plus the total the caller may see.
+type ListRulesResp struct {
+	KnID       string         `json:"kn_id"`
+	Entries    []*RuleSummary `json:"entries"`
+	TotalCount int64          `json:"total_count"`
+}
+
+// GetRuleReq names one rule to read.
+type GetRuleReq struct {
+	KnID   string `json:"kn_id"`
+	RuleID string `json:"rule_id"`
+	Branch string `json:"branch,omitempty"`
+}
+
+// TestRuleReq asks for one rule test. A non-empty PrimaryKeyValues selects
+// single-instance mode; otherwise the rule is evaluated over a bounded batch,
+// optionally narrowed by Filter.
+type TestRuleReq struct {
+	KnID             string          `json:"kn_id"`
+	RuleID           string          `json:"rule_id"`
+	Branch           string          `json:"branch,omitempty"`
+	PrimaryKeyValues map[string]any  `json:"primary_key_values,omitempty"`
+	Filter           json.RawMessage `json:"filter,omitempty"`
+	Limit            int             `json:"limit,omitempty"`
+	// TraceLimit is a pointer so an absent value means "use the default" while
+	// an explicit zero means "return statistics only".
+	TraceLimit    *int `json:"trace_limit,omitempty"`
+	IncludeSource bool `json:"include_source,omitempty"`
+}
+
+// RuleTestTraceEntry describes one instance in a test trace.
+type RuleTestTraceEntry struct {
+	InstanceID      string `json:"instance_id"`
+	InstanceDisplay string `json:"instance_display"`
+	Matched         bool   `json:"matched"`
+	Result          string `json:"result,omitempty"`
+	ResultLabel     string `json:"result_label,omitempty"`
+	BranchIndex     int    `json:"branch_index"`
+}
+
+// RuleTestInstance is the single instance inspected by a single-instance test.
+type RuleTestInstance struct {
+	InstanceID       string         `json:"instance_id"`
+	PrimaryKeyValues map[string]any `json:"primary_key_values,omitempty"`
+	InstanceDisplay  string         `json:"instance_display"`
+	Matched          bool           `json:"matched"`
+	Result           string         `json:"result,omitempty"`
+	ResultLabel      string         `json:"result_label,omitempty"`
+	BranchIndex      int            `json:"branch_index"`
+	Source           map[string]any `json:"source,omitempty"`
+}
+
+// RuleTestResult is what a rule test returns; nothing is persisted.
+type RuleTestResult struct {
+	Mode           string                `json:"mode"`
+	RuleID         string                `json:"rule_id"`
+	RuleVersion    int                   `json:"rule_version"`
+	ObjectTypeID   string                `json:"object_type_id"`
+	IndexName      string                `json:"index_name"`
+	DefaultResult  string                `json:"default_result,omitempty"`
+	Scanned        int                   `json:"scanned"`
+	Matched        int                   `json:"matched"`
+	ResultCounts   map[string]int        `json:"result_counts"`
+	BranchCounts   map[string]int        `json:"branch_counts"`
+	TraceTotal     int                   `json:"trace_total"`
+	TraceTruncated bool                  `json:"trace_truncated"`
+	Trace          []*RuleTestTraceEntry `json:"trace"`
+	Instance       *RuleTestInstance     `json:"instance,omitempty"`
+}
+
+// UpdateObjectInstancePropertyReq writes property values back into exactly one
+// instance of an object type. The instance is selected by primary-key values,
+// never by a storage document ID; an unknown or missing key is refused, and a
+// key that matches nothing never creates an instance.
+type UpdateObjectInstancePropertyReq struct {
+	KnID                  string         `json:"kn_id"`
+	OtID                  string         `json:"ot_id"`
+	Branch                string         `json:"branch,omitempty"`
+	PrimaryKeyValues      map[string]any `json:"primary_key_values"`
+	PropertyValues        map[string]any `json:"property_values"`
+	ExpectedCurrentValues map[string]any `json:"expected_current_values,omitempty"`
+}
+
+// UpdateObjectInstancePropertyResult reports the write: which document was
+// updated, the values normalized to their declared types, and the values the
+// properties held before.
+type UpdateObjectInstancePropertyResult struct {
+	InstanceID        string         `json:"instance_id"`
+	PrimaryKeyValues  map[string]any `json:"primary_key_values,omitempty"`
+	UpdatedProperties map[string]any `json:"updated_properties,omitempty"`
+	PreviousValues    map[string]any `json:"previous_values,omitempty"`
+}
+
 // CypherQueryReq asks bkn-backend to compile one read-only Cypher query
 // against a knowledge network and run it.
 type CypherQueryReq struct {
@@ -850,6 +1019,23 @@ type BknBackendAccess interface {
 	// object-type recall: the old "no relation type means the whole network" rule made an
 	// unconfigured network look maximally permissive.
 	ListKNCapabilities(ctx context.Context, knID, branch, capabilityType string) ([]*CapabilityRef, error)
+
+	// ListRules lists the rules defined on one knowledge network branch, for a
+	// caller that has no rule ids yet.
+	ListRules(ctx context.Context, req *ListRulesReq) (*ListRulesResp, error)
+	// GetRuleDetail returns one rule's full definition: enum options, ordered
+	// branches and the default conclusion.
+	GetRuleDetail(ctx context.Context, req *GetRuleReq) (*RuleDefinition, error)
+	// TestRule evaluates one rule over a single instance (PrimaryKeyValues set)
+	// or a bounded batch. A test is read-only: nothing is persisted.
+	TestRule(ctx context.Context, req *TestRuleReq) (*RuleTestResult, error)
+
+	// UpdateObjectInstanceProperty writes property values back into one
+	// instance selected by primary key. Unlike every other read tool on this
+	// interface it changes stored data: it needs modify on the object type and
+	// data_write on the dataset behind it.
+	UpdateObjectInstanceProperty(ctx context.Context,
+		req *UpdateObjectInstancePropertyReq) (*UpdateObjectInstancePropertyResult, error)
 }
 
 // KNProxyResolver is implemented by BKN clients used on managed execution

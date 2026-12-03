@@ -2092,6 +2092,21 @@ func (mr *MockIndexConnectorMockRecorder) UpdateIndex(ctx, indexName, properties
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateIndex", reflect.TypeOf((*MockIndexConnector)(nil).UpdateIndex), ctx, indexName, properties)
 }
 
+// UpdateDocuments mocks base method.
+func (m *MockIndexConnector) UpdateDocuments(ctx context.Context, indexName string, updateRequests []map[string]any) ([]string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateDocuments", ctx, indexName, updateRequests)
+	ret0, _ := ret[0].([]string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateDocuments indicates an expected call of UpdateDocuments.
+func (mr *MockIndexConnectorMockRecorder) UpdateDocuments(ctx, indexName, updateRequests any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateDocuments", reflect.TypeOf((*MockIndexConnector)(nil).UpdateDocuments), ctx, indexName, updateRequests)
+}
+
 // UpsertDocuments mocks base method.
 func (m *MockIndexConnector) UpsertDocuments(ctx context.Context, indexName string, updateRequests []map[string]any) ([]string, error) {
 	m.ctrl.T.Helper()

@@ -67,6 +67,10 @@ const (
 	toolKeyExecuteSkill             = "execute_skill"
 	toolKeySearchCapabilities       = "search_capabilities"
 	toolKeyExecuteTool              = "execute_tool"
+	toolKeyListRules                = "list_rules"
+	toolKeyGetRule                  = "get_rule"
+	toolKeyTestRule                 = "test_rule"
+	toolKeyUpdateInstanceProperty   = "update_instance_property"
 	// Bounds the lifetime of mcp-go's in-memory session state.
 	mcpSessionIdleTTL = 30 * time.Minute
 )
@@ -211,6 +215,13 @@ func newMCPServerForProfile(
 		permission.NewKnowledgeNetworkAuthorizer(config.NewConfigLoader())))
 	b.add(toolKeyGetObjectTypes, handleGetObjectTypes(bknBackend, metricsService, schemaAccess))
 	b.add(toolKeyGetRelationTypes, handleGetRelationTypes(bknBackend))
+	b.add(toolKeyListRules, handleListRules(bknBackend))
+	b.add(toolKeyGetRule, handleGetRule(bknBackend))
+	b.add(toolKeyTestRule, handleTestRule(bknBackend))
+	// The one write on the surface: a tool result can be written back into an
+	// instance property, under modify on the object type and data_write on its
+	// dataset.
+	b.add(toolKeyUpdateInstanceProperty, handleUpdateInstanceProperty(bknBackend))
 
 	runSQLService := knrunsql.NewKnRunSQLService()
 	b.add(toolKeyRunSQL, handleRunSQL(runSQLService))

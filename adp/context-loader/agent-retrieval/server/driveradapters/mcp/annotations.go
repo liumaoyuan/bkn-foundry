@@ -42,6 +42,16 @@ func arbitraryEffectTool() mcp.ToolAnnotation {
 	}
 }
 
+// instanceWriteTool annotates a write to one object instance's properties. It
+// overwrites stored values, so it is not read-only and it is destructive; it
+// never leaves the object type's dataset, so the world stays closed.
+func instanceWriteTool() mcp.ToolAnnotation {
+	return mcp.ToolAnnotation{
+		ReadOnlyHint: &annFalse, DestructiveHint: &annTrue,
+		IdempotentHint: &annFalse, OpenWorldHint: &annFalse,
+	}
+}
+
 // lifecycleTool annotates a managed-session transition. It writes, so it is not
 // read-only, but it destroys nothing and never leaves this deployment. Each call
 // advances the session, so it is not idempotent either.
@@ -81,6 +91,12 @@ var toolAnnotations = map[string]func() mcp.ToolAnnotation{
 	toolKeyDrillThroughMetric:       readOnlyTool,
 	toolKeyListResources:            readOnlyTool,
 	toolKeyDescribeResource:         readOnlyTool,
+	toolKeyListRules:                readOnlyTool,
+	toolKeyGetRule:                  readOnlyTool,
+	toolKeyTestRule:                 readOnlyTool,
+
+	// The one instance write: it overwrites stored property values.
+	toolKeyUpdateInstanceProperty: instanceWriteTool,
 
 	// Actions: reading what an action is and what it did is not doing it.
 	toolKeyGetActionInfo:        readOnlyTool,

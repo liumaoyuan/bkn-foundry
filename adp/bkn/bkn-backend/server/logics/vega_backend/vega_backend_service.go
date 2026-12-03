@@ -75,6 +75,10 @@ func (vbs *vegaBackendService) WriteDatasetDocument(ctx context.Context, dataset
 	return vbs.vba.WriteDatasetDocument(ctx, datasetID, docID, document)
 }
 
+func (vbs *vegaBackendService) PatchDatasetDocument(ctx context.Context, datasetID, docID string, patch map[string]any) error {
+	return vbs.vba.PatchDatasetDocument(ctx, datasetID, docID, patch)
+}
+
 func (vbs *vegaBackendService) DeleteDatasetDocumentByID(ctx context.Context, datasetID string, docID string) error {
 	return vbs.vba.DeleteDatasetDocumentByID(ctx, datasetID, docID)
 }

@@ -22,6 +22,8 @@ type DatasetService interface {
 	GetDocuments(ctx context.Context, res *Resource, docIDs []string, ignoreMissing bool) ([]map[string]any, error)
 	CreateDocument(ctx context.Context, res *Resource, document map[string]any) (string, error)
 	ReplaceDocument(ctx context.Context, res *Resource, docID string, document map[string]any) error
+	// UpdateDocument applies a partial update; fields absent from patch keep their stored values.
+	UpdateDocument(ctx context.Context, res *Resource, docID string, patch map[string]any) error
 	// DeleteDocuments deletes documents by unique IDs supplied by the caller.
 	DeleteDocuments(ctx context.Context, res *Resource, docIDs []string, ignoreMissing bool) error
 	DeleteDocumentsByQuery(ctx context.Context, res *Resource, params *ResourceDataQueryParams) error

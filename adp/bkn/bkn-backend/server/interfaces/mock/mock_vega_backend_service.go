@@ -10,10 +10,10 @@
 package mock_interfaces
 
 import (
-	interfaces "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	context "context"
 	reflect "reflect"
 
+	interfaces "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	gomock "go.uber.org/mock/gomock"
 )
 
@@ -185,6 +185,20 @@ func (m *MockVegaBackendService) GetResourcesByIDsAs(ctx context.Context, accoun
 func (mr *MockVegaBackendServiceMockRecorder) GetResourcesByIDsAs(ctx, account, ids any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetResourcesByIDsAs", reflect.TypeOf((*MockVegaBackendService)(nil).GetResourcesByIDsAs), ctx, account, ids)
+}
+
+// PatchDatasetDocument mocks base method.
+func (m *MockVegaBackendService) PatchDatasetDocument(ctx context.Context, datasetID, docID string, patch map[string]any) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PatchDatasetDocument", ctx, datasetID, docID, patch)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// PatchDatasetDocument indicates an expected call of PatchDatasetDocument.
+func (mr *MockVegaBackendServiceMockRecorder) PatchDatasetDocument(ctx, datasetID, docID, patch any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PatchDatasetDocument", reflect.TypeOf((*MockVegaBackendService)(nil).PatchDatasetDocument), ctx, datasetID, docID, patch)
 }
 
 // QueryResourceData mocks base method.

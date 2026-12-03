@@ -22,15 +22,14 @@ const (
 	BknBackend_Rule_LengthExceeded_Name     = "BknBackend.Rule.LengthExceeded.Name"
 
 	// 404
-	BknBackend_Rule_RuleNotFound = "BknBackend.Rule.RuleNotFound"
+	BknBackend_Rule_RuleNotFound     = "BknBackend.Rule.RuleNotFound"
+	BknBackend_Rule_InstanceNotFound = "BknBackend.Rule.InstanceNotFound"
 
 	// 500
-	BknBackend_Rule_InternalError                         = "BknBackend.Rule.InternalError"
-	BknBackend_Rule_InternalError_CheckRuleIfExistFailed  = "BknBackend.Rule.InternalError.CheckRuleIfExistFailed"
-	BknBackend_Rule_InternalError_GetRulesByIDsFailed     = "BknBackend.Rule.InternalError.GetRulesByIDsFailed"
-	BknBackend_Rule_InternalError_EvaluateFailed          = "BknBackend.Rule.InternalError.EvaluateFailed"
-	BknBackend_Rule_InternalError_ExecuteFailed           = "BknBackend.Rule.InternalError.ExecuteFailed"
-	BknBackend_Rule_InternalError_GetRuleExecutionsFailed = "BknBackend.Rule.InternalError.GetRuleExecutionsFailed"
+	BknBackend_Rule_InternalError                        = "BknBackend.Rule.InternalError"
+	BknBackend_Rule_InternalError_CheckRuleIfExistFailed = "BknBackend.Rule.InternalError.CheckRuleIfExistFailed"
+	BknBackend_Rule_InternalError_GetRulesByIDsFailed    = "BknBackend.Rule.InternalError.GetRulesByIDsFailed"
+	BknBackend_Rule_InternalError_TestFailed             = "BknBackend.Rule.InternalError.TestFailed"
 )
 
 var (
@@ -47,11 +46,10 @@ var (
 		BknBackend_Rule_NullParameter_Name,
 		BknBackend_Rule_LengthExceeded_Name,
 		BknBackend_Rule_RuleNotFound,
+		BknBackend_Rule_InstanceNotFound,
 		BknBackend_Rule_InternalError,
 		BknBackend_Rule_InternalError_CheckRuleIfExistFailed,
 		BknBackend_Rule_InternalError_GetRulesByIDsFailed,
-		BknBackend_Rule_InternalError_EvaluateFailed,
-		BknBackend_Rule_InternalError_ExecuteFailed,
-		BknBackend_Rule_InternalError_GetRuleExecutionsFailed,
+		BknBackend_Rule_InternalError_TestFailed,
 	}
 )

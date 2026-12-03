@@ -1,0 +1,194 @@
+{
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "response_format": {
+        "type": "string",
+        "enum": [
+          "json",
+          "toon"
+        ],
+        "default": "toon",
+        "description": "文本格式：json 或 toon，默认 toon"
+      },
+      "kn_id": {
+        "type": "string",
+        "description": "知识网络 ID，取自 list_knowledge_networks"
+      },
+      "rule_id": {
+        "type": "string",
+        "description": "规则 ID，取自 list_rules"
+      },
+      "branch": {
+        "type": "string",
+        "description": "知识网络分支，默认 main"
+      },
+      "primary_key_values": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "单实例模式：对象类主键属性名到值的映射，例如 {\"order_id\": \"o-1\"}。复合主键须全部提供，服务端按 AND 组合；未知主键名会被拒绝。传入该字段即只判定这一个实例，不能与 filter 同时使用。"
+      },
+      "filter": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "批量模式的过滤条件树，结构同对象实例查询：{field, operation, value, value_from, sub_conditions}；operation 支持 and / or / == / != / > / >= / < / <= / in / not_in / like / match 等，子条件放在 sub_conditions。不传则评估全部实例（受 limit 限制）。"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 10000,
+        "description": "批量模式最多评估的实例数，默认 1000，最大 10000"
+      },
+      "trace_limit": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100,
+        "description": "返回的 trace 条数上限，默认 20，最大 100；传 0 只返回统计"
+      },
+      "include_source": {
+        "type": "boolean",
+        "description": "单实例模式是否返回命中实例的原始 source 字段，默认 false"
+      }
+    },
+    "required": [
+      "kn_id",
+      "rule_id"
+    ]
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "mode": {
+        "type": "string",
+        "enum": [
+          "single",
+          "batch"
+        ],
+        "description": "测试模式：single 为单实例判定，batch 为批量评估"
+      },
+      "rule_id": {
+        "type": "string",
+        "description": "规则 ID"
+      },
+      "rule_version": {
+        "type": "integer",
+        "description": "本次测试使用的规则版本号"
+      },
+      "object_type_id": {
+        "type": "string",
+        "description": "规则绑定的对象类 ID"
+      },
+      "index_name": {
+        "type": "string",
+        "description": "对象类数据所在索引名"
+      },
+      "default_result": {
+        "type": "string",
+        "description": "所有分支都未命中时使用的默认结论值"
+      },
+      "scanned": {
+        "type": "integer",
+        "description": "实际评估的实例数"
+      },
+      "matched": {
+        "type": "integer",
+        "description": "命中真实分支（非默认分支）的实例数"
+      },
+      "result_counts": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "integer"
+        },
+        "description": "按结论值统计的实例数，包含默认结论"
+      },
+      "branch_counts": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "integer"
+        },
+        "description": "按分支索引统计的命中数，键为分支下标字符串；-1 表示默认分支"
+      },
+      "trace_total": {
+        "type": "integer",
+        "description": "完整 trace 条数（不受 trace_limit 截断影响）"
+      },
+      "trace_truncated": {
+        "type": "boolean",
+        "description": "trace 是否因 trace_limit 被截断"
+      },
+      "trace": {
+        "type": "array",
+        "description": "实例判定明细，最多 trace_limit 条",
+        "items": {
+          "type": "object",
+          "properties": {
+            "instance_id": {
+              "type": "string",
+              "description": "实例 ID"
+            },
+            "instance_display": {
+              "type": "string",
+              "description": "实例显示名"
+            },
+            "matched": {
+              "type": "boolean",
+              "description": "是否命中真实分支"
+            },
+            "result": {
+              "type": "string",
+              "description": "结论值"
+            },
+            "result_label": {
+              "type": "string",
+              "description": "结论显示名"
+            },
+            "branch_index": {
+              "type": "integer",
+              "description": "命中的分支下标；-1 表示默认分支"
+            }
+          }
+        }
+      },
+      "instance": {
+        "type": "object",
+        "description": "单实例模式判定结果；批量模式不返回",
+        "properties": {
+          "instance_id": {
+            "type": "string",
+            "description": "实例 ID"
+          },
+          "primary_key_values": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "实例主键值"
+          },
+          "instance_display": {
+            "type": "string",
+            "description": "实例显示名"
+          },
+          "matched": {
+            "type": "boolean",
+            "description": "是否命中真实分支"
+          },
+          "result": {
+            "type": "string",
+            "description": "结论值"
+          },
+          "result_label": {
+            "type": "string",
+            "description": "结论显示名"
+          },
+          "branch_index": {
+            "type": "integer",
+            "description": "命中的分支下标；-1 表示默认分支"
+          },
+          "source": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "实例原始字段，仅在 include_source=true 时返回"
+          }
+        }
+      }
+    }
+  }
+}

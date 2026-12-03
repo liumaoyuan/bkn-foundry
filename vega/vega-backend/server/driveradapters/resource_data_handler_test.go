@@ -810,6 +810,43 @@ func Test_ResourceDataRestHandler_PutResourceDataDoc(t *testing.T) {
 	})
 }
 
+func Test_ResourceDataRestHandler_PatchResourceDataDoc(t *testing.T) {
+	restoreGinMode := setGinMode()
+	defer restoreGinMode()
+
+	t.Run("patches document with path id", func(t *testing.T) {
+		engine, rs, ds, _ := setupResourceDataHandlerTest(t)
+		resource := sampleDatasetResource()
+		rs.EXPECT().GetByID(gomock.Any(), "res-1").Return(resource, nil)
+		ds.EXPECT().UpdateDocument(gomock.Any(), resource, "doc-1", map[string]any{"title": "two"}).Return(nil)
+
+		req := httptest.NewRequest(http.MethodPatch, "/api/vega-backend/in/v1/resources/res-1/data/doc-1", strings.NewReader(`{"title":"two"}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusOK, w.Result().StatusCode)
+		assert.Contains(t, w.Body.String(), `"id":"doc-1"`)
+	})
+
+	t.Run("returns an internal error when the update fails", func(t *testing.T) {
+		engine, rs, ds, _ := setupResourceDataHandlerTest(t)
+		resource := sampleDatasetResource()
+		rs.EXPECT().GetByID(gomock.Any(), "res-1").Return(resource, nil)
+		ds.EXPECT().UpdateDocument(gomock.Any(), resource, "doc-1", map[string]any{"title": "two"}).
+			Return(errors.New("index unavailable"))
+
+		req := httptest.NewRequest(http.MethodPatch, "/api/vega-backend/in/v1/resources/res-1/data/doc-1", strings.NewReader(`{"title":"two"}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusInternalServerError, w.Result().StatusCode)
+	})
+}
+
 func Test_ResourceDataRestHandler_DeleteResourceData(t *testing.T) {
 	restoreGinMode := setGinMode()
 	defer restoreGinMode()

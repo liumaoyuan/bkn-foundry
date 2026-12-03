@@ -437,6 +437,73 @@ func (r *restHandler) putResourceDataDoc(c *gin.Context, visitor hydra.Visitor, 
 	rest.ReplyOK(c, http.StatusOK, map[string]any{"id": docID})
 }
 
+// =========================== PATCH /resources/:id/data/:docid ===========================
+
+// PatchResourceDataDocByEx handles PATCH /api/vega-backend/v1/resources/:id/data/:docid (External).
+// Partial single-document update; fields absent from the body keep their stored values.
+func (r *restHandler) PatchResourceDataDocByEx(c *gin.Context) {
+	visitor, err := r.verifyOAuth(rest.GetLanguageCtx(c), c)
+	if err != nil {
+		return
+	}
+	r.patchResourceDataDoc(c, visitor, false)
+}
+
+// PatchResourceDataDocByIn handles PATCH /api/vega-backend/in/v1/resources/:id/data/:docid (Internal).
+func (r *restHandler) PatchResourceDataDocByIn(c *gin.Context) {
+	visitor := visitor.GenerateVisitor(c)
+	// The internal network /in/ is the S2S boundary within the cluster: mark S2S to allow per-account authentication for internal infrastructure resources by default.
+	r.patchResourceDataDoc(c, visitor, true)
+}
+
+// patchResourceDataDoc updates a single document in place. When s2sInternal is true (only for /in/ internal network endpoints),
+// Skip the per-account view_detail check for internal directory resources.
+func (r *restHandler) patchResourceDataDoc(c *gin.Context, visitor hydra.Visitor, s2sInternal bool) {
+	ctx, span := oteltrace.StartServerSpan(c)
+	defer span.End()
+
+	accountInfo := interfaces.AccountInfo{ID: visitor.ID, Type: string(visitor.Type)}
+	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
+	if s2sInternal {
+		ctx = interfaces.WithS2SInternalAccess(ctx)
+	}
+	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
+
+	resource, ok := r.requireDatasetResource(c, ctx, span, c.Param("id"), interfaces.OPERATION_TYPE_DATA_WRITE)
+	if !ok {
+		return
+	}
+
+	docID := strings.TrimSpace(c.Param("docid"))
+	if docID == "" {
+		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_ID).
+			WithErrorDetails("exactly one document id is required")
+		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		rest.ReplyError(c, httpErr)
+		return
+	}
+
+	var patch map[string]any
+	if err := common.BindPreciseJSON(c.Request.Body, &patch); err != nil {
+		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).
+			WithErrorDetails(err.Error())
+		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		rest.ReplyError(c, httpErr)
+		return
+	}
+
+	if err := r.ds.UpdateDocument(ctx, resource, docID, patch); err != nil {
+		httpErr := httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InternalError_UpdateFailed)
+		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		rest.ReplyError(c, httpErr)
+		return
+	}
+
+	logger.Debug("Handler patchResourceDataDoc Success")
+	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
+	rest.ReplyOK(c, http.StatusOK, map[string]any{"id": docID})
+}
+
 // =========================== DELETE /resources/:id/data/:docid ===========================
 
 // DeleteResourceDataByEx handles DELETE /api/vega-backend/v1/resources/:id/data/:docid (External).

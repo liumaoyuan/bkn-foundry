@@ -22,27 +22,27 @@ const (
 	RULE_CONCLUSION_TYPE_ENUM = "enum"
 )
 
-// Rule execution states.
+// Rule test modes. A test with primary key values inspects one instance; otherwise it evaluates a
+// bounded batch of instances.
 const (
-	RULE_EXECUTION_STATUS_RUNNING   = "running"
-	RULE_EXECUTION_STATUS_SUCCEEDED = "succeeded"
-	RULE_EXECUTION_STATUS_FAILED    = "failed"
-	RULE_EXECUTION_STATUS_SKIPPED   = "skipped"
-)
-
-// Rule trigger sources.
-const (
-	RULE_TRIGGER_SOURCE_MANUAL   = "manual"
-	RULE_TRIGGER_SOURCE_SCHEDULE = "schedule"
+	RULE_TEST_MODE_SINGLE = "single"
+	RULE_TEST_MODE_BATCH  = "batch"
 )
 
 const MODULE_TYPE_RULE = "rule"
 
-// RuleEvaluationLimitDefault caps how many instances one evaluation scans.
+// RuleEvaluationLimitDefault caps how many instances one batch test scans.
 const RuleEvaluationLimitDefault = 1000
 
-// RuleEvaluationLimitMax is the hard upper bound of instances one evaluation scans.
+// RuleEvaluationLimitMax is the hard upper bound of instances one batch test scans.
 const RuleEvaluationLimitMax = 10000
+
+// RuleTestTraceLimitDefault caps how many trace entries a test returns unless the caller asks for
+// another limit.
+const RuleTestTraceLimitDefault = 20
+
+// RuleTestTraceLimitMax is the hard upper bound of trace entries a test returns.
+const RuleTestTraceLimitMax = 100
 
 // RuleEnumOption is one selectable value of an enum-conclusion rule.
 type RuleEnumOption struct {
@@ -104,11 +104,6 @@ var (
 		"update_time": "f_update_time",
 		"create_time": "f_create_time",
 	}
-
-	RuleExecutionSort = map[string]string{
-		"evaluation_time": "f_evaluation_time",
-		"create_time":     "f_create_time",
-	}
 )
 
 // RuleDefinitions is a list of rule definitions.
@@ -117,87 +112,55 @@ type RuleDefinitions struct {
 	TotalCount int64             `json:"total_count,omitempty"`
 }
 
-// RuleExecution records one rule × instance × evaluation tick evaluation.
-type RuleExecution struct {
-	ExecutionID    string `json:"id" mapstructure:"id"`
-	KNID           string `json:"kn_id" mapstructure:"kn_id"`
-	Branch         string `json:"branch" mapstructure:"branch"`
-	BatchID        string `json:"batch_id" mapstructure:"batch_id"`
-	RuleID         string `json:"rule_id" mapstructure:"rule_id"`
-	RuleVersion    int    `json:"rule_version" mapstructure:"rule_version"`
-	InstanceID     string `json:"instance_id" mapstructure:"instance_id"`
-	EvaluationTime int64  `json:"evaluation_time" mapstructure:"evaluation_time"`
-	TriggerSource  string `json:"trigger_source" mapstructure:"trigger_source"`
-	Matched        bool   `json:"matched" mapstructure:"matched"`
-	Result         string `json:"result,omitempty" mapstructure:"result"`
-	ResultLabel    string `json:"result_label,omitempty" mapstructure:"result_label"`
-	BranchIndex    int    `json:"branch_index" mapstructure:"branch_index"`
-	Status         string `json:"status" mapstructure:"status"`
-	ErrorMessage   string `json:"error_message,omitempty" mapstructure:"error_message"`
-	Trace          string `json:"trace,omitempty" mapstructure:"trace"`
-
-	Creator    AccountInfo `json:"creator" mapstructure:"creator"`
-	CreateTime int64       `json:"create_time" mapstructure:"create_time"`
-	Updater    AccountInfo `json:"updater" mapstructure:"updater"`
-	UpdateTime int64       `json:"update_time" mapstructure:"update_time"`
+// RuleTestRequest is the body of a rule test. A non-nil PrimaryKeyValues selects single-instance
+// mode; otherwise the rule is evaluated over a bounded batch, optionally narrowed by Filter.
+type RuleTestRequest struct {
+	Branch           string         `json:"branch,omitempty"`
+	PrimaryKeyValues map[string]any `json:"primary_key_values,omitempty"`
+	Filter           *cond.CondCfg  `json:"filter,omitempty"`
+	Limit            int            `json:"limit,omitempty"`
+	// TraceLimit is a pointer so that an absent value means "use the default" while an explicit
+	// zero means "return statistics only".
+	TraceLimit    *int `json:"trace_limit,omitempty"`
+	IncludeSource bool `json:"include_source,omitempty"`
 }
 
-// RuleExecutionsQueryParams contains rule-execution query parameters.
-type RuleExecutionsQueryParams struct {
-	PaginationQueryParameters
-	RuleID  string
-	BatchID string
-	Status  string
-	Branch  string
-	KNID    string
-}
-
-// RuleExecutions is a list of rule executions.
-type RuleExecutions struct {
-	Entries    []*RuleExecution `json:"entries"`
-	TotalCount int64            `json:"total_count,omitempty"`
-}
-
-// RuleEvaluateRequest is the body of a dry-run evaluation.
-type RuleEvaluateRequest struct {
-	Branch string `json:"branch,omitempty"`
-	Limit  int    `json:"limit,omitempty"`
-}
-
-// RuleExecuteRequest is the body of a persisted execution.
-type RuleExecuteRequest struct {
-	Branch         string `json:"branch,omitempty"`
-	EvaluationTime int64  `json:"evaluation_time,omitempty"`
-}
-
-// RuleEvaluateTraceEntry describes one instance in an evaluation trace.
-type RuleEvaluateTraceEntry struct {
+// RuleTestTraceEntry describes one instance in a test trace.
+type RuleTestTraceEntry struct {
 	InstanceID      string `json:"instance_id"`
 	InstanceDisplay string `json:"instance_display"`
 	Matched         bool   `json:"matched"`
 	Result          string `json:"result,omitempty"`
+	ResultLabel     string `json:"result_label,omitempty"`
 	BranchIndex     int    `json:"branch_index"`
-	Detail          string `json:"detail,omitempty"`
 }
 
-// RuleEvaluateResult is returned by a dry-run evaluation; nothing is persisted.
-type RuleEvaluateResult struct {
-	RuleID       string                    `json:"rule_id"`
-	RuleVersion  int                       `json:"rule_version"`
-	ObjectTypeID string                    `json:"object_type_id"`
-	IndexName    string                    `json:"index_name"`
-	Scanned      int                       `json:"scanned"`
-	Matched      int                       `json:"matched"`
-	Trace        []*RuleEvaluateTraceEntry `json:"trace"`
+// RuleTestInstance is the single instance inspected by a single-instance test.
+type RuleTestInstance struct {
+	InstanceID       string         `json:"instance_id"`
+	PrimaryKeyValues map[string]any `json:"primary_key_values,omitempty"`
+	InstanceDisplay  string         `json:"instance_display"`
+	Matched          bool           `json:"matched"`
+	Result           string         `json:"result,omitempty"`
+	ResultLabel      string         `json:"result_label,omitempty"`
+	BranchIndex      int            `json:"branch_index"`
+	Source           map[string]any `json:"source,omitempty"`
 }
 
-// RuleExecuteResult is returned by a persisted execution.
-type RuleExecuteResult struct {
-	BatchID        string                    `json:"batch_id"`
-	EvaluationTime int64                     `json:"evaluation_time"`
-	Scanned        int                       `json:"scanned"`
-	Matched        int                       `json:"matched"`
-	ResultCounts   map[string]int            `json:"result_counts,omitempty"`
-	Skipped        int                       `json:"skipped"`
-	Trace          []*RuleEvaluateTraceEntry `json:"trace"`
+// RuleTestResult is returned by a rule test; nothing is persisted.
+type RuleTestResult struct {
+	Mode           string                `json:"mode"`
+	RuleID         string                `json:"rule_id"`
+	RuleVersion    int                   `json:"rule_version"`
+	ObjectTypeID   string                `json:"object_type_id"`
+	IndexName      string                `json:"index_name"`
+	DefaultResult  string                `json:"default_result,omitempty"`
+	Scanned        int                   `json:"scanned"`
+	Matched        int                   `json:"matched"`
+	ResultCounts   map[string]int        `json:"result_counts"`
+	BranchCounts   map[string]int        `json:"branch_counts"`
+	TraceTotal     int                   `json:"trace_total"`
+	TraceTruncated bool                  `json:"trace_truncated"`
+	Trace          []*RuleTestTraceEntry `json:"trace"`
+	Instance       *RuleTestInstance     `json:"instance,omitempty"`
 }

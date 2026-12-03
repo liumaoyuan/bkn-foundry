@@ -10,11 +10,11 @@
 package mock_interfaces
 
 import (
-	interfaces "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	context "context"
 	sql "database/sql"
 	reflect "reflect"
 
+	interfaces "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	gomock "go.uber.org/mock/gomock"
 )
 
@@ -193,21 +193,6 @@ func (mr *MockKNAccessMockRecorder) GetNeighborPathsBatch(ctx, otIDs, query any)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetNeighborPathsBatch", reflect.TypeOf((*MockKNAccess)(nil).GetNeighborPathsBatch), ctx, otIDs, query)
 }
 
-// ListKNs mocks base method.
-func (m *MockKNAccess) ListKNs(ctx context.Context, query interfaces.KNsQueryParams) ([]*interfaces.KN, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ListKNs", ctx, query)
-	ret0, _ := ret[0].([]*interfaces.KN)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// ListKNs indicates an expected call of ListKNs.
-func (mr *MockKNAccessMockRecorder) ListKNs(ctx, query any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListKNs", reflect.TypeOf((*MockKNAccess)(nil).ListKNs), ctx, query)
-}
-
 // ListAuthorizationResources mocks base method.
 func (m *MockKNAccess) ListAuthorizationResources(ctx context.Context, query interfaces.AuthorizationResourcesQuery) ([]*interfaces.AuthorizationResource, int, error) {
 	m.ctrl.T.Helper()
@@ -237,6 +222,21 @@ func (m *MockKNAccess) ListKNChildResourceCandidates(ctx context.Context, knIDs 
 func (mr *MockKNAccessMockRecorder) ListKNChildResourceCandidates(ctx, knIDs, branch any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListKNChildResourceCandidates", reflect.TypeOf((*MockKNAccess)(nil).ListKNChildResourceCandidates), ctx, knIDs, branch)
+}
+
+// ListKNs mocks base method.
+func (m *MockKNAccess) ListKNs(ctx context.Context, query interfaces.KNsQueryParams) ([]*interfaces.KN, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListKNs", ctx, query)
+	ret0, _ := ret[0].([]*interfaces.KN)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListKNs indicates an expected call of ListKNs.
+func (mr *MockKNAccessMockRecorder) ListKNs(ctx, query any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListKNs", reflect.TypeOf((*MockKNAccess)(nil).ListKNs), ctx, query)
 }
 
 // ListKnSrcs mocks base method.

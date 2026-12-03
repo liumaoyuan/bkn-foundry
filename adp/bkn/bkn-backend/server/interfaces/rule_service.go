@@ -23,10 +23,7 @@ type RuleService interface {
 	UpdateRule(ctx context.Context, tx *sql.Tx, rule *RuleDefinition) error
 	DeleteRulesByIDs(ctx context.Context, tx *sql.Tx, knID string, branch string, ruleIDs []string) error
 
-	// EvaluateRule runs one rule against the object type's instance index without persisting.
-	EvaluateRule(ctx context.Context, knID string, ruleID string, request RuleEvaluateRequest) (*RuleEvaluateResult, error)
-	// ExecuteRule evaluates one rule and persists one execution row per instance.
-	ExecuteRule(ctx context.Context, knID string, ruleID string, request RuleExecuteRequest) (*RuleExecuteResult, error)
-
-	ListRuleExecutions(ctx context.Context, query RuleExecutionsQueryParams) (*RuleExecutions, error)
+	// TestRule runs one rule against the object type's instance index without persisting. It tests a
+	// single instance when primary key values are supplied, and a bounded batch otherwise.
+	TestRule(ctx context.Context, knID string, ruleID string, request RuleTestRequest) (*RuleTestResult, error)
 }

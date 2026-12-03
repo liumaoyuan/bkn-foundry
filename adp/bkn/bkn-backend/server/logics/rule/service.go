@@ -40,6 +40,7 @@ type ruleService struct {
 	ra         interfaces.RuleAccess
 	ota        interfaces.ObjectTypeAccess
 	osa        interfaces.OpenSearchAccess
+	vba        interfaces.VegaBackendAccess
 	ps         interfaces.PermissionService
 }
 
@@ -51,6 +52,7 @@ func NewRuleService(appSetting *common.AppSetting) interfaces.RuleService {
 			ra:         logics.RA,
 			ota:        logics.OTA,
 			osa:        logics.OSA,
+			vba:        logics.VBA,
 			ps:         permission.NewPermissionService(appSetting),
 		}
 	})
@@ -522,22 +524,4 @@ func (rs *ruleService) DeleteRulesByIDs(ctx context.Context, tx *sql.Tx, knID st
 	}
 	span.SetStatus(codes.Ok, "")
 	return nil
-}
-
-func (rs *ruleService) ListRuleExecutions(ctx context.Context, query interfaces.RuleExecutionsQueryParams) (*interfaces.RuleExecutions, error) {
-	_, span := oteltrace.StartNamedInternalSpan(ctx, "ListRuleExecutions")
-	defer span.End()
-
-	list, err := rs.ra.ListRuleExecutions(ctx, query)
-	if err != nil {
-		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
-			berrors.BknBackend_Rule_InternalError_GetRuleExecutionsFailed).WithErrorDetails(err.Error())
-	}
-	total, err := rs.ra.GetRuleExecutionsTotal(ctx, query)
-	if err != nil {
-		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
-			berrors.BknBackend_Rule_InternalError_GetRuleExecutionsFailed).WithErrorDetails(err.Error())
-	}
-	span.SetStatus(codes.Ok, "")
-	return &interfaces.RuleExecutions{Entries: list, TotalCount: int64(total)}, nil
 }

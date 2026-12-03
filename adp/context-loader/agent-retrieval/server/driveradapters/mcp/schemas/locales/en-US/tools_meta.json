@@ -150,6 +150,39 @@
       "next_step": "Once the path is confirmed, fetch instances with query_instance_subgraph."
     }
   },
+  "list_rules": {
+    "title": "Rules",
+    "group_title": "Rules",
+    "description": "List the rules defined on a knowledge network branch (id, name, conclusion options, level, status). A rule maps an object instance to an enum conclusion: its branches are checked in order, the first match decides the conclusion, and the default conclusion applies when none matches. Use this to find a rule id, then get_rule for its definition or test_rule to try it. Only status=enabled rules can be tested.",
+    "gateway": {
+      "summary": "List the rules on a network branch with their object type, conclusions, and status, plus the ids get_rule and test_rule need.",
+      "use_when": "The user asks which rules exist or what they judge, or you need a rule id to read details or run a test.",
+      "not_for": "Judging one instance belongs to test_rule; branch conditions and templates belong to get_rule.",
+      "next_step": "Pass the returned id to get_rule for the full definition, or to test_rule to verify an instance."
+    }
+  },
+  "get_rule": {
+    "title": "Rule Detail",
+    "group_title": "Rules",
+    "description": "Fetch one rule's full definition by id: the enum options (value/label), ordered branch conditions (checked in order, first match wins), the default conclusion, the rule-level precondition and the title/message templates. Use it to explain how a rule decides, or to confirm what test_rule needs. A condition tree is {field, operation, value, value_from, sub_conditions}.",
+    "gateway": {
+      "summary": "Read one rule's full definition: conclusion options, ordered branch conditions, default conclusion, and templates.",
+      "use_when": "You need to explain why a rule concludes what it does, or inspect its branch conditions and template text.",
+      "not_for": "Listing rules starts with list_rules; verifying an instance against the rule belongs to test_rule.",
+      "next_step": "Explain the conclusion from branches[].condition and enum_options, or call test_rule with the instance primary key."
+    }
+  },
+  "test_rule": {
+    "title": "Test Rule",
+    "group_title": "Rules",
+    "description": "Test one rule. Read-only: nothing is persisted and no execution record is created. The rule must be enabled. With primary_key_values (object primary key names to values; supply every key of a composite key, combined with AND) it judges exactly one instance and returns the matched branch, the conclusion and optionally the raw source; without it, it evaluates a bounded batch, optionally narrowed by filter (default at most 1000 instances, bounded by limit), and returns scanned/matched, conclusion and branch counts, and a trace of at most trace_limit entries. A non-existent single instance answers 404.",
+    "gateway": {
+      "summary": "Test one rule read-only: judge a single instance by primary key, or batch-evaluate with a filter and return statistics.",
+      "use_when": "The user gives an object instance (primary key) and wants the rule's conclusion, or wants the conclusion distribution over many instances.",
+      "not_for": "Reading a rule definition belongs to get_rule; querying the instances themselves belongs to query_object_instance.",
+      "next_step": "For one instance pass primary_key_values (primary key name to value); for a batch pass filter and limit; results include branch_index and trace."
+    }
+  },
   "run_sql": {
     "title": "Run SQL",
     "group_title": "Instance Queries",
@@ -316,5 +349,16 @@
     "title": "Run On-demand Tool",
     "group_title": "On-demand Queries",
     "description": "Run one on-demand tool: name is the target tool, and arguments follows the executable arguments schema returned by describe_native_tool, without bkn_context. The target may be any tool this entry does not publish directly, including tools that change data or call external systems (actions, mounted functions and so on), so confirm the user's intent before running one. When the arguments are invalid, the error carries the target's executable arguments schema and the failing fields, so you can fix them and retry. Call the tools this entry publishes directly yourself."
+  },
+  "update_instance_property": {
+    "title": "Update Instance Property",
+    "group_title": "Instance Write-back",
+    "description": "Write one or more property values back into a single instance of an object type. Locate the instance with primary_key_values (object primary key names to values; supply every key of a composite key, combined with AND) and give the new values in property_values. Only the listed properties change and primary-key properties cannot be updated. A key that matches no instance answers 404 and never creates one; a key matching several instances answers 409; optional expected_current_values (each also in property_values) answering a different current value returns 409 without writing, a best-effort concurrency guard rather than an atomic compare-and-set. The caller needs modify on the object type and data_write on the dataset. Typical use: test_rule produces a conclusion, then that conclusion is written into an instance property.",
+    "gateway": {
+      "summary": "Write tool results back into an object instance's properties: locate one instance by primary key and update only the listed properties.",
+      "use_when": "A value to store is already known (a rule conclusion, a query result) and must be saved into one instance's property.",
+      "not_for": "Reading instances or rule conclusions belongs to query_object_instance and test_rule; read-only work must not call this tool.",
+      "next_step": "Pass ot_id, primary_key_values and property_values; add expected_current_values when overwriting must not clobber a concurrent change."
+    }
   }
 }
