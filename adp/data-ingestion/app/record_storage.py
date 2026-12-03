@@ -972,17 +972,22 @@ def page_dedicated_records(
     page: int,
     page_size: int,
     query: str,
+    run_id: str = "",
 ) -> tuple[int, list[dict[str, Any]]]:
-    where = ""
+    conditions: list[str] = []
     params: dict[str, Any] = {}
     if query.strip():
         payload_text_type = (
             "TEXT" if engine.dialect.name == "postgresql" else "CHAR"
         )
-        where = (
-            f" WHERE LOWER(CAST(payload AS {payload_text_type})) LIKE :query "
+        conditions.append(
+            f"LOWER(CAST(payload AS {payload_text_type})) LIKE :query"
         )
         params["query"] = f"%{query.strip().lower()}%"
+    if run_id.strip():
+        conditions.append("run_id = :run_id")
+        params["run_id"] = run_id.strip()
+    where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
     quoted = _quote_table(table_name, engine)
     with engine.connect() as connection:
         total = int(

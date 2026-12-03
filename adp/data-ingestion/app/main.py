@@ -1735,6 +1735,7 @@ def dataset_records(
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=200)] = 20,
     q: Annotated[str | None, Query()] = None,
+    run_id: Annotated[str | None, Query()] = None,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     dataset = db.get(Dataset, dataset_id)
@@ -1747,6 +1748,7 @@ def dataset_records(
             page=page,
             page_size=page_size,
             query=q or "",
+            run_id=run_id or "",
         )
         return {
             "total": total,
@@ -1776,6 +1778,11 @@ def dataset_records(
         statement = statement.where(DatasetRecord.payload.cast(str).like(like))
         count_statement = count_statement.where(
             DatasetRecord.payload.cast(str).like(like)
+        )
+    if run_id:
+        statement = statement.where(DatasetRecord.run_id == run_id)
+        count_statement = count_statement.where(
+            DatasetRecord.run_id == run_id
         )
     total = db.scalar(count_statement) or 0
     records = db.scalars(

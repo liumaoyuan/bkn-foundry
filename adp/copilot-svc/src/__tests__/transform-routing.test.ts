@@ -90,9 +90,48 @@ describe("transformRecords row routing", () => {
 
     expect(result.mountTargets?.ship).toEqual([
       {
+        instanceKeyProperty: "ship_id",
         instanceKey: "S1",
         recordId: "record-2",
         stableRecordId: "stable-2",
+      },
+    ]);
+  });
+
+  it("generates a stable system identity without a business primary key", () => {
+    const result = transformRecords(
+      [
+        {
+          __record_id: "record-1",
+          __stable_record_id: "stable-1",
+          ship_class: "驱逐舰",
+        },
+      ],
+      {
+        identityMode: "system",
+        objects: [
+          {
+            objectTypeId: "ship",
+            objectTypeName: "舰艇",
+            fields: [
+              {
+                sourceColumn: "ship_class",
+                propertyName: "ship_class",
+                type: "string",
+              },
+            ],
+          },
+        ],
+      },
+    );
+
+    expect(result.documents.ship[0]?.id).toBe("auto_stable-1");
+    expect(result.mountTargets?.ship).toEqual([
+      {
+        instanceKeyProperty: "id",
+        instanceKey: "auto_stable-1",
+        recordId: "record-1",
+        stableRecordId: "stable-1",
       },
     ]);
   });
@@ -217,5 +256,29 @@ describe("validateImportMapping", () => {
       [{ name: "一号设备" }],
     );
     expect(errors).toContain("对象类型 设备 必须映射主键属性 device_code");
+  });
+
+  it("accepts system identities without mapping a configured business key", () => {
+    const errors = validateImportMapping(
+      {
+        identityMode: "system",
+        objects: [
+          {
+            objectTypeId: "device",
+            objectTypeName: "设备",
+            fields: [
+              {
+                sourceColumn: "name",
+                propertyName: "device_name",
+                type: "string",
+              },
+            ],
+          },
+        ],
+      },
+      objectTypes,
+      [{ name: "一号设备" }],
+    );
+    expect(errors).toEqual([]);
   });
 });

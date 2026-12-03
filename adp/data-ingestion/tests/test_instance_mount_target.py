@@ -172,6 +172,54 @@ class InstanceMountTargetTest(unittest.TestCase):
         self.assertFalse(result.exists)
         self.assertIn("主键", result.message)
 
+    def test_system_generated_id_can_verify_an_object_type_without_business_keys(
+        self,
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/properties"):
+                body = json.loads(request.content)
+                self.assertEqual(body["properties"], ["id"])
+                self.assertEqual(
+                    body["_instance_identities"],
+                    [{"id": "auto_stable-1"}],
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "datas": [
+                            {
+                                "id": "auto_stable-1",
+                                "device_name": "一号设备",
+                            }
+                        ]
+                    },
+                    request=request,
+                )
+            if request.url.path.endswith("/object-types/device"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "entry": {
+                            "name": "设备",
+                            "primary_keys": [],
+                            "display_key": "device_name",
+                        }
+                    },
+                    request=request,
+                )
+            return httpx.Response(
+                200,
+                json={"entry": {"name": "设备网络"}},
+                request=request,
+            )
+
+        result = self._verify(
+            handler,
+            target_instance_key={"id": "auto_stable-1"},
+        )
+        self.assertTrue(result.exists)
+        self.assertEqual(result.instance_display, "一号设备")
+
     def test_batch_validation_loads_object_metadata_once(self) -> None:
         calls: dict[str, int] = {}
 
@@ -243,6 +291,60 @@ class InstanceMountTargetTest(unittest.TestCase):
             ],
             1,
         )
+
+    def test_batch_validation_accepts_system_ids_without_business_keys(
+        self,
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/properties"):
+                body = json.loads(request.content)
+                self.assertEqual(body["properties"], ["id"])
+                return httpx.Response(
+                    200,
+                    json={
+                        "datas": [
+                            {"id": identity["id"]}
+                            for identity in body["_instance_identities"]
+                        ]
+                    },
+                    request=request,
+                )
+            if request.url.path.endswith("/object-types/device"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "entry": {
+                            "name": "设备",
+                            "primary_keys": [],
+                            "display_key": "device_name",
+                        }
+                    },
+                    request=request,
+                )
+            return httpx.Response(
+                200,
+                json={"entry": {"name": "设备网络"}},
+                request=request,
+            )
+
+        client = self._client(handler)
+        try:
+            results = verify_mount_targets_same_object_type(
+                target_kn_id="kn-1",
+                target_object_type_id="device",
+                target_scope="instance",
+                target_instance_keys={
+                    "one": {"id": "auto_stable-1"},
+                    "two": {"id": "auto_stable-2"},
+                },
+                request_headers={"Authorization": "Bearer test"},
+                client=client,
+            )
+        finally:
+            client.close()
+
+        self.assertTrue(results["one"].exists)
+        self.assertTrue(results["two"].exists)
 
 
 if __name__ == "__main__":

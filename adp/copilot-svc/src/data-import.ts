@@ -69,6 +69,7 @@ export type ObjectMapping = {
 };
 
 export type ImportMapping = {
+  identityMode?: "system" | "business";
   objects: ObjectMapping[];
 };
 
@@ -100,6 +101,7 @@ export type TransformResult = {
 };
 
 export type ImportMountTarget = {
+  instanceKeyProperty: string;
   instanceKey: string;
   recordId: string;
   stableRecordId: string;
@@ -494,6 +496,7 @@ export function transformRecords(
   items: Array<Record<string, unknown>>,
   mapping: ImportMapping,
 ): TransformResult {
+  const identityMode = mapping.identityMode ?? "business";
   const documents: Record<string, Array<Record<string, unknown>>> = {};
   const mountTargets: Record<string, Map<string, ImportMountTarget>> = {};
   const issues: TransformIssue[] = [];
@@ -566,7 +569,7 @@ export function transformRecords(
     const pk = objectMapping.primaryKeyColumn
       ? row[objectMapping.primaryKeyColumn]
       : undefined;
-    if (objectMapping.primaryKeyColumn) {
+    if (identityMode === "business" && objectMapping.primaryKeyColumn) {
       if (pk === undefined || pk === null || String(pk).trim() === "") {
         issues.push({ row: index + 1, message: "缺少主键值，已跳过该行" });
         skipped += 1;
@@ -575,11 +578,16 @@ export function transformRecords(
       }
       doc.id = String(pk);
     } else {
-      doc.id =
-        `${objectMapping.objectTypeName || objectMapping.objectTypeId}_${index + 1}`.replace(
-          /\s+/g,
-          "_",
-        );
+      const stableRecordId =
+        typeof row.__stable_record_id === "string"
+          ? row.__stable_record_id.trim()
+          : "";
+      doc.id = stableRecordId
+        ? `auto_${stableRecordId}`
+        : `${objectMapping.objectTypeName || objectMapping.objectTypeId}_${index + 1}`.replace(
+            /\s+/g,
+            "_",
+          );
     }
     const bucket = documents[objectMapping.objectTypeId] ?? [];
     bucket.push(doc);
@@ -591,7 +599,15 @@ export function transformRecords(
         ? row.__stable_record_id.trim()
         : "";
     if (recordId && stableRecordId) {
+      const instanceKeyProperty =
+        identityMode === "business" && objectMapping.primaryKeyColumn
+          ? objectMapping.fields.find(
+              (field) =>
+                field.sourceColumn === objectMapping.primaryKeyColumn,
+            )?.propertyName ?? "id"
+          : "id";
       mountTargets[objectMapping.objectTypeId]?.set(String(doc.id), {
+        instanceKeyProperty,
         instanceKey: String(doc.id),
         recordId,
         stableRecordId,
@@ -661,6 +677,7 @@ export function validateImportMapping(
   objectTypes: PlatformObjectType[],
   items: Array<Record<string, unknown>>,
 ): string[] {
+  const identityMode = mapping.identityMode ?? "business";
   const objectTypeMap = new Map(objectTypes.map((item) => [item.id, item]));
   const sourceColumns = new Set(items.flatMap((item) => Object.keys(item)));
   const errors: string[] = [];
@@ -711,7 +728,7 @@ export function validateImportMapping(
       ? objectType.primary_keys.map(String)
       : [];
     const requiredPrimaryKey = primaryKeys[0];
-    if (requiredPrimaryKey) {
+    if (identityMode === "business" && requiredPrimaryKey) {
       const primaryField = objectMapping.fields.find(
         (field) => field.propertyName === requiredPrimaryKey,
       );
@@ -723,6 +740,7 @@ export function validateImportMapping(
         errors.push(`主键列必须映射到属性 ${requiredPrimaryKey}`);
       }
     } else if (
+      identityMode === "business" &&
       objectMapping.primaryKeyColumn &&
       !objectMapping.fields.some(
         (field) => field.sourceColumn === objectMapping.primaryKeyColumn,

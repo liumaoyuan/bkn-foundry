@@ -108,16 +108,18 @@ def verify_mount_target(
         supplied_keys = tuple(str(key) for key in target_instance_key if str(key))
         if not supplied_keys:
             return TargetCheck(False, "目标实例主键为空")
-        if not primary_keys:
-            return TargetCheck(False, "目标对象类型未配置主键")
-        if set(supplied_keys) != set(primary_keys):
+        uses_system_identity = set(supplied_keys) == {"id"}
+        query_keys = ("id",) if uses_system_identity else primary_keys
+        if not query_keys:
+            return TargetCheck(False, "目标对象类型未配置可用身份字段")
+        if set(supplied_keys) != set(query_keys):
             return TargetCheck(
                 False,
                 "目标实例主键不完整或包含对象类型未定义的字段",
                 network_name=network_name,
                 object_type_name=object_type_name,
                 display_key=display_key,
-                primary_keys=primary_keys,
+                primary_keys=query_keys,
             )
         property_path = (
             f"/api/ontology-query/v1/knowledge-networks/{kn_id}/"
@@ -127,7 +129,7 @@ def verify_mount_target(
             property_path,
             json={
                 "_instance_identities": [dict(target_instance_key)],
-                "properties": list(primary_keys),
+                "properties": list(query_keys),
             },
             headers={"X-HTTP-Method-Override": "GET"},
         )
@@ -159,14 +161,14 @@ def verify_mount_target(
         if not display_value:
             display_value = ", ".join(
                 f"{key}={target_instance_key.get(key, '')}"
-                for key in primary_keys
+                for key in query_keys
             )
         return TargetCheck(
             True,
             network_name=network_name,
             object_type_name=object_type_name,
             display_key=display_key,
-            primary_keys=primary_keys,
+            primary_keys=query_keys,
             instance_display=display_value,
         )
     except httpx.HTTPError as error:
@@ -259,9 +261,22 @@ def verify_mount_targets_same_object_type(
                 key: TargetCheck(True, **common)
                 for key in target_instance_keys
             }
-        if not primary_keys:
+        supplied_sets = [
+            {str(name) for name in identity if str(name)}
+            for identity in target_instance_keys.values()
+        ]
+        uses_system_identity = bool(supplied_sets) and all(
+            keys == {"id"} for keys in supplied_sets
+        )
+        query_keys = ("id",) if uses_system_identity else primary_keys
+        common["primary_keys"] = query_keys
+        if not query_keys:
             return {
-                key: TargetCheck(False, "目标对象类型未配置主键", **common)
+                key: TargetCheck(
+                    False,
+                    "目标对象类型未配置可用身份字段",
+                    **common,
+                )
                 for key in target_instance_keys
             }
 
@@ -270,7 +285,7 @@ def verify_mount_targets_same_object_type(
             supplied_keys = tuple(str(name) for name in identity if str(name))
             if not supplied_keys:
                 results[key] = TargetCheck(False, "目标实例主键为空", **common)
-            elif set(supplied_keys) != set(primary_keys):
+            elif set(supplied_keys) != set(query_keys):
                 results[key] = TargetCheck(
                     False,
                     "目标实例主键不完整或包含对象类型未定义的字段",
@@ -292,7 +307,7 @@ def verify_mount_targets_same_object_type(
                     "_instance_identities": [
                         dict(identity) for _, identity in chunk
                     ],
-                    "properties": list(primary_keys),
+                    "properties": list(query_keys),
                 },
                 headers={"X-HTTP-Method-Override": "GET"},
             )
@@ -354,14 +369,14 @@ def verify_mount_targets_same_object_type(
                     continue
                 identity = {
                     name: str(row.get(name) or "")
-                    for name in primary_keys
+                    for name in query_keys
                 }
                 signature = _identity_signature(identity)
                 existing.add(signature)
                 row_by_identity[signature] = row
             for key, identity in chunk:
                 signature = _identity_signature(
-                    {name: identity.get(name) for name in primary_keys}
+                    {name: identity.get(name) for name in query_keys}
                 )
                 row = row_by_identity.get(signature)
                 display_value = str(
@@ -370,7 +385,7 @@ def verify_mount_targets_same_object_type(
                 if not display_value:
                     display_value = ", ".join(
                         f"{name}={identity.get(name, '')}"
-                        for name in primary_keys
+                        for name in query_keys
                     )
                 results[key] = (
                     TargetCheck(True, instance_display=display_value, **common)
