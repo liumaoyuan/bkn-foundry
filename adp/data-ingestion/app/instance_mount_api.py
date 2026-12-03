@@ -6,12 +6,14 @@ import mimetypes
 from typing import Any
 from urllib.parse import quote
 
+import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
 from sqlalchemy import select
 
 from .auth import CallerIdentity
 from .config import (
+    BKN_GATEWAY_URL,
     INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED,
     MEDIA_EVIDENCE_SYNC_ENABLED,
 )
@@ -19,6 +21,7 @@ from .database import SessionLocal, resolve_data_space, session_for_space
 from .instance_mount_service import (
     canonical_instance_key,
     create_instance_mount,
+    instance_identity_uk,
     list_instance_mounts_by_instance,
     list_instance_mounts_by_object_type,
     list_instance_mounts_by_record,
@@ -29,6 +32,7 @@ from .instance_mount_service import (
 )
 from .instance_mount_target import (
     TargetCheck,
+    forwarded_identity_headers,
     verify_mount_target,
     verify_mount_targets_same_object_type,
 )
@@ -42,8 +46,10 @@ from .media_evidence_service import (
     media_relation_type_id,
     sync_media_evidence,
 )
-from .models import Dataset, InstanceMount
+from .models import Dataset, InstanceMount, utc_now
 from .schemas import (
+    InstanceDeleteOut,
+    InstanceDeleteRequest,
     InstanceMountCreate,
     InstanceMountBatchCreate,
     InstanceMountBatchItemOut,
@@ -609,6 +615,105 @@ def reconcile_mounts(
         db.close()
         for space_db in space_sessions.values():
             space_db.close()
+
+
+@router.post("/instances/delete", response_model=InstanceDeleteOut)
+def delete_object_instances(
+    payload: InstanceDeleteRequest,
+    request: Request,
+) -> InstanceDeleteOut:
+    if len(payload.instance_ids) != len(payload.target_instance_keys):
+        raise HTTPException(
+            status_code=400,
+            detail="实例 ID 与实例主键数量不一致",
+        )
+    try:
+        target_identities = [
+            canonical_instance_key(identity)
+            for identity in payload.target_instance_keys
+        ]
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    instance_ids = list(
+        dict.fromkeys(
+            instance_id.strip()
+            for instance_id in payload.instance_ids
+            if instance_id.strip()
+        )
+    )
+    if not instance_ids:
+        raise HTTPException(status_code=400, detail="没有可删除的实例")
+    target_instance_uks = list(
+        dict.fromkeys(
+            instance_identity_uk(identity)
+            for identity in target_identities
+        )
+    )
+
+    resource_id = quote(payload.resource_id, safe="")
+    with httpx.Client(
+        base_url=BKN_GATEWAY_URL,
+        headers=forwarded_identity_headers(request.headers),
+        timeout=httpx.Timeout(20, connect=5),
+        follow_redirects=True,
+    ) as client:
+        response = client.post(
+            f"/api/vega-backend/v1/resources/{resource_id}/data",
+            headers={"x-http-method-override": "DELETE"},
+            json={
+                "filter_condition": {
+                    "field": "id",
+                    "operation": "in",
+                    "value": instance_ids,
+                }
+            },
+        )
+    if response.status_code in {401, 403}:
+        raise HTTPException(status_code=403, detail="无权删除该对象类实例")
+    if response.status_code == 404:
+        raise HTTPException(status_code=404, detail="对象类数据资源不存在")
+    if response.status_code not in {200, 202, 204}:
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "删除对象类实例失败"
+                f"（HTTP {response.status_code}）：{response.text[:300]}"
+            ),
+        )
+
+    db = SessionLocal()
+    try:
+        mounts = list(
+            db.scalars(
+                select(InstanceMount).where(
+                    InstanceMount.target_kn_id == payload.target_kn_id,
+                    InstanceMount.target_object_type_id
+                    == payload.target_object_type_id,
+                    InstanceMount.target_instance_uk.in_(target_instance_uks),
+                    InstanceMount.status != "removed",
+                )
+            ).all()
+        )
+        media_cleanup_errors: list[str] = []
+        for mount in mounts:
+            if mount.media_instance_id:
+                try:
+                    delete_media_evidence(mount, request.headers)
+                except Exception as error:
+                    media_cleanup_errors.append(
+                        f"{mount.id}: {type(error).__name__}: {error}"[:500]
+                    )
+            mount.status = "removed"
+            mount.verified_by = _actor(request)
+            mount.updated_at = utc_now()
+        db.commit()
+        return InstanceDeleteOut(
+            deleted=len(instance_ids),
+            mounts_removed=len(mounts),
+            media_cleanup_errors=media_cleanup_errors[:20],
+        )
+    finally:
+        db.close()
 
 
 @router.post("/batch", response_model=InstanceMountBatchOut)

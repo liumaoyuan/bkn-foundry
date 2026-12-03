@@ -749,9 +749,23 @@ export async function copilotRoutes(app: FastifyInstance) {
         networkId,
         profile,
       );
+      let mapping: ImportMapping | undefined;
+      if (fields.mapping) {
+        try {
+          const parsed = JSON.parse(fields.mapping) as ImportMapping;
+          if (Array.isArray(parsed.objects) && parsed.objects.length > 0) {
+            mapping = parsed;
+          }
+        } catch {
+          return reply
+            .code(400)
+            .send({ ok: false, error: "mapping 不是合法 JSON" });
+        }
+      }
+      const resolvedMapping = mapping ?? suggestion.mapping;
       const transformed = transformRecords(
         table.records.slice(0, 50),
-        suggestion.mapping,
+        resolvedMapping,
       );
       const fileNameLabel = `文件「${file.fileName}」`;
       return {
@@ -765,9 +779,10 @@ export async function copilotRoutes(app: FastifyInstance) {
         sampleRows: table.records.slice(0, 20),
         profile,
         sourceFields: profile.fields,
-        mapping: suggestion.mapping,
+        mapping: resolvedMapping,
         objectTypes: suggestion.objectTypes,
-        warnings: suggestion.warnings,
+        warnings:
+          resolvedMapping === suggestion.mapping ? suggestion.warnings : [],
         stats: transformed.stats,
         documents: Object.fromEntries(
           Object.entries(transformed.documents).map(([key, docs]) => [
@@ -878,6 +893,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       catalogId?: string;
       resourceId?: string;
       tableName?: string;
+      mapping?: ImportMapping;
     };
     const networkId = String(body.networkId ?? "").trim();
     const catalogId = String(body.catalogId ?? "").trim();
@@ -895,6 +911,7 @@ export async function copilotRoutes(app: FastifyInstance) {
         catalogId,
         resourceId,
         tableName,
+        body.mapping,
       );
       return {
         ok: true,

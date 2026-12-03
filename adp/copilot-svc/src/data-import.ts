@@ -2168,6 +2168,7 @@ export async function previewTable(
   catalogId: string,
   resourceId: string,
   tableName: string,
+  mapping?: ImportMapping,
 ): Promise<{
   tableName: string;
   rows: number;
@@ -2201,15 +2202,18 @@ export async function previewTable(
     fields: profileRecords(rows),
   };
   const suggestion = await suggestMappingByProfile(token, networkId, profile);
-  const transformed = transformRecords(rows.slice(0, 50), suggestion.mapping);
+  const resolvedMapping =
+    mapping && mapping.objects.length > 0 ? mapping : suggestion.mapping;
+  const transformed = transformRecords(rows.slice(0, 50), resolvedMapping);
   return {
     tableName,
     rows: total,
     sampleRows: rows.slice(0, 20),
     profile,
-    mapping: suggestion.mapping,
+    mapping: resolvedMapping,
     objectTypes: suggestion.objectTypes,
-    warnings: suggestion.warnings,
+    warnings:
+      resolvedMapping === suggestion.mapping ? suggestion.warnings : [],
     stats: transformed.stats,
     documents: transformed.documents,
     issues: transformed.issues,

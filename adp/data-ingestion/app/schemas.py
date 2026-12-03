@@ -425,6 +425,20 @@ class InstanceMountReconcileOut(BaseModel):
     issues: list[InstanceMountReconcileIssue] = Field(default_factory=list)
 
 
+class InstanceDeleteRequest(BaseModel):
+    target_kn_id: str = Field(min_length=1, max_length=64)
+    target_object_type_id: str = Field(min_length=1, max_length=64)
+    resource_id: str = Field(min_length=1, max_length=96)
+    instance_ids: list[str] = Field(min_length=1, max_length=200)
+    target_instance_keys: list[dict[str, Any]] = Field(min_length=1, max_length=200)
+
+
+class InstanceDeleteOut(BaseModel):
+    deleted: int
+    mounts_removed: int
+    media_cleanup_errors: list[str] = Field(default_factory=list)
+
+
 class SheetPreview(BaseModel):
     name: str
     index: int

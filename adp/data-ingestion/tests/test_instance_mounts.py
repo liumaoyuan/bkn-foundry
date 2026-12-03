@@ -6,12 +6,15 @@ from __future__ import annotations
 
 import unittest
 from datetime import UTC, datetime
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+import httpx
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from app.database import SessionLocal, init_database, session_for_space
+from app.instance_mount_api import delete_object_instances
 from app.instance_mount_service import (
     create_instance_mount,
     instance_identity_uk,
@@ -33,6 +36,7 @@ from app.models import Dataset, DatasetRecord, IngestionRun, InstanceMount
 from app.instance_mount_target import TargetCheck
 from app.main import app
 from app.schemas import InstanceMountCreate
+from app.schemas import InstanceDeleteRequest
 
 
 class InstanceMountTest(unittest.TestCase):
@@ -546,6 +550,61 @@ class InstanceMountTest(unittest.TestCase):
             instance_identity_uk({"device": "A", "region": "north"}),
             instance_identity_uk({"region": "north", "device": "A"}),
         )
+
+    def test_delete_object_instance_removes_mounts(self) -> None:
+        suffix = uuid4().hex[:10]
+        control_db = SessionLocal()
+        payload = InstanceMountCreate(
+            source_space_id="default",
+            dataset_id=f"dataset-{suffix}",
+            record_id=f"record-{suffix}",
+            stable_record_id=f"stable-{suffix}",
+            target_kn_id="equipment-network",
+            target_object_type_id="device",
+            target_instance_key={"id": f"auto_{suffix}"},
+        )
+        mount = create_instance_mount(control_db, payload, created_by="tester")
+        response = httpx.Response(
+            204,
+            request=httpx.Request("POST", "http://gateway.test"),
+        )
+        client = MagicMock()
+        client.__enter__.return_value = client
+        client.__exit__.return_value = False
+        client.post.return_value = response
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/instance-mounts/instances/delete",
+                "headers": [],
+            }
+        )
+        try:
+            with patch(
+                "app.instance_mount_api.httpx.Client",
+                return_value=client,
+            ):
+                result = delete_object_instances(
+                    InstanceDeleteRequest(
+                        target_kn_id="equipment-network",
+                        target_object_type_id="device",
+                        resource_id="resource-1",
+                        instance_ids=[f"auto_{suffix}"],
+                        target_instance_keys=[{"id": f"auto_{suffix}"}],
+                    ),
+                    request,
+                )
+            control_db.refresh(mount)
+            self.assertEqual(result.deleted, 1)
+            self.assertEqual(result.mounts_removed, 1)
+            self.assertEqual(mount.status, "removed")
+        finally:
+            control_db.query(InstanceMount).filter(
+                InstanceMount.dataset_id == payload.dataset_id
+            ).delete(synchronize_session=False)
+            control_db.commit()
+            control_db.close()
 
     def test_single_mount_allows_disabled_target_validation(self) -> None:
         suffix = uuid4().hex[:10]
