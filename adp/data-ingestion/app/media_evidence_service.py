@@ -735,6 +735,8 @@ def _request_json(
         payload = response.json()
     except ValueError as error:
         raise GatewayRequestError(f"{method} {path} 返回的 JSON 无效") from error
+    if isinstance(payload, list):
+        return {"entries": payload}
     if not isinstance(payload, dict):
         raise GatewayRequestError(f"{method} {path} 返回值不是对象")
     return payload

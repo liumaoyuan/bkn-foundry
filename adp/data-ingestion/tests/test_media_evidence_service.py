@@ -65,7 +65,12 @@ def _mount(*, media_type: str, file_name: str) -> InstanceMount:
 
 
 class FakeGateway:
-    def __init__(self, *, fail_relations: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail_relations: bool = False,
+        object_type_create_returns_list: bool = False,
+    ) -> None:
         self.object_type = {
             "id": "media_evidence",
             "name": "媒体证据",
@@ -78,6 +83,7 @@ class FakeGateway:
         self.documents: dict[str, dict[str, Any]] = {}
         self.calls: list[tuple[str, str]] = []
         self.fail_relations = fail_relations
+        self.object_type_create_returns_list = object_type_create_returns_list
 
     def close(self) -> None:
         return None
@@ -102,7 +108,12 @@ class FakeGateway:
                 return self._response(200, {"entries": [self.object_type]})
             if method == "POST":
                 self.object_type = json["entries"][0]
-                return self._response(201, {"id": self.object_type["id"]})
+                return self._response(
+                    201,
+                    [{"id": self.object_type["id"]}]
+                    if self.object_type_create_returns_list
+                    else {"id": self.object_type["id"]},
+                )
             if method == "PUT":
                 self.object_type = json
                 return self._response(204)
@@ -152,7 +163,7 @@ class FakeGateway:
         raise AssertionError(f"unexpected request: {method} {path}")
 
     @staticmethod
-    def _response(status_code: int, json: dict[str, Any] | None = None) -> httpx.Response:
+    def _response(status_code: int, json: Any = None) -> httpx.Response:
         request = httpx.Request("GET", "http://gateway.test")
         if status_code == 204:
             return httpx.Response(status_code, request=request)
@@ -283,6 +294,16 @@ class MediaEvidenceServiceTest(unittest.TestCase):
             document["business_instance_key"],
             {"id": "auto_stable-1"},
         )
+
+    def test_object_type_creation_accepts_list_response(self) -> None:
+        gateway = FakeGateway(object_type_create_returns_list=True)
+        mount = _mount(media_type="image/png", file_name="现场截图.png")
+
+        result = sync_media_evidence(mount, {}, client=gateway)  # type: ignore[arg-type]
+
+        self.assertEqual(result.status, "synced")
+        self.assertEqual(gateway.object_type["id"], "media_evidence")
+        self.assertIn("media_mount_mount123", gateway.documents)
 
     def test_identity_schemes_use_separate_relation_types(self) -> None:
         self.assertNotEqual(
