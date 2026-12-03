@@ -22,6 +22,10 @@ func SafeOrderBy(column, direction string) (string, error) {
 		safeColumn = "f_next_run_time"
 	case "f_last_run_time":
 		safeColumn = "f_last_run_time"
+	case "f_evaluation_time":
+		safeColumn = "f_evaluation_time"
+	case "f_alert_time":
+		safeColumn = "f_alert_time"
 	default:
 		return "", fmt.Errorf("unsupported order column %q", column)
 	}
