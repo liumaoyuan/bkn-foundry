@@ -2,12 +2,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-from typing import Mapping
+import time
+from typing import Callable, Mapping
 from urllib.parse import quote
 
 import httpx
 
 from .config import BKN_GATEWAY_URL
+
+
+PROXY_SYNC_PENDING_ERROR_CODE = "OntologyQuery.Proxy.SyncPending"
+PROXY_SYNC_RETRY_DELAYS = (0.25, 0.5, 1.0, 2.0)
 
 
 @dataclass(frozen=True)
@@ -32,6 +37,42 @@ def forwarded_identity_headers(headers: Mapping[str, str]) -> dict[str, str]:
     }
 
 
+def _is_proxy_sync_pending(response: httpx.Response) -> bool:
+    return (
+        response.status_code == 503
+        and (
+            PROXY_SYNC_PENDING_ERROR_CODE in response.text
+            or "knowledge network proxy synchronization is pending"
+            in response.text.lower()
+        )
+    )
+
+
+def _post_properties_with_retry(
+    client: httpx.Client,
+    path: str,
+    payload: dict[str, object],
+    *,
+    retry_delays: tuple[float, ...] = PROXY_SYNC_RETRY_DELAYS,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> httpx.Response:
+    response = client.post(
+        path,
+        json=payload,
+        headers={"X-HTTP-Method-Override": "GET"},
+    )
+    for delay in retry_delays:
+        if not _is_proxy_sync_pending(response):
+            break
+        sleeper(delay)
+        response = client.post(
+            path,
+            json=payload,
+            headers={"X-HTTP-Method-Override": "GET"},
+        )
+    return response
+
+
 def verify_mount_target(
     *,
     target_kn_id: str,
@@ -41,6 +82,8 @@ def verify_mount_target(
     request_headers: Mapping[str, str],
     gateway_url: str = BKN_GATEWAY_URL,
     client: httpx.Client | None = None,
+    proxy_sync_retry_delays: tuple[float, ...] = PROXY_SYNC_RETRY_DELAYS,
+    sleeper: Callable[[float], None] = time.sleep,
 ) -> TargetCheck:
     """Verify a target through the public gateway using the caller identity."""
     owns_client = client is None
@@ -125,9 +168,10 @@ def verify_mount_target(
             f"/api/ontology-query/v1/knowledge-networks/{kn_id}/"
             f"object-types/{object_type_id}/properties"
         )
-        response = client.post(
+        response = _post_properties_with_retry(
+            client,
             property_path,
-            json={
+            {
                 "_instance_identities": [dict(target_instance_key)],
                 "properties": list(
                     dict.fromkeys(
@@ -138,7 +182,8 @@ def verify_mount_target(
                     )
                 ),
             },
-            headers={"X-HTTP-Method-Override": "GET"},
+            retry_delays=proxy_sync_retry_delays,
+            sleeper=sleeper,
         )
         if response.status_code == 404:
             return TargetCheck(False, "目标对象类型或实例不存在")
@@ -150,9 +195,12 @@ def verify_mount_target(
                 f"无权验证目标实例（HTTP {response.status_code}）",
             )
         if not response.is_success:
+            message = f"目标实例校验失败（HTTP {response.status_code}）"
+            if _is_proxy_sync_pending(response):
+                message += "，代理权限同步超时，请稍后重试挂载"
             return TargetCheck(
                 None,
-                f"目标实例校验失败（HTTP {response.status_code}）",
+                message,
             )
         try:
             payload = response.json()
@@ -194,6 +242,8 @@ def verify_mount_targets_same_object_type(
     request_headers: Mapping[str, str],
     gateway_url: str = BKN_GATEWAY_URL,
     client: httpx.Client | None = None,
+    proxy_sync_retry_delays: tuple[float, ...] = PROXY_SYNC_RETRY_DELAYS,
+    sleeper: Callable[[float], None] = time.sleep,
 ) -> dict[str, TargetCheck]:
     """Verify many instance keys while loading object metadata only once."""
     owns_client = client is None
@@ -308,9 +358,10 @@ def verify_mount_targets_same_object_type(
         entries = list(valid_keys.items())
         for offset in range(0, len(entries), 100):
             chunk = entries[offset : offset + 100]
-            response = client.post(
+            response = _post_properties_with_retry(
+                client,
                 property_path,
-                json={
+                {
                     "_instance_identities": [
                         dict(identity) for _, identity in chunk
                     ],
@@ -323,7 +374,8 @@ def verify_mount_targets_same_object_type(
                         )
                     ),
                 },
-                headers={"X-HTTP-Method-Override": "GET"},
+                retry_delays=proxy_sync_retry_delays,
+                sleeper=sleeper,
             )
             if response.status_code == 404:
                 for key, _ in chunk:
@@ -350,10 +402,13 @@ def verify_mount_targets_same_object_type(
                     )
                 continue
             if not response.is_success:
+                message = f"目标实例校验失败（HTTP {response.status_code}）"
+                if _is_proxy_sync_pending(response):
+                    message += "，代理权限同步超时，请稍后重试挂载"
                 for key, _ in chunk:
                     results[key] = TargetCheck(
                         None,
-                        f"目标实例校验失败（HTTP {response.status_code}）",
+                        message,
                         **common,
                     )
                 continue

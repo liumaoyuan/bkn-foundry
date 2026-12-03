@@ -118,6 +118,121 @@ class InstanceMountTargetTest(unittest.TestCase):
         self.assertEqual(result.object_type_name, "设备")
         self.assertEqual(result.instance_display, "device_code=EQ-001")
 
+    def test_proxy_sync_pending_retries_until_ready(self) -> None:
+        property_calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal property_calls
+            if request.url.path.endswith("/properties"):
+                property_calls += 1
+                if property_calls == 1:
+                    return httpx.Response(
+                        503,
+                        json={
+                            "error_code": "OntologyQuery.Proxy.SyncPending",
+                            "description": "知识网络代理权限正在同步",
+                        },
+                        request=request,
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "datas": [
+                            {
+                                "device_code": "EQ-001",
+                                "device_name": "一号设备",
+                            }
+                        ]
+                    },
+                    request=request,
+                )
+            if request.url.path.endswith("/object-types/device"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "entry": {
+                            "name": "设备",
+                            "primary_keys": ["device_code"],
+                            "display_key": "device_name",
+                        }
+                    },
+                    request=request,
+                )
+            return httpx.Response(
+                200,
+                json={"entry": {"name": "设备网络"}},
+                request=request,
+            )
+
+        delays: list[float] = []
+        client = self._client(handler)
+        try:
+            result = verify_mount_target(
+                target_kn_id="kn-1",
+                target_object_type_id="device",
+                target_scope="instance",
+                target_instance_key={"device_code": "EQ-001"},
+                request_headers={},
+                client=client,
+                proxy_sync_retry_delays=(0.01,),
+                sleeper=delays.append,
+            )
+        finally:
+            client.close()
+
+        self.assertTrue(result.exists)
+        self.assertEqual(property_calls, 2)
+        self.assertEqual(delays, [0.01])
+
+    def test_non_pending_503_is_not_retried(self) -> None:
+        property_calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal property_calls
+            if request.url.path.endswith("/properties"):
+                property_calls += 1
+                return httpx.Response(
+                    503,
+                    json={"error": "database unavailable"},
+                    request=request,
+                )
+            if request.url.path.endswith("/object-types/device"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "entry": {
+                            "name": "设备",
+                            "primary_keys": ["device_code"],
+                        }
+                    },
+                    request=request,
+                )
+            return httpx.Response(
+                200,
+                json={"entry": {"name": "设备网络"}},
+                request=request,
+            )
+
+        delays: list[float] = []
+        client = self._client(handler)
+        try:
+            result = verify_mount_target(
+                target_kn_id="kn-1",
+                target_object_type_id="device",
+                target_scope="instance",
+                target_instance_key={"device_code": "EQ-001"},
+                request_headers={},
+                client=client,
+                proxy_sync_retry_delays=(0.01,),
+                sleeper=delays.append,
+            )
+        finally:
+            client.close()
+
+        self.assertIsNone(result.exists)
+        self.assertEqual(property_calls, 1)
+        self.assertEqual(delays, [])
+
     def test_permission_failure_is_not_treated_as_orphaned(self) -> None:
         result = self._verify(
             lambda request: httpx.Response(403, request=request)
@@ -348,6 +463,70 @@ class InstanceMountTargetTest(unittest.TestCase):
 
         self.assertTrue(results["one"].exists)
         self.assertTrue(results["two"].exists)
+
+    def test_batch_validation_retries_proxy_sync_pending(self) -> None:
+        property_calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal property_calls
+            if request.url.path.endswith("/properties"):
+                property_calls += 1
+                if property_calls == 1:
+                    return httpx.Response(
+                        503,
+                        json={"error_code": "OntologyQuery.Proxy.SyncPending"},
+                        request=request,
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "datas": [
+                            {
+                                "device_code": "EQ-001",
+                                "device_name": "一号设备",
+                            }
+                        ]
+                    },
+                    request=request,
+                )
+            if request.url.path.endswith("/object-types/device"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "entry": {
+                            "name": "设备",
+                            "primary_keys": ["device_code"],
+                            "display_key": "device_name",
+                        }
+                    },
+                    request=request,
+                )
+            return httpx.Response(
+                200,
+                json={"entry": {"name": "设备网络"}},
+                request=request,
+            )
+
+        delays: list[float] = []
+        client = self._client(handler)
+        try:
+            results = verify_mount_targets_same_object_type(
+                target_kn_id="kn-1",
+                target_object_type_id="device",
+                target_scope="instance",
+                target_instance_keys={"0": {"device_code": "EQ-001"}},
+                request_headers={},
+                client=client,
+                proxy_sync_retry_delays=(0.01,),
+                sleeper=delays.append,
+            )
+        finally:
+            client.close()
+
+        self.assertTrue(results["0"].exists)
+        self.assertEqual(results["0"].instance_display, "一号设备")
+        self.assertEqual(property_calls, 2)
+        self.assertEqual(delays, [0.01])
 
 
 if __name__ == "__main__":
