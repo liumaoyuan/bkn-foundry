@@ -19,6 +19,13 @@ import { dedupeRelations, dedupeWarning } from "../relations.js";
 import { checkAndRepairIr, summarizeIssues } from "../ir-check.js";
 import { findSynonymGroups, mergeSynonymGroups, type SynonymMerge } from "../synonyms.js";
 import { mergeIrMaterial } from "../merge-material.js";
+import {
+  applyExtractionConstraints,
+  previewExtractionConstraints,
+  buildConstraintHint,
+  readExtractionConstraints,
+} from "../extraction-constraints.js";
+import { auditIr } from "../audit.js";
 import { extractIrStagedWithPlatform } from "../llm-staged.js";
 import {
   applyNetworkEdit,
@@ -1018,6 +1025,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       const fileErrors: string[] = [];
       let networkName = "";
       let pastedText = "";
+      let constraintsRaw: unknown;
 
       if (request.isMultipart()) {
         for await (const part of request.parts()) {
@@ -1048,12 +1056,19 @@ export async function copilotRoutes(app: FastifyInstance) {
             pastedText += String(part.value ?? "");
           } else if (part.fieldname === "networkName") {
             networkName = String(part.value ?? "");
+          } else if (part.fieldname === "constraints") {
+            try {
+              constraintsRaw = JSON.parse(String(part.value ?? "{}"));
+            } catch {
+              constraintsRaw = undefined;
+            }
           }
         }
       } else {
-        const body = (request.body ?? {}) as AnalyzeJsonBody;
+        const body = (request.body ?? {}) as AnalyzeJsonBody & { constraints?: unknown };
         pastedText = body.text ?? "";
         networkName = body.networkName ?? "";
+        constraintsRaw = body.constraints;
       }
 
       const mergedSchema = mergeSchemas(sqlSchemas);
@@ -1064,7 +1079,11 @@ export async function copilotRoutes(app: FastifyInstance) {
         ? [schemaBrief, ...(pastedText.trim() ? [`## 补充说明\n${pastedText}`] : [])].join("\n\n")
         : composeAnalyzeSource({ report: reportPieces, data: dataPieces, plain: plainPieces, pasted: pastedText });
       const streamMask = maskSensitiveText(streamSource);
-      const sourceText = streamMask.text;
+      const constraints = readExtractionConstraints(constraintsRaw);
+      const constraintHint = buildConstraintHint(constraints);
+      const sourceText = constraintHint
+        ? `${streamMask.text}\n\n${constraintHint}`
+        : streamMask.text;
       const streamMasking = {
         columns: streamMasked?.stats.columns ?? 0,
         values: (streamMasked?.stats.values ?? 0) + streamMask.values,
@@ -1226,7 +1245,12 @@ export async function copilotRoutes(app: FastifyInstance) {
       });
 
       const deduped = dedupeRelations(repaired.ir.relations);
-      const dedupedIr = { ...repaired.ir, relations: deduped.relations };
+      const constrained = applyExtractionConstraints(
+        { ...repaired.ir, relations: deduped.relations },
+        constraints,
+      );
+      const constrainedIr = constrained.ir;
+      const audit = auditIr(constrainedIr);
       send({
         type: "step",
         id: "bind",
@@ -1235,7 +1259,7 @@ export async function copilotRoutes(app: FastifyInstance) {
         labelKey: "copilotStepBind",
       });
       const binding = inferIrBindings(
-        dedupedIr,
+        constrainedIr,
         schemaMode ? [...tables, ...schemaToTables(mergedSchema)] : tables,
       );
       const grounded = attachEvidence(binding.ir, evidenceSources);
@@ -1267,6 +1291,9 @@ export async function copilotRoutes(app: FastifyInstance) {
         bindingDetails: binding.details,
         evidence: grounded.stats,
         schema: schemaMode ? schemaStats(mergedSchema) : undefined,
+        constraints,
+        constraintSummary: constrained.summary,
+        audit,
         summary: {
           objectTypes: grounded.ir.objectTypes.length,
           relations: grounded.ir.relations.length,
@@ -1292,6 +1319,7 @@ export async function copilotRoutes(app: FastifyInstance) {
     const fileErrors: string[] = [];
     let networkName = "";
     let pastedText = "";
+    let constraintsRaw: unknown;
 
     if (request.isMultipart()) {
       for await (const part of request.parts()) {
@@ -1340,12 +1368,19 @@ export async function copilotRoutes(app: FastifyInstance) {
           pastedText += String(part.value ?? "");
         } else if (part.fieldname === "networkName") {
           networkName = String(part.value ?? "");
+        } else if (part.fieldname === "constraints") {
+          try {
+            constraintsRaw = JSON.parse(String(part.value ?? "{}"));
+          } catch {
+            constraintsRaw = undefined;
+          }
         }
       }
     } else {
-      const body = (request.body ?? {}) as AnalyzeJsonBody;
+      const body = (request.body ?? {}) as AnalyzeJsonBody & { constraints?: unknown };
       pastedText = body.text ?? "";
       networkName = body.networkName ?? "";
+      constraintsRaw = body.constraints;
     }
 
     const mergedSchema = mergeSchemas(sqlSchemas);
@@ -1363,7 +1398,9 @@ export async function copilotRoutes(app: FastifyInstance) {
           pasted: pastedText,
         });
     const maskedSource = maskSensitiveText(composedSource);
-    const sourceText = maskedSource.text;
+    const constraints = readExtractionConstraints(constraintsRaw);
+    const constraintHint = buildConstraintHint(constraints);
+    const sourceText = constraintHint ? `${maskedSource.text}\n\n${constraintHint}` : maskedSource.text;
     const masking = {
       columns: maskedSchema?.stats.columns ?? 0,
       values: (maskedSchema?.stats.values ?? 0) + maskedSource.values,
@@ -1468,14 +1505,19 @@ export async function copilotRoutes(app: FastifyInstance) {
       .map((issue) => (issue.fixed ? `已自动修复：${issue.message}` : issue.message));
 
     const deduped = dedupeRelations(repaired.ir.relations);
-    const dedupedIr = { ...repaired.ir, relations: deduped.relations };
+    const constrained = applyExtractionConstraints(
+      { ...repaired.ir, relations: deduped.relations },
+      constraints,
+    );
+    const constrainedIr = constrained.ir;
+    const audit = auditIr(constrainedIr);
 
     if (pastedText.trim()) {
       evidenceSources.push({ fileName: "粘贴文本", text: pastedText });
     }
 
     const binding = inferIrBindings(
-      dedupedIr,
+      constrainedIr,
       schemaMode ? [...tables, ...schemaToTables(mergedSchema)] : tables,
     );
     const grounded = attachEvidence(binding.ir, evidenceSources);
@@ -1508,6 +1550,9 @@ export async function copilotRoutes(app: FastifyInstance) {
       schema: schemaMode ? schemaStats(mergedSchema) : undefined,
       masking,
       openQuestions,
+      constraints,
+      constraintSummary: constrained.summary,
+      audit,
       binding: binding.stats,
       bindingDetails: binding.details,
       evidence: grounded.stats,
@@ -1517,6 +1562,41 @@ export async function copilotRoutes(app: FastifyInstance) {
         conceptGroups: (grounded.ir.conceptGroups ?? []).length,
       },
     };
+  });
+
+  app.post("/ir/audit", async (request) => {
+    const body = (request.body ?? {}) as { ir?: unknown };
+    const normalized = normalizeIr(body.ir);
+    if (!normalized.ok) {
+      return { ok: false, errors: normalized.errors };
+    }
+    return { ok: true, audit: auditIr(normalized.ir) };
+  });
+
+  app.post("/ir/refine/preview", async (request) => {
+    const body = (request.body ?? {}) as { ir?: unknown; constraints?: unknown };
+    const normalized = normalizeIr(body.ir);
+    if (!normalized.ok) {
+      return { ok: false, errors: normalized.errors };
+    }
+    const constraints = readExtractionConstraints(body.constraints);
+    const preview = previewExtractionConstraints(normalized.ir, constraints);
+    return { ok: true, ...preview };
+  });
+
+  app.post("/ir/refine", async (request) => {
+    const body = (request.body ?? {}) as { ir?: unknown; constraints?: unknown };
+    const normalized = normalizeIr(body.ir);
+    if (!normalized.ok) {
+      return { ok: false, errors: normalized.errors };
+    }
+    const constraints = readExtractionConstraints(body.constraints);
+    const applied = applyExtractionConstraints(normalized.ir, constraints);
+    const final = normalizeIr(applied.ir);
+    if (!final.ok) {
+      return { ok: false, errors: final.errors };
+    }
+    return { ok: true, ir: final.ir, summary: applied.summary, audit: auditIr(final.ir) };
   });
 
   app.post("/ir/merge-material", async (request, reply) => {
