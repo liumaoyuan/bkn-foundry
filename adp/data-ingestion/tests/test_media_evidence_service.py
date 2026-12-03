@@ -13,6 +13,7 @@ import httpx
 from app.media_evidence_service import (
     MEDIA_EVIDENCE_CATALOG_ID,
     MEDIA_PROPERTIES,
+    media_business_key_property,
     media_kind,
     media_relation_type_id,
     media_resource_id,
@@ -199,7 +200,7 @@ class MediaEvidenceServiceTest(unittest.TestCase):
                 )
                 self.assertEqual(
                     result.relation_type_id,
-                    media_relation_type_id("device"),
+                    media_relation_type_id("device", ("device_code",)),
                 )
                 self.assertIsNotNone(gateway.relation_type)
                 self.assertEqual(
@@ -215,7 +216,16 @@ class MediaEvidenceServiceTest(unittest.TestCase):
                 self.assertEqual(document["media_type"], media_type)
                 self.assertEqual(document["mount_kind"], "evidence")
                 self.assertEqual(document["mount_reason"], "设备验收现场材料")
-                self.assertEqual(document["device_code"], "EQ-001")
+                self.assertEqual(
+                    document[media_business_key_property("device_code")],
+                    "EQ-001",
+                )
+                self.assertEqual(
+                    gateway.relation_type["mapping_rules"][0]["target_property"][
+                        "name"
+                    ],
+                    media_business_key_property("device_code"),
+                )
                 self.assertEqual(
                     gateway.resource["id"],
                     media_resource_id("equipment"),
@@ -258,8 +268,41 @@ class MediaEvidenceServiceTest(unittest.TestCase):
         self.assertEqual(document["id"], "media_mount_mount123")
         self.assertEqual(document["evidence_id"], "media_mount_mount123")
         self.assertEqual(
+            document[media_business_key_property("id")],
+            "auto_stable-1",
+        )
+        self.assertEqual(
+            gateway.relation_type["mapping_rules"][0]["target_property"]["name"],
+            media_business_key_property("id"),
+        )
+        self.assertNotEqual(
+            gateway.relation_type["mapping_rules"][0]["target_property"]["name"],
+            "id",
+        )
+        self.assertEqual(
             document["business_instance_key"],
             {"id": "auto_stable-1"},
+        )
+
+    def test_identity_schemes_use_separate_relation_types(self) -> None:
+        self.assertNotEqual(
+            media_relation_type_id("device", ("device_code",)),
+            media_relation_type_id("device", ("id",)),
+        )
+
+    def test_business_key_does_not_shadow_media_display_fields(self) -> None:
+        gateway = FakeGateway()
+        mount = _mount(media_type="image/png", file_name="现场截图.png")
+        mount.target_instance_key = {"title": "业务标题"}
+
+        result = sync_media_evidence(mount, {}, client=gateway)  # type: ignore[arg-type]
+
+        self.assertEqual(result.status, "synced")
+        document = gateway.documents["media_mount_mount123"]
+        self.assertEqual(document["title"], "现场截图.png")
+        self.assertEqual(
+            document[media_business_key_property("title")],
+            "业务标题",
         )
 
 

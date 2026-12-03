@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import mimetypes
+import re
 from dataclasses import dataclass
 from typing import Any, Mapping
 from urllib.parse import quote
@@ -80,15 +81,37 @@ def media_resource_id(network_id: str) -> str:
     return f"media_evidence_{digest}"
 
 
-def media_relation_type_id(object_type_id: str) -> str:
+def media_business_key_property(name: str) -> str:
+    """Return a stable media-evidence property that cannot shadow evidence metadata."""
+    raw = str(name).strip()
+    if not raw:
+        raise ValueError("实例身份字段名不能为空")
+    slug = re.sub(r"[^0-9A-Za-z_]+", "_", raw).strip("_") or "key"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    prefix = "business_key_"
+    max_slug_length = 64 - len(prefix) - len(digest) - 1
+    return f"{prefix}{slug[:max_slug_length]}_{digest}"
+
+
+def media_relation_type_id(
+    object_type_id: str,
+    identity_keys: tuple[str, ...] | list[str] | set[str] = (),
+) -> str:
     normalized = "".join(
         character if character.isalnum() or character == "_" else "_"
         for character in object_type_id.lower()
     ).strip("_")
-    suffix = "_has_media_evidence"
+    names = tuple(sorted({str(name).strip() for name in identity_keys if str(name).strip()}))
+    identity_payload = "\0".join(names)
+    identity_digest = hashlib.sha256(
+        identity_payload.encode("utf-8")
+    ).hexdigest()[:8]
+    suffix = f"_has_media_evidence_{identity_digest}"
     if len(normalized) + len(suffix) <= 64:
         return normalized + suffix
-    digest = hashlib.sha256(object_type_id.encode("utf-8")).hexdigest()[:10]
+    digest = hashlib.sha256(
+        f"{object_type_id}\0{identity_payload}".encode("utf-8")
+    ).hexdigest()[:10]
     return f"{normalized[: 64 - len(suffix) - len(digest) - 1]}_{digest}{suffix}"
 
 
@@ -210,9 +233,9 @@ def _ensure_object_type(
         if property_item["name"] not in names:
             properties.append(dict(property_item))
             names.add(property_item["name"])
-    for key in mount.target_instance_key:
-        name = str(key).strip()
-        if name and name not in names:
+    for key in sorted(mount.target_instance_key, key=str):
+        name = media_business_key_property(str(key))
+        if name not in names:
             properties.append(
                 {
                     "name": name,
@@ -249,7 +272,10 @@ def _ensure_relation_type(
     ):
         return ""
 
-    relation_id = media_relation_type_id(mount.target_object_type_id)
+    relation_id = media_relation_type_id(
+        mount.target_object_type_id,
+        tuple(mount.target_instance_key),
+    )
     mappings = [
         {
             "source_property": {
@@ -257,11 +283,11 @@ def _ensure_relation_type(
                 "display_name": str(name),
             },
             "target_property": {
-                "name": str(name),
+                "name": media_business_key_property(str(name)),
                 "display_name": str(name),
             },
         }
-        for name in mount.target_instance_key
+        for name in sorted(mount.target_instance_key, key=str)
     ]
     payload = {
         "id": relation_id,
@@ -449,10 +475,10 @@ def _write_media_document(
         "status": mount.status,
         "content_preview": mount.content_preview,
     }
-    for name in mount.target_instance_key:
-        if str(name) in {"id", "evidence_id"}:
-            continue
-        document[str(name)] = str(mount.target_instance_key[name])
+    for name in sorted(mount.target_instance_key, key=str):
+        document[media_business_key_property(str(name))] = str(
+            mount.target_instance_key[name]
+        )
 
     resource_id = str(resource["id"])
     _delete_document(client, resource_id, document_id)

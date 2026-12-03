@@ -39,6 +39,7 @@ from .instance_mount_validation import (
 from .media_evidence_service import (
     MediaEvidenceSyncResult,
     delete_media_evidence,
+    media_relation_type_id,
     sync_media_evidence,
 )
 from .models import Dataset, InstanceMount
@@ -155,14 +156,24 @@ def _sync_mount_media(
     request: Request,
 ) -> InstanceMount:
     if not MEDIA_EVIDENCE_SYNC_ENABLED:
-        result = MediaEvidenceSyncResult(status="disabled")
+        result = MediaEvidenceSyncResult(
+            status="disabled",
+            media_instance_id=mount.media_instance_id,
+            media_object_type_id=mount.media_object_type_id,
+            relation_type_id=mount.media_relation_type_id,
+            synced_at=mount.media_synced_at,
+        )
     else:
         try:
             result = sync_media_evidence(mount, request.headers)
         except Exception as error:
             result = MediaEvidenceSyncResult(
                 status="failed",
+                media_instance_id=mount.media_instance_id,
+                media_object_type_id=mount.media_object_type_id,
+                relation_type_id=mount.media_relation_type_id,
                 error=f"{type(error).__name__}: {error}",
+                synced_at=mount.media_synced_at,
             )
     mount.media_instance_id = result.media_instance_id
     mount.media_object_type_id = result.media_object_type_id
@@ -237,7 +248,7 @@ def mount_instance(
         )
         if target_check.exists is False:
             raise HTTPException(status_code=400, detail=target_check.message)
-        if target_check.exists is None:
+        if INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED and target_check.exists is None:
             raise HTTPException(status_code=503, detail=target_check.message)
         if source.asset_path and not storage.exists(source.asset_path):
             raise HTTPException(status_code=409, detail="源记录关联文件不存在")
@@ -453,14 +464,15 @@ def reconcile_mounts(
                 if dataset is None:
                     dataset = space_db.get(Dataset, mount.dataset_id)
                     datasets[dataset_key] = dataset
-                source_exists = (
-                    dataset is not None
-                    and source_record_matches(
+                source = (
+                    load_source_record_snapshot(
                         space_db,
                         dataset,
                         record_id=mount.record_id,
                         stable_record_id_value=mount.stable_record_id,
                     )
+                    if dataset is not None
+                    else None
                 )
             except Exception as error:
                 counts["skipped"] += 1
@@ -473,9 +485,36 @@ def reconcile_mounts(
                 )
                 continue
 
-            if not source_exists:
+            if source is None:
                 status = "stale"
             else:
+                refreshed_source = {
+                    "dataset_name": dataset.name,
+                    "run_id": source.run_id,
+                    "source_kind": source.data_type,
+                    "source_title": _source_title(source, dataset),
+                    "source_object": source.source_object,
+                    "asset_path": source.asset_path,
+                    "media_type": _resolved_media_type(
+                        _source_title(source, dataset),
+                        _string_payload_value(source.payload, "media_type"),
+                    ),
+                    "file_size": _source_file_size(source),
+                    "content_preview": _source_preview(source),
+                }
+                media_snapshot_changed = any(
+                    getattr(mount, name) != refreshed_source[name]
+                    for name in (
+                        "source_title",
+                        "source_object",
+                        "asset_path",
+                        "media_type",
+                        "file_size",
+                        "content_preview",
+                    )
+                )
+                for name, value in refreshed_source.items():
+                    setattr(mount, name, value)
                 target_key = (
                     mount.target_kn_id,
                     mount.target_object_type_id,
@@ -497,6 +536,12 @@ def reconcile_mounts(
                     )
                     continue
                 if target_check.exists:
+                    if target_check.network_name:
+                        mount.target_kn_name = target_check.network_name
+                    if target_check.object_type_name:
+                        mount.target_object_type_name = target_check.object_type_name
+                    if target_check.instance_display:
+                        mount.target_instance_display = target_check.instance_display
                     if mount.asset_path:
                         try:
                             asset_exists = storage.exists(mount.asset_path)
@@ -515,6 +560,33 @@ def reconcile_mounts(
                         status = "active"
                 else:
                     status = "orphaned"
+                expected_relation_type_id = (
+                    media_relation_type_id(
+                        mount.target_object_type_id,
+                        tuple(mount.target_instance_key),
+                    )
+                    if (
+                        mount.target_scope == "instance"
+                        and mount.target_instance_key
+                    )
+                    else ""
+                )
+                media_relation_outdated = bool(
+                    mount.media_instance_id
+                    and mount.media_relation_type_id
+                    and expected_relation_type_id
+                    and mount.media_relation_type_id != expected_relation_type_id
+                )
+                if (
+                    status == "active"
+                    and mount.asset_path
+                    and mount.media_instance_id
+                    and (media_snapshot_changed or media_relation_outdated)
+                ):
+                    mount.media_sync_status = "partial"
+                    mount.media_sync_error = (
+                        "源数据或媒体关系定义已更新，请重新同步媒体证据"
+                    )
 
             update_instance_mount_status(
                 db,

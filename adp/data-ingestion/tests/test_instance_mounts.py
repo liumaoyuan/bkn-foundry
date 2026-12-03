@@ -447,11 +447,181 @@ class InstanceMountTest(unittest.TestCase):
             space_db.commit()
             space_db.close()
 
+    def test_reconcile_refreshes_mount_source_snapshot(self) -> None:
+        suffix = uuid4().hex[:10]
+        space_db = session_for_space("default")
+        control_db = SessionLocal()
+        dataset = Dataset(
+            name=f"Reconcile source {suffix}",
+            slug=f"reconcile-source-{suffix}",
+            description="",
+            data_type="document",
+            target_table="reconcile_source",
+        )
+        space_db.add(dataset)
+        space_db.commit()
+        space_db.refresh(dataset)
+        run = IngestionRun(
+            dataset_id=dataset.id,
+            template_code="document_standard",
+            status="success",
+            original_name="old-name.pdf",
+        )
+        space_db.add(run)
+        space_db.commit()
+        record = DatasetRecord(
+            dataset_id=dataset.id,
+            run_id=run.id,
+            fingerprint=f"fingerprint-{suffix}",
+            record_key=f"key-{suffix}",
+            data_type="document",
+            payload={"filename": "old-name.pdf", "text_preview": "old"},
+            created_at=datetime.now(UTC),
+        )
+        space_db.add(record)
+        space_db.commit()
+        try:
+            mount = create_instance_mount(
+                control_db,
+                InstanceMountCreate(
+                    source_space_id="default",
+                    source_space_name="默认数据空间",
+                    dataset_id=dataset.id,
+                    dataset_name=dataset.name,
+                    record_id=record.id,
+                    stable_record_id=record.stable_record_id,
+                    run_id=run.id,
+                    source_kind="document",
+                    source_title="old-name.pdf",
+                    content_preview="old",
+                    target_kn_id="equipment-network",
+                    target_object_type_id="device",
+                    target_instance_key={"id": "auto_system-1"},
+                ),
+                created_by="tester",
+            )
+            record.payload = {
+                "filename": "new-name.pdf",
+                "text_preview": "new",
+            }
+            space_db.commit()
+            target = TargetCheck(
+                True,
+                network_name="设备网络",
+                object_type_name="设备",
+                instance_display="系统实例",
+            )
+            with (
+                patch("app.auth.AUTH_ENABLED", False),
+                patch(
+                    "app.instance_mount_api._check_mount_target",
+                    return_value=target,
+                ),
+                TestClient(app) as client,
+            ):
+                response = client.post(
+                    "/api/instance-mounts/reconcile",
+                    json={"mount_ids": [mount.id]},
+                )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["active"], 1)
+            control_db.refresh(mount)
+            self.assertEqual(mount.source_title, "new-name.pdf")
+            self.assertEqual(mount.content_preview, "new")
+            self.assertEqual(mount.target_instance_display, "系统实例")
+        finally:
+            control_db.query(InstanceMount).filter(
+                InstanceMount.dataset_id == dataset.id
+            ).delete(synchronize_session=False)
+            control_db.commit()
+            control_db.close()
+            space_db.delete(record)
+            space_db.delete(run)
+            space_db.delete(dataset)
+            space_db.commit()
+            space_db.close()
+
     def test_instance_identity_ignores_key_order(self) -> None:
         self.assertEqual(
             instance_identity_uk({"device": "A", "region": "north"}),
             instance_identity_uk({"region": "north", "device": "A"}),
         )
+
+    def test_single_mount_allows_disabled_target_validation(self) -> None:
+        suffix = uuid4().hex[:10]
+        space_db = session_for_space("default")
+        control_db = SessionLocal()
+        dataset = Dataset(
+            name=f"Disabled validation {suffix}",
+            slug=f"disabled-validation-{suffix}",
+            description="",
+            data_type="document",
+            target_table="disabled_validation",
+        )
+        space_db.add(dataset)
+        space_db.commit()
+        space_db.refresh(dataset)
+        run = IngestionRun(
+            dataset_id=dataset.id,
+            template_code="document_standard",
+            status="success",
+            original_name="验收报告.pdf",
+        )
+        space_db.add(run)
+        space_db.commit()
+        record = DatasetRecord(
+            dataset_id=dataset.id,
+            run_id=run.id,
+            fingerprint=f"fingerprint-{suffix}",
+            record_key=f"key-{suffix}",
+            data_type="document",
+            payload={"filename": "验收报告.pdf"},
+            created_at=datetime.now(UTC),
+        )
+        space_db.add(record)
+        space_db.commit()
+        try:
+            with (
+                patch("app.auth.AUTH_ENABLED", False),
+                patch(
+                    "app.instance_mount_api.INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED",
+                    False,
+                ),
+                patch(
+                    "app.instance_mount_api.MEDIA_EVIDENCE_SYNC_ENABLED",
+                    False,
+                ),
+                TestClient(app) as client,
+            ):
+                response = client.post(
+                    "/api/instance-mounts",
+                    headers={"x-data-ingestion-space": "default"},
+                    json={
+                        "source_space_id": "default",
+                        "dataset_id": dataset.id,
+                        "record_id": record.id,
+                        "stable_record_id": record.stable_record_id,
+                        "target_kn_id": "equipment-network",
+                        "target_object_type_id": "device",
+                        "target_scope": "instance",
+                        "target_instance_key": {"id": "auto_system-1"},
+                        "mount_kind": "evidence",
+                        "origin": "manual",
+                    },
+                )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["target_instance_key"], {"id": "auto_system-1"})
+        finally:
+            control_db.query(InstanceMount).filter(
+                InstanceMount.dataset_id == dataset.id
+            ).delete(synchronize_session=False)
+            control_db.commit()
+            control_db.close()
+            space_db.delete(record)
+            space_db.delete(run)
+            space_db.delete(dataset)
+            space_db.commit()
+            space_db.close()
 
 
 if __name__ == "__main__":
