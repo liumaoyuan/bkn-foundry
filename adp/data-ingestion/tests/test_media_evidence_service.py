@@ -246,6 +246,22 @@ class MediaEvidenceServiceTest(unittest.TestCase):
         self.assertIn("forbidden", result.error)
         self.assertIn("media_mount_mount123", gateway.documents)
 
+    def test_system_identity_does_not_override_media_document_id(self) -> None:
+        gateway = FakeGateway()
+        mount = _mount(media_type="image/png", file_name="现场截图.png")
+        mount.target_instance_key = {"id": "auto_stable-1"}
+
+        result = sync_media_evidence(mount, {}, client=gateway)  # type: ignore[arg-type]
+
+        self.assertEqual(result.status, "synced")
+        document = gateway.documents["media_mount_mount123"]
+        self.assertEqual(document["id"], "media_mount_mount123")
+        self.assertEqual(document["evidence_id"], "media_mount_mount123")
+        self.assertEqual(
+            document["business_instance_key"],
+            {"id": "auto_stable-1"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

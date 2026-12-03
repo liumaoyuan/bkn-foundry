@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
@@ -584,10 +585,18 @@ export function transformRecords(
           : "";
       doc.id = stableRecordId
         ? `auto_${stableRecordId}`
-        : `${objectMapping.objectTypeName || objectMapping.objectTypeId}_${index + 1}`.replace(
-            /\s+/g,
-            "_",
-          );
+        : `auto_${createHash("sha256")
+            .update(
+              JSON.stringify(
+                Object.fromEntries(
+                  Object.entries(row)
+                    .filter(([name]) => !name.startsWith("__"))
+                    .sort(([left], [right]) => left.localeCompare(right)),
+                ),
+              ),
+            )
+            .digest("hex")
+            .slice(0, 24)}`;
     }
     const bucket = documents[objectMapping.objectTypeId] ?? [];
     bucket.push(doc);

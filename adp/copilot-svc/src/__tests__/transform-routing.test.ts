@@ -136,6 +136,43 @@ describe("transformRecords row routing", () => {
     ]);
   });
 
+  it("generates the same system identity for equivalent file rows", () => {
+    const mapping: ImportMapping = {
+      identityMode: "system",
+      objects: [
+        {
+          objectTypeId: "ship",
+          objectTypeName: "舰艇",
+          fields: [
+            {
+              sourceColumn: "ship_class",
+              propertyName: "ship_class",
+              type: "string",
+            },
+            {
+              sourceColumn: "status",
+              propertyName: "status",
+              type: "string",
+            },
+          ],
+        },
+      ],
+    };
+    const first = transformRecords(
+      [{ ship_class: "驱逐舰", status: "正常" }],
+      mapping,
+    );
+    const second = transformRecords(
+      [{ status: "正常", ship_class: "驱逐舰" }],
+      mapping,
+    );
+
+    expect(first.documents.ship[0]?.id).toBe(
+      second.documents.ship[0]?.id,
+    );
+    expect(String(first.documents.ship[0]?.id)).toMatch(/^auto_[0-9a-f]{24}$/);
+  });
+
   it("skips rows with a missing declared primary key", () => {
     const result = transformRecords([{ ship_id: "", ship_class: "驱逐舰" }], {
       objects: [mapping.objects[0]],

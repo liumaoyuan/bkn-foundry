@@ -129,7 +129,14 @@ def verify_mount_target(
             property_path,
             json={
                 "_instance_identities": [dict(target_instance_key)],
-                "properties": list(query_keys),
+                "properties": list(
+                    dict.fromkeys(
+                        [
+                            *query_keys,
+                            *([display_key] if display_key else []),
+                        ]
+                    )
+                ),
             },
             headers={"X-HTTP-Method-Override": "GET"},
         )
@@ -307,7 +314,14 @@ def verify_mount_targets_same_object_type(
                     "_instance_identities": [
                         dict(identity) for _, identity in chunk
                     ],
-                    "properties": list(query_keys),
+                    "properties": list(
+                        dict.fromkeys(
+                            [
+                                *query_keys,
+                                *([display_key] if display_key else []),
+                            ]
+                        )
+                    ),
                 },
                 headers={"X-HTTP-Method-Override": "GET"},
             )

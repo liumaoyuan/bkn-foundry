@@ -84,7 +84,10 @@ class InstanceMountTargetTest(unittest.TestCase):
                     body["_instance_identities"],
                     [{"device_code": "EQ-001"}],
                 )
-                self.assertEqual(body["properties"], ["device_code"])
+                self.assertEqual(
+                    body["properties"],
+                    ["device_code", "device_name"],
+                )
                 return httpx.Response(
                     200,
                     content=json.dumps(
@@ -178,7 +181,7 @@ class InstanceMountTargetTest(unittest.TestCase):
         def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path.endswith("/properties"):
                 body = json.loads(request.content)
-                self.assertEqual(body["properties"], ["id"])
+                self.assertEqual(body["properties"], ["id", "device_name"])
                 self.assertEqual(
                     body["_instance_identities"],
                     [{"id": "auto_stable-1"}],
@@ -298,7 +301,7 @@ class InstanceMountTargetTest(unittest.TestCase):
         def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path.endswith("/properties"):
                 body = json.loads(request.content)
-                self.assertEqual(body["properties"], ["id"])
+                self.assertEqual(body["properties"], ["id", "device_name"])
                 return httpx.Response(
                     200,
                     json={

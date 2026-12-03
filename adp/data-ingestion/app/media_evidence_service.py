@@ -450,6 +450,8 @@ def _write_media_document(
         "content_preview": mount.content_preview,
     }
     for name in mount.target_instance_key:
+        if str(name) in {"id", "evidence_id"}:
+            continue
         document[str(name)] = str(mount.target_instance_key[name])
 
     resource_id = str(resource["id"])
