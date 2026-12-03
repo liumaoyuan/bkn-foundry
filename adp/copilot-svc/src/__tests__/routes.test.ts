@@ -172,8 +172,7 @@ describe("copilot routes", () => {
     expect(res.body).toContain("模型连接");
   });
 
-  it("analyze/stream tries the env configured model before falling back to rules", async () => {
-    // Regression: the streaming endpoint used to ignore env-configured models and jump
+  it("analyze/stream tries the env configured model before falling back to rules", async () => {    // Regression: the streaming endpoint used to ignore env-configured models and jump
     // straight to the heuristic extractor, while POST /analyze used the model.
     process.env.COPILOT_LLM_BASE_URL = "http://127.0.0.1:1/v1";
     process.env.COPILOT_LLM_MODEL = "test-model";
@@ -202,5 +201,49 @@ describe("copilot routes", () => {
       delete process.env.COPILOT_LLM_MODEL;
       delete process.env.COPILOT_LLM_API_KEY;
     }
+  });
+
+  it("ir/synonyms tolerates an empty draft instead of failing", async () => {
+    // Regression: the drawer can call this while the draft is still empty; it should
+    // return no groups rather than a 422 "没有解析出任何对象类型".
+    const app = buildApp();
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/copilot/ir/synonyms",
+      payload: { ir: { networkId: "empty", networkName: "空草案", objectTypes: [], relations: [] } },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ ok: true, groups: [] });
+  });
+
+  it("ir/merge-material keeps the draft when incoming material has no objects", async () => {
+    // Regression: absorbing material that yields nothing must not error out.
+    const app = buildApp();
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/copilot/ir/merge-material",
+      payload: {
+        base: {
+          networkId: "merge_net",
+          networkName: "合并测试",
+          objectTypes: [
+            {
+              id: "device",
+              name: "设备",
+              properties: [{ name: "id", displayName: "ID", type: "string" }],
+            },
+          ],
+          relations: [],
+        },
+        incoming: { networkId: "incoming", networkName: "空材料", objectTypes: [], relations: [] },
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { ok: boolean; ir: { objectTypes: unknown[] }; summary: { addedObjects: number } };
+    expect(body.ok).toBe(true);
+    expect(body.ir.objectTypes.length).toBe(1);
+    expect(body.summary.addedObjects).toBe(0);
   });
 });

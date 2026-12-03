@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { zipSync } from "fflate";
 
 import { composeAnalyzeSource } from "../analyze-source.js";
+import { maskSchemaSamples, maskSensitiveText } from "../mask.js";
 import { inferIrBindings } from "../bind-datasource.js";
 import { buildBindingKit } from "../datasource-kit.js";
 import { buildAttachPlan, type AttachTarget } from "../vega-plan.js";
@@ -53,6 +54,7 @@ import {
   extractIrFromSchema,
   extractIrWithLlm,
   extractIrWithPlatform,
+  isCompatMode,
   isLlmConfigured,
   readModelSettings,
   testLlmConnection,
@@ -159,8 +161,10 @@ async function analyzeSchemaSource(
   bindingDetails: ReturnType<typeof inferIrBindings>["details"];
   evidence: ReturnType<typeof attachEvidence>["stats"];
   summary: { objectTypes: number; relations: number; conceptGroups: number };
+  masking: { columns: number; values: number };
 }> {
-  const brief = buildSchemaBrief(schema);
+  const masked = maskSchemaSamples(schema);
+  const brief = buildSchemaBrief(masked.schema);
   const openQuestions: string[] = [];
   let mode: "llm" | "heuristic" = "heuristic";
   let llmError: string | undefined;
@@ -239,6 +243,7 @@ async function analyzeSchemaSource(
       relations: grounded.ir.relations.length,
       conceptGroups: (grounded.ir.conceptGroups ?? []).length,
     },
+    masking: masked.stats,
   };
 }
 function splitForStreaming(text: string): string[] {
@@ -290,6 +295,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       settingsSource: source,
       modelMode: settings?.mode ?? "none",
       platformModel: settings?.platformModel ?? "",
+      compatMode: isCompatMode(),
     };
   });
 
@@ -1046,10 +1052,17 @@ export async function copilotRoutes(app: FastifyInstance) {
 
       const mergedSchema = mergeSchemas(sqlSchemas);
       const schemaMode = mergedSchema.tables.length > 0;
-      const schemaBrief = schemaMode ? buildSchemaBrief(mergedSchema) : "";
-      const sourceText = schemaMode
+      const streamMasked = schemaMode ? maskSchemaSamples(mergedSchema) : null;
+      const schemaBrief = streamMasked ? buildSchemaBrief(streamMasked.schema) : "";
+      const streamSource = schemaMode
         ? [schemaBrief, ...(pastedText.trim() ? [`## 补充说明\n${pastedText}`] : [])].join("\n\n")
         : composeAnalyzeSource({ report: reportPieces, data: dataPieces, plain: plainPieces, pasted: pastedText });
+      const streamMask = maskSensitiveText(streamSource);
+      const sourceText = streamMask.text;
+      const streamMasking = {
+        columns: streamMasked?.stats.columns ?? 0,
+        values: (streamMasked?.stats.values ?? 0) + streamMask.values,
+      };
 
       send({
         type: "step",
@@ -1180,6 +1193,16 @@ export async function copilotRoutes(app: FastifyInstance) {
         files: fileNames,
         warnings: [...normalized.warnings, ...repairWarnings, ...binding.warnings, ...fileErrors],
         ir: grounded.ir,
+        masking: streamMasking,
+        binding: binding.stats,
+        bindingDetails: binding.details,
+        evidence: grounded.stats,
+        schema: schemaMode ? schemaStats(mergedSchema) : undefined,
+        summary: {
+          objectTypes: grounded.ir.objectTypes.length,
+          relations: grounded.ir.relations.length,
+          conceptGroups: (grounded.ir.conceptGroups ?? []).length,
+        },
       });
       reply.raw.end();
     } catch (error) {
@@ -1258,10 +1281,11 @@ export async function copilotRoutes(app: FastifyInstance) {
 
     const mergedSchema = mergeSchemas(sqlSchemas);
     const schemaMode = mergedSchema.tables.length > 0;
-    const schemaBrief = schemaMode ? buildSchemaBrief(mergedSchema) : "";
+    const maskedSchema = schemaMode ? maskSchemaSamples(mergedSchema) : null;
+    const schemaBrief = maskedSchema ? buildSchemaBrief(maskedSchema.schema) : "";
     const openQuestions: string[] = [];
 
-    const sourceText = schemaMode
+    const composedSource = schemaMode
       ? [schemaBrief, ...(pastedText.trim() ? [`## 补充说明\n${pastedText}`] : [])].join("\n\n")
       : composeAnalyzeSource({
           report: reportPieces,
@@ -1269,6 +1293,12 @@ export async function copilotRoutes(app: FastifyInstance) {
           plain: plainPieces,
           pasted: pastedText,
         });
+    const maskedSource = maskSensitiveText(composedSource);
+    const sourceText = maskedSource.text;
+    const masking = {
+      columns: maskedSchema?.stats.columns ?? 0,
+      values: (maskedSchema?.stats.values ?? 0) + maskedSource.values,
+    };
     if (!sourceText) {
       reply.code(400);
       return { ok: false, errors: fileErrors.length > 0 ? fileErrors : ["没有可分析的内容"] };
@@ -1407,6 +1437,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       })),
       health,
       schema: schemaMode ? schemaStats(mergedSchema) : undefined,
+      masking,
       openQuestions,
       binding: binding.stats,
       bindingDetails: binding.details,
@@ -1430,7 +1461,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       reply.code(422);
       return { ok: false, errors: base.errors };
     }
-    const incoming = normalizeIr(body.incoming);
+    const incoming = normalizeIr(body.incoming, { allowEmpty: true });
     if (!incoming.ok) {
       reply.code(422);
       return { ok: false, errors: incoming.errors };
@@ -1450,13 +1481,13 @@ export async function copilotRoutes(app: FastifyInstance) {
       reply.code(400);
       return { ok: false, error: "缺少 ir" };
     }
-    const normalized = normalizeIr(body.ir);
+    const normalized = normalizeIr(body.ir, { allowEmpty: true });
     if (!normalized.ok) {
       reply.code(422);
       return { ok: false, errors: normalized.errors };
     }
     const groups = findSynonymGroups(normalized.ir);
-    return { ok: true, groups, ir: normalized.ir };
+    return { ok: true, groups, ir: normalized.ir, warnings: normalized.warnings };
   });
 
   app.post("/ir/merge-synonyms", async (request, reply) => {
@@ -1588,6 +1619,7 @@ export async function copilotRoutes(app: FastifyInstance) {
         scannedTables: introspected.result.scannedTables,
         serverVersion: introspected.result.serverVersion,
         sampling: introspected.result.sampling,
+        masking: analysis.masking,
       };
     } catch (error) {
       reply.code(422);
