@@ -89,7 +89,6 @@ export type TransformIssue = { row: number; field?: string; message: string };
 export type TransformResult = {
   documents: Record<string, Array<Record<string, unknown>>>;
   issues: TransformIssue[];
-  mountTargets?: Record<string, ImportMountTarget[]>;
   stats: {
     rows: number;
     documents: number;
@@ -99,13 +98,6 @@ export type TransformResult = {
     byObjectType?: Record<string, number>;
     skippedReasons?: Record<string, number>;
   };
-};
-
-export type ImportMountTarget = {
-  instanceKeyProperty: string;
-  instanceKey: string;
-  recordId: string;
-  stableRecordId: string;
 };
 
 export type RelationEdgeSample = { sourceId: string; targetId: string };
@@ -136,7 +128,6 @@ export type ImportReport = {
     failed: number;
     bound: boolean;
     watermark?: string;
-    mountTargets?: ImportMountTarget[];
     error?: string;
   }>;
   relations?: ReportRelation[];
@@ -273,12 +264,10 @@ function normalizeRecord(
     }
   }
   const normalized = flattened ? { ...flattened } : { ...raw };
-  const recordId = raw.id === null || raw.id === undefined ? "" : String(raw.id);
   const stableRecordId =
     raw.stable_record_id === null || raw.stable_record_id === undefined
       ? ""
       : String(raw.stable_record_id);
-  if (recordId) normalized.__record_id = recordId;
   if (stableRecordId) normalized.__stable_record_id = stableRecordId;
   return normalized;
 }
@@ -499,7 +488,6 @@ export function transformRecords(
 ): TransformResult {
   const identityMode = mapping.identityMode ?? "business";
   const documents: Record<string, Array<Record<string, unknown>>> = {};
-  const mountTargets: Record<string, Map<string, ImportMountTarget>> = {};
   const issues: TransformIssue[] = [];
   const byObjectType: Record<string, number> = {};
   const skippedReasons: Record<string, number> = {};
@@ -513,7 +501,6 @@ export function transformRecords(
   for (const objectMapping of mapping.objects) {
     documents[objectMapping.objectTypeId] =
       documents[objectMapping.objectTypeId] ?? [];
-    mountTargets[objectMapping.objectTypeId] = new Map();
     byObjectType[objectMapping.objectTypeId] = 0;
   }
 
@@ -601,27 +588,6 @@ export function transformRecords(
     const bucket = documents[objectMapping.objectTypeId] ?? [];
     bucket.push(doc);
     documents[objectMapping.objectTypeId] = bucket;
-    const recordId =
-      typeof row.__record_id === "string" ? row.__record_id.trim() : "";
-    const stableRecordId =
-      typeof row.__stable_record_id === "string"
-        ? row.__stable_record_id.trim()
-        : "";
-    if (recordId && stableRecordId) {
-      const instanceKeyProperty =
-        identityMode === "business" && objectMapping.primaryKeyColumn
-          ? objectMapping.fields.find(
-              (field) =>
-                field.sourceColumn === objectMapping.primaryKeyColumn,
-            )?.propertyName ?? "id"
-          : "id";
-      mountTargets[objectMapping.objectTypeId]?.set(String(doc.id), {
-        instanceKeyProperty,
-        instanceKey: String(doc.id),
-        recordId,
-        stableRecordId,
-      });
-    }
   });
 
   let deduped = 0;
@@ -640,12 +606,6 @@ export function transformRecords(
   return {
     documents,
     issues,
-    mountTargets: Object.fromEntries(
-      Object.entries(mountTargets).map(([objectTypeId, targetMap]) => [
-        objectTypeId,
-        Array.from(targetMap.values()),
-      ]),
-    ),
     stats: {
       rows: items.length,
       documents: counts,
@@ -656,13 +616,6 @@ export function transformRecords(
       skippedReasons,
     },
   };
-}
-
-export function instanceKeyFromDocument(
-  document: Record<string, unknown>,
-  primaryKeyProperty?: string,
-): string {
-  return String(document[primaryKeyProperty ?? "id"] ?? document.id ?? "").trim();
 }
 
 type PlatformObjectTypeProperty = {
@@ -1455,15 +1408,6 @@ async function runImport(
       };
       report.objects.push(entry);
       const docs = transformed.documents[objectMapping.objectTypeId] ?? [];
-      const primaryKeyProperty = report.mappingSummary?.find(
-        (item) => item.objectTypeId === objectMapping.objectTypeId,
-      )?.primaryKeyProperty;
-      const targetsByInstanceKey = new Map(
-        (transformed.mountTargets?.[objectMapping.objectTypeId] ?? []).map(
-          (target) => [target.instanceKey, target],
-        ),
-      );
-      entry.mountTargets = [];
       if (docs.length === 0) {
         continue;
       }
@@ -1511,15 +1455,9 @@ async function runImport(
               writeDocument(token, resource.id as string, doc),
             ),
           );
-          results.forEach((result, resultIndex) => {
+          results.forEach((result) => {
             if (result.status === "fulfilled") {
               entry.written += 1;
-              const instanceKey = instanceKeyFromDocument(
-                chunk[resultIndex],
-                primaryKeyProperty,
-              );
-              const mountTarget = targetsByInstanceKey.get(instanceKey);
-              if (mountTarget) entry.mountTargets?.push(mountTarget);
             }
             else {
               entry.failed += 1;

@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  instanceKeyFromDocument,
   transformRecords,
   validateImportMapping,
   type ImportMapping,
@@ -69,40 +68,10 @@ describe("transformRecords row routing", () => {
     expect(result.stats.deduped).toBe(1);
   });
 
-  it("uses the last source row for the mount target when a business key repeats", () => {
-    const result = transformRecords(
-      [
-        {
-          __record_id: "record-1",
-          __stable_record_id: "stable-1",
-          ship_id: "S1",
-          ship_class: "旧值",
-        },
-        {
-          __record_id: "record-2",
-          __stable_record_id: "stable-2",
-          ship_id: "S1",
-          ship_class: "新值",
-        },
-      ],
-      { objects: [mapping.objects[0]] },
-    );
-
-    expect(result.mountTargets?.ship).toEqual([
-      {
-        instanceKeyProperty: "ship_id",
-        instanceKey: "S1",
-        recordId: "record-2",
-        stableRecordId: "stable-2",
-      },
-    ]);
-  });
-
   it("generates a stable system identity without a business primary key", () => {
     const result = transformRecords(
       [
         {
-          __record_id: "record-1",
           __stable_record_id: "stable-1",
           ship_class: "驱逐舰",
         },
@@ -126,14 +95,6 @@ describe("transformRecords row routing", () => {
     );
 
     expect(result.documents.ship[0]?.id).toBe("auto_stable-1");
-    expect(result.mountTargets?.ship).toEqual([
-      {
-        instanceKeyProperty: "id",
-        instanceKey: "auto_stable-1",
-        recordId: "record-1",
-        stableRecordId: "stable-1",
-      },
-    ]);
   });
 
   it("generates the same system identity for equivalent file rows", () => {
@@ -180,17 +141,6 @@ describe("transformRecords row routing", () => {
     expect(result.documents.ship).toEqual([]);
     expect(result.stats.skipped).toBe(1);
     expect(result.stats.skippedReasons?.missing_primary_key).toBe(1);
-  });
-});
-
-describe("instanceKeyFromDocument", () => {
-  it("can derive one instance key for a successfully written row", () => {
-    expect(
-      instanceKeyFromDocument(
-        { device_code: "EQ-003", id: "EQ-003" },
-        "device_code",
-      ),
-    ).toBe("EQ-003");
   });
 });
 
