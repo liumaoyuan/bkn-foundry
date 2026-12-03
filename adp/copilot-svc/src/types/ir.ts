@@ -166,7 +166,12 @@ const readEvidence = (value: unknown): IrEvidence[] | undefined => {
  * 把 LLM 或启发式抽取的松散 JSON 规范化为可编译的 IR。
  * 只做结构纠正，不做业务推断。
  */
-export function normalizeIr(input: unknown): NormalizeResult {
+export type NormalizeOptions = {
+  /** 允许零对象类型的 IR（同义词对齐、空材料合并等场景）。 */
+  allowEmpty?: boolean;
+};
+
+export function normalizeIr(input: unknown, options: NormalizeOptions = {}): NormalizeResult {
   const errors: string[] = [];
   const warnings: string[] = [];
   const root = asRecord(input);
@@ -233,7 +238,11 @@ export function normalizeIr(input: unknown): NormalizeResult {
   });
 
   if (objectTypes.length === 0) {
-    errors.push("没有解析出任何对象类型");
+    if (options.allowEmpty) {
+      warnings.push("当前草案没有对象类型");
+    } else {
+      errors.push("没有解析出任何对象类型");
+    }
   }
 
   const objectIds = new Set(objectTypes.map((object) => object.id));

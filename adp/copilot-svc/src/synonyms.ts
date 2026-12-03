@@ -62,7 +62,6 @@ const GENERIC_SUFFIXES = [
   "明细",
   "列表",
   "表",
-  "单",
 ];
 
 const MAX_GROUPS = 20;
@@ -114,10 +113,7 @@ const levenshtein = (left: string, right: string): number => {
 const familyOf = (name: string): string[] | undefined => {
   const core = stripSuffix(name);
   return SYNONYM_FAMILIES.find((family) =>
-    family.some((member) => {
-      const target = stripSuffix(member);
-      return target === core || (core.length >= 2 && target.includes(core)) || (target.length >= 2 && core.includes(target));
-    }),
+    family.some((member) => stripSuffix(member) === core),
   );
 };
 
@@ -168,7 +164,14 @@ const compareObjects = (left: IrObjectType, right: IrObjectType): { score: numbe
 
   const overlap = propertyOverlap(left, right);
   if (overlap >= 0.6) {
-    return { score: 0.7, reason: `属性重合 ${Math.round(overlap * 100)}%` };
+    // 属性重合只能作为"辅助证据"：名称本身必须有共同字符，否则会把"设备/部件"这类
+    // 恰好字段结构相似的强关联对象类型误并成同一概念。
+    const shared = [...leftCore].filter((char) => rightCore.includes(char)).length;
+    const similarity = 1 - levenshtein(leftCore, rightCore) / Math.max(leftCore.length, rightCore.length, 1);
+    if (overlap >= 0.75 && shared >= 2 && similarity >= 0.6) {
+      return { score: 0.66, reason: `属性重合 ${Math.round(overlap * 100)}%、名称部分相似` };
+    }
+    return { score: 0, reason: "" };
   }
 
   const distance = levenshtein(leftCore, rightCore);
@@ -247,7 +250,12 @@ export function findSynonymGroups(ir: OntologyIr): SynonymGroup[] {
     }
   };
 
-  for (const pair of pairs) {
+  // 只有强证据（同义词族/同来源表/同名）参与传递闭包；中等证据（名称包含、拼写相近、
+  // 属性+名称部分相似）只允许"两两成组"，否则 A~B、B~C 会把语义不同的 A、C 连成一团。
+  const strongPairs = pairs.filter((pair) => pair.score >= 0.85);
+  const weakPairs = pairs.filter((pair) => pair.score < 0.85);
+
+  for (const pair of strongPairs) {
     union(pair.left.id, pair.right.id);
   }
 
@@ -259,11 +267,7 @@ export function findSynonymGroups(ir: OntologyIr): SynonymGroup[] {
     clusters.set(root, bucket);
   }
 
-  const groups: SynonymGroup[] = [];
-  for (const bucket of clusters.values()) {
-    if (bucket.length < 2) {
-      continue;
-    }
+  const buildGroup = (bucket: IrObjectType[]): SynonymGroup => {
     const canonical = pickCanonical(bucket);
     const members: SynonymMember[] = bucket
       .filter((member) => member.id !== canonical.id)
@@ -283,13 +287,31 @@ export function findSynonymGroups(ir: OntologyIr): SynonymGroup[] {
       return target ? compareObjects(target, canonical).score : 0;
     });
     const topScore = scores.length > 0 ? Math.max(...scores) : PAIR_THRESHOLD;
-    groups.push({
+    return {
       id: `syn_${canonical.id}`,
       canonicalId: canonical.id,
       canonicalName: canonical.name,
       members: [{ objectId: canonical.id, name: canonical.name, reason: "保留为主对象" }, ...members],
       confidence: topScore >= 0.85 ? "high" : topScore >= 0.7 ? "medium" : "low",
-    });
+    };
+  };
+
+  const groups: SynonymGroup[] = [];
+  for (const bucket of clusters.values()) {
+    if (bucket.length >= 2) {
+      groups.push(buildGroup(bucket));
+    }
+  }
+
+  const grouped = new Set(groups.flatMap((group) => group.members.map((member) => member.objectId)));
+  for (const pair of weakPairs) {
+    if (grouped.has(pair.left.id) || grouped.has(pair.right.id)) {
+      continue;
+    }
+    const group = buildGroup([pair.left, pair.right]);
+    groups.push(group);
+    grouped.add(pair.left.id);
+    grouped.add(pair.right.id);
   }
 
   return groups.sort((left, right) => right.members.length - left.members.length).slice(0, MAX_GROUPS);

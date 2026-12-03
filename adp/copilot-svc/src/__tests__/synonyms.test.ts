@@ -44,6 +44,25 @@ describe("findSynonymGroups", () => {
     expect(groups[0].canonicalId).toBe("device");
   });
 
+  it("does not merge distinct objects that merely share attributes", () => {
+    const shared = [
+      { name: "code", type: "string" as const },
+      { name: "name", type: "string" as const },
+      { name: "remark", type: "string" as const },
+      { name: "created_at", type: "datetime" as const },
+    ];
+    const groups = findSynonymGroups(
+      ir([
+        { id: "device", name: "设备", properties: shared },
+        { id: "component", name: "部件", properties: [...shared, { name: "device_id", type: "string" }] },
+        { id: "work_order", name: "维修工单", properties: [...shared, { name: "status", type: "string" }] },
+        { id: "person", name: "维修人员", properties: [...shared, { name: "phone", type: "string" }] },
+      ]),
+    );
+
+    expect(groups).toHaveLength(0);
+  });
+
   it("groups objects that share the same source table", () => {
     const groups = findSynonymGroups(
       ir([
