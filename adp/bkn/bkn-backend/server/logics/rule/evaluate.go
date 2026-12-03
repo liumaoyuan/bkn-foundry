@@ -38,7 +38,7 @@ type ruleInstanceResult struct {
 	BranchIndex      int
 }
 
-// ruleEvaluationContext carries everything one test pass needs.
+// ruleEvaluationContext carries everything one run needs.
 type ruleEvaluationContext struct {
 	rule       *interfaces.RuleDefinition
 	objectType *interfaces.ObjectType
@@ -47,12 +47,19 @@ type ruleEvaluationContext struct {
 	instances  []*ruleInstanceResult
 }
 
-func (rs *ruleService) TestRule(ctx context.Context, knID string, ruleID string,
-	request interfaces.RuleTestRequest) (*interfaces.RuleTestResult, error) {
-	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "TestRule")
+// ruleRunIdentity is one requested instance: the canonical key used to match returned instances,
+// and a readable form for error messages.
+type ruleRunIdentity struct {
+	Key     string
+	Display string
+}
+
+func (rs *ruleService) RunRule(ctx context.Context, knID string, ruleID string,
+	request interfaces.RuleRunRequest) (*interfaces.RuleRunResult, error) {
+	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "RunRule")
 	defer span.End()
 
-	if err := validateRuleTestRequest(ctx, request); err != nil {
+	if err := validateRuleRunRequest(ctx, request); err != nil {
 		return nil, err
 	}
 
@@ -64,40 +71,49 @@ func (rs *ruleService) TestRule(ctx context.Context, knID string, ruleID string,
 		return nil, err
 	}
 
-	evaluation, err := rs.runEvaluation(ctx, knID, branch, ruleID, request.Limit,
-		request.Filter, request.PrimaryKeyValues)
+	evaluation, identities, err := rs.runEvaluation(ctx, knID, branch, ruleID,
+		request.InstanceIdentities)
 	if err != nil {
 		return nil, err
 	}
 
-	singleMode := request.PrimaryKeyValues != nil
-	if singleMode && len(evaluation.instances) == 0 {
+	found := make(map[string]struct{}, len(evaluation.instances))
+	for _, instance := range evaluation.instances {
+		found[instance.InstanceID] = struct{}{}
+	}
+	missing := make([]string, 0)
+	for _, identity := range identities {
+		if _, exists := found[identity.Key]; !exists {
+			missing = append(missing, identity.Display)
+		}
+	}
+	if len(missing) > 0 {
 		return nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_Rule_InstanceNotFound).
-			WithDescription(map[string]any{"objectTypeID": evaluation.rule.ObjectTypeID}).
-			WithErrorDetails("the instance identified by the supplied primary key values does not exist")
+			WithDescription(map[string]any{
+				"objectTypeID": evaluation.rule.ObjectTypeID,
+				"count":        len(missing),
+				"identities":   strings.Join(missingDisplayed(missing, 10), ", "),
+			})
 	}
 
 	span.SetStatus(codes.Ok, "")
-	return buildRuleTestResult(evaluation, request, singleMode), nil
+	return buildRuleRunResult(evaluation, request, len(identities) == 1), nil
 }
 
-// validateRuleTestRequest rejects ambiguous or out-of-range test options before any I/O.
-func validateRuleTestRequest(ctx context.Context, request interfaces.RuleTestRequest) error {
+// validateRuleRunRequest rejects empty or oversized identity lists before any I/O.
+func validateRuleRunRequest(ctx context.Context, request interfaces.RuleRunRequest) error {
 	invalid := func(name string, data map[string]any) error {
 		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
 			WithErrorDetails(ruleInvalidParameterDetail(ctx, name, data))
 	}
 
-	if request.PrimaryKeyValues != nil {
-		if len(request.PrimaryKeyValues) == 0 {
-			return invalid("PrimaryKeyValuesRequired", nil)
-		}
-		if request.Filter != nil {
-			return invalid("FilterConflictsWithPrimaryKey", nil)
-		}
+	if len(request.InstanceIdentities) == 0 {
+		return invalid("InstanceIdentitiesRequired", nil)
 	}
-	if request.Limit < 0 {
-		return invalid("LimitInvalid", nil)
+	if len(request.InstanceIdentities) > interfaces.RuleRunInstanceLimitMax {
+		return invalid("InstanceIdentitiesLimitExceeded", map[string]any{
+			"max": interfaces.RuleRunInstanceLimitMax,
+		})
 	}
 	if request.TraceLimit != nil && *request.TraceLimit < 0 {
 		return invalid("TraceLimitInvalid", nil)
@@ -105,68 +121,58 @@ func validateRuleTestRequest(ctx context.Context, request interfaces.RuleTestReq
 	return nil
 }
 
-// runEvaluation loads the rule and object type and evaluates the ordered enum branches against the
-// object type's instance index. A non-nil primaryKeyValues switches to single-instance mode.
-func (rs *ruleService) runEvaluation(ctx context.Context, knID string, branch string,
-	ruleID string, limit int, filter *cond.CondCfg,
-	primaryKeyValues map[string]any) (*ruleEvaluationContext, error) {
-	singleMode := primaryKeyValues != nil
-	if singleMode {
-		limit = 1
-	} else {
-		if limit <= 0 {
-			limit = interfaces.RuleEvaluationLimitDefault
-		}
-		if limit > interfaces.RuleEvaluationLimitMax {
-			limit = interfaces.RuleEvaluationLimitMax
-		}
+// missingDisplayed caps how many missing identities one error message lists.
+func missingDisplayed(missing []string, max int) []string {
+	if len(missing) <= max {
+		return missing
 	}
+	return missing[:max]
+}
 
+// runEvaluation loads the rule and object type and evaluates the ordered enum branches against the
+// listed instances. Identities are validated and deduplicated before any query runs.
+func (rs *ruleService) runEvaluation(ctx context.Context, knID string, branch string,
+	ruleID string, identities []map[string]any) (*ruleEvaluationContext, []ruleRunIdentity, error) {
 	rules, err := rs.ra.GetRulesByIDs(ctx, knID, branch, []string{ruleID})
 	if err != nil {
-		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
+		return nil, nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
 			berrors.BknBackend_Rule_InternalError_GetRulesByIDsFailed).WithErrorDetails(err.Error())
 	}
 	if len(rules) == 0 {
-		return nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_Rule_RuleNotFound)
+		return nil, nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_Rule_RuleNotFound)
 	}
 	rule := rules[0]
 	if rule.Status != interfaces.RULE_STATUS_ENABLED {
-		return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_RuleNotEnabled).
+		return nil, nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_RuleNotEnabled).
 			WithErrorDetails(ruleInvalidParameterDetail(ctx, "RuleNotEnabled", nil))
 	}
 
 	objectTypes, err := rs.ota.GetObjectTypesByIDs(ctx, nil, knID, branch, []string{rule.ObjectTypeID})
 	if err != nil {
-		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
+		return nil, nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
 			berrors.BknBackend_Rule_InternalError).WithErrorDetails(err.Error())
 	}
 	if len(objectTypes) == 0 {
-		return nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_Rule_ObjectTypeNotFound).
+		return nil, nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_Rule_ObjectTypeNotFound).
 			WithDescription(map[string]any{"objectTypeID": rule.ObjectTypeID})
 	}
 	objectType := objectTypes[0]
 	indexName, resolveErr := rs.objectTypeIndexName(ctx, objectType)
 	if resolveErr != nil {
-		return nil, resolveErr
+		return nil, nil, resolveErr
 	}
 	if indexName == "" {
-		return nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_Rule_ObjectTypeIndexNotFound).
+		return nil, nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_Rule_ObjectTypeIndexNotFound).
 			WithDescription(map[string]any{"objectTypeID": rule.ObjectTypeID})
 	}
 
 	fieldsMap, mapping := buildRuleConditionFields(objectType)
 
-	// The base condition narrows every branch and the default branch alike: primary key values in
-	// single-instance mode, or the caller's filter in batch mode.
-	var base *cond.CondCfg
-	if singleMode {
-		base, err = buildRulePrimaryKeyCondition(ctx, objectType, mapping, primaryKeyValues)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		base = filter
+	// The base condition selects exactly the requested instances, and narrows every branch and the
+	// default branch alike.
+	base, unique, err := buildRuleInstanceBase(ctx, objectType, mapping, identities)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	evaluation := &ruleEvaluationContext{
@@ -177,16 +183,70 @@ func (rs *ruleService) runEvaluation(ctx context.Context, knID string, branch st
 	}
 
 	if rule.ConclusionType != interfaces.RULE_CONCLUSION_TYPE_ENUM {
-		return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+		return nil, nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
 			WithErrorDetails(ruleInvalidParameterDetail(ctx, "ConclusionTypeInvalid", nil))
 	}
 	instances, enumErr := rs.evaluateEnumBranches(ctx, rule, objectType, indexName,
-		fieldsMap, mapping, base, limit)
+		fieldsMap, mapping, base, len(unique))
 	if enumErr != nil {
-		return nil, enumErr
+		return nil, nil, enumErr
 	}
 	evaluation.instances = instances
-	return evaluation, nil
+	return evaluation, unique, nil
+}
+
+// buildRuleInstanceBase turns the requested identities into one condition that selects exactly
+// them: an identity is an equality (AND for composite keys) and several identities are OR-ed.
+// Identities that address the same instance are deduplicated silently, and the canonical keys are
+// returned in request order.
+func buildRuleInstanceBase(ctx context.Context, objectType *interfaces.ObjectType,
+	mapping map[string]string, identities []map[string]any) (*cond.CondCfg, []ruleRunIdentity, error) {
+	subConds := make([]*cond.CondCfg, 0, len(identities))
+	unique := make([]ruleRunIdentity, 0, len(identities))
+	seen := make(map[string]struct{}, len(identities))
+	for _, identity := range identities {
+		normalized, err := normalizeRulePrimaryKeyValues(ctx, objectType, identity)
+		if err != nil {
+			return nil, nil, err
+		}
+		key := ruleIdentityKey(objectType, normalized)
+		if _, duplicate := seen[key]; duplicate {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, ruleRunIdentity{
+			Key:     key,
+			Display: formatRuleIdentityDisplay(objectType, normalized),
+		})
+		condition, err := buildRulePrimaryKeyCondition(ctx, objectType, mapping, normalized)
+		if err != nil {
+			return nil, nil, err
+		}
+		subConds = append(subConds, condition)
+	}
+	if len(subConds) == 1 {
+		return subConds[0], unique, nil
+	}
+	return &cond.CondCfg{Operation: cond.OperationOr, SubConds: subConds}, unique, nil
+}
+
+// ruleIdentityKey derives the identity string ruleInstanceIdentity produces for a source document,
+// so requested identities can be matched against returned instances.
+func ruleIdentityKey(objectType *interfaces.ObjectType, normalized map[string]any) string {
+	values := make([]string, 0, len(objectType.PrimaryKeys))
+	for _, primaryKey := range objectType.PrimaryKeys {
+		values = append(values, fmt.Sprint(normalized[primaryKey]))
+	}
+	return strings.Join(values, "|")
+}
+
+// formatRuleIdentityDisplay renders an identity for an error message, e.g. "order_id=o-1".
+func formatRuleIdentityDisplay(objectType *interfaces.ObjectType, normalized map[string]any) string {
+	parts := make([]string, 0, len(objectType.PrimaryKeys))
+	for _, primaryKey := range objectType.PrimaryKeys {
+		parts = append(parts, fmt.Sprintf("%s=%v", primaryKey, normalized[primaryKey]))
+	}
+	return strings.Join(parts, ",")
 }
 
 // objectTypeIndexName resolves the OpenSearch index that stores the object type's instances. The
@@ -288,7 +348,7 @@ func (rs *ruleService) searchRuleInstances(ctx context.Context, objectType *inte
 	hits, err := rs.osa.SearchData(ctx, indexName, query)
 	if err != nil {
 		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
-			berrors.BknBackend_Rule_InternalError_TestFailed).WithErrorDetails(err.Error())
+			berrors.BknBackend_Rule_InternalError_RunFailed).WithErrorDetails(err.Error())
 	}
 	instances := make([]*ruleInstanceResult, 0, len(hits))
 	for _, hit := range hits {
@@ -346,6 +406,42 @@ func buildRulePrimaryKeyCondition(ctx context.Context, objectType *interfaces.Ob
 			WithErrorDetails(ruleInvalidParameterDetail(ctx, name, data))
 	}
 
+	normalized, err := normalizeRulePrimaryKeyValues(ctx, objectType, primaryKeyValues)
+	if err != nil {
+		return nil, err
+	}
+
+	subConds := make([]*cond.CondCfg, 0, len(objectType.PrimaryKeys))
+	for _, primaryKey := range objectType.PrimaryKeys {
+		indexField, exists := mapping[primaryKey]
+		if !exists {
+			return nil, invalid("PrimaryKeyInvalid", map[string]any{"key": primaryKey})
+		}
+		subConds = append(subConds, &cond.CondCfg{
+			Field:     indexField,
+			Operation: cond.OperationEq,
+			ValueOptCfg: cond.ValueOptCfg{
+				ValueFrom: cond.ValueFrom_Const,
+				Value:     normalized[primaryKey],
+			},
+		})
+	}
+
+	if len(subConds) == 1 {
+		return subConds[0], nil
+	}
+	return &cond.CondCfg{Operation: cond.OperationAnd, SubConds: subConds}, nil
+}
+
+// normalizeRulePrimaryKeyValues validates one identity against the object type's primary keys and
+// coerces every value to the type its data property declares.
+func normalizeRulePrimaryKeyValues(ctx context.Context, objectType *interfaces.ObjectType,
+	primaryKeyValues map[string]any) (map[string]any, error) {
+	invalid := func(name string, data map[string]any) error {
+		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidParameterDetail(ctx, name, data))
+	}
+
 	if len(objectType.PrimaryKeys) == 0 {
 		return nil, invalid("PrimaryKeyUnsupported", nil)
 	}
@@ -366,38 +462,23 @@ func buildRulePrimaryKeyCondition(ctx context.Context, objectType *interfaces.Ob
 		}
 	}
 
-	subConds := make([]*cond.CondCfg, 0, len(objectType.PrimaryKeys))
+	normalized := make(map[string]any, len(objectType.PrimaryKeys))
 	for _, primaryKey := range objectType.PrimaryKeys {
 		value, exists := primaryKeyValues[primaryKey]
 		if !exists || isBlankRuleValue(value) {
 			return nil, invalid("PrimaryKeyRequired", map[string]any{"key": primaryKey})
 		}
-		indexField, exists := mapping[primaryKey]
-		if !exists {
-			return nil, invalid("PrimaryKeyInvalid", map[string]any{"key": primaryKey})
-		}
 		propertyType := ""
 		if property := properties[primaryKey]; property != nil {
 			propertyType = property.Type
 		}
-		normalized, normErr := normalizeRulePrimaryKeyValue(propertyType, value)
+		converted, normErr := normalizeRulePrimaryKeyValue(propertyType, value)
 		if normErr != nil {
 			return nil, invalid("PrimaryKeyInvalid", map[string]any{"key": primaryKey})
 		}
-		subConds = append(subConds, &cond.CondCfg{
-			Field:     indexField,
-			Operation: cond.OperationEq,
-			ValueOptCfg: cond.ValueOptCfg{
-				ValueFrom: cond.ValueFrom_Const,
-				Value:     normalized,
-			},
-		})
+		normalized[primaryKey] = converted
 	}
-
-	if len(subConds) == 1 {
-		return subConds[0], nil
-	}
-	return &cond.CondCfg{Operation: cond.OperationAnd, SubConds: subConds}, nil
+	return normalized, nil
 }
 
 // normalizeRulePrimaryKeyValue coerces a caller-supplied primary key value to the type the index
@@ -544,9 +625,9 @@ func combineRuleConditions(base, branch *cond.CondCfg) *cond.CondCfg {
 	}
 }
 
-// buildRuleTestResult aggregates instance conclusions into counts plus a bounded trace.
-func buildRuleTestResult(evaluation *ruleEvaluationContext, request interfaces.RuleTestRequest,
-	singleMode bool) *interfaces.RuleTestResult {
+// buildRuleRunResult aggregates instance conclusions into counts plus a bounded trace.
+func buildRuleRunResult(evaluation *ruleEvaluationContext, request interfaces.RuleRunRequest,
+	singleMode bool) *interfaces.RuleRunResult {
 	rule := evaluation.rule
 	labels := ruleEnumLabels(rule)
 	resultCounts := make(map[string]int, len(rule.EnumOptions))
@@ -562,20 +643,20 @@ func buildRuleTestResult(evaluation *ruleEvaluationContext, request interfaces.R
 		branchCounts[strconv.Itoa(instance.BranchIndex)]++
 	}
 
-	traceLimit := interfaces.RuleTestTraceLimitDefault
+	traceLimit := interfaces.RuleRunTraceLimitDefault
 	if request.TraceLimit != nil {
 		traceLimit = *request.TraceLimit
 	}
-	if traceLimit > interfaces.RuleTestTraceLimitMax {
-		traceLimit = interfaces.RuleTestTraceLimitMax
+	if traceLimit > interfaces.RuleRunTraceLimitMax {
+		traceLimit = interfaces.RuleRunTraceLimitMax
 	}
 	traceSize := len(evaluation.instances)
 	if traceLimit < traceSize {
 		traceSize = traceLimit
 	}
-	trace := make([]*interfaces.RuleTestTraceEntry, 0, traceSize)
+	trace := make([]*interfaces.RuleRunTraceEntry, 0, traceSize)
 	for _, instance := range evaluation.instances[:traceSize] {
-		trace = append(trace, &interfaces.RuleTestTraceEntry{
+		trace = append(trace, &interfaces.RuleRunTraceEntry{
 			InstanceID:      instance.InstanceID,
 			InstanceDisplay: instance.Display,
 			Matched:         instance.Matched,
@@ -585,11 +666,11 @@ func buildRuleTestResult(evaluation *ruleEvaluationContext, request interfaces.R
 		})
 	}
 
-	mode := interfaces.RULE_TEST_MODE_BATCH
+	mode := interfaces.RULE_RUN_MODE_LIST
 	if singleMode {
-		mode = interfaces.RULE_TEST_MODE_SINGLE
+		mode = interfaces.RULE_RUN_MODE_SINGLE
 	}
-	result := &interfaces.RuleTestResult{
+	result := &interfaces.RuleRunResult{
 		Mode:           mode,
 		RuleID:         rule.RuleID,
 		RuleVersion:    rule.RuleVersion,
@@ -607,7 +688,7 @@ func buildRuleTestResult(evaluation *ruleEvaluationContext, request interfaces.R
 
 	if singleMode && len(evaluation.instances) == 1 {
 		instance := evaluation.instances[0]
-		result.Instance = &interfaces.RuleTestInstance{
+		result.Instance = &interfaces.RuleRunInstance{
 			InstanceID:       instance.InstanceID,
 			PrimaryKeyValues: instance.PrimaryKeyValues,
 			InstanceDisplay:  instance.Display,

@@ -93,7 +93,7 @@ var toolAnnotations = map[string]func() mcp.ToolAnnotation{
 	toolKeyDescribeResource:         readOnlyTool,
 	toolKeyListRules:                readOnlyTool,
 	toolKeyGetRule:                  readOnlyTool,
-	toolKeyTestRule:                 readOnlyTool,
+	toolKeyRunRule:                  readOnlyTool,
 
 	// The one instance write: it overwrites stored property values.
 	toolKeyUpdateInstanceProperty: instanceWriteTool,

@@ -197,43 +197,40 @@ func (b *bknBackendAccess) GetRuleDetail(ctx context.Context, req *interfaces.Ge
 	return envelope.Entries[0], nil
 }
 
-// TestRule asks bkn-backend to evaluate one rule. The caller's identity travels
-// in the forwarded headers, so the rule's view authorization is the caller's
-// own; a test reads data but writes nothing.
+// RunRule asks bkn-backend to evaluate one rule over explicitly named
+// instances. The caller's identity travels in the forwarded headers, so the
+// rule's view authorization is the caller's own; a run reads data but writes
+// nothing.
 //
-// primary_key_values keeps whatever precision arrived: the MCP argument binder
+// instance_identities keeps whatever precision arrived: the MCP argument binder
 // decodes it with json.Number, and the body is written back as a number literal,
 // so a large numeric key still matches the row it names.
-func (b *bknBackendAccess) TestRule(ctx context.Context, req *interfaces.TestRuleReq) (*interfaces.RuleTestResult, error) {
-	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/rules/%s/test",
+func (b *bknBackendAccess) RunRule(ctx context.Context, req *interfaces.RunRuleReq) (*interfaces.RuleRunResult, error) {
+	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/rules/%s/run",
 		b.baseURL, url.PathEscape(req.KnID), url.PathEscape(req.RuleID))
 	if req.Branch != "" {
 		src = fmt.Sprintf("%s?branch=%s", src, url.QueryEscape(req.Branch))
 	}
-	header := common.GetHeaderForChildOperation(ctx, "bkn.rule.test", 1)
+	header := common.GetHeaderForChildOperation(ctx, "bkn.rule.run", 1)
 	header[rest.ContentTypeKey] = rest.ContentTypeJSON
 
 	body := struct {
-		Branch           string          `json:"branch,omitempty"`
-		PrimaryKeyValues map[string]any  `json:"primary_key_values,omitempty"`
-		Filter           json.RawMessage `json:"filter,omitempty"`
-		Limit            int             `json:"limit,omitempty"`
-		TraceLimit       *int            `json:"trace_limit,omitempty"`
-		IncludeSource    bool            `json:"include_source,omitempty"`
+		Branch             string           `json:"branch,omitempty"`
+		InstanceIdentities []map[string]any `json:"instance_identities"`
+		TraceLimit         *int             `json:"trace_limit,omitempty"`
+		IncludeSource      bool             `json:"include_source,omitempty"`
 	}{
-		Branch:           req.Branch,
-		PrimaryKeyValues: req.PrimaryKeyValues,
-		Filter:           req.Filter,
-		Limit:            req.Limit,
-		TraceLimit:       req.TraceLimit,
-		IncludeSource:    req.IncludeSource,
+		Branch:             req.Branch,
+		InstanceIdentities: req.InstanceIdentities,
+		TraceLimit:         req.TraceLimit,
+		IncludeSource:      req.IncludeSource,
 	}
 
 	respCode, respBody, err := b.httpClient.PostNoUnmarshal(ctx, src, header, body)
 	if err != nil {
-		b.logger.WithContext(ctx).Errorf("[BknBackendAccess] TestRule request failed, err: %v", err)
+		b.logger.WithContext(ctx).Errorf("[BknBackendAccess] RunRule request failed, err: %v", err)
 		return nil, infraErr.DefaultHTTPError(ctx, respCode,
-			fmt.Sprintf("[BknBackendAccess] TestRule request failed, err: %v", err))
+			fmt.Sprintf("[BknBackendAccess] RunRule request failed, err: %v", err))
 	}
 
 	if (respCode < http.StatusOK) || (respCode >= http.StatusMultipleChoices) {
@@ -242,9 +239,9 @@ func (b *bknBackendAccess) TestRule(ctx context.Context, req *interfaces.TestRul
 		// "instance not found" and "invalid primary key" are different answers.
 		var baseError interfaces.KnBaseError
 		if err := sonic.Unmarshal(respBody, &baseError); err != nil {
-			b.logger.Errorf("[BknBackendAccess] TestRule unmarshal KnBaseError failed: %v\n", err)
+			b.logger.Errorf("[BknBackendAccess] RunRule unmarshal KnBaseError failed: %v\n", err)
 			return nil, infraErr.DefaultHTTPError(ctx, respCode,
-				fmt.Sprintf("[BknBackendAccess] TestRule failed, [%s]", src))
+				fmt.Sprintf("[BknBackendAccess] RunRule failed, [%s]", src))
 		}
 		return nil, &infraErr.HTTPError{
 			HTTPCode:     respCode,
@@ -256,12 +253,12 @@ func (b *bknBackendAccess) TestRule(ctx context.Context, req *interfaces.TestRul
 		}
 	}
 
-	resp := &interfaces.RuleTestResult{}
+	resp := &interfaces.RuleRunResult{}
 	if len(respBody) == 0 {
 		return resp, nil
 	}
 	if err := sonic.Unmarshal(respBody, resp); err != nil {
-		b.logger.Errorf("[BknBackendAccess] TestRule unmarshal response failed: %v\n", err)
+		b.logger.Errorf("[BknBackendAccess] RunRule unmarshal response failed: %v\n", err)
 		return nil, err
 	}
 	return resp, nil

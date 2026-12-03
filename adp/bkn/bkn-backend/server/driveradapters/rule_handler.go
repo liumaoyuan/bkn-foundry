@@ -320,21 +320,21 @@ func (r *restHandler) DeleteRules(c *gin.Context) {
 	rest.ReplyOK(c, http.StatusNoContent, nil)
 }
 
-func (r *restHandler) TestRuleByEx(c *gin.Context) {
+func (r *restHandler) RunRuleByEx(c *gin.Context) {
 	visitor, err := r.verifyOAuth(rest.GetLanguageCtx(c), c)
 	if err != nil {
 		return
 	}
-	r.TestRule(c, visitor)
+	r.RunRule(c, visitor)
 }
 
-// TestRuleByIn serves internal callers; the caller identity travels in the forwarded headers
+// RunRuleByIn serves internal callers; the caller identity travels in the forwarded headers
 // instead of an OAuth token.
-func (r *restHandler) TestRuleByIn(c *gin.Context) {
-	r.TestRule(c, visitor.GenerateVisitor(c))
+func (r *restHandler) RunRuleByIn(c *gin.Context) {
+	r.RunRule(c, visitor.GenerateVisitor(c))
 }
 
-func (r *restHandler) TestRule(c *gin.Context, visitor hydra.Visitor) {
+func (r *restHandler) RunRule(c *gin.Context, visitor hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
@@ -360,7 +360,7 @@ func (r *restHandler) TestRule(c *gin.Context, visitor hydra.Visitor) {
 		return
 	}
 
-	var request interfaces.RuleTestRequest
+	var request interfaces.RuleRunRequest
 	raw, readErr := c.GetRawData()
 	if readErr != nil {
 		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
@@ -377,7 +377,7 @@ func (r *restHandler) TestRule(c *gin.Context, visitor hydra.Visitor) {
 			rest.ReplyError(c, httpErr)
 			return
 		}
-		if err := decodeRulePrimaryKeyValues(raw, &request); err != nil {
+		if err := decodeRuleInstanceIdentities(raw, &request); err != nil {
 			httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
 				WithErrorDetails(ruleInvalidDetail(ctx, "RequestBindingFailed", nil))
 			oteltrace.AddHttpAttrs4HttpError(span, httpErr)
@@ -389,7 +389,7 @@ func (r *restHandler) TestRule(c *gin.Context, visitor hydra.Visitor) {
 		request.Branch = branch
 	}
 
-	result, err := r.rules.TestRule(ctx, knID, ruleIDs[0], request)
+	result, err := r.rules.RunRule(ctx, knID, ruleIDs[0], request)
 	if err != nil {
 		httpErr := err.(*rest.HTTPError)
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
@@ -401,29 +401,33 @@ func (r *restHandler) TestRule(c *gin.Context, visitor hydra.Visitor) {
 	rest.ReplyOK(c, http.StatusOK, result)
 }
 
-// decodeRulePrimaryKeyValues re-decodes primary key values with json.Number so large numeric keys
-// keep their precision instead of passing through float64.
-func decodeRulePrimaryKeyValues(raw []byte, request *interfaces.RuleTestRequest) error {
+// decodeRuleInstanceIdentities re-decodes instance identities with json.Number so large numeric
+// keys keep their precision instead of passing through float64.
+func decodeRuleInstanceIdentities(raw []byte, request *interfaces.RuleRunRequest) error {
 	var envelope struct {
-		PrimaryKeyValues map[string]json.RawMessage `json:"primary_key_values"`
+		InstanceIdentities []map[string]json.RawMessage `json:"instance_identities"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return err
 	}
-	if envelope.PrimaryKeyValues == nil {
+	if envelope.InstanceIdentities == nil {
 		return nil
 	}
-	values := make(map[string]any, len(envelope.PrimaryKeyValues))
-	for key, rawValue := range envelope.PrimaryKeyValues {
-		decoder := json.NewDecoder(bytes.NewReader(rawValue))
-		decoder.UseNumber()
-		var value any
-		if err := decoder.Decode(&value); err != nil {
-			return err
+	identities := make([]map[string]any, 0, len(envelope.InstanceIdentities))
+	for _, rawIdentity := range envelope.InstanceIdentities {
+		identity := make(map[string]any, len(rawIdentity))
+		for key, rawValue := range rawIdentity {
+			decoder := json.NewDecoder(bytes.NewReader(rawValue))
+			decoder.UseNumber()
+			var value any
+			if err := decoder.Decode(&value); err != nil {
+				return err
+			}
+			identity[key] = value
 		}
-		values[key] = value
+		identities = append(identities, identity)
 	}
-	request.PrimaryKeyValues = values
+	request.InstanceIdentities = identities
 	return nil
 }
 

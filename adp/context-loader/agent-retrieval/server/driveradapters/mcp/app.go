@@ -69,7 +69,7 @@ const (
 	toolKeyExecuteTool              = "execute_tool"
 	toolKeyListRules                = "list_rules"
 	toolKeyGetRule                  = "get_rule"
-	toolKeyTestRule                 = "test_rule"
+	toolKeyRunRule                  = "run_rule"
 	toolKeyUpdateInstanceProperty   = "update_instance_property"
 	// Bounds the lifetime of mcp-go's in-memory session state.
 	mcpSessionIdleTTL = 30 * time.Minute
@@ -217,7 +217,7 @@ func newMCPServerForProfile(
 	b.add(toolKeyGetRelationTypes, handleGetRelationTypes(bknBackend))
 	b.add(toolKeyListRules, handleListRules(bknBackend))
 	b.add(toolKeyGetRule, handleGetRule(bknBackend))
-	b.add(toolKeyTestRule, handleTestRule(bknBackend))
+	b.add(toolKeyRunRule, handleRunRule(bknBackend))
 	// The one write on the surface: a tool result can be written back into an
 	// instance property, under modify on the object type and data_write on its
 	// dataset.

@@ -355,12 +355,12 @@
     "group": "rule",
     "group_title": "规则",
     "order": 160,
-    "description": "列出知识网络中定义在某个分支上的规则（规则 ID、名称、结论枚举、级别、状态）。规则把对象实例映射到枚举结论：按顺序判定分支条件，第一个命中的分支决定结论，全部未命中时使用默认结论。先用本工具找到规则 ID，再用 get_rule 读完整定义或 test_rule 测试某个实例。只有 status=enabled 的规则可以测试。",
+    "description": "列出知识网络中定义在某个分支上的规则（规则 ID、名称、结论枚举、级别、状态）。规则把对象实例映射到枚举结论：按顺序判定分支条件，第一个命中的分支决定结论，全部未命中时使用默认结论。先用本工具找到规则 ID，再用 get_rule 读完整定义或 run_rule 运行指定实例。只有 status=enabled 的规则可以运行。",
     "gateway": {
       "summary": "列出知识网络中规则的分支、对象类、结论枚举与状态，用于找到规则 ID。",
       "use_when": "用户问「有哪些规则」「规则都判断什么」，或需要规则 ID 再做详情与测试。",
-      "not_for": "判断某个实例的结论用 test_rule；查看分支条件与模板用 get_rule。",
-      "next_step": "把返回的 id 传给 get_rule 查看完整定义，或传给 test_rule 用实例验证。",
+      "not_for": "判断某些实例的结论用 run_rule；查看分支条件与模板用 get_rule。",
+      "next_step": "把返回的 id 传给 get_rule 查看完整定义，或传给 run_rule 用实例验证。",
       "keywords": [
         "规则",
         "规则列表",
@@ -381,12 +381,12 @@
     "group": "rule",
     "group_title": "规则",
     "order": 170,
-    "description": "按 ID 获取一条规则的完整定义：可选结论枚举（value/label）、有序分支条件（按顺序判定，第一个命中生效）、默认结论、规则级前置条件与标题/消息模板。用于解释一条规则如何得出结论，或确认 test_rule 需要的主键与过滤条件。条件树结构为 {field, operation, value, value_from, sub_conditions}。",
+    "description": "按 ID 获取一条规则的完整定义：可选结论枚举（value/label）、有序分支条件（按顺序判定，第一个命中生效）、默认结论、规则级前置条件与标题/消息模板。用于解释一条规则如何得出结论，或确认 run_rule 需要的实例主键。条件树结构为 {field, operation, value, value_from, sub_conditions}。",
     "gateway": {
       "summary": "按 ID 读取一条规则的完整定义：结论枚举、有序分支条件、默认结论与模板。",
       "use_when": "需要解释规则为何得出某个结论，或查看分支条件与模板文案。",
-      "not_for": "只想知道有哪些规则先用 list_rules；用实例验证结论用 test_rule。",
-      "next_step": "用 branches[].condition 与 enum_options 解释结论，或调用 test_rule 传入实例主键验证。",
+      "not_for": "只想知道有哪些规则先用 list_rules；用实例验证结论用 run_rule。",
+      "next_step": "用 branches[].condition 与 enum_options 解释结论，或调用 run_rule 传入实例主键验证。",
       "keywords": [
         "规则详情",
         "规则定义",
@@ -401,22 +401,24 @@
       }
     }
   },
-  "test_rule": {
-    "name": "test_rule",
-    "title": "规则测试",
+  "run_rule": {
+    "name": "run_rule",
+    "title": "规则运行",
     "group": "rule",
     "group_title": "规则",
     "order": 180,
-    "description": "测试一条规则，只读、不落库、不产生执行记录；规则须为 enabled。传 primary_key_values（对象类主键属性名到值的映射，复合主键全部提供、按 AND 组合）时只判定这一个实例，返回命中的分支、结论和可选原始 source；不传时按可选 filter 批量评估（默认最多 1000 条，受 limit 限制），返回 scanned/matched、按结论与按分支的分布统计以及判定明细 trace（最多 trace_limit 条）。单实例不存在时返回 404。",
+    "description": "用指定的对象实例运行一条规则，只读、不落库、不产生执行记录；规则须为 enabled。instance_identities 列出要运行的实例（每项是对象类主键属性名到值的映射，复合主键全部提供、按 AND 组合），重复实例只运行一次；任一所列实例不存在时整次运行返回 404。结果返回 scanned/matched、按结论与按分支的分布统计，以及最多 trace_limit 条判定明细；只传入一个实例时还返回该实例的结论与可选原始 source。",
     "gateway": {
-      "summary": "对一条规则做只读测试：按主键判断单个实例，或按 filter 批量评估并返回统计。",
-      "use_when": "用户给出对象实例（主键）想知道规则结论，或需要一批实例的结论分布。",
+      "summary": "对一条规则做只读运行：按主键列出实例，返回每个实例命中的分支与结论统计。",
+      "use_when": "用户给出一个或多个对象实例（主键）想知道规则结论，或需要这些实例的结论分布。",
       "not_for": "读取规则定义用 get_rule；查询实例本身用 query_object_instance。",
-      "next_step": "单实例传 primary_key_values（对象主键名 → 值），批量传 filter 与 limit；结果含 branch_index 与 trace。",
+      "next_step": "在 instance_identities 中传入一个或多个实例主键；结果含 branch_index 与 trace。",
       "keywords": [
+        "规则运行",
         "规则测试",
         "规则评估",
         "命中分支",
+        "rule run",
         "rule test",
         "rule evaluation",
         "primary key"
@@ -424,9 +426,11 @@
       "example_arguments": {
         "kn_id": "kn_demo",
         "rule_id": "rule_demo",
-        "primary_key_values": {
-          "id": "1"
-        }
+        "instance_identities": [
+          {
+            "id": "1"
+          }
+        ]
       }
     }
   },
@@ -788,11 +792,11 @@
     "group": "instance_write",
     "group_title": "实例写回",
     "order": 265,
-    "description": "把一个或多个属性值写回对象类的单个实例。用 primary_key_values（对象类主键属性名到值的映射，复合主键全部提供、按 AND 组合）定位实例，property_values 给出属性名到新值的映射；只更新给出的属性，主键属性不可更新。实例不存在时返回 404 且不会创建；主键匹配多个实例返回 409；可选 expected_current_values（必须是 property_values 的子集）与当前值不一致时返回 409 且不写入，这是尽力而为的并发保护，不是原子比较交换。调用者需要对象类的 modify 权限，底层数据集还需要 data_write 权限。典型用法：先 test_rule 得到结论，再把结论写入实例属性。",
+    "description": "把一个或多个属性值写回对象类的单个实例。用 primary_key_values（对象类主键属性名到值的映射，复合主键全部提供、按 AND 组合）定位实例，property_values 给出属性名到新值的映射；只更新给出的属性，主键属性不可更新。实例不存在时返回 404 且不会创建；主键匹配多个实例返回 409；可选 expected_current_values（必须是 property_values 的子集）与当前值不一致时返回 409 且不写入，这是尽力而为的并发保护，不是原子比较交换。调用者需要对象类的 modify 权限，底层数据集还需要 data_write 权限。典型用法：先 run_rule 得到结论，再把结论写入实例属性。",
     "gateway": {
       "summary": "把工具结果写回对象实例的属性：按主键定位一个实例，只更新给出的属性。",
       "use_when": "已经得到要写入的值（例如规则测试结论、查询结果），需要把它保存到某个实例的属性上。",
-      "not_for": "读取实例或规则结论用 query_object_instance 与 test_rule；只读操作不要用本工具。",
+      "not_for": "读取实例或规则结论用 query_object_instance 与 run_rule；只读操作不要用本工具。",
       "next_step": "传 ot_id、primary_key_values 和 property_values；若担心并发覆盖，再传 expected_current_values。",
       "keywords": [
         "更新实例属性",

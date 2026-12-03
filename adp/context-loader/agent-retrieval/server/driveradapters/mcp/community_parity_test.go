@@ -71,14 +71,14 @@ var communityTools = []string{
 	"run_code",
 	// Cypher over the model, compiled by bkn-backend.
 	"run_cypher",
+	// Rule tools: read-only listing, detail, and run. They join the community
+	// baseline because rule Q&A is core, not a licensed extension.
+	"run_rule",
 	"run_shell",
 	// One ranking over all four kinds; the two narrow tools below are it with types pinned (#1388).
 	"search_capabilities",
 	"search_instance",
 	"search_schema",
-	// Rule tools: read-only listing, detail, and test. They join the community
-	// baseline because rule Q&A is core, not a licensed extension.
-	"test_rule",
 	// Instance write-back is core too: a rule conclusion is only useful once it
 	// can be written back, and the write is authorized per caller.
 	"update_instance_property",

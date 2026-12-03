@@ -17,8 +17,8 @@ import (
 // Rule tools. A rule is an ordered set of conditions on one object type, each
 // branch answering with an enum conclusion. The three tools are the read and
 // dry-run surface: list_rules to find a rule, get_rule to read its branches,
-// test_rule to see what it concludes for one instance or a filtered batch.
-// None of them writes anything.
+// run_rule to see what it concludes for the instances the caller names. None of
+// them writes anything.
 
 // handleListRules handles list_rules tool calls.
 func handleListRules(bkn interfaces.BknBackendAccess) func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -97,34 +97,33 @@ func handleGetRule(bkn interfaces.BknBackendAccess) func(ctx context.Context, re
 	}
 }
 
-// handleTestRule handles test_rule tool calls.
+// handleRunRule handles run_rule tool calls.
 //
-// Precise binding is required here: primary_key_values carry the caller's own
+// Precise binding is required here: instance_identities carry the caller's own
 // values, and a large integer that arrives as a float no longer names the
 // instance it was meant to select.
-func handleTestRule(bkn interfaces.BknBackendAccess) func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleRunRule(bkn interfaces.BknBackendAccess) func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		format, err := GetResponseFormatFromRequest(req)
 		if err != nil {
 			return inputValidationToolError(ctx, err.Error()), nil
 		}
 
-		testReq := &interfaces.TestRuleReq{}
-		if err := bindPreciseArguments(req, testReq); err != nil {
+		runReq := &interfaces.RunRuleReq{}
+		if err := bindPreciseArguments(req, runReq); err != nil {
 			return inputValidationToolError(ctx, err.Error()), nil
 		}
-		if testReq.KnID == "" {
-			testReq.KnID = getKnIDFromHeader(req)
+		if runReq.KnID == "" {
+			runReq.KnID = getKnIDFromHeader(req)
 		}
-		if testReq.KnID == "" || testReq.RuleID == "" {
+		if runReq.KnID == "" || runReq.RuleID == "" {
 			return inputValidationToolError(ctx, "kn_id and rule_id are required"), nil
 		}
-		if len(testReq.PrimaryKeyValues) > 0 && len(testReq.Filter) > 0 {
-			return inputValidationToolError(ctx,
-				"primary_key_values and filter select different test modes; pass one of them"), nil
+		if len(runReq.InstanceIdentities) == 0 {
+			return inputValidationToolError(ctx, "instance_identities is required"), nil
 		}
 
-		resp, err := bkn.TestRule(ctx, testReq)
+		resp, err := bkn.RunRule(ctx, runReq)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}

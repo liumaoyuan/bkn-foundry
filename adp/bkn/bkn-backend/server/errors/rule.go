@@ -29,7 +29,7 @@ const (
 	BknBackend_Rule_InternalError                        = "BknBackend.Rule.InternalError"
 	BknBackend_Rule_InternalError_CheckRuleIfExistFailed = "BknBackend.Rule.InternalError.CheckRuleIfExistFailed"
 	BknBackend_Rule_InternalError_GetRulesByIDsFailed    = "BknBackend.Rule.InternalError.GetRulesByIDsFailed"
-	BknBackend_Rule_InternalError_TestFailed             = "BknBackend.Rule.InternalError.TestFailed"
+	BknBackend_Rule_InternalError_RunFailed              = "BknBackend.Rule.InternalError.RunFailed"
 )
 
 var (
@@ -50,6 +50,6 @@ var (
 		BknBackend_Rule_InternalError,
 		BknBackend_Rule_InternalError_CheckRuleIfExistFailed,
 		BknBackend_Rule_InternalError_GetRulesByIDsFailed,
-		BknBackend_Rule_InternalError_TestFailed,
+		BknBackend_Rule_InternalError_RunFailed,
 	}
 )

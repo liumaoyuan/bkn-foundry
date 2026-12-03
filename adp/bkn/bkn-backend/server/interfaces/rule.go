@@ -22,27 +22,24 @@ const (
 	RULE_CONCLUSION_TYPE_ENUM = "enum"
 )
 
-// Rule test modes. A test with primary key values inspects one instance; otherwise it evaluates a
-// bounded batch of instances.
+// Rule run modes. One requested identity inspects a single instance; several identities run the
+// rule over the listed instances.
 const (
-	RULE_TEST_MODE_SINGLE = "single"
-	RULE_TEST_MODE_BATCH  = "batch"
+	RULE_RUN_MODE_SINGLE = "single"
+	RULE_RUN_MODE_LIST   = "list"
 )
 
 const MODULE_TYPE_RULE = "rule"
 
-// RuleEvaluationLimitDefault caps how many instances one batch test scans.
-const RuleEvaluationLimitDefault = 1000
+// RuleRunInstanceLimitMax is the hard upper bound of instances one run may evaluate.
+const RuleRunInstanceLimitMax = 1000
 
-// RuleEvaluationLimitMax is the hard upper bound of instances one batch test scans.
-const RuleEvaluationLimitMax = 10000
-
-// RuleTestTraceLimitDefault caps how many trace entries a test returns unless the caller asks for
+// RuleRunTraceLimitDefault caps how many trace entries a run returns unless the caller asks for
 // another limit.
-const RuleTestTraceLimitDefault = 20
+const RuleRunTraceLimitDefault = 20
 
-// RuleTestTraceLimitMax is the hard upper bound of trace entries a test returns.
-const RuleTestTraceLimitMax = 100
+// RuleRunTraceLimitMax is the hard upper bound of trace entries a run returns.
+const RuleRunTraceLimitMax = 100
 
 // RuleEnumOption is one selectable value of an enum-conclusion rule.
 type RuleEnumOption struct {
@@ -112,21 +109,19 @@ type RuleDefinitions struct {
 	TotalCount int64             `json:"total_count,omitempty"`
 }
 
-// RuleTestRequest is the body of a rule test. A non-nil PrimaryKeyValues selects single-instance
-// mode; otherwise the rule is evaluated over a bounded batch, optionally narrowed by Filter.
-type RuleTestRequest struct {
-	Branch           string         `json:"branch,omitempty"`
-	PrimaryKeyValues map[string]any `json:"primary_key_values,omitempty"`
-	Filter           *cond.CondCfg  `json:"filter,omitempty"`
-	Limit            int            `json:"limit,omitempty"`
+// RuleRunRequest is the body of a rule run. InstanceIdentities lists the object instances to run
+// the rule against; each entry maps the object type's primary key property names to values.
+type RuleRunRequest struct {
+	Branch             string           `json:"branch,omitempty"`
+	InstanceIdentities []map[string]any `json:"instance_identities"`
 	// TraceLimit is a pointer so that an absent value means "use the default" while an explicit
 	// zero means "return statistics only".
 	TraceLimit    *int `json:"trace_limit,omitempty"`
 	IncludeSource bool `json:"include_source,omitempty"`
 }
 
-// RuleTestTraceEntry describes one instance in a test trace.
-type RuleTestTraceEntry struct {
+// RuleRunTraceEntry describes one instance in a run trace.
+type RuleRunTraceEntry struct {
 	InstanceID      string `json:"instance_id"`
 	InstanceDisplay string `json:"instance_display"`
 	Matched         bool   `json:"matched"`
@@ -135,8 +130,8 @@ type RuleTestTraceEntry struct {
 	BranchIndex     int    `json:"branch_index"`
 }
 
-// RuleTestInstance is the single instance inspected by a single-instance test.
-type RuleTestInstance struct {
+// RuleRunInstance is the single instance inspected when the run requested exactly one identity.
+type RuleRunInstance struct {
 	InstanceID       string         `json:"instance_id"`
 	PrimaryKeyValues map[string]any `json:"primary_key_values,omitempty"`
 	InstanceDisplay  string         `json:"instance_display"`
@@ -147,20 +142,20 @@ type RuleTestInstance struct {
 	Source           map[string]any `json:"source,omitempty"`
 }
 
-// RuleTestResult is returned by a rule test; nothing is persisted.
-type RuleTestResult struct {
-	Mode           string                `json:"mode"`
-	RuleID         string                `json:"rule_id"`
-	RuleVersion    int                   `json:"rule_version"`
-	ObjectTypeID   string                `json:"object_type_id"`
-	IndexName      string                `json:"index_name"`
-	DefaultResult  string                `json:"default_result,omitempty"`
-	Scanned        int                   `json:"scanned"`
-	Matched        int                   `json:"matched"`
-	ResultCounts   map[string]int        `json:"result_counts"`
-	BranchCounts   map[string]int        `json:"branch_counts"`
-	TraceTotal     int                   `json:"trace_total"`
-	TraceTruncated bool                  `json:"trace_truncated"`
-	Trace          []*RuleTestTraceEntry `json:"trace"`
-	Instance       *RuleTestInstance     `json:"instance,omitempty"`
+// RuleRunResult is returned by a rule run; nothing is persisted.
+type RuleRunResult struct {
+	Mode           string               `json:"mode"`
+	RuleID         string               `json:"rule_id"`
+	RuleVersion    int                  `json:"rule_version"`
+	ObjectTypeID   string               `json:"object_type_id"`
+	IndexName      string               `json:"index_name"`
+	DefaultResult  string               `json:"default_result,omitempty"`
+	Scanned        int                  `json:"scanned"`
+	Matched        int                  `json:"matched"`
+	ResultCounts   map[string]int       `json:"result_counts"`
+	BranchCounts   map[string]int       `json:"branch_counts"`
+	TraceTotal     int                  `json:"trace_total"`
+	TraceTruncated bool                 `json:"trace_truncated"`
+	Trace          []*RuleRunTraceEntry `json:"trace"`
+	Instance       *RuleRunInstance     `json:"instance,omitempty"`
 }

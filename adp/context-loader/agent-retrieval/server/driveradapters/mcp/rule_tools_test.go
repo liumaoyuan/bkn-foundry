@@ -24,10 +24,10 @@ type stubRuleBknBackend struct {
 	interfaces.BknBackendAccess
 	listReq  *interfaces.ListRulesReq
 	getReq   *interfaces.GetRuleReq
-	testReq  *interfaces.TestRuleReq
+	runReq   *interfaces.RunRuleReq
 	listResp *interfaces.ListRulesResp
 	getResp  *interfaces.RuleDefinition
-	testResp *interfaces.RuleTestResult
+	runResp  *interfaces.RuleRunResult
 }
 
 func (s *stubRuleBknBackend) ListRules(_ context.Context, req *interfaces.ListRulesReq) (*interfaces.ListRulesResp, error) {
@@ -46,12 +46,12 @@ func (s *stubRuleBknBackend) GetRuleDetail(_ context.Context, req *interfaces.Ge
 	return &interfaces.RuleDefinition{ID: req.RuleID}, nil
 }
 
-func (s *stubRuleBknBackend) TestRule(_ context.Context, req *interfaces.TestRuleReq) (*interfaces.RuleTestResult, error) {
-	s.testReq = req
-	if s.testResp != nil {
-		return s.testResp, nil
+func (s *stubRuleBknBackend) RunRule(_ context.Context, req *interfaces.RunRuleReq) (*interfaces.RuleRunResult, error) {
+	s.runReq = req
+	if s.runResp != nil {
+		return s.runResp, nil
 	}
-	return &interfaces.RuleTestResult{RuleID: req.RuleID}, nil
+	return &interfaces.RuleRunResult{RuleID: req.RuleID}, nil
 }
 
 func ruleToolRequest(name string, args any) mcpsdk.CallToolRequest {
@@ -121,60 +121,60 @@ func TestGetRuleRequiresRuleID(t *testing.T) {
 	}
 }
 
-func TestTestRuleRefusesBothTestModes(t *testing.T) {
+func TestRunRuleRequiresInstanceIdentities(t *testing.T) {
 	backend := &stubRuleBknBackend{}
-	result, err := handleTestRule(backend)(context.Background(), ruleToolRequest(toolKeyTestRule, map[string]any{
-		"kn_id":              "kn",
-		"rule_id":            "rule",
-		"primary_key_values": map[string]any{"id": "1"},
-		"filter":             map[string]any{"field": "status", "operation": "==", "value": "open"},
+	result, err := handleRunRule(backend)(context.Background(), ruleToolRequest(toolKeyRunRule, map[string]any{
+		"kn_id":   "kn",
+		"rule_id": "rule",
 	}))
 	if err != nil || result == nil || !result.IsError {
-		t.Fatalf("conflicting modes must be refused, got err=%v result=%v", err, result)
+		t.Fatalf("missing instance_identities must be refused, got err=%v result=%v", err, result)
 	}
-	if !strings.Contains(resultText(result), "different test modes") {
-		t.Fatalf("error text = %q, want an explanation of the two modes", resultText(result))
+	if !strings.Contains(resultText(result), "instance_identities is required") {
+		t.Fatalf("error text = %q, want the missing field named", resultText(result))
 	}
-	if backend.testReq != nil {
-		t.Fatal("conflicting modes must not reach the backend")
+	if backend.runReq != nil {
+		t.Fatal("an invalid request must not reach the backend")
 	}
 }
 
-func TestTestRuleKeepsLargePrimaryKeyPrecision(t *testing.T) {
+func TestRunRuleKeepsLargePrimaryKeyPrecision(t *testing.T) {
 	backend := &stubRuleBknBackend{}
 	args := json.RawMessage(`{
 		"kn_id": "kn",
 		"rule_id": "rule",
-		"primary_key_values": {"order_id": 9007199254740993}
+		"instance_identities": [{"order_id": 9007199254740993}]
 	}`)
-	if _, err := handleTestRule(backend)(context.Background(), ruleToolRequest(toolKeyTestRule, args)); err != nil {
+	if _, err := handleRunRule(backend)(context.Background(), ruleToolRequest(toolKeyRunRule, args)); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if backend.testReq == nil {
-		t.Fatal("test_rule did not reach the backend")
+	if backend.runReq == nil {
+		t.Fatal("run_rule did not reach the backend")
 	}
-	value, ok := backend.testReq.PrimaryKeyValues["order_id"].(json.Number)
+	if len(backend.runReq.InstanceIdentities) != 1 {
+		t.Fatalf("instance_identities = %#v, want one identity", backend.runReq.InstanceIdentities)
+	}
+	value, ok := backend.runReq.InstanceIdentities[0]["order_id"].(json.Number)
 	if !ok || value.String() != "9007199254740993" {
-		t.Fatalf("order_id = %#v, want the exact json.Number", backend.testReq.PrimaryKeyValues["order_id"])
+		t.Fatalf("order_id = %#v, want the exact json.Number", backend.runReq.InstanceIdentities[0]["order_id"])
 	}
 }
 
-func TestTestRuleForwardsAFilterBatch(t *testing.T) {
+func TestRunRuleForwardsEveryIdentity(t *testing.T) {
 	backend := &stubRuleBknBackend{}
 	args := json.RawMessage(`{
 		"kn_id": "kn",
 		"rule_id": "rule",
-		"filter": {"field": "status", "operation": "==", "value": "open"},
-		"limit": 50,
+		"instance_identities": [{"order_id": "o-1"}, {"order_id": "o-2"}],
 		"trace_limit": 5
 	}`)
-	if _, err := handleTestRule(backend)(context.Background(), ruleToolRequest(toolKeyTestRule, args)); err != nil {
+	if _, err := handleRunRule(backend)(context.Background(), ruleToolRequest(toolKeyRunRule, args)); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if backend.testReq == nil {
-		t.Fatal("test_rule did not reach the backend")
+	if backend.runReq == nil {
+		t.Fatal("run_rule did not reach the backend")
 	}
-	if len(backend.testReq.Filter) == 0 || backend.testReq.Limit != 50 || backend.testReq.TraceLimit == nil || *backend.testReq.TraceLimit != 5 {
-		t.Fatalf("forwarded request = %+v, want the filter, limit 50, trace_limit 5", backend.testReq)
+	if len(backend.runReq.InstanceIdentities) != 2 || backend.runReq.TraceLimit == nil || *backend.runReq.TraceLimit != 5 {
+		t.Fatalf("forwarded request = %+v, want two identities and trace_limit 5", backend.runReq)
 	}
 }

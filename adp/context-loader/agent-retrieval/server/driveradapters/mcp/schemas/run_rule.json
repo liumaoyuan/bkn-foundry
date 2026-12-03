@@ -23,21 +23,15 @@
         "type": "string",
         "description": "知识网络分支，默认 main"
       },
-      "primary_key_values": {
-        "type": "object",
-        "additionalProperties": true,
-        "description": "单实例模式：对象类主键属性名到值的映射，例如 {\"order_id\": \"o-1\"}。复合主键须全部提供，服务端按 AND 组合；未知主键名会被拒绝。传入该字段即只判定这一个实例，不能与 filter 同时使用。"
-      },
-      "filter": {
-        "type": "object",
-        "additionalProperties": true,
-        "description": "批量模式的过滤条件树，结构同对象实例查询：{field, operation, value, value_from, sub_conditions}；operation 支持 and / or / == / != / > / >= / < / <= / in / not_in / like / match 等，子条件放在 sub_conditions。不传则评估全部实例（受 limit 限制）。"
-      },
-      "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 10000,
-        "description": "批量模式最多评估的实例数，默认 1000，最大 10000"
+      "instance_identities": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 1000,
+        "description": "要运行规则的实例列表，每项是对象类主键属性名到值的映射，例如 [{\"order_id\": \"o-1\"}]。复合主键须全部提供，服务端按 AND 组合；未知或缺失的主键会被拒绝。重复的实例只运行一次；任一所列实例不存在时整次运行返回 404。",
+        "items": {
+          "type": "object",
+          "additionalProperties": true
+        }
       },
       "trace_limit": {
         "type": "integer",
@@ -47,12 +41,13 @@
       },
       "include_source": {
         "type": "boolean",
-        "description": "单实例模式是否返回命中实例的原始 source 字段，默认 false"
+        "description": "仅当只传入一个实例时有效：是否返回该实例的原始 source 字段，默认 false"
       }
     },
     "required": [
       "kn_id",
-      "rule_id"
+      "rule_id",
+      "instance_identities"
     ]
   },
   "output_schema": {
@@ -62,9 +57,9 @@
         "type": "string",
         "enum": [
           "single",
-          "batch"
+          "list"
         ],
-        "description": "测试模式：single 为单实例判定，batch 为批量评估"
+        "description": "运行模式：single 表示只运行一个实例，list 表示运行多个实例"
       },
       "rule_id": {
         "type": "string",
@@ -72,7 +67,7 @@
       },
       "rule_version": {
         "type": "integer",
-        "description": "本次测试使用的规则版本号"
+        "description": "本次运行使用的规则版本号"
       },
       "object_type_id": {
         "type": "string",
@@ -151,7 +146,7 @@
       },
       "instance": {
         "type": "object",
-        "description": "单实例模式判定结果；批量模式不返回",
+        "description": "只运行一个实例时的判定结果；运行多个实例时不返回",
         "properties": {
           "instance_id": {
             "type": "string",

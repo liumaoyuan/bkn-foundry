@@ -5,8 +5,8 @@ info:
   version: 0.1.0
   description: |-
     Rule management and the simplified rule engine. A rule is bound to one object type and maps an
-    ordered list of condition branches to enum values. Testing a rule runs the branches against the
-    object type's instance index and returns the resulting enum value per instance; it persists
+    ordered list of condition branches to enum values. Running a rule evaluates the branches for
+    the listed object instances and returns the resulting enum value per instance; it persists
     nothing.
     All APIs are exposed under /api/bkn-backend/v1 and require OAuth2 authentication; the branch query
     parameter defaults to main.
@@ -317,18 +317,19 @@ paths:
             application/json:
               schema:
                 $ref: "../_shared/errors.yaml#/components/schemas/Error"
-  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rules/{rule_id}/test:
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rules/{rule_id}/run:
     post:
       tags:
         - Rule
-      summary: Test one rule
+      summary: Run one rule against listed instances
       description: |-
-        Evaluates one rule against the object type's instance index without persisting anything.
-        Supplying primary_key_values tests a single object instance; omitting it evaluates a batch of
-        instances, optionally narrowed by filter. The batch size is capped by limit (default 1000,
-        max 10000) and the returned trace by trace_limit (default 20, max 100). The rule must be in
+        Evaluates one rule against the listed object instances without persisting anything.
+        instance_identities names the instances by primary key values; at most 1000 identities are
+        accepted and duplicates are evaluated once. The whole run fails with 404 when any named
+        instance does not exist, so a successful response always covers every requested instance.
+        The returned trace is capped by trace_limit (default 20, max 100). The rule must be in
         enabled status.
-      operationId: testRule
+      operationId: runRule
       security:
         - OAuth2: []
       parameters:
@@ -345,18 +346,18 @@ paths:
           schema:
             type: string
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/RuleTestRequest"
+              $ref: "#/components/schemas/RuleRunRequest"
       responses:
         "200":
           description: ok
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/RuleTestResult"
+                $ref: "#/components/schemas/RuleRunResult"
         "400":
           description: Rule not enabled, invalid parameter, or invalid condition
           content:
@@ -366,7 +367,7 @@ paths:
         "401":
           description: Unauthorized
         "404":
-          description: Knowledge network, rule, object type index, or test instance not found
+          description: Knowledge network, rule, object type index, or a listed instance not found
           content:
             application/json:
               schema:
@@ -550,30 +551,32 @@ components:
           minItems: 1
           items:
             $ref: "#/components/schemas/RuleInput"
-    RuleTestRequest:
+    RuleRunRequest:
       type: object
+      required:
+        - instance_identities
       properties:
         branch:
           type: string
           description: Branch name. Defaults to main.
-        primary_key_values:
-          type: object
+        instance_identities:
+          type: array
           description: >-
-            Primary key property name to value. Supplying this map tests a single object instance
-            and must not be combined with filter. Every primary key of the object type is required.
-          additionalProperties: true
-        filter:
-          $ref: "#/components/schemas/Condition"
-        limit:
-          type: integer
-          description: Maximum instances to scan in batch mode. Defaults to 1000, maximum 10000.
+            Instances to run the rule against. Each entry maps the object type's primary key
+            property names to values; every primary key is required. Duplicate identities are
+            evaluated once.
+          minItems: 1
+          maxItems: 1000
+          items:
+            type: object
+            additionalProperties: true
         trace_limit:
           type: integer
           description: >-
             Maximum trace entries to return. Defaults to 20, maximum 100. 0 returns statistics only.
         include_source:
           type: boolean
-          description: Single-instance mode only. Whether to return the instance's raw source document.
+          description: Whether to return the raw source document of the single instance when exactly one identity is requested.
     RuleEnumOption:
       type: object
       description: One selectable value of an enum conclusion
@@ -600,7 +603,7 @@ components:
         result:
           type: string
           description: One of the rule's enum option codes
-    RuleTestTraceEntry:
+    RuleRunTraceEntry:
       type: object
       properties:
         instance_id:
@@ -618,14 +621,14 @@ components:
         branch_index:
           type: integer
           description: Matched branch index; -1 for the default value
-    RuleTestResult:
+    RuleRunResult:
       type: object
       properties:
         mode:
           type: string
           enum:
             - single
-            - batch
+            - list
         rule_id:
           type: string
         rule_version:
@@ -660,12 +663,12 @@ components:
         trace:
           type: array
           items:
-            $ref: "#/components/schemas/RuleTestTraceEntry"
+            $ref: "#/components/schemas/RuleRunTraceEntry"
         instance:
-          $ref: "#/components/schemas/RuleTestInstance"
-    RuleTestInstance:
+          $ref: "#/components/schemas/RuleRunInstance"
+    RuleRunInstance:
       type: object
-      description: The single instance inspected by a single-instance test
+      description: The single instance inspected when exactly one identity is requested
       properties:
         instance_id:
           type: string
@@ -688,7 +691,7 @@ components:
           additionalProperties: true
     Condition:
       type: object
-      description: Recursive condition tree accepted by rule branches and rule tests.
+      description: Recursive condition tree accepted by rule branches.
       properties:
         field:
           type: string

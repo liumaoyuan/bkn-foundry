@@ -250,12 +250,13 @@ func capabilitySpecs() []capabilitySpec {
 		{toolKeyRunCypher, "semantic_query", "semantic_query_descriptor/v1", "cover_physical_descendants", "semantic_query_descriptor/v1"},
 		{toolKeyListResources, "discovery", "execution_only", "none", "none"},
 		{toolKeyDescribeResource, "discovery", "execution_only", "none", "none"},
-		// Rules: listing and reading are discovery. A test evaluates one rule
-		// without writing; it returns a decision, not ontology evidence, so it
-		// carries execution_only like the other derived read tools.
+		// Rules: listing and reading are discovery. A run evaluates one rule
+		// against named instances without writing; it returns a decision, not
+		// ontology evidence, so it carries execution_only like the other derived
+		// read tools.
 		{toolKeyListRules, "discovery", "execution_only", "none", "none"},
 		{toolKeyGetRule, "discovery", "execution_only", "none", "none"},
-		{toolKeyTestRule, "semantic_query", "execution_only", "none", "none"},
+		{toolKeyRunRule, "semantic_query", "execution_only", "none", "none"},
 		// Instance write-back is a business write on ontology data, not an
 		// evidence-producing read, so it carries the business_function role and
 		// no evidence contract.

@@ -36,15 +36,14 @@ DefaultResultRequired = "A default enum result is required."
 DefaultResultInvalid = "Default result '{{.result}}' is not one of the enum options."
 StatusInvalid = "Rule status must be one of: draft, enabled, disabled."
 LevelInvalid = "Alert level must be one of: low, medium, high, critical."
-RuleNotEnabled = "The rule is not enabled and cannot be tested."
-ObjectTypeIndexNotFound = "The object type has no data index and cannot be tested."
-PrimaryKeyValuesRequired = "primary_key_values must not be empty."
+RuleNotEnabled = "The rule is not enabled and cannot be run."
+ObjectTypeIndexNotFound = "The object type has no data index and cannot be run."
+InstanceIdentitiesRequired = "instance_identities must not be empty; provide at least one instance identity."
+InstanceIdentitiesLimitExceeded = "instance_identities supports at most {{.max}} instances."
 PrimaryKeyRequired = "The primary key '{{.key}}' is required."
 PrimaryKeyInvalid = "Primary key '{{.key}}' is invalid or does not belong to the object type."
-PrimaryKeyUnsupported = "The object type has no primary key, so a single-instance test is not possible."
-FilterConflictsWithPrimaryKey = "primary_key_values and filter cannot be used together."
-MultipleRuleIDsNotSupported = "The test endpoint accepts exactly one rule ID."
-LimitInvalid = "limit must be a non-negative integer."
+PrimaryKeyUnsupported = "The object type has no primary key, so named instances cannot be run."
+MultipleRuleIDsNotSupported = "The run endpoint accepts exactly one rule ID."
 TraceLimitInvalid = "trace_limit must be a non-negative integer."
 
 [BknBackend.Rule.RuleIDExisted]
@@ -93,7 +92,7 @@ Solution = "Check whether the rule ID is correct."
 ErrorLink = ""
 
 [BknBackend.Rule.InstanceNotFound]
-Description = "The Test Instance Does Not Exist"
+Description = "{{.count}} instance(s) do not exist: {{.identities}}"
 Solution = "Verify that an object instance matches the supplied primary key values."
 ErrorLink = ""
 
@@ -112,8 +111,8 @@ Description = "Get Rules By IDs Failed"
 Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
 ErrorLink = ""
 
-[BknBackend.Rule.InternalError.TestFailed]
-Description = "Test Rule Failed"
+[BknBackend.Rule.InternalError.RunFailed]
+Description = "Run Rule Failed"
 Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
 ErrorLink = ""
 

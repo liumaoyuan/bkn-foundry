@@ -134,19 +134,19 @@ func (mr *MockRuleServiceMockRecorder) ListRules(ctx, query any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListRules", reflect.TypeOf((*MockRuleService)(nil).ListRules), ctx, query)
 }
 
-// TestRule mocks base method.
-func (m *MockRuleService) TestRule(ctx context.Context, knID, ruleID string, request interfaces.RuleTestRequest) (*interfaces.RuleTestResult, error) {
+// RunRule mocks base method.
+func (m *MockRuleService) RunRule(ctx context.Context, knID, ruleID string, request interfaces.RuleRunRequest) (*interfaces.RuleRunResult, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "TestRule", ctx, knID, ruleID, request)
-	ret0, _ := ret[0].(*interfaces.RuleTestResult)
+	ret := m.ctrl.Call(m, "RunRule", ctx, knID, ruleID, request)
+	ret0, _ := ret[0].(*interfaces.RuleRunResult)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
-// TestRule indicates an expected call of TestRule.
-func (mr *MockRuleServiceMockRecorder) TestRule(ctx, knID, ruleID, request any) *gomock.Call {
+// RunRule indicates an expected call of RunRule.
+func (mr *MockRuleServiceMockRecorder) RunRule(ctx, knID, ruleID, request any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TestRule", reflect.TypeOf((*MockRuleService)(nil).TestRule), ctx, knID, ruleID, request)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RunRule", reflect.TypeOf((*MockRuleService)(nil).RunRule), ctx, knID, ruleID, request)
 }
 
 // UpdateRule mocks base method.

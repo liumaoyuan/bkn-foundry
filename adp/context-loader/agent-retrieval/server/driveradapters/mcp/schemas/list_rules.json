@@ -84,7 +84,7 @@
           "properties": {
             "id": {
               "type": "string",
-              "description": "规则 ID，供 get_rule 与 test_rule 使用"
+              "description": "规则 ID，供 get_rule 与 run_rule 使用"
             },
             "name": {
               "type": "string",

@@ -149,7 +149,7 @@ func Test_runEvaluation_EnumBranchesFirstMatchWins(t *testing.T) {
 	)
 
 	service := &ruleService{ra: ruleAccess, ota: objectTypeAccess, osa: openSearchAccess, vba: vegaBackendAccess}
-	evaluation, err := service.runEvaluation(context.Background(), "kn1", "main", "rule-enum", 0, nil, nil)
+	evaluation, _, err := service.runEvaluation(context.Background(), "kn1", "main", "rule-enum", []map[string]any{{"order_id": "o1"}, {"order_id": "o2"}, {"order_id": "o3"}})
 
 	assert.NoError(t, err)
 	assert.Len(t, evaluation.instances, 3)
@@ -174,7 +174,7 @@ func Test_runEvaluation_RejectsDisabledRule(t *testing.T) {
 		Return([]*interfaces.RuleDefinition{{RuleID: "rule1", Status: interfaces.RULE_STATUS_DISABLED}}, nil)
 
 	service := &ruleService{ra: ruleAccess}
-	_, err := service.runEvaluation(context.Background(), "kn1", "main", "rule1", 0, nil, nil)
+	_, _, err := service.runEvaluation(context.Background(), "kn1", "main", "rule1", nil)
 	assert.Error(t, err)
 }
 
@@ -218,7 +218,7 @@ func Test_runEvaluation_RequiresAvailableResourceIndex(t *testing.T) {
 		}, nil)
 
 	service := &ruleService{ra: ruleAccess, ota: objectTypeAccess, vba: vegaBackendAccess}
-	_, err := service.runEvaluation(context.Background(), "kn1", "main", "rule1", 0, nil, nil)
+	_, _, err := service.runEvaluation(context.Background(), "kn1", "main", "rule1", nil)
 
 	assert.Error(t, err)
 	assert.Equal(t, berrors.BknBackend_Rule_ObjectTypeIndexNotFound,
@@ -308,7 +308,7 @@ func Test_buildRulePrimaryKeyCondition_RejectsUnknownAndMissingKeys(t *testing.T
 	assert.Error(t, err)
 }
 
-func Test_TestRule_SingleInstanceFirstMatchingBranchWins(t *testing.T) {
+func Test_RunRule_SingleInstanceFirstMatchingBranchWins(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -335,13 +335,13 @@ func Test_TestRule_SingleInstanceFirstMatchingBranchWins(t *testing.T) {
 		Return([]interfaces.Hit{{Source: map[string]any{"order_id": "o1", "amount": 1500}}}, nil)
 
 	service := &ruleService{ra: ruleAccess, ota: objectTypeAccess, osa: openSearchAccess, vba: vegaBackendAccess}
-	result, err := service.TestRule(context.Background(), "kn1", "rule-enum", interfaces.RuleTestRequest{
-		PrimaryKeyValues: map[string]any{"order_id": "o1"},
-		IncludeSource:    true,
+	result, err := service.RunRule(context.Background(), "kn1", "rule-enum", interfaces.RuleRunRequest{
+		InstanceIdentities: []map[string]any{{"order_id": "o1"}},
+		IncludeSource:      true,
 	})
 
 	assert.NoError(t, err)
-	assert.Equal(t, interfaces.RULE_TEST_MODE_SINGLE, result.Mode)
+	assert.Equal(t, interfaces.RULE_RUN_MODE_SINGLE, result.Mode)
 	assert.Equal(t, 1, result.Scanned)
 	assert.Equal(t, 1, result.Matched)
 	assert.Equal(t, map[string]int{"high": 1}, result.ResultCounts)
@@ -353,7 +353,7 @@ func Test_TestRule_SingleInstanceFirstMatchingBranchWins(t *testing.T) {
 	assert.NotNil(t, result.Instance.Source)
 }
 
-func Test_TestRule_SingleInstanceFallsBackToDefaultBranch(t *testing.T) {
+func Test_RunRule_SingleInstanceFallsBackToDefaultBranch(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -385,8 +385,8 @@ func Test_TestRule_SingleInstanceFallsBackToDefaultBranch(t *testing.T) {
 	)
 
 	service := &ruleService{ra: ruleAccess, ota: objectTypeAccess, osa: openSearchAccess, vba: vegaBackendAccess}
-	result, err := service.TestRule(context.Background(), "kn1", "rule-enum", interfaces.RuleTestRequest{
-		PrimaryKeyValues: map[string]any{"order_id": "o1"},
+	result, err := service.RunRule(context.Background(), "kn1", "rule-enum", interfaces.RuleRunRequest{
+		InstanceIdentities: []map[string]any{{"order_id": "o1"}},
 	})
 
 	assert.NoError(t, err)
@@ -400,7 +400,7 @@ func Test_TestRule_SingleInstanceFallsBackToDefaultBranch(t *testing.T) {
 	assert.Nil(t, result.Instance.Source)
 }
 
-func Test_TestRule_SingleInstanceNotFound(t *testing.T) {
+func Test_RunRule_SingleInstanceNotFound(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -423,8 +423,8 @@ func Test_TestRule_SingleInstanceNotFound(t *testing.T) {
 		Return([]interfaces.Hit{}, nil).Times(3)
 
 	service := &ruleService{ra: ruleAccess, ota: objectTypeAccess, osa: openSearchAccess, vba: vegaBackendAccess}
-	_, err := service.TestRule(context.Background(), "kn1", "rule-enum", interfaces.RuleTestRequest{
-		PrimaryKeyValues: map[string]any{"order_id": "missing"},
+	_, err := service.RunRule(context.Background(), "kn1", "rule-enum", interfaces.RuleRunRequest{
+		InstanceIdentities: []map[string]any{{"order_id": "missing"}},
 	})
 
 	assert.Error(t, err)
@@ -432,7 +432,7 @@ func Test_TestRule_SingleInstanceNotFound(t *testing.T) {
 		err.(*rest.HTTPError).BaseError.ErrorCode)
 }
 
-func Test_TestRule_DoesNotMutateRuleBranchConditions(t *testing.T) {
+func Test_RunRule_DoesNotMutateRuleBranchConditions(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -459,14 +459,14 @@ func Test_TestRule_DoesNotMutateRuleBranchConditions(t *testing.T) {
 		Return([]interfaces.Hit{}, nil).Times(3)
 
 	service := &ruleService{ra: ruleAccess, ota: objectTypeAccess, osa: openSearchAccess, vba: vegaBackendAccess}
-	_, _ = service.runEvaluation(context.Background(), "kn1", "main", "rule-enum", 0, nil,
-		map[string]any{"order_id": "o1"})
+	_, _, _ = service.runEvaluation(context.Background(), "kn1", "main", "rule-enum",
+		[]map[string]any{{"order_id": "o1"}})
 
 	assert.Equal(t, "amount", rule.Branches[0].Condition.Field)
 	assert.Equal(t, "amount", rule.Branches[1].Condition.Field)
 }
 
-func Test_buildRuleTestResult_TruncatesTraceAndKeepsFullCounts(t *testing.T) {
+func Test_buildRuleRunResult_TruncatesTraceAndKeepsFullCounts(t *testing.T) {
 	rule := newRiskyOrderRule()
 	evaluation := &ruleEvaluationContext{
 		rule:      rule,
@@ -479,9 +479,9 @@ func Test_buildRuleTestResult_TruncatesTraceAndKeepsFullCounts(t *testing.T) {
 	}
 	traceLimit := 1
 
-	result := buildRuleTestResult(evaluation, interfaces.RuleTestRequest{TraceLimit: &traceLimit}, false)
+	result := buildRuleRunResult(evaluation, interfaces.RuleRunRequest{TraceLimit: &traceLimit}, false)
 
-	assert.Equal(t, interfaces.RULE_TEST_MODE_BATCH, result.Mode)
+	assert.Equal(t, interfaces.RULE_RUN_MODE_LIST, result.Mode)
 	assert.Equal(t, 3, result.Scanned)
 	assert.Equal(t, 2, result.Matched)
 	assert.Equal(t, 3, result.TraceTotal)
@@ -492,4 +492,138 @@ func Test_buildRuleTestResult_TruncatesTraceAndKeepsFullCounts(t *testing.T) {
 	assert.Equal(t, map[string]int{"high": 2, "low": 1}, result.ResultCounts)
 	assert.Equal(t, map[string]int{"0": 2, "-1": 1}, result.BranchCounts)
 	assert.Nil(t, result.Instance)
+}
+func Test_RunRule_DeduplicatesRepeatedIdentities(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ruleAccess := mock.NewMockRuleAccess(ctrl)
+	objectTypeAccess := mock.NewMockObjectTypeAccess(ctrl)
+	openSearchAccess := mock.NewMockOpenSearchAccess(ctrl)
+	vegaBackendAccess := mock.NewMockVegaBackendAccess(ctrl)
+
+	ruleAccess.EXPECT().GetRulesByIDs(gomock.Any(), "kn1", "main", []string{"rule-enum"}).
+		Return([]*interfaces.RuleDefinition{newRiskyOrderRule()}, nil)
+	objectTypeAccess.EXPECT().GetObjectTypesByIDs(gomock.Any(), nil, "kn1", "main", []string{"ot1"}).
+		Return([]*interfaces.ObjectType{newRiskyOrderObjectType()}, nil)
+	vegaBackendAccess.EXPECT().GetResourceByID(gomock.Any(), "res1").
+		Return(&interfaces.VegaResource{
+			ID:               "res1",
+			LocalIndexName:   "idx-ot1",
+			LocalIndexStatus: interfaces.ResourceLocalIndexStatusAvailable,
+		}, nil)
+	// Two identical identities address one instance, so the first branch's single hit finishes
+	// the run.
+	openSearchAccess.EXPECT().SearchData(gomock.Any(), "idx-ot1", gomock.Any()).
+		Return([]interfaces.Hit{{Source: map[string]any{"order_id": "o1", "amount": 1500}}}, nil).Times(1)
+
+	service := &ruleService{ra: ruleAccess, ota: objectTypeAccess, osa: openSearchAccess, vba: vegaBackendAccess}
+	result, err := service.RunRule(context.Background(), "kn1", "rule-enum", interfaces.RuleRunRequest{
+		InstanceIdentities: []map[string]any{
+			{"order_id": "o1"},
+			{"order_id": "o1"},
+		},
+	})
+
+	assert.NoError(t, err)
+	assert.Equal(t, interfaces.RULE_RUN_MODE_SINGLE, result.Mode)
+	assert.Equal(t, 1, result.Scanned)
+	assert.NotNil(t, result.Instance)
+	assert.Equal(t, "o1", result.Instance.InstanceID)
+}
+
+func Test_RunRule_ListIdentitiesEvaluatesEachInstance(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ruleAccess := mock.NewMockRuleAccess(ctrl)
+	objectTypeAccess := mock.NewMockObjectTypeAccess(ctrl)
+	openSearchAccess := mock.NewMockOpenSearchAccess(ctrl)
+	vegaBackendAccess := mock.NewMockVegaBackendAccess(ctrl)
+
+	ruleAccess.EXPECT().GetRulesByIDs(gomock.Any(), "kn1", "main", []string{"rule-enum"}).
+		Return([]*interfaces.RuleDefinition{newRiskyOrderRule()}, nil)
+	objectTypeAccess.EXPECT().GetObjectTypesByIDs(gomock.Any(), nil, "kn1", "main", []string{"ot1"}).
+		Return([]*interfaces.ObjectType{newRiskyOrderObjectType()}, nil)
+	vegaBackendAccess.EXPECT().GetResourceByID(gomock.Any(), "res1").
+		Return(&interfaces.VegaResource{
+			ID:               "res1",
+			LocalIndexName:   "idx-ot1",
+			LocalIndexStatus: interfaces.ResourceLocalIndexStatusAvailable,
+		}, nil)
+	gomock.InOrder(
+		openSearchAccess.EXPECT().SearchData(gomock.Any(), "idx-ot1", gomock.Any()).
+			Return([]interfaces.Hit{{Source: map[string]any{"order_id": "o1", "amount": 1500}}}, nil),
+		openSearchAccess.EXPECT().SearchData(gomock.Any(), "idx-ot1", gomock.Any()).
+			Return([]interfaces.Hit{{Source: map[string]any{"order_id": "o2", "amount": 600}}}, nil),
+	)
+
+	service := &ruleService{ra: ruleAccess, ota: objectTypeAccess, osa: openSearchAccess, vba: vegaBackendAccess}
+	result, err := service.RunRule(context.Background(), "kn1", "rule-enum", interfaces.RuleRunRequest{
+		InstanceIdentities: []map[string]any{{"order_id": "o1"}, {"order_id": "o2"}},
+	})
+
+	assert.NoError(t, err)
+	assert.Equal(t, interfaces.RULE_RUN_MODE_LIST, result.Mode)
+	assert.Nil(t, result.Instance)
+	assert.Equal(t, 2, result.Scanned)
+	assert.Equal(t, 2, result.Matched)
+	assert.Equal(t, map[string]int{"high": 1, "medium": 1}, result.ResultCounts)
+	assert.Equal(t, map[string]int{"0": 1, "1": 1}, result.BranchCounts)
+}
+
+// A missing identity fails the whole run: a partial answer would let the caller believe every
+// requested instance was evaluated.
+func Test_RunRule_MissingIdentityFailsWholeRun(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ruleAccess := mock.NewMockRuleAccess(ctrl)
+	objectTypeAccess := mock.NewMockObjectTypeAccess(ctrl)
+	openSearchAccess := mock.NewMockOpenSearchAccess(ctrl)
+	vegaBackendAccess := mock.NewMockVegaBackendAccess(ctrl)
+
+	ruleAccess.EXPECT().GetRulesByIDs(gomock.Any(), "kn1", "main", []string{"rule-enum"}).
+		Return([]*interfaces.RuleDefinition{newRiskyOrderRule()}, nil)
+	objectTypeAccess.EXPECT().GetObjectTypesByIDs(gomock.Any(), nil, "kn1", "main", []string{"ot1"}).
+		Return([]*interfaces.ObjectType{newRiskyOrderObjectType()}, nil)
+	vegaBackendAccess.EXPECT().GetResourceByID(gomock.Any(), "res1").
+		Return(&interfaces.VegaResource{
+			ID:               "res1",
+			LocalIndexName:   "idx-ot1",
+			LocalIndexStatus: interfaces.ResourceLocalIndexStatusAvailable,
+		}, nil)
+	gomock.InOrder(
+		openSearchAccess.EXPECT().SearchData(gomock.Any(), "idx-ot1", gomock.Any()).
+			Return([]interfaces.Hit{{Source: map[string]any{"order_id": "o1", "amount": 1500}}}, nil),
+		openSearchAccess.EXPECT().SearchData(gomock.Any(), "idx-ot1", gomock.Any()).
+			Return([]interfaces.Hit{}, nil),
+		openSearchAccess.EXPECT().SearchData(gomock.Any(), "idx-ot1", gomock.Any()).
+			Return([]interfaces.Hit{}, nil),
+	)
+
+	service := &ruleService{ra: ruleAccess, ota: objectTypeAccess, osa: openSearchAccess, vba: vegaBackendAccess}
+	_, err := service.RunRule(context.Background(), "kn1", "rule-enum", interfaces.RuleRunRequest{
+		InstanceIdentities: []map[string]any{{"order_id": "o1"}, {"order_id": "missing"}},
+	})
+
+	assert.Error(t, err)
+	assert.Equal(t, berrors.BknBackend_Rule_InstanceNotFound,
+		err.(*rest.HTTPError).BaseError.ErrorCode)
+}
+
+func Test_RunRule_RejectsOversizedIdentityList(t *testing.T) {
+	identities := make([]map[string]any, interfaces.RuleRunInstanceLimitMax+1)
+	for index := range identities {
+		identities[index] = map[string]any{"order_id": index}
+	}
+
+	service := &ruleService{}
+	_, err := service.RunRule(context.Background(), "kn1", "rule-enum", interfaces.RuleRunRequest{
+		InstanceIdentities: identities,
+	})
+
+	assert.Error(t, err)
+	assert.Equal(t, berrors.BknBackend_Rule_InvalidParameter,
+		err.(*rest.HTTPError).BaseError.ErrorCode)
 }

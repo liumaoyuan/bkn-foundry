@@ -761,7 +761,7 @@ type RuleBranch struct {
 }
 
 // RuleSummary is one entry of list_rules: enough to choose a rule and then name
-// it in get_rule or test_rule. Branch conditions are left out on purpose -- they
+// it in get_rule or run_rule. Branch conditions are left out on purpose -- they
 // are the rule's definition and belong to get_rule.
 type RuleSummary struct {
 	ID             string            `json:"id"`
@@ -834,24 +834,22 @@ type GetRuleReq struct {
 	Branch string `json:"branch,omitempty"`
 }
 
-// TestRuleReq asks for one rule test. A non-empty PrimaryKeyValues selects
-// single-instance mode; otherwise the rule is evaluated over a bounded batch,
-// optionally narrowed by Filter.
-type TestRuleReq struct {
-	KnID             string          `json:"kn_id"`
-	RuleID           string          `json:"rule_id"`
-	Branch           string          `json:"branch,omitempty"`
-	PrimaryKeyValues map[string]any  `json:"primary_key_values,omitempty"`
-	Filter           json.RawMessage `json:"filter,omitempty"`
-	Limit            int             `json:"limit,omitempty"`
+// RunRuleReq asks for one rule run over explicitly named instances. Each
+// identity maps the object type's primary key property names to values; the
+// whole run fails when any named instance does not exist.
+type RunRuleReq struct {
+	KnID               string           `json:"kn_id"`
+	RuleID             string           `json:"rule_id"`
+	Branch             string           `json:"branch,omitempty"`
+	InstanceIdentities []map[string]any `json:"instance_identities"`
 	// TraceLimit is a pointer so an absent value means "use the default" while
 	// an explicit zero means "return statistics only".
 	TraceLimit    *int `json:"trace_limit,omitempty"`
 	IncludeSource bool `json:"include_source,omitempty"`
 }
 
-// RuleTestTraceEntry describes one instance in a test trace.
-type RuleTestTraceEntry struct {
+// RuleRunTraceEntry describes one instance in a run trace.
+type RuleRunTraceEntry struct {
 	InstanceID      string `json:"instance_id"`
 	InstanceDisplay string `json:"instance_display"`
 	Matched         bool   `json:"matched"`
@@ -860,8 +858,9 @@ type RuleTestTraceEntry struct {
 	BranchIndex     int    `json:"branch_index"`
 }
 
-// RuleTestInstance is the single instance inspected by a single-instance test.
-type RuleTestInstance struct {
+// RuleRunInstance is the single instance inspected when exactly one identity
+// is requested.
+type RuleRunInstance struct {
 	InstanceID       string         `json:"instance_id"`
 	PrimaryKeyValues map[string]any `json:"primary_key_values,omitempty"`
 	InstanceDisplay  string         `json:"instance_display"`
@@ -872,8 +871,8 @@ type RuleTestInstance struct {
 	Source           map[string]any `json:"source,omitempty"`
 }
 
-// RuleTestResult is what a rule test returns; nothing is persisted.
-type RuleTestResult struct {
+// RuleRunResult is what a rule run returns; nothing is persisted.
+type RuleRunResult struct {
 	Mode           string                `json:"mode"`
 	RuleID         string                `json:"rule_id"`
 	RuleVersion    int                   `json:"rule_version"`
@@ -886,8 +885,8 @@ type RuleTestResult struct {
 	BranchCounts   map[string]int        `json:"branch_counts"`
 	TraceTotal     int                   `json:"trace_total"`
 	TraceTruncated bool                  `json:"trace_truncated"`
-	Trace          []*RuleTestTraceEntry `json:"trace"`
-	Instance       *RuleTestInstance     `json:"instance,omitempty"`
+	Trace          []*RuleRunTraceEntry `json:"trace"`
+	Instance       *RuleRunInstance     `json:"instance,omitempty"`
 }
 
 // UpdateObjectInstancePropertyReq writes property values back into exactly one
@@ -1026,9 +1025,9 @@ type BknBackendAccess interface {
 	// GetRuleDetail returns one rule's full definition: enum options, ordered
 	// branches and the default conclusion.
 	GetRuleDetail(ctx context.Context, req *GetRuleReq) (*RuleDefinition, error)
-	// TestRule evaluates one rule over a single instance (PrimaryKeyValues set)
-	// or a bounded batch. A test is read-only: nothing is persisted.
-	TestRule(ctx context.Context, req *TestRuleReq) (*RuleTestResult, error)
+	// RunRule evaluates one rule over explicitly named instances. A run is
+	// read-only: nothing is persisted.
+	RunRule(ctx context.Context, req *RunRuleReq) (*RuleRunResult, error)
 
 	// UpdateObjectInstanceProperty writes property values back into one
 	// instance selected by primary key. Unlike every other read tool on this
