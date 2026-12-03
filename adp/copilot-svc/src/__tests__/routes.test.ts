@@ -246,4 +246,23 @@ describe("copilot routes", () => {
     expect(body.ir.objectTypes.length).toBe(1);
     expect(body.summary.addedObjects).toBe(0);
   });
+
+  it("introspect/stream reports validation errors as an ndjson error event", async () => {
+    const app = buildApp();
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/copilot/introspect/stream",
+      payload: { dialect: "mysql", host: "", database: "erp", user: "reader" },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["content-type"]).toContain("application/x-ndjson");
+    const events = res.body
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as { type: string; errors?: string[] });
+    const errorEvent = events.find((event) => event.type === "error");
+    expect(errorEvent?.errors?.length).toBeGreaterThan(0);
+    expect(errorEvent?.errors?.join("；")).toContain("请填写");
+  });
 });
