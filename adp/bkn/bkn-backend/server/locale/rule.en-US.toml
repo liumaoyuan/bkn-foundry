@@ -38,7 +38,6 @@ StatusInvalid = "Rule status must be one of: draft, enabled, disabled."
 LevelInvalid = "Alert level must be one of: low, medium, high, critical."
 RuleNotEnabled = "The rule is not enabled and cannot run."
 ObjectTypeIndexNotFound = "The object type has no data index and cannot be evaluated."
-AlertStatusInvalid = "Alert status must be one of: new, confirmed, ignored."
 EvaluationTimeInvalid = "The evaluation time must be a positive integer."
 
 [BknBackend.Rule.RuleIDExisted]
@@ -71,11 +70,6 @@ Description = "Invalid Rule Condition"
 Solution = "Check the fields, operations, and values in the condition tree."
 ErrorLink = ""
 
-[BknBackend.Rule.InvalidAlertStatus]
-Description = "Invalid Alert Status"
-Solution = "Use one of: new, confirmed, ignored."
-ErrorLink = ""
-
 [BknBackend.Rule.NullParameter.Name]
 Description = "Rule Name Is Empty"
 Solution = "Please check whether the parameter is correct."
@@ -89,11 +83,6 @@ ErrorLink = ""
 [BknBackend.Rule.RuleNotFound]
 Description = "The Rule Does Not Exist"
 Solution = "Check whether the rule ID is correct."
-ErrorLink = ""
-
-[BknBackend.Rule.AlertNotFound]
-Description = "The Alert Does Not Exist"
-Solution = "Check whether the alert ID is correct."
 ErrorLink = ""
 
 [BknBackend.Rule.InternalError]
@@ -126,12 +115,3 @@ Description = "Get Rule Executions Failed"
 Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
 ErrorLink = ""
 
-[BknBackend.Rule.InternalError.GetRuleAlertsFailed]
-Description = "Get Rule Alerts Failed"
-Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
-ErrorLink = ""
-
-[BknBackend.Rule.InternalError.UpdateRuleAlertFailed]
-Description = "Update Rule Alert Failed"
-Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
-ErrorLink = ""

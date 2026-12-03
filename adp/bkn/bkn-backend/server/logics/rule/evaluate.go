@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 
@@ -27,8 +26,6 @@ import (
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 )
-
-var ruleTemplatePlaceholder = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_.]+)\s*\}\}`)
 
 // ruleInstanceResult is one evaluated object instance and its conclusion.
 type ruleInstanceResult struct {
@@ -115,16 +112,6 @@ func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID stri
 			berrors.BknBackend_Rule_InternalError_ExecuteFailed).WithErrorDetails(err.Error())
 	}
 
-	var existingAlerts map[string]struct{}
-	if rule.ConclusionType == interfaces.RULE_CONCLUSION_TYPE_ALERT {
-		existingAlerts, err = rs.ra.FindRuleAlertKeys(ctx, knID, branch, rule.RuleID,
-			rule.RuleVersion, evaluationTime, instanceIDs)
-		if err != nil {
-			return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
-				berrors.BknBackend_Rule_InternalError_ExecuteFailed).WithErrorDetails(err.Error())
-		}
-	}
-
 	batchID, err := uuid.NewV7()
 	if err != nil {
 		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
@@ -135,7 +122,6 @@ func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID stri
 	labels := ruleEnumLabels(rule)
 
 	executions := make([]*interfaces.RuleExecution, 0, len(instanceIDs))
-	alerts := make([]*interfaces.RuleAlert, 0, len(instanceIDs))
 	resultCounts := map[string]int{}
 	skipped := 0
 
@@ -172,42 +158,9 @@ func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID stri
 		if entry.Result != "" {
 			resultCounts[entry.Result]++
 		}
-
-		if rule.ConclusionType != interfaces.RULE_CONCLUSION_TYPE_ALERT || !entry.Matched {
-			continue
-		}
-		if _, exist := existingAlerts[entry.InstanceID]; exist {
-			continue
-		}
-		alertID, idErr := uuid.NewV7()
-		if idErr != nil {
-			return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
-				berrors.BknBackend_Rule_InternalError_ExecuteFailed).WithErrorDetails(idErr.Error())
-		}
-		alerts = append(alerts, &interfaces.RuleAlert{
-			AlertID:         alertID.String(),
-			KNID:            knID,
-			Branch:          branch,
-			RuleID:          rule.RuleID,
-			RuleVersion:     rule.RuleVersion,
-			ExecutionID:     executionID.String(),
-			ObjectTypeID:    rule.ObjectTypeID,
-			InstanceID:      entry.InstanceID,
-			InstanceDisplay: entry.Display,
-			RiskTypeID:      rule.RiskTypeID,
-			Level:           rule.Level,
-			Title:           renderRuleTemplate(rule.TitleTemplate, entry.Source, evaluation.mapping, rule.RuleName),
-			Message:         renderRuleTemplate(rule.MessageTemplate, entry.Source, evaluation.mapping, ""),
-			AlertTime:       evaluationTime,
-			Status:          interfaces.RULE_ALERT_STATUS_NEW,
-			Creator:         accountInfo,
-			Updater:         accountInfo,
-			CreateTime:      currentTime,
-			UpdateTime:      currentTime,
-		})
 	}
 
-	if len(executions) > 0 || len(alerts) > 0 {
+	if len(executions) > 0 {
 		tx, txErr := rs.db.Begin()
 		if txErr != nil {
 			return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
@@ -223,17 +176,9 @@ func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID stri
 			}
 		}()
 
-		if len(executions) > 0 {
-			if err = rs.ra.BatchInsertRuleExecutions(ctx, tx, executions); err != nil {
-				return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
-					berrors.BknBackend_Rule_InternalError_ExecuteFailed).WithErrorDetails(err.Error())
-			}
-		}
-		if len(alerts) > 0 {
-			if err = rs.ra.BatchInsertRuleAlerts(ctx, tx, alerts); err != nil {
-				return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
-					berrors.BknBackend_Rule_InternalError_ExecuteFailed).WithErrorDetails(err.Error())
-			}
+		if err = rs.ra.BatchInsertRuleExecutions(ctx, tx, executions); err != nil {
+			return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
+				berrors.BknBackend_Rule_InternalError_ExecuteFailed).WithErrorDetails(err.Error())
 		}
 	}
 
@@ -242,19 +187,16 @@ func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID stri
 		EvaluationTime: evaluationTime,
 		Scanned:        evaluation.scanned,
 		Matched:        countMatchedInstances(evaluation.instances),
-		AlertsCreated:  len(alerts),
+		ResultCounts:   resultCounts,
 		Skipped:        skipped,
 		Trace:          buildRuleTrace(evaluation.instances),
-	}
-	if rule.ConclusionType == interfaces.RULE_CONCLUSION_TYPE_ENUM {
-		result.ResultCounts = resultCounts
 	}
 	span.SetStatus(codes.Ok, "")
 	return result, nil
 }
 
-// runEvaluation loads the rule and object type and evaluates either the single alert condition or
-// the ordered enum branches against the object type's instance index.
+// runEvaluation loads the rule and object type and evaluates the ordered enum branches against the
+// object type's instance index.
 func (rs *ruleService) runEvaluation(ctx context.Context, knID string, branch string,
 	ruleID string, limit int) (*ruleEvaluationContext, error) {
 	if limit <= 0 {
@@ -305,22 +247,15 @@ func (rs *ruleService) runEvaluation(ctx context.Context, knID string, branch st
 		mapping:    mapping,
 	}
 
-	switch rule.ConclusionType {
-	case interfaces.RULE_CONCLUSION_TYPE_ENUM:
-		instances, enumErr := rs.evaluateEnumBranches(ctx, rule, objectType, indexName, fieldsMap, mapping, limit)
-		if enumErr != nil {
-			return nil, enumErr
-		}
-		evaluation.instances = instances
-	default:
-		rewriteConditionFields(rule.Condition, mapping)
-		instances, alertErr := rs.searchRuleInstances(ctx, objectType, indexName, mapping,
-			rule.Condition, fieldsMap, limit)
-		if alertErr != nil {
-			return nil, alertErr
-		}
-		evaluation.instances = instances
+	if rule.ConclusionType != interfaces.RULE_CONCLUSION_TYPE_ENUM {
+		return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidParameterDetail(ctx, "ConclusionTypeInvalid", nil))
 	}
+	instances, enumErr := rs.evaluateEnumBranches(ctx, rule, objectType, indexName, fieldsMap, mapping, limit)
+	if enumErr != nil {
+		return nil, enumErr
+	}
+	evaluation.instances = instances
 
 	evaluation.scanned = len(evaluation.instances)
 	if objectType.Status != nil && objectType.Status.DocCount > 0 {
@@ -568,23 +503,4 @@ func lookupRuleSourceValue(source map[string]any, propertyName string, mapping m
 		}
 	}
 	return source[propertyName]
-}
-
-// renderRuleTemplate replaces {{property}} placeholders with instance values. When the template is
-// empty the fallback value is used.
-func renderRuleTemplate(template string, source map[string]any, mapping map[string]string, fallback string) string {
-	if strings.TrimSpace(template) == "" {
-		return fallback
-	}
-	return ruleTemplatePlaceholder.ReplaceAllStringFunc(template, func(placeholder string) string {
-		match := ruleTemplatePlaceholder.FindStringSubmatch(placeholder)
-		if len(match) < 2 {
-			return ""
-		}
-		value := lookupRuleSourceValue(source, match[1], mapping)
-		if value == nil {
-			return ""
-		}
-		return fmt.Sprint(value)
-	})
 }

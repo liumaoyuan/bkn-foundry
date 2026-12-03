@@ -25,11 +25,8 @@ type RuleService interface {
 
 	// EvaluateRule runs one rule against the object type's instance index without persisting.
 	EvaluateRule(ctx context.Context, knID string, ruleID string, request RuleEvaluateRequest) (*RuleEvaluateResult, error)
-	// ExecuteRule evaluates one rule and persists executions and alerts for matched instances.
+	// ExecuteRule evaluates one rule and persists one execution row per instance.
 	ExecuteRule(ctx context.Context, knID string, ruleID string, request RuleExecuteRequest) (*RuleExecuteResult, error)
 
 	ListRuleExecutions(ctx context.Context, query RuleExecutionsQueryParams) (*RuleExecutions, error)
-
-	ListRuleAlerts(ctx context.Context, query RuleAlertsQueryParams) (*RuleAlerts, error)
-	UpdateRuleAlertStatus(ctx context.Context, knID string, branch string, alertID string, status string) error
 }

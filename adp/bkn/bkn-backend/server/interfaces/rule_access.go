@@ -11,7 +11,7 @@ import (
 	"database/sql"
 )
 
-// RuleAccess defines rule data access: definitions, executions, and alerts.
+// RuleAccess defines rule data access: definitions and executions.
 //
 //go:generate mockgen -source rule_access.go -destination mock/mock_rule_access.go
 type RuleAccess interface {
@@ -31,14 +31,4 @@ type RuleAccess interface {
 		evaluationTime int64, instanceIDs []string) (map[string]struct{}, error)
 	ListRuleExecutions(ctx context.Context, query RuleExecutionsQueryParams) ([]*RuleExecution, error)
 	GetRuleExecutionsTotal(ctx context.Context, query RuleExecutionsQueryParams) (int, error)
-
-	// FindRuleAlertKeys returns the set of instance IDs that already have an alert for the
-	// given rule version at the given evaluation time. It is the idempotency check of execute.
-	FindRuleAlertKeys(ctx context.Context, knID string, branch string, ruleID string, ruleVersion int,
-		alertTime int64, instanceIDs []string) (map[string]struct{}, error)
-	BatchInsertRuleAlerts(ctx context.Context, tx *sql.Tx, alerts []*RuleAlert) error
-	ListRuleAlerts(ctx context.Context, query RuleAlertsQueryParams) ([]*RuleAlert, error)
-	GetRuleAlertsTotal(ctx context.Context, query RuleAlertsQueryParams) (int, error)
-	GetRuleAlertByID(ctx context.Context, knID string, branch string, alertID string) (*RuleAlert, error)
-	UpdateRuleAlert(ctx context.Context, tx *sql.Tx, alert *RuleAlert) error
 }

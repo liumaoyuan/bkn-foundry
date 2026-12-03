@@ -38,7 +38,6 @@ StatusInvalid = "规则状态只能为 draft、enabled 或 disabled。"
 LevelInvalid = "预警等级只能为 low、medium、high 或 critical。"
 RuleNotEnabled = "规则未启用，无法执行。"
 ObjectTypeIndexNotFound = "对象类尚未建立数据索引，无法评估。"
-AlertStatusInvalid = "预警状态只能为 new、confirmed 或 ignored。"
 EvaluationTimeInvalid = "评估刻度必须为正整数。"
 
 [BknBackend.Rule.RuleIDExisted]
@@ -71,11 +70,6 @@ Description = "规则条件不合法"
 Solution = "请检查条件树中的字段、算子与取值。"
 ErrorLink = ""
 
-[BknBackend.Rule.InvalidAlertStatus]
-Description = "预警状态不合法"
-Solution = "请使用 new、confirmed 或 ignored。"
-ErrorLink = ""
-
 [BknBackend.Rule.NullParameter.Name]
 Description = "规则名称为空"
 Solution = "请检查参数是否正确。"
@@ -89,11 +83,6 @@ ErrorLink = ""
 [BknBackend.Rule.RuleNotFound]
 Description = "规则不存在"
 Solution = "请检查规则ID是否正确。"
-ErrorLink = ""
-
-[BknBackend.Rule.AlertNotFound]
-Description = "预警不存在"
-Solution = "请检查预警ID是否正确。"
 ErrorLink = ""
 
 [BknBackend.Rule.InternalError]
@@ -126,12 +115,3 @@ Description = "获取规则执行记录失败"
 Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
 ErrorLink = ""
 
-[BknBackend.Rule.InternalError.GetRuleAlertsFailed]
-Description = "获取预警失败"
-Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
-ErrorLink = ""
-
-[BknBackend.Rule.InternalError.UpdateRuleAlertFailed]
-Description = "更新预警状态失败"
-Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
-ErrorLink = ""

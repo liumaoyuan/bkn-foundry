@@ -148,21 +148,6 @@ func (mr *MockRuleServiceMockRecorder) GetRulesByIDs(ctx, knID, branch, ruleIDs 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetRulesByIDs", reflect.TypeOf((*MockRuleService)(nil).GetRulesByIDs), ctx, knID, branch, ruleIDs)
 }
 
-// ListRuleAlerts mocks base method.
-func (m *MockRuleService) ListRuleAlerts(ctx context.Context, query interfaces.RuleAlertsQueryParams) (*interfaces.RuleAlerts, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ListRuleAlerts", ctx, query)
-	ret0, _ := ret[0].(*interfaces.RuleAlerts)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// ListRuleAlerts indicates an expected call of ListRuleAlerts.
-func (mr *MockRuleServiceMockRecorder) ListRuleAlerts(ctx, query any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListRuleAlerts", reflect.TypeOf((*MockRuleService)(nil).ListRuleAlerts), ctx, query)
-}
-
 // ListRuleExecutions mocks base method.
 func (m *MockRuleService) ListRuleExecutions(ctx context.Context, query interfaces.RuleExecutionsQueryParams) (*interfaces.RuleExecutions, error) {
 	m.ctrl.T.Helper()
@@ -206,18 +191,4 @@ func (m *MockRuleService) UpdateRule(ctx context.Context, tx *sql.Tx, rule *inte
 func (mr *MockRuleServiceMockRecorder) UpdateRule(ctx, tx, rule any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateRule", reflect.TypeOf((*MockRuleService)(nil).UpdateRule), ctx, tx, rule)
-}
-
-// UpdateRuleAlertStatus mocks base method.
-func (m *MockRuleService) UpdateRuleAlertStatus(ctx context.Context, knID, branch, alertID, status string) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateRuleAlertStatus", ctx, knID, branch, alertID, status)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// UpdateRuleAlertStatus indicates an expected call of UpdateRuleAlertStatus.
-func (mr *MockRuleServiceMockRecorder) UpdateRuleAlertStatus(ctx, knID, branch, alertID, status any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateRuleAlertStatus", reflect.TypeOf((*MockRuleService)(nil).UpdateRuleAlertStatus), ctx, knID, branch, alertID, status)
 }

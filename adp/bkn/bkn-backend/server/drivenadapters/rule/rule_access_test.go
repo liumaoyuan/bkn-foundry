@@ -17,7 +17,6 @@ import (
 	. "github.com/smartystreets/goconvey/convey"
 
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common"
-	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 )
 
 var ruleTestCtx = rest.WithLanguage(context.Background(), rest.DefaultLanguage)
@@ -115,48 +114,6 @@ func Test_RuleAccess_GetRulesByIDs(t *testing.T) {
 			So(rules[0].MessageTemplate, ShouldEqual, "订单 {{amount}} 超过阈值")
 			So(smock.ExpectationsWereMet(), ShouldBeNil)
 		})
-	})
-}
-
-func Test_RuleAccess_FindRuleAlertKeys(t *testing.T) {
-	Convey("test FindRuleAlertKeys\n", t, func() {
-		ra, smock := MockNewRuleAccess(&common.AppSetting{})
-		sqlStr := "SELECT f_instance_id FROM " + RULE_ALERT_TABLE_NAME +
-			" WHERE f_kn_id = ? AND f_branch = ? AND f_rule_id = ? AND f_rule_version = ?" +
-			" AND f_alert_time = ? AND f_instance_id IN (?,?)"
-		smock.ExpectQuery(sqlStr).WithArgs("kn1", "main", "rule1", 1, int64(1000), "i1", "i2").
-			WillReturnRows(sqlmock.NewRows([]string{"f_instance_id"}).AddRow("i1"))
-
-		keys, err := ra.FindRuleAlertKeys(ruleTestCtx, "kn1", "main", "rule1", 1, 1000, []string{"i1", "i2"})
-		So(err, ShouldBeNil)
-		_, ok := keys["i1"]
-		So(ok, ShouldBeTrue)
-		_, ok = keys["i2"]
-		So(ok, ShouldBeFalse)
-		So(smock.ExpectationsWereMet(), ShouldBeNil)
-	})
-}
-
-func Test_RuleAccess_GetRuleAlertByID(t *testing.T) {
-	Convey("test GetRuleAlertByID\n", t, func() {
-		ra, smock := MockNewRuleAccess(&common.AppSetting{})
-		columns := ruleAlertColumns
-		sqlStr := "SELECT " + joinColumnsForTest(columns) +
-			fmt.Sprintf(" FROM %s WHERE f_kn_id = ? AND f_branch = ? AND f_id = ?", RULE_ALERT_TABLE_NAME)
-		rows := sqlmock.NewRows(columns).AddRow(
-			"alert1", "kn1", "main", "rule1", 1, "exec1", "ot1", "i1", "订单A",
-			"", "high", "订单金额异常", "订单 1200 超过阈值", int64(1000), "new", nil, nil,
-			"admin", "admin", int64(1000), "admin", "admin", int64(1000),
-		)
-		smock.ExpectQuery(sqlStr).WithArgs("kn1", "main", "alert1").WillReturnRows(rows)
-
-		alert, err := ra.GetRuleAlertByID(ruleTestCtx, "kn1", "main", "alert1")
-		So(err, ShouldBeNil)
-		So(alert, ShouldNotBeNil)
-		So(alert.AlertID, ShouldEqual, "alert1")
-		So(alert.Status, ShouldEqual, interfaces.RULE_ALERT_STATUS_NEW)
-		So(alert.Longitude, ShouldBeNil)
-		So(smock.ExpectationsWereMet(), ShouldBeNil)
 	})
 }
 

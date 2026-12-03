@@ -198,8 +198,8 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 		apiV1.GET("/knowledge-networks/:kn_id/risk-types", r.ListRiskTypesByEx)
 		apiV1.GET("/knowledge-networks/:kn_id/risk-types/:rt_ids", r.GetRiskTypesByEx)
 
-		// Rules and rule alerts. The path uses the plural rule_ids parameter but single-rule
-		// endpoints accept one ID only, mirroring the object-types convention.
+		// Rules. The path uses the plural rule_ids parameter but single-rule endpoints accept one
+		// ID only, mirroring the object-types convention.
 		apiV1.POST("/knowledge-networks/:kn_id/rules", r.verifyJsonContentType(), r.CreateRulesByEx)
 		apiV1.GET("/knowledge-networks/:kn_id/rules", r.ListRulesByEx)
 		apiV1.PUT("/knowledge-networks/:kn_id/rules/:rule_ids", r.verifyJsonContentType(), r.UpdateRuleByEx)
@@ -208,8 +208,6 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 		apiV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/evaluate", r.EvaluateRuleByEx)
 		apiV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/execute", r.ExecuteRuleByEx)
 		apiV1.GET("/knowledge-networks/:kn_id/rules/:rule_ids/executions", r.ListRuleExecutionsByEx)
-		apiV1.GET("/knowledge-networks/:kn_id/rule-alerts", r.ListRuleAlertsByEx)
-		apiV1.PUT("/knowledge-networks/:kn_id/rule-alerts/:alert_id", r.verifyJsonContentType(), r.UpdateRuleAlertByEx)
 
 		// Value types.
 		apiV1.POST("/knowledge-networks/:kn_id/value-types", r.verifyJsonContentType(), r.CreateValueTypesByEx)

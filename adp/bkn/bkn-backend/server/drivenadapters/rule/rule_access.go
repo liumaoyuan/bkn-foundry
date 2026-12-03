@@ -28,10 +28,9 @@ import (
 const (
 	RULE_DEFINITION_TABLE_NAME = "t_rule_definition"
 	RULE_EXECUTION_TABLE_NAME  = "t_rule_execution"
-	RULE_ALERT_TABLE_NAME      = "t_rule_alert"
 
-	ruleInsertBatchSize     = 200
-	ruleAlertQueryBatchSize = 500
+	ruleInsertBatchSize   = 200
+	ruleKeyQueryBatchSize = 500
 )
 
 var (
@@ -68,13 +67,6 @@ var ruleExecutionColumns = []string{
 	"f_instance_id", "f_evaluation_time", "f_trigger_source", "f_matched",
 	"f_result", "f_result_label", "f_branch_index", "f_status",
 	"f_error_message", "f_trace",
-	"f_creator", "f_creator_type", "f_create_time", "f_updater", "f_updater_type", "f_update_time",
-}
-
-var ruleAlertColumns = []string{
-	"f_id", "f_kn_id", "f_branch", "f_rule_id", "f_rule_version", "f_execution_id",
-	"f_object_type_id", "f_instance_id", "f_instance_display", "f_risk_type_id", "f_level",
-	"f_title", "f_message", "f_alert_time", "f_status", "f_longitude", "f_latitude",
 	"f_creator", "f_creator_type", "f_create_time", "f_updater", "f_updater_type", "f_update_time",
 }
 
@@ -539,59 +531,14 @@ func (ra *ruleAccess) GetRuleExecutionsTotal(ctx context.Context, query interfac
 	return total, nil
 }
 
-func (ra *ruleAccess) FindRuleAlertKeys(ctx context.Context, knID string, branch string, ruleID string,
-	ruleVersion int, alertTime int64, instanceIDs []string) (map[string]struct{}, error) {
-	_, span := oteltrace.StartNamedClientSpan(ctx, "FindRuleAlertKeys")
-	defer span.End()
-
-	result := make(map[string]struct{}, len(instanceIDs))
-	for start := 0; start < len(instanceIDs); start += ruleAlertQueryBatchSize {
-		end := min(start+ruleAlertQueryBatchSize, len(instanceIDs))
-		sqlStr, vals, err := sq.Select("f_instance_id").From(RULE_ALERT_TABLE_NAME).
-			Where(sq.Eq{"f_kn_id": knID}).
-			Where(sq.Eq{"f_branch": branch}).
-			Where(sq.Eq{"f_rule_id": ruleID}).
-			Where(sq.Eq{"f_rule_version": ruleVersion}).
-			Where(sq.Eq{"f_alert_time": alertTime}).
-			Where(sq.Eq{"f_instance_id": instanceIDs[start:end]}).
-			ToSql()
-		if err != nil {
-			span.SetStatus(codes.Error, "Build sql failed")
-			return nil, err
-		}
-		rows, err := ra.db.Query(sqlStr, vals...)
-		if err != nil {
-			span.SetStatus(codes.Error, "Query data failed")
-			return nil, err
-		}
-		for rows.Next() {
-			var instanceID string
-			if err = rows.Scan(&instanceID); err != nil {
-				_ = rows.Close()
-				span.SetStatus(codes.Error, "Scan data failed")
-				return nil, err
-			}
-			result[instanceID] = struct{}{}
-		}
-		if err = rows.Err(); err != nil {
-			_ = rows.Close()
-			span.SetStatus(codes.Error, "Iterate data failed")
-			return nil, err
-		}
-		_ = rows.Close()
-	}
-	span.SetStatus(codes.Ok, "")
-	return result, nil
-}
-
 func (ra *ruleAccess) FindRuleExecutionKeys(ctx context.Context, knID string, branch string, ruleID string,
 	ruleVersion int, evaluationTime int64, instanceIDs []string) (map[string]struct{}, error) {
 	_, span := oteltrace.StartNamedClientSpan(ctx, "FindRuleExecutionKeys")
 	defer span.End()
 
 	result := make(map[string]struct{}, len(instanceIDs))
-	for start := 0; start < len(instanceIDs); start += ruleAlertQueryBatchSize {
-		end := min(start+ruleAlertQueryBatchSize, len(instanceIDs))
+	for start := 0; start < len(instanceIDs); start += ruleKeyQueryBatchSize {
+		end := min(start+ruleKeyQueryBatchSize, len(instanceIDs))
 		sqlStr, vals, err := sq.Select("f_instance_id").From(RULE_EXECUTION_TABLE_NAME).
 			Where(sq.Eq{"f_kn_id": knID}).
 			Where(sq.Eq{"f_branch": branch}).
@@ -629,178 +576,6 @@ func (ra *ruleAccess) FindRuleExecutionKeys(ctx context.Context, knID string, br
 	return result, nil
 }
 
-func (ra *ruleAccess) BatchInsertRuleAlerts(ctx context.Context, tx *sql.Tx, alerts []*interfaces.RuleAlert) error {
-	_, span := oteltrace.StartNamedClientSpan(ctx, "BatchInsertRuleAlerts")
-	defer span.End()
-	span.SetAttributes(attr.Int("alert_count", len(alerts)))
-
-	for start := 0; start < len(alerts); start += ruleInsertBatchSize {
-		end := min(start+ruleInsertBatchSize, len(alerts))
-		builder := sq.Insert(RULE_ALERT_TABLE_NAME).Columns(ruleAlertColumns...)
-		for _, alert := range alerts[start:end] {
-			builder = builder.Values(ruleAlertInsertValues(alert)...)
-		}
-		sqlStr, vals, err := builder.ToSql()
-		if err != nil {
-			span.SetStatus(codes.Error, "Build sql failed")
-			return err
-		}
-		otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
-		if _, err = tx.Exec(sqlStr, vals...); err != nil {
-			span.SetStatus(codes.Error, "Insert data failed")
-			return err
-		}
-	}
-	span.SetStatus(codes.Ok, "")
-	return nil
-}
-
-func ruleAlertInsertValues(alert *interfaces.RuleAlert) []any {
-	return []any{
-		alert.AlertID, alert.KNID, alert.Branch, alert.RuleID, alert.RuleVersion,
-		alert.ExecutionID, alert.ObjectTypeID, alert.InstanceID, alert.InstanceDisplay,
-		alert.RiskTypeID, alert.Level, alert.Title, alert.Message, alert.AlertTime,
-		alert.Status, alert.Longitude, alert.Latitude,
-		alert.Creator.ID, alert.Creator.Type, alert.CreateTime,
-		alert.Updater.ID, alert.Updater.Type, alert.UpdateTime,
-	}
-}
-
-func (ra *ruleAccess) ListRuleAlerts(ctx context.Context, query interfaces.RuleAlertsQueryParams) ([]*interfaces.RuleAlert, error) {
-	_, span := oteltrace.StartNamedClientSpan(ctx, "ListRuleAlerts")
-	defer span.End()
-
-	builder := processRuleAlertQueryCondition(query, sq.Select(ruleAlertColumns...).From(RULE_ALERT_TABLE_NAME))
-	if query.Sort != "" {
-		direction := query.Direction
-		if direction == "" {
-			direction = interfaces.DESC_DIRECTION
-		}
-		orderBy, err := common.SafeOrderBy(query.Sort, direction)
-		if err != nil {
-			return nil, err
-		}
-		builder = builder.OrderBy(orderBy)
-	}
-	if query.Limit > 0 {
-		builder = builder.Limit(uint64(query.Limit))
-		if query.Offset > 0 {
-			builder = builder.Offset(uint64(query.Offset))
-		}
-	}
-
-	sqlStr, vals, err := builder.ToSql()
-	if err != nil {
-		span.SetStatus(codes.Error, "Build sql failed")
-		return nil, err
-	}
-
-	rows, err := ra.db.Query(sqlStr, vals...)
-	if err != nil {
-		span.SetStatus(codes.Error, "Query data failed")
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-
-	alerts := []*interfaces.RuleAlert{}
-	for rows.Next() {
-		alert, err := scanRuleAlert(rows)
-		if err != nil {
-			span.SetStatus(codes.Error, "Scan data failed")
-			return nil, err
-		}
-		alerts = append(alerts, alert)
-	}
-	if err = rows.Err(); err != nil {
-		span.SetStatus(codes.Error, "Iterate data failed")
-		return nil, err
-	}
-	span.SetStatus(codes.Ok, "")
-	return alerts, nil
-}
-
-func (ra *ruleAccess) GetRuleAlertsTotal(ctx context.Context, query interfaces.RuleAlertsQueryParams) (int, error) {
-	_, span := oteltrace.StartNamedClientSpan(ctx, "GetRuleAlertsTotal")
-	defer span.End()
-
-	builder := processRuleAlertQueryCondition(query, sq.Select("COUNT(f_id)").From(RULE_ALERT_TABLE_NAME))
-	sqlStr, vals, err := builder.ToSql()
-	if err != nil {
-		span.SetStatus(codes.Error, "Build sql failed")
-		return 0, err
-	}
-
-	var total int
-	if err = ra.db.QueryRow(sqlStr, vals...).Scan(&total); err != nil {
-		span.SetStatus(codes.Error, "Query data failed")
-		return 0, err
-	}
-	span.SetStatus(codes.Ok, "")
-	return total, nil
-}
-
-func (ra *ruleAccess) GetRuleAlertByID(ctx context.Context, knID string, branch string, alertID string) (*interfaces.RuleAlert, error) {
-	_, span := oteltrace.StartNamedClientSpan(ctx, "GetRuleAlertByID")
-	defer span.End()
-
-	sqlStr, vals, err := sq.Select(ruleAlertColumns...).From(RULE_ALERT_TABLE_NAME).
-		Where(sq.Eq{"f_kn_id": knID}).
-		Where(sq.Eq{"f_branch": branch}).
-		Where(sq.Eq{"f_id": alertID}).
-		ToSql()
-	if err != nil {
-		span.SetStatus(codes.Error, "Build sql failed")
-		return nil, err
-	}
-
-	rows, err := ra.db.Query(sqlStr, vals...)
-	if err != nil {
-		span.SetStatus(codes.Error, "Query data failed")
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-
-	if !rows.Next() {
-		span.SetStatus(codes.Ok, "")
-		return nil, nil
-	}
-	alert, err := scanRuleAlert(rows)
-	if err != nil {
-		span.SetStatus(codes.Error, "Scan data failed")
-		return nil, err
-	}
-	span.SetStatus(codes.Ok, "")
-	return alert, nil
-}
-
-func (ra *ruleAccess) UpdateRuleAlert(ctx context.Context, tx *sql.Tx, alert *interfaces.RuleAlert) error {
-	_, span := oteltrace.StartNamedClientSpan(ctx, "UpdateRuleAlert")
-	defer span.End()
-
-	sqlStr, vals, err := sq.Update(RULE_ALERT_TABLE_NAME).
-		SetMap(map[string]any{
-			"f_status":       alert.Status,
-			"f_updater":      alert.Updater.ID,
-			"f_updater_type": alert.Updater.Type,
-			"f_update_time":  alert.UpdateTime,
-		}).
-		Where(sq.Eq{"f_id": alert.AlertID}).
-		Where(sq.Eq{"f_kn_id": alert.KNID}).
-		Where(sq.Eq{"f_branch": alert.Branch}).
-		ToSql()
-	if err != nil {
-		span.SetStatus(codes.Error, "Build sql failed")
-		return err
-	}
-
-	if _, err = tx.Exec(sqlStr, vals...); err != nil {
-		span.SetStatus(codes.Error, "Update data failed")
-		return err
-	}
-	span.SetStatus(codes.Ok, "")
-	return nil
-}
-
 func processRuleDefinitionQueryCondition(query interfaces.RuleDefinitionsQueryParams, builder sq.SelectBuilder) sq.SelectBuilder {
 	if query.NamePattern != "" {
 		builder = builder.Where(sq.Expr("(instr(f_name, ?) > 0 OR instr(f_id, ?) > 0)", query.NamePattern, query.NamePattern))
@@ -831,30 +606,6 @@ func processRuleExecutionQueryCondition(query interfaces.RuleExecutionsQueryPara
 	}
 	if query.Status != "" {
 		builder = builder.Where(sq.Eq{"f_status": query.Status})
-	}
-	if query.KNID != "" {
-		builder = builder.Where(sq.Eq{"f_kn_id": query.KNID})
-	}
-	if query.Branch != "" {
-		builder = builder.Where(sq.Eq{"f_branch": query.Branch})
-	} else {
-		builder = builder.Where(sq.Eq{"f_branch": interfaces.MAIN_BRANCH})
-	}
-	return builder
-}
-
-func processRuleAlertQueryCondition(query interfaces.RuleAlertsQueryParams, builder sq.SelectBuilder) sq.SelectBuilder {
-	if query.RuleID != "" {
-		builder = builder.Where(sq.Eq{"f_rule_id": query.RuleID})
-	}
-	if query.ObjectTypeID != "" {
-		builder = builder.Where(sq.Eq{"f_object_type_id": query.ObjectTypeID})
-	}
-	if query.Status != "" {
-		builder = builder.Where(sq.Eq{"f_status": query.Status})
-	}
-	if query.Level != "" {
-		builder = builder.Where(sq.Eq{"f_level": query.Level})
 	}
 	if query.KNID != "" {
 		builder = builder.Where(sq.Eq{"f_kn_id": query.KNID})
@@ -922,30 +673,6 @@ func scanRuleDefinition(row rowScanner) (*interfaces.RuleDefinition, error) {
 		rule.ActionConfig = actionConfig
 	}
 	return rule, nil
-}
-
-func scanRuleAlert(row rowScanner) (*interfaces.RuleAlert, error) {
-	alert := &interfaces.RuleAlert{}
-	var longitude sql.NullFloat64
-	var latitude sql.NullFloat64
-
-	if err := row.Scan(
-		&alert.AlertID, &alert.KNID, &alert.Branch, &alert.RuleID, &alert.RuleVersion,
-		&alert.ExecutionID, &alert.ObjectTypeID, &alert.InstanceID, &alert.InstanceDisplay,
-		&alert.RiskTypeID, &alert.Level, &alert.Title, &alert.Message, &alert.AlertTime,
-		&alert.Status, &longitude, &latitude,
-		&alert.Creator.ID, &alert.Creator.Type, &alert.CreateTime,
-		&alert.Updater.ID, &alert.Updater.Type, &alert.UpdateTime,
-	); err != nil {
-		return nil, err
-	}
-	if longitude.Valid {
-		alert.Longitude = &longitude.Float64
-	}
-	if latitude.Valid {
-		alert.Latitude = &latitude.Float64
-	}
-	return alert, nil
 }
 
 func encodeRuleCondition(condition *cond.CondCfg) (any, error) {

@@ -17,10 +17,9 @@ const (
 	RULE_STATUS_DISABLED = "disabled"
 )
 
-// Rule conclusion types. Alert rules raise alerts; enum rules return an enum value per instance.
+// Rule conclusion types. Rules return an enum value per instance.
 const (
-	RULE_CONCLUSION_TYPE_ALERT = "alert"
-	RULE_CONCLUSION_TYPE_ENUM  = "enum"
+	RULE_CONCLUSION_TYPE_ENUM = "enum"
 )
 
 // Rule execution states.
@@ -31,23 +30,13 @@ const (
 	RULE_EXECUTION_STATUS_SKIPPED   = "skipped"
 )
 
-// Rule alert states.
-const (
-	RULE_ALERT_STATUS_NEW       = "new"
-	RULE_ALERT_STATUS_CONFIRMED = "confirmed"
-	RULE_ALERT_STATUS_IGNORED   = "ignored"
-)
-
 // Rule trigger sources.
 const (
 	RULE_TRIGGER_SOURCE_MANUAL   = "manual"
 	RULE_TRIGGER_SOURCE_SCHEDULE = "schedule"
 )
 
-const (
-	MODULE_TYPE_RULE       = "rule"
-	MODULE_TYPE_RULE_ALERT = "rule_alert"
-)
+const MODULE_TYPE_RULE = "rule"
 
 // RuleEvaluationLimitDefault caps how many instances one evaluation scans.
 const RuleEvaluationLimitDefault = 1000
@@ -120,11 +109,6 @@ var (
 		"evaluation_time": "f_evaluation_time",
 		"create_time":     "f_create_time",
 	}
-
-	RuleAlertSort = map[string]string{
-		"alert_time":  "f_alert_time",
-		"create_time": "f_create_time",
-	}
 )
 
 // RuleDefinitions is a list of rule definitions.
@@ -174,49 +158,6 @@ type RuleExecutions struct {
 	TotalCount int64            `json:"total_count,omitempty"`
 }
 
-// RuleAlert is produced when a rule matches an object instance.
-type RuleAlert struct {
-	AlertID         string   `json:"id" mapstructure:"id"`
-	KNID            string   `json:"kn_id" mapstructure:"kn_id"`
-	Branch          string   `json:"branch" mapstructure:"branch"`
-	RuleID          string   `json:"rule_id" mapstructure:"rule_id"`
-	RuleVersion     int      `json:"rule_version" mapstructure:"rule_version"`
-	ExecutionID     string   `json:"execution_id" mapstructure:"execution_id"`
-	ObjectTypeID    string   `json:"object_type_id" mapstructure:"object_type_id"`
-	InstanceID      string   `json:"instance_id" mapstructure:"instance_id"`
-	InstanceDisplay string   `json:"instance_display" mapstructure:"instance_display"`
-	RiskTypeID      string   `json:"risk_type_id" mapstructure:"risk_type_id"`
-	Level           string   `json:"level" mapstructure:"level"`
-	Title           string   `json:"title" mapstructure:"title"`
-	Message         string   `json:"message" mapstructure:"message"`
-	AlertTime       int64    `json:"alert_time" mapstructure:"alert_time"`
-	Status          string   `json:"status" mapstructure:"status"`
-	Longitude       *float64 `json:"longitude,omitempty" mapstructure:"longitude"`
-	Latitude        *float64 `json:"latitude,omitempty" mapstructure:"latitude"`
-
-	Creator    AccountInfo `json:"creator" mapstructure:"creator"`
-	CreateTime int64       `json:"create_time" mapstructure:"create_time"`
-	Updater    AccountInfo `json:"updater" mapstructure:"updater"`
-	UpdateTime int64       `json:"update_time" mapstructure:"update_time"`
-}
-
-// RuleAlertsQueryParams contains rule-alert query parameters.
-type RuleAlertsQueryParams struct {
-	PaginationQueryParameters
-	RuleID       string
-	ObjectTypeID string
-	Status       string
-	Level        string
-	Branch       string
-	KNID         string
-}
-
-// RuleAlerts is a list of rule alerts.
-type RuleAlerts struct {
-	Entries    []*RuleAlert `json:"entries"`
-	TotalCount int64        `json:"total_count,omitempty"`
-}
-
 // RuleEvaluateRequest is the body of a dry-run evaluation.
 type RuleEvaluateRequest struct {
 	Branch string `json:"branch,omitempty"`
@@ -256,13 +197,7 @@ type RuleExecuteResult struct {
 	EvaluationTime int64                     `json:"evaluation_time"`
 	Scanned        int                       `json:"scanned"`
 	Matched        int                       `json:"matched"`
-	AlertsCreated  int                       `json:"alerts_created"`
 	ResultCounts   map[string]int            `json:"result_counts,omitempty"`
 	Skipped        int                       `json:"skipped"`
 	Trace          []*RuleEvaluateTraceEntry `json:"trace"`
-}
-
-// RuleAlertStatusRequest is the body of an alert status transition.
-type RuleAlertStatusRequest struct {
-	Status string `json:"status"`
 }

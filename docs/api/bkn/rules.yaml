@@ -4,11 +4,10 @@ info:
   title: BKN 知识网络 · 规则 API
   version: 0.1.0
   description: |-
-    Rule management and the simplified rule engine. A rule is bound to one object type and carries a
-    structured condition tree (compatible with the shared condition builder) plus a natural-language
-    description. Evaluating a rule runs the condition against the object type's instance index; executing
-    it persists one execution row per matched instance and produces alerts. Alerts are deduplicated by
-    (rule id, rule version, instance id, alert time), so re-executing the same tick is idempotent.
+    Rule management and the simplified rule engine. A rule is bound to one object type and maps an
+    ordered list of condition branches to enum values. Evaluating a rule runs the branches against the
+    object type's instance index; executing it persists one execution row per instance with the
+    returned enum value. Re-executing the same evaluation tick is idempotent.
     All APIs are exposed under /api/bkn-backend/v1 and require OAuth2 authentication; the branch query
     parameter defaults to main.
 security:
@@ -232,7 +231,7 @@ paths:
       tags:
         - Rule
       summary: Delete rules in batch
-      description: Deletes one or more rules by ID list. Executions and alerts are kept.
+      description: Deletes one or more rules by ID list. Execution records are kept.
       operationId: deleteRules
       security:
         - OAuth2: []
@@ -272,8 +271,8 @@ paths:
         - Rule
       summary: Update a rule
       description: |-
-        Fully updates one rule. Editing increments rule_version, so past executions and alerts keep
-        the version they were produced with.
+        Fully updates one rule. Editing increments rule_version, so past executions keep the version
+        they were produced with.
       operationId: updateRule
       security:
         - OAuth2: []
@@ -377,9 +376,8 @@ paths:
         - Rule
       summary: Execute one rule and persist results
       description: |-
-        Evaluates one rule and persists one execution row per scanned instance plus one alert per matched
-        instance. Alerts are deduplicated by (rule id, rule version, instance id, alert time); a repeat
-        execution at the same evaluation_time reports the duplicates as skipped and creates no new alerts.
+        Evaluates one rule and persists one execution row per instance with the returned enum value.
+        A repeat execution at the same evaluation_time reports the existing rows as skipped.
       operationId: executeRule
       security:
         - OAuth2: []
@@ -518,160 +516,6 @@ paths:
             application/json:
               schema:
                 $ref: "../_shared/errors.yaml#/components/schemas/Error"
-  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rule-alerts:
-    get:
-      tags:
-        - Rule
-      summary: List rule alerts
-      description: Lists alerts in a knowledge network with pagination and optional filters.
-      operationId: listRuleAlerts
-      security:
-        - OAuth2: []
-      parameters:
-        - name: kn_id
-          in: path
-          required: true
-          description: Business knowledge network ID
-          schema:
-            type: string
-        - name: branch
-          in: query
-          description: Branch name. Defaults to main.
-          schema:
-            type: string
-            default: main
-        - name: rule_id
-          in: query
-          description: Filter by rule ID.
-          schema:
-            type: string
-        - name: object_type_id
-          in: query
-          description: Filter by object type ID.
-          schema:
-            type: string
-        - name: status
-          in: query
-          description: Filter by alert status.
-          schema:
-            type: string
-            enum:
-              - new
-              - confirmed
-              - ignored
-        - name: level
-          in: query
-          description: Filter by alert level.
-          schema:
-            type: string
-            enum:
-              - low
-              - medium
-              - high
-              - critical
-        - name: offset
-          in: query
-          schema:
-            type: integer
-            format: int64
-            default: 0
-        - name: limit
-          in: query
-          description: Page size in the range [1, 1000]. A value of -1 returns all items without pagination.
-          schema:
-            type: integer
-            format: int64
-            default: 10
-        - name: sort
-          in: query
-          schema:
-            type: string
-            enum:
-              - alert_time
-              - create_time
-            default: alert_time
-        - name: direction
-          in: query
-          schema:
-            type: string
-            enum:
-              - asc
-              - desc
-            default: desc
-      responses:
-        "200":
-          description: ok
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  entries:
-                    type: array
-                    items:
-                      $ref: "#/components/schemas/RuleAlert"
-                  total_count:
-                    type: integer
-                    format: int64
-        "401":
-          description: Unauthorized
-        "404":
-          description: Knowledge network not found
-          content:
-            application/json:
-              schema:
-                $ref: "../_shared/errors.yaml#/components/schemas/Error"
-  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rule-alerts/{alert_id}:
-    put:
-      tags:
-        - Rule
-      summary: Update an alert status
-      description: Transitions one alert to confirmed or ignored. new is accepted only as a no-op reset.
-      operationId: updateRuleAlert
-      security:
-        - OAuth2: []
-      parameters:
-        - name: kn_id
-          in: path
-          required: true
-          description: Business knowledge network ID
-          schema:
-            type: string
-        - name: alert_id
-          in: path
-          required: true
-          description: Alert ID
-          schema:
-            type: string
-        - name: branch
-          in: query
-          description: Branch name. Defaults to main.
-          schema:
-            type: string
-            default: main
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/RuleAlertUpdateRequest"
-      responses:
-        "204":
-          description: Update succeeded with no response body
-        "400":
-          description: Invalid alert status
-          content:
-            application/json:
-              schema:
-                $ref: "../_shared/errors.yaml#/components/schemas/Error"
-        "401":
-          description: Unauthorized
-        "404":
-          description: Knowledge network or alert not found
-          content:
-            application/json:
-              schema:
-                $ref: "../_shared/errors.yaml#/components/schemas/Error"
 components:
   securitySchemes:
     OAuth2:
@@ -739,7 +583,7 @@ components:
           description: Enum value returned when no branch matches
         action_config:
           type: object
-          description: Reserved for non-alert conclusions
+          description: Reserved
         title_template:
           type: string
           description: Alert title template with {{property}} placeholders
@@ -897,10 +741,10 @@ components:
           type: boolean
         result:
           type: string
-          description: Enum result; empty for alert rules
+          description: Enum result
         branch_index:
           type: integer
-          description: Matched branch index; -1 for the default value or alert rules
+          description: Matched branch index; -1 for the default value
         detail:
           type: string
     RuleEvaluateResult:
@@ -943,8 +787,6 @@ components:
           type: integer
         matched:
           type: integer
-        alerts_created:
-          type: integer
         result_counts:
           type: object
           description: Enum value → instance count, returned for enum rules only
@@ -985,13 +827,13 @@ components:
           type: boolean
         result:
           type: string
-          description: Enum result; empty for alert rules
+          description: Enum result
         result_label:
           type: string
           description: Enum result display name snapshot
         branch_index:
           type: integer
-          description: Matched branch index; -1 for the default value or alert rules
+          description: Matched branch index; -1 for the default value
         status:
           type: string
           enum:
@@ -1013,80 +855,6 @@ components:
         update_time:
           type: integer
           format: int64
-    RuleAlert:
-      type: object
-      properties:
-        id:
-          type: string
-        kn_id:
-          type: string
-        branch:
-          type: string
-        rule_id:
-          type: string
-        rule_version:
-          type: integer
-        execution_id:
-          type: string
-        object_type_id:
-          type: string
-        instance_id:
-          type: string
-        instance_display:
-          type: string
-        risk_type_id:
-          type: string
-        level:
-          type: string
-          enum:
-            - low
-            - medium
-            - high
-            - critical
-        title:
-          type: string
-        message:
-          type: string
-        alert_time:
-          type: integer
-          format: int64
-        status:
-          type: string
-          enum:
-            - new
-            - confirmed
-            - ignored
-        longitude:
-          type: number
-          format: double
-        latitude:
-          type: number
-          format: double
-        creator:
-          $ref: "#/components/schemas/AccountInfo"
-        create_time:
-          type: integer
-          format: int64
-        updater:
-          $ref: "#/components/schemas/AccountInfo"
-        update_time:
-          type: integer
-          format: int64
-    RuleAlertUpdateRequest:
-      type: object
-      required:
-        - status
-      properties:
-        status:
-          type: string
-          enum:
-            - new
-            - confirmed
-            - ignored
-    Condition:
-      type: object
-      description: Filter condition tree, compatible with the shared condition builder
-      properties:
         field:
           type: string
         operation:

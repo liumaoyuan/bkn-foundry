@@ -18,13 +18,11 @@ const (
 	BknBackend_Rule_ObjectTypeNotFound      = "BknBackend.Rule.ObjectTypeNotFound"
 	BknBackend_Rule_ObjectTypeIndexNotFound = "BknBackend.Rule.ObjectTypeIndexNotFound"
 	BknBackend_Rule_ConditionInvalid        = "BknBackend.Rule.ConditionInvalid"
-	BknBackend_Rule_InvalidAlertStatus      = "BknBackend.Rule.InvalidAlertStatus"
 	BknBackend_Rule_NullParameter_Name      = "BknBackend.Rule.NullParameter.Name"
 	BknBackend_Rule_LengthExceeded_Name     = "BknBackend.Rule.LengthExceeded.Name"
 
 	// 404
-	BknBackend_Rule_RuleNotFound  = "BknBackend.Rule.RuleNotFound"
-	BknBackend_Rule_AlertNotFound = "BknBackend.Rule.AlertNotFound"
+	BknBackend_Rule_RuleNotFound = "BknBackend.Rule.RuleNotFound"
 
 	// 500
 	BknBackend_Rule_InternalError                         = "BknBackend.Rule.InternalError"
@@ -33,8 +31,6 @@ const (
 	BknBackend_Rule_InternalError_EvaluateFailed          = "BknBackend.Rule.InternalError.EvaluateFailed"
 	BknBackend_Rule_InternalError_ExecuteFailed           = "BknBackend.Rule.InternalError.ExecuteFailed"
 	BknBackend_Rule_InternalError_GetRuleExecutionsFailed = "BknBackend.Rule.InternalError.GetRuleExecutionsFailed"
-	BknBackend_Rule_InternalError_GetRuleAlertsFailed     = "BknBackend.Rule.InternalError.GetRuleAlertsFailed"
-	BknBackend_Rule_InternalError_UpdateRuleAlertFailed   = "BknBackend.Rule.InternalError.UpdateRuleAlertFailed"
 )
 
 var (
@@ -48,18 +44,14 @@ var (
 		BknBackend_Rule_ObjectTypeNotFound,
 		BknBackend_Rule_ObjectTypeIndexNotFound,
 		BknBackend_Rule_ConditionInvalid,
-		BknBackend_Rule_InvalidAlertStatus,
 		BknBackend_Rule_NullParameter_Name,
 		BknBackend_Rule_LengthExceeded_Name,
 		BknBackend_Rule_RuleNotFound,
-		BknBackend_Rule_AlertNotFound,
 		BknBackend_Rule_InternalError,
 		BknBackend_Rule_InternalError_CheckRuleIfExistFailed,
 		BknBackend_Rule_InternalError_GetRulesByIDsFailed,
 		BknBackend_Rule_InternalError_EvaluateFailed,
 		BknBackend_Rule_InternalError_ExecuteFailed,
 		BknBackend_Rule_InternalError_GetRuleExecutionsFailed,
-		BknBackend_Rule_InternalError_GetRuleAlertsFailed,
-		BknBackend_Rule_InternalError_UpdateRuleAlertFailed,
 	}
 )

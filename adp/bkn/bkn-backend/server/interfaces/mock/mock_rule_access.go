@@ -42,20 +42,6 @@ func (m *MockRuleAccess) EXPECT() *MockRuleAccessMockRecorder {
 	return m.recorder
 }
 
-// BatchInsertRuleAlerts mocks base method.
-func (m *MockRuleAccess) BatchInsertRuleAlerts(ctx context.Context, tx *sql.Tx, alerts []*interfaces.RuleAlert) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "BatchInsertRuleAlerts", ctx, tx, alerts)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// BatchInsertRuleAlerts indicates an expected call of BatchInsertRuleAlerts.
-func (mr *MockRuleAccessMockRecorder) BatchInsertRuleAlerts(ctx, tx, alerts any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BatchInsertRuleAlerts", reflect.TypeOf((*MockRuleAccess)(nil).BatchInsertRuleAlerts), ctx, tx, alerts)
-}
-
 // BatchInsertRuleExecutions mocks base method.
 func (m *MockRuleAccess) BatchInsertRuleExecutions(ctx context.Context, tx *sql.Tx, executions []*interfaces.RuleExecution) error {
 	m.ctrl.T.Helper()
@@ -131,21 +117,6 @@ func (mr *MockRuleAccessMockRecorder) DeleteRulesByIDs(ctx, tx, knID, branch, ru
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteRulesByIDs", reflect.TypeOf((*MockRuleAccess)(nil).DeleteRulesByIDs), ctx, tx, knID, branch, ruleIDs)
 }
 
-// FindRuleAlertKeys mocks base method.
-func (m *MockRuleAccess) FindRuleAlertKeys(ctx context.Context, knID, branch, ruleID string, ruleVersion int, alertTime int64, instanceIDs []string) (map[string]struct{}, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "FindRuleAlertKeys", ctx, knID, branch, ruleID, ruleVersion, alertTime, instanceIDs)
-	ret0, _ := ret[0].(map[string]struct{})
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// FindRuleAlertKeys indicates an expected call of FindRuleAlertKeys.
-func (mr *MockRuleAccessMockRecorder) FindRuleAlertKeys(ctx, knID, branch, ruleID, ruleVersion, alertTime, instanceIDs any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FindRuleAlertKeys", reflect.TypeOf((*MockRuleAccess)(nil).FindRuleAlertKeys), ctx, knID, branch, ruleID, ruleVersion, alertTime, instanceIDs)
-}
-
 // FindRuleExecutionKeys mocks base method.
 func (m *MockRuleAccess) FindRuleExecutionKeys(ctx context.Context, knID, branch, ruleID string, ruleVersion int, evaluationTime int64, instanceIDs []string) (map[string]struct{}, error) {
 	m.ctrl.T.Helper()
@@ -159,36 +130,6 @@ func (m *MockRuleAccess) FindRuleExecutionKeys(ctx context.Context, knID, branch
 func (mr *MockRuleAccessMockRecorder) FindRuleExecutionKeys(ctx, knID, branch, ruleID, ruleVersion, evaluationTime, instanceIDs any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FindRuleExecutionKeys", reflect.TypeOf((*MockRuleAccess)(nil).FindRuleExecutionKeys), ctx, knID, branch, ruleID, ruleVersion, evaluationTime, instanceIDs)
-}
-
-// GetRuleAlertByID mocks base method.
-func (m *MockRuleAccess) GetRuleAlertByID(ctx context.Context, knID, branch, alertID string) (*interfaces.RuleAlert, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetRuleAlertByID", ctx, knID, branch, alertID)
-	ret0, _ := ret[0].(*interfaces.RuleAlert)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// GetRuleAlertByID indicates an expected call of GetRuleAlertByID.
-func (mr *MockRuleAccessMockRecorder) GetRuleAlertByID(ctx, knID, branch, alertID any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetRuleAlertByID", reflect.TypeOf((*MockRuleAccess)(nil).GetRuleAlertByID), ctx, knID, branch, alertID)
-}
-
-// GetRuleAlertsTotal mocks base method.
-func (m *MockRuleAccess) GetRuleAlertsTotal(ctx context.Context, query interfaces.RuleAlertsQueryParams) (int, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetRuleAlertsTotal", ctx, query)
-	ret0, _ := ret[0].(int)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// GetRuleAlertsTotal indicates an expected call of GetRuleAlertsTotal.
-func (mr *MockRuleAccessMockRecorder) GetRuleAlertsTotal(ctx, query any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetRuleAlertsTotal", reflect.TypeOf((*MockRuleAccess)(nil).GetRuleAlertsTotal), ctx, query)
 }
 
 // GetRuleExecutionsTotal mocks base method.
@@ -236,21 +177,6 @@ func (mr *MockRuleAccessMockRecorder) GetRulesTotal(ctx, query any) *gomock.Call
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetRulesTotal", reflect.TypeOf((*MockRuleAccess)(nil).GetRulesTotal), ctx, query)
 }
 
-// ListRuleAlerts mocks base method.
-func (m *MockRuleAccess) ListRuleAlerts(ctx context.Context, query interfaces.RuleAlertsQueryParams) ([]*interfaces.RuleAlert, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ListRuleAlerts", ctx, query)
-	ret0, _ := ret[0].([]*interfaces.RuleAlert)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// ListRuleAlerts indicates an expected call of ListRuleAlerts.
-func (mr *MockRuleAccessMockRecorder) ListRuleAlerts(ctx, query any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListRuleAlerts", reflect.TypeOf((*MockRuleAccess)(nil).ListRuleAlerts), ctx, query)
-}
-
 // ListRuleExecutions mocks base method.
 func (m *MockRuleAccess) ListRuleExecutions(ctx context.Context, query interfaces.RuleExecutionsQueryParams) ([]*interfaces.RuleExecution, error) {
 	m.ctrl.T.Helper()
@@ -293,18 +219,4 @@ func (m *MockRuleAccess) UpdateRule(ctx context.Context, tx *sql.Tx, rule *inter
 func (mr *MockRuleAccessMockRecorder) UpdateRule(ctx, tx, rule any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateRule", reflect.TypeOf((*MockRuleAccess)(nil).UpdateRule), ctx, tx, rule)
-}
-
-// UpdateRuleAlert mocks base method.
-func (m *MockRuleAccess) UpdateRuleAlert(ctx context.Context, tx *sql.Tx, alert *interfaces.RuleAlert) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateRuleAlert", ctx, tx, alert)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// UpdateRuleAlert indicates an expected call of UpdateRuleAlert.
-func (mr *MockRuleAccessMockRecorder) UpdateRuleAlert(ctx, tx, alert any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateRuleAlert", reflect.TypeOf((*MockRuleAccess)(nil).UpdateRuleAlert), ctx, tx, alert)
 }
