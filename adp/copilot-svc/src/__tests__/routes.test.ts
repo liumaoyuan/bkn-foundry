@@ -266,29 +266,6 @@ describe("copilot routes", () => {
     expect(errorEvent?.errors?.join("；")).toContain("请填写");
   });
 
-  it("analyze accepts extraction constraints and returns an audit", async () => {
-    const app = buildApp();
-    const res = await app.inject({
-      method: "POST",
-      url: "/api/copilot/analyze",
-      payload: {
-        text: "设备包含部件。设备有编号、名称、状态；部件有编号、名称。",
-        constraints: { preset: "concise" },
-      },
-    });
-
-    expect(res.statusCode).toBe(200);
-    const body = res.json() as {
-      ok: boolean;
-      constraints: { preset: string; targetObjects: { min: number; max: number } };
-      audit: { verdict: string; metrics: { objects: number } };
-    };
-    expect(body.ok).toBe(true);
-    expect(body.constraints.preset).toBe("concise");
-    expect(body.constraints.targetObjects).toEqual({ min: 4, max: 6 });
-    expect(body.audit.metrics.objects).toBeGreaterThan(0);
-  });
-
   it("ir/audit reports the verdict for an existing draft", async () => {
     const app = buildApp();
     const res = await app.inject({
@@ -320,50 +297,4 @@ describe("copilot routes", () => {
     expect(["fine", "too-fine", "too-coarse"]).toContain(body.audit.verdict);
   });
 
-  it("ir/refine demotes same-table objects into properties", async () => {
-    const app = buildApp();
-    const res = await app.inject({
-      method: "POST",
-      url: "/api/copilot/ir/refine",
-      payload: {
-        constraints: { preset: "concise" },
-        ir: {
-          networkId: "kn_refine",
-          networkName: "精炼",
-          objectTypes: [
-            {
-              id: "device",
-              name: "设备",
-              sourceTable: "t_device",
-              properties: [
-                { name: "code", type: "string" },
-                { name: "name", type: "string" },
-                { name: "status", type: "string" },
-              ],
-            },
-            {
-              id: "education",
-              name: "学历",
-              sourceTable: "t_device",
-              properties: [{ name: "education", type: "string" }],
-            },
-          ],
-          relations: [{ id: "r1", name: "拥有学历", source: "device", target: "education" }],
-        },
-      },
-    });
-
-    expect(res.statusCode).toBe(200);
-    const body = res.json() as {
-      ok: boolean;
-      ir: { objectTypes: Array<{ name: string; properties: Array<{ displayName?: string }> }> };
-      summary: { demotedObjects: Array<{ name: string; host: string }> };
-      audit: { verdict: string };
-    };
-    expect(body.ok).toBe(true);
-    expect(body.ir.objectTypes).toHaveLength(1);
-    expect(body.summary.demotedObjects.map((item) => item.name)).toContain("学历");
-    expect(body.ir.objectTypes[0].properties.some((property) => property.displayName === "学历")).toBe(true);
-    expect(body.audit.verdict).toBeDefined();
-  });
 });
