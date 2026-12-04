@@ -16,12 +16,10 @@ from .config import DATA_DIR, MAX_DOCUMENT_TEXT_CHARS
 from .database import session_for_space
 from .document_extraction import extract_document_content
 from .file_inspector import (
-    decode_text,
     inspect_file,
-    normalize_row,
     read_csv_rows,
-    unique_columns,
 )
+from .tabular_plan import SheetParsePlan, parse_tabular_rows
 from .database import load_pipeline_template
 from .models import (
     DataAsset,
@@ -43,6 +41,7 @@ from .record_storage import (
 )
 from .seed import TEMPLATES
 from .storage import storage
+from .media_inspection import image_previews, video_browser_preview, video_cover_frame
 
 
 logger = logging.getLogger(__name__)
@@ -99,6 +98,8 @@ def build_document_payload(
         "size": size,
         "sha256": sha256,
         "metadata": metadata,
+        "extraction_status": metadata.get("extraction_status", "success"),
+        "warnings": list(metadata.get("warnings") or []),
         "recognized_text": saved_text,
         "text_length": len(recognized_text),
         "text_truncated": len(recognized_text) > MAX_DOCUMENT_TEXT_CHARS,
@@ -140,10 +141,21 @@ def record_source_locator(
             "source_uri": run.source_path,
         }
         source_context = run.source_context or {}
+        if source_context.get("data_start_row") is not None:
+            try:
+                locator["row_number"] = int(source_context["data_start_row"]) + index
+            except (TypeError, ValueError):
+                pass
         if source_context.get("sheet_name") is not None:
             locator["sheet_name"] = source_context["sheet_name"]
         if source_context.get("sheet_index") is not None:
             locator["sheet_index"] = source_context["sheet_index"]
+        if source_context.get("header_row") is not None:
+            locator["header_row"] = source_context["header_row"]
+        if source_context.get("sheet_title"):
+            locator["sheet_title"] = source_context["sheet_title"]
+        if source_context.get("preamble_text"):
+            locator["preamble_text"] = source_context["preamble_text"]
         if payload.get("__sheet_name") is not None:
             locator["sheet_name"] = payload["__sheet_name"]
         if payload.get("__sheet_index") is not None:
@@ -247,16 +259,64 @@ def set_stage(
     db.commit()
 
 
+def parse_plan_map(
+    source_context: dict[str, Any],
+) -> dict[str, SheetParsePlan]:
+    raw = source_context.get("sheet_plans")
+    if isinstance(raw, dict):
+        entries = raw.items()
+    elif isinstance(raw, list):
+        entries = (
+            (str(item.get("sheet_name") or ""), item)
+            for item in raw
+            if isinstance(item, dict)
+        )
+    else:
+        entries = ()
+    return {
+        str(name).strip(): SheetParsePlan.from_value(
+            value if isinstance(value, dict) else None,
+            sheet_name=str(name),
+        )
+        for name, value in entries
+    }
+
+
+def parse_plan_from_context(
+    source_context: dict[str, Any],
+) -> SheetParsePlan | None:
+    raw = source_context.get("parse_plan")
+    if isinstance(raw, dict):
+        return SheetParsePlan.from_value(
+            raw,
+            sheet_name=str(raw.get("sheet_name") or ""),
+        )
+    plans = parse_plan_map(source_context)
+    if len(plans) == 1:
+        return next(iter(plans.values()))
+    return None
+
+
 def extract_rows(
     file_type: str,
     content: bytes,
     *,
-    sheet_names: set[str] | None = None,
+    source_context: dict[str, Any] | None = None,
     include_sheet_markers: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
+    source_context = source_context or {}
+    sheet_names = {
+        str(item)
+        for item in source_context.get("sheet_names", [])
+        if str(item).strip()
+    }
+    if not sheet_names and source_context.get("sheet_name"):
+        sheet_names = {str(source_context["sheet_name"])}
+    plan_map = parse_plan_map(source_context)
     if file_type == "csv":
-        _, rows = read_csv_rows(content)
-        return rows, {"row_count": len(rows)}, ""
+        plan_value = parse_plan_from_context(source_context)
+        columns, rows = read_csv_rows(content, plan=plan_value)
+        return rows, {"row_count": len(rows), "column_count": len(columns)}, ""
 
     if file_type == "excel":
         from openpyxl import load_workbook
@@ -269,21 +329,28 @@ def extract_rows(
         rows: list[dict[str, Any]] = []
         sheet_summaries: list[dict[str, Any]] = []
         for sheet_index, sheet in enumerate(workbook.worksheets):
-            if sheet_names is not None and sheet.title not in sheet_names:
+            if sheet_names and sheet.title not in sheet_names:
                 continue
-            iterator = sheet.iter_rows(values_only=True)
-            first_row = next(iterator, ())
-            columns = unique_columns(first_row)
-            sheet_row_count = 0
-            for values in iterator:
-                if not any(value is not None and str(value).strip() for value in values):
-                    continue
-                row = normalize_row(dict(zip(columns, values, strict=False)))
+            physical_rows = [
+                (row_number, list(values))
+                for row_number, values in enumerate(
+                    sheet.iter_rows(values_only=True),
+                    start=1,
+                )
+                if any(value is not None and str(value).strip() for value in values)
+            ]
+            parsed = parse_tabular_rows(
+                physical_rows,
+                plan_map.get(sheet.title),
+                sheet_name=sheet.title,
+            )
+            columns = parsed["columns"]
+            for row in parsed["rows"]:
                 if include_sheet_markers:
                     row["__sheet_name"] = sheet.title
                     row["__sheet_index"] = sheet_index
                 rows.append(row)
-                sheet_row_count += 1
+            sheet_row_count = len(parsed["rows"])
             sheet_summaries.append(
                 {
                     "name": sheet.title,
@@ -291,6 +358,12 @@ def extract_rows(
                     "state": sheet.sheet_state,
                     "row_count": sheet_row_count,
                     "column_count": len(columns),
+                    "header_mode": parsed["header_mode"],
+                    "header_row": parsed["header_row"],
+                    "data_start_row": parsed["data_start_row"],
+                    "sheet_title": parsed["sheet_title"],
+                    "preamble_text": parsed["preamble_text"],
+                    "parse_plan": parsed["parse_plan"],
                 }
             )
         metadata = {
@@ -470,6 +543,214 @@ def _run_configured_pipeline(
     return inserted, updated, duplicates
 
 
+def _media_derivatives(
+    run: IngestionRun,
+    content: bytes,
+    metadata: dict[str, Any],
+    *,
+    space_id: str,
+) -> dict[str, str]:
+    result = {
+        "thumbnail_path": "",
+        "preview_path": "",
+    }
+    if run.file_type == "image":
+        try:
+            thumbnail, medium = image_previews(content)
+            result["thumbnail_path"] = storage.save_bytes(
+                "artifacts",
+                run.id,
+                "thumbnail.jpg",
+                thumbnail,
+                space_id=space_id,
+            )
+            result["preview_path"] = storage.save_bytes(
+                "artifacts",
+                run.id,
+                "preview.jpg",
+                medium,
+                space_id=space_id,
+            )
+            metadata["thumbnail_status"] = "success"
+            metadata["preview_status"] = "success"
+        except Exception as error:
+            metadata["thumbnail_status"] = "failed"
+            metadata["preview_status"] = "failed"
+            metadata.setdefault("warnings", []).append(
+                f"图片缩略图生成失败：{type(error).__name__}: {error}"
+            )
+        return result
+    if run.file_type != "video":
+        return result
+    if metadata.get("decode_status") != "success":
+        metadata["thumbnail_status"] = "not_created"
+        return result
+    try:
+        cover = video_cover_frame(content)
+        result["thumbnail_path"] = storage.save_bytes(
+            "artifacts",
+            run.id,
+            "cover.jpg",
+            cover,
+            space_id=space_id,
+        )
+        metadata["thumbnail_status"] = "success"
+    except Exception as error:
+        metadata["thumbnail_status"] = "failed"
+        metadata.setdefault("warnings", []).append(
+            f"视频封面帧生成失败：{type(error).__name__}: {error}"
+        )
+    if metadata.get("browser_preview_supported"):
+        result["preview_path"] = run.source_path
+        metadata["preview_status"] = "native"
+        metadata["transcode_status"] = "not_needed"
+    else:
+        try:
+            compatible = video_browser_preview(content)
+            result["preview_path"] = storage.save_bytes(
+                "artifacts",
+                run.id,
+                "browser-preview.mp4",
+                compatible,
+                space_id=space_id,
+            )
+            metadata["preview_status"] = "transcoded"
+            metadata["transcode_status"] = "success"
+        except Exception as error:
+            metadata["preview_status"] = "unsupported"
+            metadata["transcode_status"] = "failed"
+            metadata.setdefault("warnings", []).append(
+                f"浏览器兼容预览生成失败，原视频已保留："
+                f"{type(error).__name__}: {error}"
+            )
+    return result
+
+def _run_report_graph_pipeline(
+    db,
+    run: IngestionRun,
+    content: bytes,
+    stages: dict[str, StageRun],
+    *,
+    space_id: str,
+) -> None:
+    from .report_graph.schemas import ReportIngestOptions
+    from .report_graph.rules import resolve_rule_profile
+    from .report_graph.security import Viewer
+    from .report_graph.service import create_report_run, process_extraction_run
+
+    context = run.source_context or {}
+    rule_selection = resolve_rule_profile(db, space_id=space_id)
+
+    def parse_time(name: str) -> datetime | None:
+        value = context.get(name)
+        if not isinstance(value, str) or not value.strip():
+            return None
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+    created = create_report_run(
+        db,
+        space_id=space_id,
+        filename=run.original_name,
+        content=content,
+        options=ReportIngestOptions(
+            title=str(context.get("title") or Path(run.original_name).stem),
+            report_type=str(context.get("report_type") or "report"),
+            issuer=str(context.get("issuer") or ""),
+            receiver=str(context.get("receiver") or ""),
+            issued_at=parse_time("issued_at"),
+            received_at=parse_time("received_at"),
+            classification=str(context.get("classification") or "internal"),
+            security_scope=str(context.get("security_scope") or "default"),
+            timezone=str(context.get("timezone") or "Asia/Shanghai"),
+            extraction_mode="rules",
+            model_version="rules-report-extractor-v2",
+            rule_profile_id=rule_selection.rule_profile_id,
+            rule_source=rule_selection.source,
+            rule_version=rule_selection.version,
+            rule_checksum=rule_selection.checksum,
+            rule_fallback_reason=(
+                "此管线执行路径没有调用平台模型，已回退到内置规则；"
+                "用户自然语言规则未交给模型执行。"
+                if rule_selection.source == "user"
+                else ""
+            ),
+            prompt_version=str(
+                context.get("prompt_version") or "report-graph-prompt-v1"
+            ),
+            lexicon_version=str(
+                context.get("lexicon_version") or "report-graph-lexicon-v1"
+            ),
+            ontology_version=str(
+                context.get("ontology_version") or "report-graph-ontology-v1"
+            ),
+        ),
+        viewer=Viewer(
+            subject=str(context.get("owner_subject") or "system:data-ingestion"),
+            is_admin=True,
+        ),
+        source_uri=run.source_path,
+    )
+    result = process_extraction_run(
+        db,
+        run_id=created.run.id,
+        space_id=space_id,
+        timezone=str(context.get("timezone") or "Asia/Shanghai"),
+    )
+    for key, stage in stages.items():
+        status = result.run.stage_status.get(key, {})
+        if not status:
+            status = {
+                "status": (
+                    "success"
+                    if result.run.status.startswith("success")
+                    else "failed"
+                ),
+                "error": result.run.error_message,
+            }
+        stage.status = str(status.get("status") or "success")
+        stage.started_at = stage.started_at or result.run.started_at
+        stage.finished_at = result.run.finished_at
+        stage.summary = {
+            key: value
+            for key, value in status.items()
+            if key != "status"
+        }
+    if not result.run.status.startswith("success"):
+        raise ValueError(result.run.error_message or "报文图谱抽取失败")
+    counts = result.counts or {}
+    run.fetched_count = 1
+    run.inserted_count = int(counts.get("assertions", 0))
+    run.updated_count = 0
+    run.duplicate_count = 0
+    run.error_count = 0
+    run.status = "success"
+    run.finished_at = utc_now()
+    dataset = db.get(Dataset, run.dataset_id)
+    if dataset is not None:
+        dataset.record_count += run.inserted_count
+        dataset.last_ingested_at = utc_now()
+    asset_exists = db.scalar(
+        select(DataAsset.id).where(
+            DataAsset.run_id == run.id,
+            DataAsset.sha256 == run.fingerprint,
+        )
+    )
+    if not asset_exists:
+        db.add(
+            DataAsset(
+                run_id=run.id,
+                original_name=run.original_name,
+                stored_path=run.source_path,
+                media_type=run.media_type,
+                size=run.file_size,
+                sha256=run.fingerprint,
+                kind="source",
+            )
+        )
+    db.commit()
+
+
 def run_pipeline(
     run_id: str,
     space_id: str,
@@ -533,6 +814,16 @@ def run_pipeline(
             )
         run.fingerprint = sha256_bytes(content)
         db.commit()
+
+        if run.template_code == "report_graph_standard":
+            _run_report_graph_pipeline(
+                db,
+                run,
+                content,
+                stages,
+                space_id=space_id,
+            )
+            return None
 
         if run.template_code.startswith("user-"):
             if template is None or not template.enabled:
@@ -611,7 +902,11 @@ def run_pipeline(
                 input_count=1,
                 summary={"phase": "validating"},
             )
-        inspection = inspect_file(run.original_name, content)
+        inspection = inspect_file(
+            run.original_name,
+            content,
+            sheet_plans=source_context.get("sheet_plans"),
+        )
         if file_type == "unknown":
             raise ValueError("暂不支持该文件类型，请先扩展解析器。")
         if inspection["warnings"]:
@@ -648,10 +943,39 @@ def run_pipeline(
         rows, metadata, extracted_text = extract_rows(
             file_type,
             content,
-            sheet_names=selected_sheet_names or None,
+            source_context=source_context,
             include_sheet_markers=not selected_sheet_names,
         )
-        extracted_count = len(rows) if rows else (1 if extracted_text.strip() else 0)
+        extraction_status = str(
+            metadata.get("extraction_status")
+            or inspection.get("metadata", {}).get("extraction_status")
+            or (
+                "warning"
+                if inspection.get("warnings")
+                else "success"
+            )
+        )
+        if extraction_status == "failed":
+            raise ValueError(
+                "; ".join(
+                    str(item)
+                    for item in (
+                        metadata.get("warnings")
+                        or inspection.get("warnings")
+                        or ["文档或媒体解析失败"]
+                    )
+                )
+            )
+        extracted_count = (
+            len(rows)
+            if rows
+            else (
+                1
+                if extracted_text.strip()
+                or file_type in {"pdf", "document"}
+                else 0
+            )
+        )
         run.fetched_count = extracted_count
         artifact_path = ""
         if extracted_text:
@@ -688,6 +1012,20 @@ def run_pipeline(
                 },
                 logs=extraction_logs,
             )
+
+        derivative_paths = _media_derivatives(
+            run,
+            content,
+            metadata,
+            space_id=space_id,
+        )
+        run.extraction_status = extraction_status
+        run.quality_metadata = {
+            "extraction_status": extraction_status,
+            "warnings": list(metadata.get("warnings") or inspection.get("warnings") or []),
+            "metadata": metadata,
+        }
+        db.commit()
 
         active_stage = stages.get("normalize")
         if active_stage:
@@ -759,7 +1097,12 @@ def run_pipeline(
                 }
                 for row in normalized_rows
             ]
-        elif normalized_text or file_type in {"image", "video"}:
+        elif normalized_text or file_type in {
+            "image",
+            "video",
+            "pdf",
+            "document",
+        }:
             payloads = [
                 {
                     "data_type": "document" if normalized_text else file_type,
@@ -908,6 +1251,12 @@ def run_pipeline(
                     size=run.file_size,
                     sha256=run.fingerprint,
                     kind="source",
+                    thumbnail_path=derivative_paths["thumbnail_path"],
+                    preview_path=derivative_paths["preview_path"],
+                    asset_metadata={
+                        "extraction_status": extraction_status,
+                        "metadata": metadata,
+                    },
                 )
             )
         run.inserted_count = inserted

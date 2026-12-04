@@ -7,33 +7,22 @@ from pathlib import Path
 from typing import Any
 
 from .document_extraction import extract_document_content
+from .media_inspection import image_metadata, video_metadata
+from .tabular_plan import (
+    SheetParsePlan,
+    parse_tabular_rows,
+)
 
 
 PIPELINE_BY_TYPE = {
     "csv": "tabular_standard",
     "excel": "tabular_standard",
+    "txt": "report_graph_standard",
     "pdf": "document_standard",
     "document": "document_standard",
     "image": "media_standard",
     "video": "media_standard",
 }
-
-
-def normalize_value(value: Any) -> Any:
-    if value is None:
-        return None
-    if isinstance(value, (str, int, float, bool)):
-        return value.strip() if isinstance(value, str) else value
-    return str(value)
-
-
-def normalize_row(row: dict[Any, Any]) -> dict[str, Any]:
-    return {
-        str(key).strip() if str(key).strip() else f"column_{index + 1}": normalize_value(
-            value
-        )
-        for index, (key, value) in enumerate(row.items())
-    }
 
 
 def detect_file_type(filename: str, content: bytes) -> tuple[str, str]:
@@ -42,6 +31,8 @@ def detect_file_type(filename: str, content: bytes) -> tuple[str, str]:
     media_type = guessed_type or "application/octet-stream"
     if suffix == ".csv":
         return "csv", "text/csv"
+    if suffix in {".txt", ".md"}:
+        return "txt", "text/plain" if suffix == ".txt" else "text/markdown"
     if suffix == ".xls":
         raise ValueError("暂不支持旧版 .xls Excel，请另存为 .xlsx 或 .xlsm 后再导入")
     if suffix in {".xlsx", ".xlsm"}:
@@ -70,89 +61,132 @@ def decode_text(content: bytes) -> str:
     return content.decode("utf-8", errors="replace")
 
 
-def unique_columns(values: tuple[Any, ...]) -> list[str]:
-    counts: dict[str, int] = {}
-    columns: list[str] = []
-    for index, value in enumerate(values):
-        base = (
-            str(value).strip()
-            if value is not None and str(value).strip()
-            else f"column_{index + 1}"
+def _sheet_plans(
+    values: dict[str, dict[str, Any]] | list[dict[str, Any]] | None,
+) -> dict[str, SheetParsePlan]:
+    if values is None:
+        return {}
+    if isinstance(values, dict):
+        entries = values.items()
+    elif isinstance(values, list):
+        entries = ((str(item.get("sheet_name") or ""), item) for item in values if isinstance(item, dict))
+    else:
+        raise ValueError("sheet_plans 必须是对象或数组")
+    plans: dict[str, SheetParsePlan] = {}
+    for name, value in entries:
+        sheet_name = str(name or "").strip()
+        plans[sheet_name] = SheetParsePlan.from_value(
+            value if isinstance(value, dict) else None,
+            sheet_name=sheet_name,
         )
-        counts[base] = counts.get(base, 0) + 1
-        columns.append(base if counts[base] == 1 else f"{base}_{counts[base]}")
-    return columns
+    return plans
 
 
-def read_csv_rows(content: bytes) -> tuple[list[str], list[dict[str, Any]]]:
+def _parse_csv(
+    content: bytes,
+    plan: SheetParsePlan | dict[str, Any] | None = None,
+) -> dict[str, Any]:
     reader = csv.reader(io.StringIO(decode_text(content)))
-    header = next(reader, None)
-    if header is None:
-        return [], []
-    columns = unique_columns(tuple(header))
-    rows: list[dict[str, Any]] = []
-    for values in reader:
-        if not any(value.strip() for value in values):
-            continue
-        for index in range(len(columns), len(values)):
-            base = f"column_{index + 1}"
-            candidate = base
-            suffix = 2
-            while candidate in columns:
-                candidate = f"{base}_{suffix}"
-                suffix += 1
-            columns.append(candidate)
-        padded = [*values, *([""] * max(0, len(columns) - len(values)))]
-        rows.append(
-            normalize_row(
-                {
-                    column: padded[index]
-                    for index, column in enumerate(columns)
-                }
-            )
-        )
-    return columns, rows
-
-
-def inspect_csv(content: bytes) -> dict[str, Any]:
-    columns, parsed_rows = read_csv_rows(content)
-    rows = parsed_rows[:20]
-    warnings = []
-    if not columns:
-        warnings.append("未检测到表头，请确认文件第一行是否为字段名称。")
+    physical_rows = [
+        (row_number, list(values))
+        for row_number, values in enumerate(reader, start=1)
+        if any(value.strip() for value in values)
+    ]
+    parsed = parse_tabular_rows(physical_rows, plan)
+    warnings = list(parsed["warnings"])
+    parsed_rows = parsed["rows"]
     return {
-        "preview_type": "table",
-        "columns": columns,
-        "rows": rows,
-        "metadata": {"row_count": len(parsed_rows), "column_count": len(columns)},
+        **parsed,
+        "preview_rows": parsed_rows[:20],
+        "metadata": {
+            "row_count": len(parsed_rows),
+            "column_count": len(parsed["columns"]),
+            "header_mode": parsed["header_mode"],
+            "header_row": parsed["header_row"],
+            "data_start_row": parsed["data_start_row"],
+            "sheet_title": parsed["sheet_title"],
+            "preamble_text": parsed["preamble_text"],
+            "recommended_header_row": parsed["recommended_header_row"],
+            "header_confidence": parsed["header_confidence"],
+            "header_candidates": parsed["header_candidates"],
+            "requires_header_confirmation": parsed[
+                "requires_header_confirmation"
+            ],
+            "parse_plan": parsed["parse_plan"],
+        },
         "warnings": warnings,
     }
 
 
-def inspect_excel(content: bytes) -> dict[str, Any]:
+def read_csv_rows(
+    content: bytes,
+    *,
+    plan: SheetParsePlan | dict[str, Any] | None = None,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    parsed = _parse_csv(content, plan)
+    return parsed["columns"], parsed["rows"]
+
+
+def inspect_csv(
+    content: bytes,
+    *,
+    plan: SheetParsePlan | dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    parsed = _parse_csv(content, plan)
+    return {
+        "preview_type": "table",
+        "columns": parsed["columns"],
+        "rows": parsed["preview_rows"],
+        "metadata": parsed["metadata"],
+        "warnings": parsed["warnings"],
+        **{
+            key: parsed[key]
+            for key in (
+                "header_mode",
+                "header_row",
+                "data_start_row",
+                "sheet_title",
+                "preamble_text",
+                "header_candidates",
+                "recommended_header_row",
+                "header_confidence",
+                "requires_header_confirmation",
+                "parse_plan",
+            )
+        },
+    }
+
+
+def inspect_excel(
+    content: bytes,
+    *,
+    sheet_plans: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     from openpyxl import load_workbook
 
+    plans = _sheet_plans(sheet_plans)
     workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
     active_sheet_name = workbook.active.title
     sheet_previews: list[dict[str, Any]] = []
     total_rows = 0
     for sheet_index, worksheet in enumerate(workbook.worksheets):
-        iterator = worksheet.iter_rows(values_only=True)
-        first_row = next(iterator, ())
-        columns = unique_columns(first_row)
-        raw_rows = []
-        row_count = 0
-        for values in iterator:
-            if not any(value is not None and str(value).strip() for value in values):
-                continue
-            row_count += 1
-            if len(raw_rows) < 20:
-                raw_rows.append(
-                    normalize_row(
-                        dict(zip(columns, values, strict=False))
-                    )
-                )
-        sheet_warnings = []
+        physical_rows = [
+            (row_number, list(values))
+            for row_number, values in enumerate(
+                worksheet.iter_rows(values_only=True),
+                start=1,
+            )
+            if any(value is not None and str(value).strip() for value in values)
+        ]
+        parsed = parse_tabular_rows(
+            physical_rows,
+            plans.get(worksheet.title),
+            sheet_name=worksheet.title,
+        )
+        columns = parsed["columns"]
+        raw_rows = parsed["rows"][:20]
+        row_count = len(parsed["rows"])
+        sheet_warnings = list(parsed["warnings"])
         if not columns:
             sheet_warnings.append("工作表为空或未检测到表头。")
         if worksheet.sheet_state != "visible":
@@ -163,6 +197,18 @@ def inspect_excel(content: bytes) -> dict[str, Any]:
             "sheet_index": sheet_index,
             "row_count": row_count,
             "column_count": len(columns),
+            "header_mode": parsed["header_mode"],
+            "header_row": parsed["header_row"],
+            "data_start_row": parsed["data_start_row"],
+            "sheet_title": parsed["sheet_title"],
+            "preamble_text": parsed["preamble_text"],
+            "recommended_header_row": parsed["recommended_header_row"],
+            "header_confidence": parsed["header_confidence"],
+            "header_candidates": parsed["header_candidates"],
+            "requires_header_confirmation": parsed[
+                "requires_header_confirmation"
+            ],
+            "parse_plan": parsed["parse_plan"],
         }
         sheet_previews.append(
             {
@@ -174,6 +220,18 @@ def inspect_excel(content: bytes) -> dict[str, Any]:
                 "rows": raw_rows,
                 "metadata": metadata,
                 "warnings": sheet_warnings,
+                "header_mode": parsed["header_mode"],
+                "header_row": parsed["header_row"],
+                "data_start_row": parsed["data_start_row"],
+                "sheet_title": parsed["sheet_title"],
+                "preamble_text": parsed["preamble_text"],
+                "header_candidates": parsed["header_candidates"],
+                "recommended_header_row": parsed["recommended_header_row"],
+                "header_confidence": parsed["header_confidence"],
+                "requires_header_confirmation": parsed[
+                    "requires_header_confirmation"
+                ],
+                "parse_plan": parsed["parse_plan"],
             }
         )
         total_rows += row_count
@@ -200,6 +258,18 @@ def inspect_excel(content: bytes) -> dict[str, Any]:
         "metadata": metadata,
         "warnings": warnings,
         "sheets": sheet_previews,
+        "header_mode": active_preview["header_mode"],
+        "header_row": active_preview["header_row"],
+        "data_start_row": active_preview["data_start_row"],
+        "sheet_title": active_preview["sheet_title"],
+        "preamble_text": active_preview["preamble_text"],
+        "header_candidates": active_preview["header_candidates"],
+        "recommended_header_row": active_preview["recommended_header_row"],
+        "header_confidence": active_preview["header_confidence"],
+        "requires_header_confirmation": active_preview[
+            "requires_header_confirmation"
+        ],
+        "parse_plan": active_preview["parse_plan"],
     }
 
 
@@ -207,11 +277,7 @@ def inspect_pdf(content: bytes) -> dict[str, Any]:
     extracted = extract_document_content("pdf", content)
     text = extracted.text
     excerpt = " ".join(text.split())[:1200]
-    warnings = []
-    if not excerpt:
-        warnings.append("PDF 未提取到正文或表格文本，可能需要 OCR 阶段。")
-    if extracted.metadata.get("table_extraction_warning"):
-        warnings.append(str(extracted.metadata["table_extraction_warning"]))
+    warnings = list(extracted.metadata.get("warnings") or extracted.warnings)
     return {
         "preview_type": "document",
         "columns": [],
@@ -227,6 +293,7 @@ def inspect_pdf(content: bytes) -> dict[str, Any]:
 def inspect_docx(content: bytes) -> dict[str, Any]:
     extracted = extract_document_content("document", content)
     text = extracted.text
+    warnings = list(extracted.metadata.get("warnings") or extracted.warnings)
     return {
         "preview_type": "document",
         "columns": [],
@@ -235,48 +302,71 @@ def inspect_docx(content: bytes) -> dict[str, Any]:
             **extracted.metadata,
             "excerpt": text[:1200],
         },
-        "warnings": [] if text else ["文档未提取到正文或表格内容。"],
+        "warnings": warnings,
     }
 
 
 def inspect_image(content: bytes) -> dict[str, Any]:
-    from PIL import Image
-
-    image = Image.open(io.BytesIO(content))
+    metadata = image_metadata(content)
     return {
         "preview_type": "media",
         "columns": [],
         "rows": [],
-        "metadata": {
-            "format": image.format,
-            "width": image.width,
-            "height": image.height,
-            "mode": image.mode,
-        },
-        "warnings": [],
+        "metadata": metadata,
+        "warnings": list(metadata.get("warnings") or []),
     }
 
 
-def inspect_file(filename: str, content: bytes) -> dict[str, Any]:
+def inspect_video(content: bytes) -> dict[str, Any]:
+    metadata = video_metadata(content)
+    return {
+        "preview_type": "media",
+        "columns": [],
+        "rows": [],
+        "metadata": metadata,
+        "warnings": list(metadata.get("warnings") or []),
+    }
+
+
+def inspect_text(content: bytes) -> dict[str, Any]:
+    text = decode_text(content)
+    excerpt = text[:1200]
+    warnings = [] if text.strip() else ["文本报文为空。"]
+    return {
+        "preview_type": "document",
+        "columns": [],
+        "rows": [],
+        "metadata": {
+            "character_count": len(text),
+            "line_count": len(text.splitlines()),
+            "excerpt": excerpt,
+        },
+        "warnings": warnings,
+    }
+
+
+def inspect_file(
+    filename: str,
+    content: bytes,
+    *,
+    sheet_plans: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     file_type, media_type = detect_file_type(filename, content)
     if file_type == "csv":
-        result = inspect_csv(content)
+        csv_plan = next(iter(_sheet_plans(sheet_plans).values()), None)
+        result = inspect_csv(content, plan=csv_plan)
     elif file_type == "excel":
-        result = inspect_excel(content)
+        result = inspect_excel(content, sheet_plans=sheet_plans)
     elif file_type == "pdf":
         result = inspect_pdf(content)
     elif file_type == "document":
         result = inspect_docx(content)
+    elif file_type == "txt":
+        result = inspect_text(content)
     elif file_type == "image":
         result = inspect_image(content)
     elif file_type == "video":
-        result = {
-            "preview_type": "media",
-            "columns": [],
-            "rows": [],
-            "metadata": {"description": "视频文件已识别，元数据解析将在扩展阶段启用。"},
-            "warnings": ["当前版本保存原始视频并记录文件元数据，尚未提取时长和关键帧。"],
-        }
+        result = inspect_video(content)
     else:
         result = {
             "preview_type": "unknown",

@@ -75,10 +75,16 @@ class CatalogSyncTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["discovery_started"])
         self.assertEqual(
             [request.method for request in requests],
-            ["GET", "GET", "POST"],
+            ["GET", "GET", "POST", "GET", "GET"],
         )
         self.assertEqual(
-            json.loads(requests[-1].content),
+            json.loads(
+                next(
+                    request
+                    for request in requests
+                    if request.url.path.endswith("/discover")
+                ).content
+            ),
             {"strategy": "full_sync"},
         )
 

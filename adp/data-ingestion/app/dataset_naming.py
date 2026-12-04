@@ -11,6 +11,49 @@ MAX_DATASET_SLUG_LENGTH = 120
 MAX_PHYSICAL_TABLE_LENGTH = 64
 
 
+def normalize_dataset_name(value: str) -> str:
+    """Normalize a dataset name for data-space uniqueness checks."""
+    normalized = unicodedata.normalize("NFKC", str(value or ""))
+    return " ".join(normalized.split()).casefold()
+
+
+def data_type_group_for_file(file_type: str) -> str:
+    """Map a concrete input type to the shared ingestion group."""
+    normalized = str(file_type or "").strip().lower()
+    if normalized in {
+        "tabular_group",
+        "document_group",
+        "media_group",
+    }:
+        return normalized
+    if normalized in {"csv", "excel"}:
+        return "tabular_group"
+    if normalized in {"pdf", "document"}:
+        return "document_group"
+    if normalized in {"image", "video"}:
+        return "media_group"
+    return "unknown"
+
+
+def data_type_for_group(group: str) -> str:
+    return {
+        "tabular_group": "tabular",
+        "document_group": "document",
+        "media_group": "media",
+    }.get(str(group or "").strip(), "mixed")
+
+
+def data_type_group_for_dataset(data_type: str) -> str:
+    normalized = str(data_type or "").strip().lower()
+    if normalized in {"tabular", "table", "structured", "csv", "excel"}:
+        return "tabular_group"
+    if normalized in {"document", "docx", "pdf", "text"}:
+        return "document_group"
+    if normalized in {"media", "image", "video"}:
+        return "media_group"
+    return "mixed_group"
+
+
 def dataset_slug(name: str, *, fallback: str = "dataset") -> str:
     """Return a stable ASCII-only logical identifier for a dataset."""
     raw = unicodedata.normalize("NFKD", str(name or ""))

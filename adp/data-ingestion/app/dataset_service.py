@@ -1,15 +1,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import re
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .dataset_naming import dataset_slug, excel_sheet_dataset_values
+from .dataset_naming import (
+    dataset_slug,
+    excel_sheet_dataset_values,
+    normalize_dataset_name,
+)
 from .file_inspector import inspect_file
 from .ingestion_service import (
     content_fingerprint,
@@ -23,6 +29,82 @@ from .record_storage import (
     lock_dataset_for_write,
 )
 from .storage import storage
+from .tabular_plan import SheetParsePlan
+
+
+def dataset_name_conflict(
+    db: Session,
+    name: str,
+    *,
+    exclude_dataset_id: str = "",
+) -> Dataset | None:
+    normalized = normalize_dataset_name(name)
+    if not normalized:
+        return None
+    query = select(Dataset).where(
+        or_(
+            Dataset.name_normalized == normalized,
+            Dataset.name_normalized == "",
+        )
+    )
+    if exclude_dataset_id:
+        query = query.where(Dataset.id != exclude_dataset_id)
+    for candidate in db.scalars(query):
+        if normalize_dataset_name(candidate.name) == normalized:
+            return candidate
+    return None
+
+
+def resolve_dataset_reference(
+    db: Session,
+    reference: str,
+) -> dict[str, Any]:
+    raw = str(reference or "").strip()
+    if not raw:
+        return {"status": "missing", "candidates": []}
+    exact_id = db.get(Dataset, raw)
+    if exact_id is not None:
+        return {"status": "resolved", "match": "id", "dataset": exact_id, "candidates": [exact_id]}
+    exact = db.scalars(
+        select(Dataset)
+        .where(Dataset.name == raw)
+        .order_by(Dataset.created_at.asc())
+    ).all()
+    if len(exact) == 1:
+        return {
+            "status": "resolved",
+            "match": "exact_name",
+            "dataset": exact[0],
+            "candidates": exact,
+        }
+    normalized = normalize_dataset_name(raw)
+    normalized_matches = [
+        candidate
+        for candidate in db.scalars(
+            select(Dataset)
+            .where(
+                or_(
+                    Dataset.name_normalized == normalized,
+                    Dataset.name_normalized == "",
+                )
+            )
+            .order_by(Dataset.created_at.asc())
+        )
+        if normalize_dataset_name(candidate.name) == normalized
+    ]
+    if len(normalized_matches) == 1:
+        return {
+            "status": "resolved",
+            "match": "normalized_name",
+            "dataset": normalized_matches[0],
+            "candidates": normalized_matches,
+        }
+    if len(normalized_matches) > 1:
+        return {
+            "status": "ambiguous",
+            "candidates": normalized_matches,
+        }
+    return {"status": "missing", "candidates": []}
 
 
 def create_dataset_record(
@@ -39,12 +121,15 @@ def create_dataset_record(
     normalized_name = str(name).strip()
     if not normalized_name:
         raise ValueError("数据集名称不能为空")
+    if dataset_name_conflict(db, normalized_name) is not None:
+        raise ValueError("同一数据空间内已存在规范化名称相同的数据集")
     logical_slug = slug.strip() or dataset_slug(normalized_name)
     if db.scalar(select(Dataset.id).where(Dataset.slug == logical_slug)):
         raise ValueError("同名数据集已存在")
     dataset = Dataset(
         id=uuid4().hex,
         name=normalized_name[:120],
+        name_normalized=normalize_dataset_name(normalized_name),
         slug=logical_slug,
         description=description,
         data_type=data_type,
@@ -125,6 +210,16 @@ def ensure_excel_sheet_dataset(
         workbook_identity=workbook_identity,
         sheet_name=sheet_name,
     )
+    if dataset_name_conflict(db, values["display_name"]) is not None:
+        workbook_suffix = Path(workbook_name).stem
+        candidate = (
+            f"{values['display_name']} ({workbook_suffix})"
+        )[:120].strip()
+        if dataset_name_conflict(db, candidate) is not None:
+            candidate = (
+                f"{candidate[:110]} {values['slug'][-8:]}"
+            ).strip()
+        values["display_name"] = candidate
     metadata = {
         "kind": "excel_sheet",
         "base_dataset_id": base_dataset.id,
@@ -154,6 +249,76 @@ def ensure_excel_sheet_dataset(
     except (IntegrityError, ValueError):
         db.rollback()
         existing = db.scalar(select(Dataset).where(Dataset.slug == values["slug"]))
+        if existing is None:
+            raise
+        return existing
+
+
+def ensure_database_table_dataset(
+    db: Session,
+    *,
+    base_dataset: Dataset,
+    source_id: str,
+    schema_name: str,
+    table_name: str,
+) -> Dataset:
+    source_identity = (
+        f"{source_id}\0{schema_name or ''}\0{table_name}"
+    )
+    for candidate in db.scalars(select(Dataset).order_by(Dataset.created_at.asc())):
+        metadata = candidate.source_metadata or {}
+        if (
+            metadata.get("kind") == "database_table"
+            and metadata.get("base_dataset_id") == base_dataset.id
+            and metadata.get("source_identity") == source_identity
+        ):
+            if not candidate.physical_table:
+                candidate.physical_table = ensure_dataset_table(
+                    db.get_bind(),
+                    candidate,
+                )
+                db.commit()
+                db.refresh(candidate)
+            return candidate
+    base_metadata = dict(base_dataset.source_metadata or {})
+    if base_metadata.get("dataset_role") != "template":
+        base_metadata["dataset_role"] = "template"
+        base_dataset.source_metadata = base_metadata
+        db.commit()
+    digest = hashlib.sha256(source_identity.encode("utf-8")).hexdigest()[:10]
+    qualified_name = (
+        f"{schema_name}.{table_name}" if schema_name else table_name
+    )
+    safe_table = re.sub(r"[^a-zA-Z0-9_]+", "_", table_name).strip("_") or "table"
+    physical_table = f"di_table_{safe_table[:40]}_{digest}"
+    slug = f"{base_dataset.slug}-table-{digest}"
+    try:
+        return create_dataset_record(
+            db,
+            name=f"{base_dataset.name} / {qualified_name}"[:120],
+            description=(
+                f"由数据源 {source_id} 的表 {qualified_name} 自动映射。"
+                f"命名模板：{base_dataset.name}"
+            ),
+            data_type=base_dataset.data_type,
+            upsert_keys=list(base_dataset.upsert_keys or []),
+            slug=slug,
+            physical_table=physical_table,
+            source_metadata={
+                "kind": "database_table",
+                "dataset_role": "source_table",
+                "base_dataset_id": base_dataset.id,
+                "base_dataset_name": base_dataset.name,
+                "source_id": source_id,
+                "source_identity": source_identity,
+                "schema_name": schema_name,
+                "table_name": table_name,
+                "qualified_name": qualified_name,
+            },
+        )
+    except (IntegrityError, ValueError):
+        db.rollback()
+        existing = db.scalar(select(Dataset).where(Dataset.slug == slug))
         if existing is None:
             raise
         return existing
@@ -230,8 +395,13 @@ def prepare_excel_sheet_runs(
     sheet_names: list[str] | None = None,
     source_context: dict[str, Any] | None = None,
     inspection: dict[str, Any] | None = None,
+    sheet_plans: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None,
 ) -> list[ExcelSheetRun]:
-    inspection = inspection or inspect_file(filename, content)
+    inspection = inspection or inspect_file(
+        filename,
+        content,
+        sheet_plans=sheet_plans,
+    )
     sheets = selected_workbook_sheets(
         filename,
         content,
@@ -246,6 +416,11 @@ def prepare_excel_sheet_runs(
     workbook_sheet_count = len(
         workbook_sheets(filename, content, inspection=inspection)
     )
+    base_metadata = dict(base_dataset.source_metadata or {})
+    if base_metadata.get("dataset_role") != "template":
+        base_metadata["dataset_role"] = "template"
+        base_dataset.source_metadata = base_metadata
+        db.commit()
     legacy_workbook_identity = source_object or filename
     workbook_identity = (
         f"{source_id or ''}\0{legacy_workbook_identity}\0{filename}"
@@ -253,10 +428,21 @@ def prepare_excel_sheet_runs(
     try:
         for sheet in sheets:
             sheet_name = str(sheet.get("name") or "")
+            sheet_source_object = (
+                f"{source_object} / {sheet_name}"
+                if source_object
+                else f"{filename} / {sheet_name}"
+            )
             metadata = (
                 sheet.get("metadata")
                 if isinstance(sheet.get("metadata"), dict)
                 else {}
+            )
+            parse_plan = SheetParsePlan.from_value(
+                metadata.get("parse_plan")
+                if isinstance(metadata.get("parse_plan"), dict)
+                else None,
+                sheet_name=sheet_name,
             )
             dataset = ensure_excel_sheet_dataset(
                 db,
@@ -269,11 +455,25 @@ def prepare_excel_sheet_runs(
                 sheet_row_count=int(metadata.get("row_count") or 0),
                 sheet_column_count=int(metadata.get("column_count") or 0),
             )
+            sheet_metadata = dict(dataset.source_metadata or {})
+            sheet_metadata.update(
+                {
+                    "sheet_title": metadata.get("sheet_title") or "",
+                    "preamble_text": metadata.get("preamble_text") or [],
+                    "header_mode": parse_plan.header_mode,
+                    "header_row": parse_plan.header_row,
+                    "data_start_row": parse_plan.data_start_row,
+                    "parse_plan": parse_plan.as_dict(),
+                }
+            )
+            dataset.source_metadata = sheet_metadata
             dataset = lock_dataset_for_write(db, dataset.id) or dataset
             duplicate = find_duplicate_ingestion_run(
                 db,
                 dataset_id=dataset.id,
                 fingerprint=fingerprint,
+                source_id=source_id,
+                source_object=source_object or f"{filename} / {sheet_name}",
             )
             if duplicate is not None:
                 plans.append(
@@ -293,6 +493,16 @@ def prepare_excel_sheet_runs(
                 "workbook_name": filename,
                 "base_dataset_id": base_dataset.id,
                 "workbook_sheet_count": workbook_sheet_count,
+                "dedupe_scope": sheet_source_object,
+                "header_mode": parse_plan.header_mode,
+                "header_row": parse_plan.header_row,
+                "data_start_row": parse_plan.data_start_row,
+                "sheet_title": metadata.get("sheet_title") or "",
+                "preamble_text": metadata.get("preamble_text") or [],
+                "parse_plan": parse_plan.as_dict(),
+                "sheet_plans": {
+                    sheet_name: parse_plan.as_dict(),
+                },
             }
             if not shared_source_path:
                 shared_source_path = storage.save_bytes(

@@ -3,9 +3,16 @@
 # Licensed under the OpenBKN License. See LICENSE-OPENBKN.txt in the project root.
 
 import unittest
+from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
 
+from starlette.requests import Request
+
+from app.agent_api import create_agent_session
 from app.database import SessionLocal, init_database
 from app.models import AgentSession
+from app.agent_runtime import _system_prompt
+from app.schemas import AgentSessionCreate
 
 
 class AgentScopeTest(unittest.TestCase):
@@ -21,5 +28,76 @@ class AgentScopeTest(unittest.TestCase):
             db.commit()
             db.refresh(session)
             self.assertEqual(session.owner_id, "alice")
+            self.assertEqual(session.agent_key, "marine-data-ingestion-agent")
+            self.assertEqual(session.agent_type, "ingestion")
+            self.assertEqual(session.tool_profile, "data-ingestion")
+            self.assertEqual(
+                session.approval_profile,
+                "data-ingestion-writes",
+            )
+        finally:
+            db.close()
+
+    def test_report_graph_session_uses_isolated_profile(self) -> None:
+        db = SessionLocal()
+        try:
+            request = Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/api/agent/sessions",
+                    "headers": [],
+                }
+            )
+            request.state.caller = SimpleNamespace(
+                subject="alice",
+                access_token="token",
+            )
+            result = create_agent_session(
+                AgentSessionCreate(
+                    agent_key="marine-message-graph-agent",
+                    title="",
+                ),
+                request,
+                db,
+            )
+            self.assertEqual(result["agent_key"], "marine-message-graph-agent")
+            self.assertEqual(result["agent_type"], "message-graph")
+            self.assertEqual(result["tool_profile"], "message-graph-extraction")
+            self.assertEqual(result["approval_profile"], "message-graph-writes")
+            self.assertEqual(result["title"], "新报文抽取会话")
+        finally:
+            db.close()
+
+    def test_system_prompt_loads_skills_from_the_control_database(self) -> None:
+        db = SessionLocal()
+        control_db = MagicMock()
+        try:
+            session = AgentSession(
+                owner_id="alice",
+                title="Control skill lookup",
+            )
+            db.add(session)
+            db.commit()
+            db.refresh(session)
+            with (
+                patch(
+                    "app.agent_runtime.ControlSessionLocal",
+                    return_value=control_db,
+                ),
+                patch(
+                    "app.agent_runtime.get_skill_content",
+                    return_value={
+                        "content": "control skill",
+                        "custom": [],
+                    },
+                ) as load_skill,
+            ):
+                prompt = _system_prompt(db, session.id)
+
+            self.assertIn("control skill", prompt)
+            load_skill.assert_called_once()
+            self.assertIs(load_skill.call_args.args[0], control_db)
+            control_db.close.assert_called_once_with()
         finally:
             db.close()

@@ -8,8 +8,15 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .agent_attachments import cleanup_agent_attachments, store_agent_attachment
+from .agent_attachments import (
+    cleanup_agent_attachments,
+    store_agent_attachment,
+    store_agent_attachments,
+)
+from .agent_catalog import AGENT_PROFILES, REPORT_AGENT_KEY
 from .agent_runtime import (
+    _authorize_tool_call,
+    _approval_execution_arguments,
     _execute_tool,
     _mcp_session,
     get_session_detail,
@@ -22,6 +29,10 @@ from .database import current_space_id, get_db
 from .config import AUTH_ENABLED
 from .model_access import default_model_status
 from .models import (
+    AgentBatchGroup,
+    AgentBatchItem,
+    AgentBatchPlan,
+    AgentBatchRun,
     AgentApproval,
     AgentMemory,
     AgentMessage,
@@ -37,6 +48,8 @@ from .schemas import (
 
 
 router = APIRouter(prefix="/api/agent", tags=["agent"])
+SUPPORTED_AGENT_KEYS = set(AGENT_PROFILES)
+REPORT_AGENT_FILE_SUFFIXES = {".txt", ".md", ".docx", ".pdf"}
 
 STREAM_RESPONSES = {
     200: {
@@ -91,6 +104,26 @@ def owned_session(
     return session
 
 
+def validate_agent_attachments(
+    session: AgentSession,
+    attachments: list[dict[str, Any]],
+) -> None:
+    if session.agent_key != REPORT_AGENT_KEY:
+        return
+    invalid = [
+        str(item.get("filename") or "")
+        for item in attachments
+        if not str(item.get("filename") or "").lower().endswith(
+            tuple(REPORT_AGENT_FILE_SUFFIXES)
+        )
+    ]
+    if invalid:
+        raise HTTPException(
+            status_code=400,
+            detail="报文图谱 Agent 只接受 TXT、MD、DOCX 或 PDF 文件",
+        )
+
+
 @router.get("/status")
 async def read_agent_status(request: Request) -> dict[str, Any]:
     return await default_model_status(current_access_token(request))
@@ -99,17 +132,26 @@ async def read_agent_status(request: Request) -> dict[str, Any]:
 @router.get("/sessions")
 def list_agent_sessions(
     request: Request,
+    agent_key: str = "",
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
+    statement = select(AgentSession).where(
+        AgentSession.owner_id == current_owner(request)
+    )
+    if agent_key.strip():
+        if agent_key not in SUPPORTED_AGENT_KEYS:
+            raise HTTPException(status_code=400, detail="不支持的 Agent 类型")
+        statement = statement.where(AgentSession.agent_key == agent_key)
     sessions = db.scalars(
-        select(AgentSession)
-        .where(AgentSession.owner_id == current_owner(request))
-        .order_by(AgentSession.updated_at.desc())
-        .limit(100)
+        statement.order_by(AgentSession.updated_at.desc()).limit(100)
     ).all()
     return [
         {
             "id": item.id,
+            "agent_key": item.agent_key,
+            "agent_type": item.agent_type,
+            "tool_profile": item.tool_profile,
+            "approval_profile": item.approval_profile,
             "title": item.title,
             "status": item.status,
             "created_at": item.created_at.isoformat(),
@@ -125,15 +167,34 @@ def create_agent_session(
     request: Request,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    agent_key = payload.agent_key.strip()
+    if agent_key not in SUPPORTED_AGENT_KEYS:
+        raise HTTPException(status_code=400, detail="不支持的 Agent 类型")
+    profile = AGENT_PROFILES[agent_key]
     session = AgentSession(
         owner_id=current_owner(request),
-        title=payload.title.strip() or "新会话",
+        agent_key=agent_key,
+        agent_type=str(profile["agent_type"]),
+        tool_profile=str(profile["tool_profile"]),
+        approval_profile=str(profile["approval_profile"]),
+        title=(
+            payload.title.strip()
+            or (
+                "新报文抽取会话"
+                if agent_key == "marine-message-graph-agent"
+                else "新会话"
+            )
+        ),
     )
     db.add(session)
     db.commit()
     db.refresh(session)
     return {
         "id": session.id,
+        "agent_key": session.agent_key,
+        "agent_type": session.agent_type,
+        "tool_profile": session.tool_profile,
+        "approval_profile": session.approval_profile,
         "title": session.title,
         "status": session.status,
         "created_at": session.created_at.isoformat(),
@@ -163,11 +224,62 @@ def delete_agent_session(
     session = owned_session(db, session_id, current_owner(request))
     if session.status in {"running", "awaiting_approval"}:
         raise HTTPException(status_code=409, detail="会话正在执行或等待审批，暂不能删除")
+    running_batch = db.scalar(
+        select(AgentBatchPlan.id)
+        .where(
+            AgentBatchPlan.session_id == session.id,
+            AgentBatchPlan.status == "running",
+        )
+        .limit(1)
+    )
+    if not running_batch:
+        running_batch = db.scalar(
+            select(AgentBatchItem.id)
+            .join(
+                AgentBatchPlan,
+                AgentBatchPlan.id == AgentBatchItem.plan_id,
+            )
+            .where(
+                AgentBatchPlan.session_id == session.id,
+                AgentBatchItem.status == "running",
+            )
+            .limit(1)
+        )
+    if running_batch:
+        raise HTTPException(status_code=409, detail="会话仍有运行中的入库批次，暂不能删除")
     attachments = [
         attachment
         for message in session.messages
         for attachment in (message.attachments or [])
     ]
+    plan_ids = list(
+        db.scalars(
+            select(AgentBatchPlan.id).where(
+                AgentBatchPlan.session_id == session.id
+            )
+        )
+    )
+    if plan_ids:
+        item_ids = list(
+            db.scalars(
+                select(AgentBatchItem.id).where(
+                    AgentBatchItem.plan_id.in_(plan_ids)
+                )
+            )
+        )
+        if item_ids:
+            db.query(AgentBatchRun).filter(
+                AgentBatchRun.item_id.in_(item_ids)
+            ).delete(synchronize_session=False)
+        db.query(AgentBatchItem).filter(
+            AgentBatchItem.plan_id.in_(plan_ids)
+        ).delete(synchronize_session=False)
+        db.query(AgentBatchGroup).filter(
+            AgentBatchGroup.plan_id.in_(plan_ids)
+        ).delete(synchronize_session=False)
+        db.query(AgentBatchPlan).filter(
+            AgentBatchPlan.id.in_(plan_ids)
+        ).delete(synchronize_session=False)
     db.delete(session)
     db.commit()
     cleanup_agent_attachments(attachments)
@@ -245,6 +357,7 @@ async def send_agent_message_with_attachment(
             upload=file,
         )
         try:
+            validate_agent_attachments(session, [attachment])
             return await run_agent_turn(
                 session_id,
                 access_token,
@@ -254,6 +367,54 @@ async def send_agent_message_with_attachment(
             )
         except Exception:
             cleanup_agent_attachments([attachment])
+            raise
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.post("/sessions/{session_id}/messages/attachments")
+async def send_agent_message_with_attachments(
+    session_id: str,
+    request: Request,
+    files: Annotated[list[UploadFile], File()],
+    content: Annotated[str, Form()] = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        session = owned_session(db, session_id, current_owner(request))
+        if session.status == "awaiting_approval":
+            raise RuntimeError("会话正在等待人工审批")
+        if session.status == "running":
+            raise RuntimeError("会话正在执行，请稍后再发送")
+        content = content.strip()
+        if len(content) > 50000:
+            raise HTTPException(status_code=400, detail="消息内容超过长度限制")
+        attachments, errors = await store_agent_attachments(
+            owner_id=session.owner_id,
+            session_id=session.id,
+            uploads=files,
+        )
+        if errors:
+            content = (
+                f"{content}\n\n[附件校验警告]\n"
+                + "\n".join(
+                    f"- {item['filename']}: {item['error']}"
+                    for item in errors
+                )
+            ).strip()
+        try:
+            validate_agent_attachments(session, attachments)
+            return await run_agent_turn(
+                session_id,
+                current_access_token(request),
+                content or None,
+                current_space_id(request),
+                attachments=attachments,
+            )
+        except Exception:
+            cleanup_agent_attachments(attachments)
             raise
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
@@ -287,15 +448,74 @@ async def send_agent_message_with_attachment_stream(
             session_id=session.id,
             upload=file,
         )
-        return stream_events(
-            stream_agent_turn(
-                session_id,
-                current_access_token(request),
-                content or None,
-                current_space_id(request),
-                attachments=[attachment],
+        try:
+            validate_agent_attachments(session, [attachment])
+            return stream_events(
+                stream_agent_turn(
+                    session_id,
+                    current_access_token(request),
+                    content or None,
+                    current_space_id(request),
+                    attachments=[attachment],
+                )
             )
+        except Exception:
+            cleanup_agent_attachments([attachment])
+            raise
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.post(
+    "/sessions/{session_id}/messages/attachments/stream",
+    response_class=StreamingResponse,
+    responses=STREAM_RESPONSES,
+)
+async def send_agent_message_with_attachments_stream(
+    session_id: str,
+    request: Request,
+    files: Annotated[list[UploadFile], File()],
+    content: Annotated[str, Form()] = "",
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    try:
+        session = owned_session(db, session_id, current_owner(request))
+        if session.status == "awaiting_approval":
+            raise RuntimeError("会话正在等待人工审批")
+        if session.status == "running":
+            raise RuntimeError("会话正在执行，请稍后再发送")
+        content = content.strip()
+        if len(content) > 50000:
+            raise HTTPException(status_code=400, detail="消息内容超过长度限制")
+        attachments, errors = await store_agent_attachments(
+            owner_id=session.owner_id,
+            session_id=session.id,
+            uploads=files,
         )
+        if errors:
+            content = (
+                f"{content}\n\n[附件校验警告]\n"
+                + "\n".join(
+                    f"- {item['filename']}: {item['error']}"
+                    for item in errors
+                )
+            ).strip()
+        try:
+            validate_agent_attachments(session, attachments)
+            return stream_events(
+                stream_agent_turn(
+                    session_id,
+                    current_access_token(request),
+                    content or None,
+                    current_space_id(request),
+                    attachments=attachments,
+                )
+            )
+        except Exception:
+            cleanup_agent_attachments(attachments)
+            raise
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except RuntimeError as error:
@@ -316,20 +536,25 @@ async def approve_agent_tool(
         raise HTTPException(status_code=404, detail="审批记录不存在")
     if approval.status != "pending":
         raise HTTPException(status_code=409, detail="该操作已经处理")
+    access_token = current_access_token(request)
+    space_id = current_space_id(request)
+    try:
+        await _authorize_tool_call(access_token, approval.tool_name)
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
     approval.status = "approved"
     approval.reason = payload.reason
     approval.resolved_at = utc_now()
     db.commit()
 
     try:
-        space_id = current_space_id(request)
-        async with _mcp_session(space_id) as mcp:
+        async with _mcp_session(space_id, session_id) as mcp:
             result = await _execute_tool(
                 db,
                 session_id,
                 mcp,
                 approval.tool_name,
-                approval.arguments,
+                _approval_execution_arguments(approval),
             )
         content = json.dumps(result, ensure_ascii=False, default=str)
         approval.result = result
@@ -352,8 +577,8 @@ async def approve_agent_tool(
     db.commit()
     return await resume_after_approval(
         session_id,
-        current_access_token(request),
-        current_space_id(request),
+        access_token,
+        space_id,
     )
 
 
@@ -416,6 +641,12 @@ async def reject_agent_tool(
             content=json.dumps(result, ensure_ascii=False),
         )
     )
+    db.commit()
+    return await resume_after_approval(
+        session_id,
+        current_access_token(request),
+        current_space_id(request),
+    )
 
 
 @router.post(
@@ -446,12 +677,6 @@ async def reject_agent_tool_stream(
             reason=payload.reason,
             owner_id=current_owner(request),
         )
-    )
-    db.commit()
-    return await resume_after_approval(
-        session_id,
-        current_access_token(request),
-        current_space_id(request),
     )
 
 

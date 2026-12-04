@@ -127,6 +127,7 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
 
             source_file.unlink()
             scheduler._scan_local(self.db, job, source, "default")
+            scheduler._scan_local(self.db, job, source, "default")
             self.db.commit()
 
         self.assertEqual(self._records(), [])

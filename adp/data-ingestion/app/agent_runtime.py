@@ -5,6 +5,7 @@ import os
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -13,14 +14,19 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from .agent_catalog import get_skill_content
+from .agent_catalog import REPORT_AGENT_KEY, get_skill_content, tool_allowed_for_profile
+from .auth import check_permission, introspect_token
 from .config import (
     AGENT_HISTORY_LIMIT,
     AGENT_MAX_TOOL_ROUNDS,
     AGENT_SELF_API_URL,
+    AUTH_ENABLED,
     MCP_ALLOWED_ROOTS,
 )
+from .database import SessionLocal as ControlSessionLocal
 from .model_access import post_chat_completion, stream_chat_completion
+from .dataset_naming import normalize_dataset_name
+from .secret_store import decrypt_secret, encrypt_secret
 from .models import (
     AgentApproval,
     AgentMemory,
@@ -42,8 +48,54 @@ WRITE_TOOLS = {
     "update_skill",
     "create_ingestion_pipeline",
     "run_user_pipeline",
+    "create_dataset",
+    "create_datasets_batch",
+    "ingest_batch",
+    "retry_batch_items",
+    "cancel_batch",
+    "create_source",
+    "update_source",
+    "create_source_routes",
+    "ingest_report_file",
+    "retry_report_graph_run",
+    "review_report_graph",
+    "upload_report_rule_file",
+    "activate_report_rule",
 }
 LOCAL_TOOL_NAMES = {"remember_memory", "recall_memory"}
+TOOL_PERMISSIONS = {
+    "create_dataset": "create",
+    "create_datasets_batch": "create",
+    "ingest_batch": "create",
+    "ingest_local_file": "create",
+    "ingest_text": "create",
+    "run_user_pipeline": "create",
+    "create_source": "create",
+    "update_source": "modify",
+    "create_source_routes": "modify",
+    "create_scan_job": "task_manage",
+    "run_scan_job_now": "task_manage",
+    "retry_batch_items": "task_manage",
+    "cancel_batch": "task_manage",
+    "create_mcp_tool": "task_manage",
+    "call_custom_mcp_tool": "mcp_execute",
+    "create_skill": "task_manage",
+    "update_skill": "task_manage",
+    "create_ingestion_pipeline": "task_manage",
+    "ingest_report_file": "create",
+    "retry_report_graph_run": "task_manage",
+    "review_report_graph": "modify",
+    "upload_report_rule_file": "modify",
+    "activate_report_rule": "modify",
+}
+SAFE_ARGUMENT_KEYS = {
+    "authorization",
+    "api_key",
+    "password",
+    "private_key",
+    "secret",
+    "token",
+}
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
 LOCAL_TOOL_DEFINITIONS = [
@@ -68,7 +120,7 @@ LOCAL_TOOL_DEFINITIONS = [
 
 
 @asynccontextmanager
-async def _mcp_session(space_id: str = "default"):
+async def _mcp_session(space_id: str = "default", session_id: str = ""):
     environment = {
         **os.environ,
         "MCP_API_URL": AGENT_SELF_API_URL,
@@ -76,6 +128,7 @@ async def _mcp_session(space_id: str = "default"):
         "PYTHONPATH": str(BACKEND_DIR),
         "PYTHONUTF8": "1",
         "DATA_INGESTION_SPACE_ID": space_id,
+        "DATA_INGESTION_AGENT_SESSION_ID": session_id,
     }
     parameters = StdioServerParameters(
         command=sys.executable,
@@ -101,9 +154,16 @@ def _tool_definition(tool) -> dict[str, Any]:
     }
 
 
-async def _model_tools(mcp: ClientSession) -> list[dict[str, Any]]:
+async def _model_tools(
+    mcp: ClientSession,
+    tool_profile: str = "data-ingestion",
+) -> list[dict[str, Any]]:
     mcp_tools = await mcp.list_tools()
-    tools = [_tool_definition(tool) for tool in mcp_tools.tools]
+    tools = [
+        _tool_definition(tool)
+        for tool in mcp_tools.tools
+        if tool_allowed_for_profile(tool.name, tool_profile)
+    ]
     tools.extend(
         {
             "type": "function",
@@ -118,7 +178,29 @@ async def _model_tools(mcp: ClientSession) -> list[dict[str, Any]]:
     return tools
 
 
+async def _authorize_tool_call(
+    access_token: str,
+    tool_name: str,
+) -> None:
+    if not AUTH_ENABLED or tool_name in LOCAL_TOOL_NAMES:
+        return
+    if not access_token:
+        raise PermissionError("缺少访问令牌，无法执行 MCP 工具")
+    subject, _client_id = await introspect_token(access_token)
+    operation = TOOL_PERMISSIONS.get(tool_name, "view")
+    if not await check_permission(subject, operation):
+        raise PermissionError(
+            f"当前用户没有执行 {tool_name} 所需的 {operation} 权限"
+        )
+
+
 def _bounded_tool_result(name: str, value: Any) -> Any:
+    if isinstance(value, list) and len(value) > 100:
+        return {
+            "items": value[:100],
+            "truncated": True,
+            "omitted_count": len(value) - 100,
+        }
     if not isinstance(value, dict):
         return value
     if name in {"ingest_local_file", "ingest_text", "get_ingestion_run"}:
@@ -147,6 +229,43 @@ def _bounded_tool_result(name: str, value: Any) -> Any:
                 for stage in stages
             ],
         }
+    if name in {
+        "inspect_attachments",
+        "plan_batch_ingestion",
+        "create_datasets_batch",
+        "ingest_batch",
+        "get_batch_status",
+        "retry_batch_items",
+        "cancel_batch",
+    }:
+        if name == "inspect_attachments":
+            items = value.get("items") if isinstance(value.get("items"), list) else []
+            return {
+                **value,
+                "items": [
+                    {
+                        **item,
+                        "preview": {
+                            **(item.get("preview") or {}),
+                            "rows": ((item.get("preview") or {}).get("rows") or [])[:5],
+                        },
+                    }
+                    for item in items[:20]
+                ],
+                "truncated": len(items) > 20,
+            }
+        return value
+    if name in {"plan_source_routes", "list_source_tables"}:
+        key = "routes" if "routes" in value else "tables"
+        items = value.get(key) if isinstance(value.get(key), list) else []
+        if len(items) > 50:
+            return {
+                **value,
+                key: items[:50],
+                "truncated": True,
+                "omitted_count": len(items) - 50,
+            }
+        return value
     text = json.dumps(value, ensure_ascii=False, default=str)
     if len(text) > 20000:
         return {"summary": text[:20000], "truncated": True}
@@ -240,6 +359,7 @@ def _history_messages(db: Session, session_id: str) -> list[dict[str, Any]]:
                     f"- id={attachment.get('id', '')} "
                     f"filename={attachment.get('filename', '')} "
                     f"type={attachment.get('file_type', '')} "
+                    f"pipeline={attachment.get('recommended_pipeline', '')} "
                     f"size={attachment.get('size', 0)} "
                     f"file_path={attachment.get('file_path', '')}"
                 )
@@ -250,7 +370,7 @@ def _history_messages(db: Session, session_id: str) -> list[dict[str, Any]]:
             )
         item["content"] = content
         if message.tool_calls:
-            item["tool_calls"] = message.tool_calls
+            item["tool_calls"] = _sanitized_tool_calls(message.tool_calls)
         if message.tool_call_id:
             item["tool_call_id"] = message.tool_call_id
         if message.name:
@@ -260,7 +380,16 @@ def _history_messages(db: Session, session_id: str) -> list[dict[str, Any]]:
 
 
 def _system_prompt(db: Session, session_id: str) -> str:
-    skill_bundle = get_skill_content(db)
+    session = db.get(AgentSession, session_id)
+    agent_key = session.agent_key if session is not None else ""
+    control_db = ControlSessionLocal()
+    try:
+        skill_bundle = get_skill_content(
+            control_db,
+            agent_key or "marine-data-ingestion-agent",
+        )
+    finally:
+        control_db.close()
     skill = skill_bundle["content"]
     custom_skills = "\n\n".join(
         f"### {item['display_name']} ({item['name']})\n{item['content']}"
@@ -275,17 +404,48 @@ def _system_prompt(db: Session, session_id: str) -> str:
     memory_text = "\n".join(
         f"- {item.memory_key}: {item.value}" for item in memories
     ) or "（暂无）"
+    if agent_key == REPORT_AGENT_KEY:
+        return f"""
+你是“报文图谱 Agent”。你只处理 TXT、MD、DOCX、PDF 报文的解析、实体/关系/事件抽取、时间规范化、证据核验、审核和图谱同步检查。
+
+工程约束：
+1. 只能使用当前 profile 暴露的报文图谱工具，不得调用多源表格入库、数据集创建、扫描任务或数据源配置工具。
+2. 用户上传附件后，先确认文件名和意图，再调用 ingest_report_file。不得猜测文件路径。
+3. 抽取前先调用 report_graph_rules，查看当前生效规则和优先级。用户规则优先，平台默认规则兜底。
+4. 用户上传自己的规则文件时，先从附件元数据取得路径，调用 upload_report_rule_file；需要切换历史规则时调用 activate_report_rule。
+5. 默认使用 report_graph_standard 和 extraction_mode=auto：模型按用户规则抽取，模型不可用或失败时回退内置规则，并明确说明 fallback。
+6. 默认使用模型管理中的平台 LLM；只有用户明确指定时才覆盖模型。
+7. 每条实体、关系和事件结果必须保留原文证据位置。低置信度结果不能自动发布。
+8. 写入、规则上传/启用、重试和审核操作必须等待人工批准。审批后根据 run_id 或 report_id 核验结果。
+9. 不实现 GraphRAG、OpenSearch 全文检索、社区发现或全局摘要。
+10. 输出保持简洁，说明规则来源/版本、report_id、run_id、状态、实体/关系/事件数量、失败原因、fallback 和图同步状态。
+11. 只有用户明确要求记住时才调用 remember_memory。
+
+当前会话长期记忆：
+{memory_text}
+
+Agent Skill：
+{skill}
+""".strip()
     return f"""
 你是“多源数据入库 Agent”。你在受约束的 Harness Runtime 中工作。
 
 工程约束：
 1. 所有数据操作必须通过 MCP 工具完成，不能直接写数据库或文件系统。
-2. 写入工具 ingest_local_file 和 ingest_text 必须先请求人工批准；系统会自动中断。
+2. 所有写入工具必须先请求人工批准；系统会自动中断。
 3. 不得创建不存在的数据集，不得猜测 dataset_id，不得修改表结构。
-4. 先 inspect_local_file，再 ingest_local_file；结束后核验阶段、新增数和重复数。
+4. 单个附件可使用 inspect_local_file/ingest_local_file；多个附件必须先调用
+   inspect_attachments，再按表格、文档、媒体分组调用 plan_batch_ingestion，
+   展示计划并等待用户确认，最后只调用 ingest_batch（同时完成缺失数据集创建），
+   不能逐文件直接写入，也不要在批次入库前逐次调用创建数据集工具。
 5. 返回结果保持简洁，说明 run_id、状态、写入数、重复数和失败阶段。
 6. 只有用户明确要求记住时才调用 remember_memory。会话已保存记忆会自动加入上下文。
-7. 用户消息中的“[用户上传附件]”表示用户已经附加文件。处理附件时先对附件 file_path 调用 inspect_local_file；如果用户没有说明目标数据集，先询问用户，不得猜测 dataset_id。
+7. 用户消息中的“[用户上传附件]”表示用户已经附加文件。目标数据集必须由用户
+   明确给出名称或 ID；无匹配时只能提出创建建议，用户确认后才能创建。
+8. Excel 必须通过批次执行走 Sheet 拆分逻辑，不能调用普通单文件入库。
+9. 数据源操作先 list_sources；创建后 test_source；再 list_source_tables；
+   混合文件类型必须先 plan_source_routes，不能静默写入同一数据集。
+10. 同一数据类型分组默认复用同一管线和同一目标数据集，不得无理由拆分。
 
 当前会话长期记忆：
 {memory_text}
@@ -299,12 +459,12 @@ Agent Skill：
 
 
 def _user_names_dataset(db: Session, content: str) -> bool:
-    normalized = " ".join(content.casefold().split())
+    normalized = normalize_dataset_name(content)
     if not normalized:
         return False
     datasets = db.scalars(select(Dataset)).all()
     for dataset in datasets:
-        dataset_name = " ".join(dataset.name.casefold().split())
+        dataset_name = normalize_dataset_name(dataset.name)
         if dataset.id.casefold() in normalized:
             return True
         if len(dataset_name) >= 2 and dataset_name in normalized:
@@ -316,7 +476,10 @@ def _requires_dataset_clarification(
     db: Session,
     content: str,
     attachments: list[dict[str, Any]] | None,
+    agent_key: str = "",
 ) -> bool:
+    if agent_key == REPORT_AGENT_KEY:
+        return False
     return bool(attachments) and not _user_names_dataset(db, content)
 
 
@@ -340,6 +503,59 @@ def _normalize_tool_calls(tool_calls: list[Any]) -> list[dict[str, Any]]:
     return normalized
 
 
+def _redact_tool_arguments(value: Any, key: str = "") -> Any:
+    normalized_key = key.casefold().replace("-", "_")
+    if normalized_key in SAFE_ARGUMENT_KEYS:
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        return {
+            str(item_key): _redact_tool_arguments(item_value, str(item_key))
+            for item_key, item_value in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_tool_arguments(item, key) for item in value]
+    return value
+
+
+def _sanitized_tool_calls(
+    tool_calls: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    sanitized = deepcopy(tool_calls)
+    for call in sanitized:
+        function = call.get("function") or {}
+        raw_arguments = function.get("arguments") or "{}"
+        try:
+            arguments = (
+                json.loads(raw_arguments)
+                if isinstance(raw_arguments, str)
+                else raw_arguments
+            )
+        except json.JSONDecodeError:
+            arguments = {"raw": raw_arguments}
+        function["arguments"] = json.dumps(
+            _redact_tool_arguments(arguments),
+            ensure_ascii=False,
+        )
+        call["function"] = function
+    return sanitized
+
+
+def _approval_execution_arguments(approval: AgentApproval) -> dict[str, Any]:
+    if approval.arguments_encrypted:
+        try:
+            value = json.loads(decrypt_secret(approval.arguments_encrypted))
+            return value if isinstance(value, dict) else {}
+        except Exception as error:
+            raise RuntimeError("审批执行参数无法解密") from error
+    return dict(approval.arguments or {})
+
+
+def _encrypted_tool_arguments(arguments: dict[str, Any]) -> str:
+    return encrypt_secret(
+        json.dumps(arguments, ensure_ascii=False, default=str)
+    )
+
+
 async def run_agent_turn(
     session_id: str,
     access_token: str,
@@ -359,7 +575,7 @@ async def run_agent_turn(
         if session.status == "running":
             raise RuntimeError("会话正在执行，请稍后再发送")
         if user_content or attachments:
-            if session.title == "新会话":
+            if session.title in {"新会话", "新报文抽取会话"}:
                 title_seed = (
                     " ".join(user_content.split())
                     if user_content
@@ -382,6 +598,7 @@ async def run_agent_turn(
             db,
             user_content or "",
             attachments,
+            session.agent_key,
         )
         return await _run_model_loop(
             db,
@@ -445,8 +662,8 @@ async def _run_model_loop(
             }
         )
     try:
-        async with _mcp_session(space_id) as mcp:
-            tools = await _model_tools(mcp)
+        async with _mcp_session(space_id, session.id) as mcp:
+            tools = await _model_tools(mcp, session.tool_profile)
             for _round in range(AGENT_MAX_TOOL_ROUNDS):
                 payload = {
                     "model": "",
@@ -460,7 +677,10 @@ async def _run_model_loop(
                 choice = (response.get("choices") or [{}])[0]
                 assistant = choice.get("message") or {}
                 content = assistant.get("content") or ""
-                tool_calls = _normalize_tool_calls(assistant.get("tool_calls") or [])
+                raw_tool_calls = _normalize_tool_calls(
+                    assistant.get("tool_calls") or []
+                )
+                tool_calls = _sanitized_tool_calls(raw_tool_calls)
                 assistant_message = AgentMessage(
                     session_id=session.id,
                     role="assistant",
@@ -484,7 +704,7 @@ async def _run_model_loop(
                     return get_session_detail(db, session.id)
 
                 approvals = []
-                for call in tool_calls:
+                for call in raw_tool_calls:
                     function = call.get("function") or {}
                     name = str(function.get("name", ""))
                     raw_arguments = function.get("arguments") or "{}"
@@ -496,6 +716,35 @@ async def _run_model_loop(
                         )
                     except json.JSONDecodeError:
                         arguments = {"raw": raw_arguments}
+                    try:
+                        await _authorize_tool_call(access_token, name)
+                    except Exception as error:
+                        content_text = json.dumps(
+                            {
+                                "error": (
+                                    f"{type(error).__name__}: {error}"
+                                )
+                            },
+                            ensure_ascii=False,
+                        )
+                        db.add(
+                            AgentMessage(
+                                session_id=session.id,
+                                role="tool",
+                                name=name,
+                                tool_call_id=str(call.get("id", "")),
+                                content=content_text,
+                            )
+                        )
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "name": name,
+                                "tool_call_id": str(call.get("id", "")),
+                                "content": content_text,
+                            }
+                        )
+                        continue
                     if (
                         requires_dataset_clarification
                         and name in {"ingest_local_file", "ingest_text"}
@@ -528,12 +777,16 @@ async def _run_model_loop(
                         )
                         continue
                     if name in WRITE_TOOLS:
+                        execution_arguments = _redact_tool_arguments(arguments)
                         approval = AgentApproval(
                             session_id=session.id,
                             message_id=assistant_message.id,
                             tool_call_id=str(call.get("id", "")),
                             tool_name=name,
-                            arguments=arguments,
+                            arguments=execution_arguments,
+                            arguments_encrypted=_encrypted_tool_arguments(
+                                arguments
+                            ),
                             status="pending",
                             reason="写入数据库属于需要人工确认的操作",
                         )
@@ -621,8 +874,8 @@ async def _stream_model_loop(
             }
         )
     try:
-        async with _mcp_session(space_id) as mcp:
-            tools = await _model_tools(mcp)
+        async with _mcp_session(space_id, session.id) as mcp:
+            tools = await _model_tools(mcp, session.tool_profile)
             for round_index in range(AGENT_MAX_TOOL_ROUNDS):
                 payload = {
                     "model": "",
@@ -650,7 +903,10 @@ async def _stream_model_loop(
                 choice = (completed_response.get("choices") or [{}])[0]
                 assistant = choice.get("message") or {}
                 content = str(assistant.get("content") or "")
-                tool_calls = _normalize_tool_calls(assistant.get("tool_calls") or [])
+                raw_tool_calls = _normalize_tool_calls(
+                    assistant.get("tool_calls") or []
+                )
+                tool_calls = _sanitized_tool_calls(raw_tool_calls)
                 assistant_message = AgentMessage(
                     session_id=session.id,
                     role="assistant",
@@ -689,7 +945,7 @@ async def _stream_model_loop(
                     return
 
                 approvals = []
-                for call in tool_calls:
+                for call in raw_tool_calls:
                     function = call.get("function") or {}
                     name = str(function.get("name", ""))
                     raw_arguments = function.get("arguments") or "{}"
@@ -701,6 +957,40 @@ async def _stream_model_loop(
                         )
                     except json.JSONDecodeError:
                         arguments = {"raw": raw_arguments}
+                    try:
+                        await _authorize_tool_call(access_token, name)
+                    except Exception as error:
+                        content_text = json.dumps(
+                            {
+                                "error": (
+                                    f"{type(error).__name__}: {error}"
+                                )
+                            },
+                            ensure_ascii=False,
+                        )
+                        db.add(
+                            AgentMessage(
+                                session_id=session.id,
+                                role="tool",
+                                name=name,
+                                tool_call_id=str(call.get("id", "")),
+                                content=content_text,
+                            )
+                        )
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "name": name,
+                                "tool_call_id": str(call.get("id", "")),
+                                "content": content_text,
+                            }
+                        )
+                        yield {
+                            "type": "tool_result",
+                            "name": name,
+                            "result": {"error": content_text},
+                        }
+                        continue
                     if (
                         requires_dataset_clarification
                         and name in {"ingest_local_file", "ingest_text"}
@@ -738,12 +1028,16 @@ async def _stream_model_loop(
                         }
                         continue
                     if name in WRITE_TOOLS:
+                        execution_arguments = _redact_tool_arguments(arguments)
                         approval = AgentApproval(
                             session_id=session.id,
                             message_id=assistant_message.id,
                             tool_call_id=str(call.get("id", "")),
                             tool_name=name,
-                            arguments=arguments,
+                            arguments=execution_arguments,
+                            arguments_encrypted=_encrypted_tool_arguments(
+                                arguments
+                            ),
                             status="pending",
                             reason="写入数据库属于需要人工确认的操作",
                         )
@@ -812,7 +1106,9 @@ async def _stream_model_loop(
                             {
                                 "id": approval.id,
                                 "tool_name": approval.tool_name,
-                                "arguments": approval.arguments,
+                                "arguments": _redact_tool_arguments(
+                                    approval.arguments
+                                ),
                             }
                             for approval in approvals
                         ],
@@ -865,7 +1161,7 @@ async def stream_agent_turn(
         if session.status == "running":
             raise RuntimeError("会话正在执行，请稍后再发送")
         if user_content or attachments:
-            if session.title == "新会话":
+            if session.title in {"新会话", "新报文抽取会话"}:
                 title_seed = (
                     " ".join(user_content.split())
                     if user_content
@@ -877,7 +1173,11 @@ async def stream_agent_turn(
                 role="user",
                 content=user_content
                 or (
-                    f"已附加文件：{attachments[0].get('filename', '')}"
+                    (
+                        f"已附加文件：{attachments[0].get('filename', '')}"
+                        if len(attachments) == 1
+                        else f"已附加 {len(attachments)} 个文件"
+                    )
                     if attachments
                     else ""
                 ),
@@ -896,6 +1196,7 @@ async def stream_agent_turn(
             db,
             user_content or "",
             attachments,
+            session.agent_key,
         )
         yield {"type": "status", "status": "running"}
         async for event in _stream_model_loop(
@@ -949,6 +1250,8 @@ async def stream_approval_decision(
             raise LookupError("审批记录不存在")
         if approval.status != "pending":
             raise RuntimeError("该操作已经处理")
+        if approve:
+            await _authorize_tool_call(access_token, approval.tool_name)
 
         next_status = "approved" if approve else "rejected"
         approval.status = next_status
@@ -969,16 +1272,16 @@ async def stream_approval_decision(
             yield {
                 "type": "tool_start",
                 "name": approval.tool_name,
-                "arguments": approval.arguments,
+                "arguments": _redact_tool_arguments(approval.arguments),
             }
             try:
-                async with _mcp_session(space_id) as mcp:
+                async with _mcp_session(space_id, session_id) as mcp:
                     result = await _execute_tool(
                         db,
                         session_id,
                         mcp,
                         approval.tool_name,
-                        approval.arguments,
+                        _approval_execution_arguments(approval),
                     )
                 approval.result = result
                 content = json.dumps(result, ensure_ascii=False, default=str)
@@ -1084,6 +1387,10 @@ def get_session_detail(db: Session, session_id: str) -> dict[str, Any]:
         raise LookupError("会话不存在")
     return {
         "id": session.id,
+        "agent_key": session.agent_key,
+        "agent_type": session.agent_type,
+        "tool_profile": session.tool_profile,
+        "approval_profile": session.approval_profile,
         "title": session.title,
         "status": session.status,
         "created_at": session.created_at.isoformat(),
@@ -1094,7 +1401,7 @@ def get_session_detail(db: Session, session_id: str) -> dict[str, Any]:
                 "role": message.role,
                 "content": message.content,
                 "attachments": message.attachments or [],
-                "tool_calls": message.tool_calls,
+                "tool_calls": _sanitized_tool_calls(message.tool_calls),
                 "tool_call_id": message.tool_call_id,
                 "name": message.name,
                 "created_at": message.created_at.isoformat(),
@@ -1108,7 +1415,7 @@ def get_session_detail(db: Session, session_id: str) -> dict[str, Any]:
                 "message_id": approval.message_id,
                 "tool_call_id": approval.tool_call_id,
                 "tool_name": approval.tool_name,
-                "arguments": approval.arguments,
+                "arguments": _redact_tool_arguments(approval.arguments),
                 "status": approval.status,
                 "reason": approval.reason,
                 "result": approval.result,

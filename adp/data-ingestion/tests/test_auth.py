@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from app.agent_api import current_access_token
+from app.agent_runtime import _authorize_tool_call
 from app.auth import error_response, required_operation
 from app.auth import CallerIdentity
 
@@ -37,8 +38,24 @@ class DataIngestionAuthTest(unittest.TestCase):
             "create",
         )
         self.assertEqual(
+            required_operation(request("POST", "/api/uploads/inspect")),
+            "view",
+        )
+        self.assertEqual(
             required_operation(request("POST", "/api/agent/sessions")),
             "agent_use",
+        )
+        self.assertEqual(
+            required_operation(
+                request("POST", "/api/agent/batches/plan-1/execute")
+            ),
+            "create",
+        )
+        self.assertEqual(
+            required_operation(
+                request("POST", "/api/agent/batches/plan-1/retry")
+            ),
+            "task_manage",
         )
         self.assertEqual(
             required_operation(request("POST", "/api/auto-scan/jobs")),
@@ -50,6 +67,16 @@ class DataIngestionAuthTest(unittest.TestCase):
         )
         self.assertEqual(
             required_operation(request("POST", "/api/sources/source-1/test")),
+            "modify",
+        )
+        self.assertEqual(
+            required_operation(
+                request("POST", "/api/source-routes/plan")
+            ),
+            "view",
+        )
+        self.assertEqual(
+            required_operation(request("POST", "/api/source-routes")),
             "modify",
         )
         self.assertEqual(
@@ -113,4 +140,30 @@ class DataIngestionAuthTest(unittest.TestCase):
                 current_access_token(incoming)
 
         self.assertEqual(raised.exception.status_code, 401)
+
+
+class AgentToolPermissionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_tool_permission_denial_is_enforced(self) -> None:
+        with (
+            patch("app.agent_runtime.AUTH_ENABLED", True),
+            patch(
+                "app.agent_runtime.introspect_token",
+                return_value=("alice", "studio"),
+            ),
+            patch(
+                "app.agent_runtime.check_permission",
+                return_value=False,
+            ) as permission,
+        ):
+            with self.assertRaisesRegex(PermissionError, "create"):
+                await _authorize_tool_call("token", "ingest_batch")
+        permission.assert_awaited_once_with("alice", "create")
+
+    async def test_local_memory_tool_does_not_require_remote_permission(self) -> None:
+        with (
+            patch("app.agent_runtime.AUTH_ENABLED", True),
+            patch("app.agent_runtime.introspect_token") as introspect,
+        ):
+            await _authorize_tool_call("", "remember_memory")
+        introspect.assert_not_called()
 

@@ -99,14 +99,14 @@ class RemoteAutoScanTest(unittest.TestCase):
                 "_ingest",
                 return_value=SimpleNamespace(status="success"),
             ) as ingest,
-            patch.object(scheduler, "_prune_missing_source_records") as prune,
+            patch.object(scheduler, "_reconcile_missing_objects") as reconcile,
         ):
             scheduler._scan_remote(FakeDb(), job, source, "default")
 
         transport.return_value.connect.assert_called_once()
         self.assertEqual(ingest.call_count, 1)
         self.assertEqual(ingest.call_args.kwargs["filename"], "file-20.csv")
-        prune.assert_called_once()
+        reconcile.assert_called_once()
 
     def test_sftp_recursive_scan_enters_child_directories(self) -> None:
         scheduler = AutoScanScheduler()
@@ -143,7 +143,7 @@ class RemoteAutoScanTest(unittest.TestCase):
                 "_ingest",
                 return_value=SimpleNamespace(status="success"),
             ) as ingest,
-            patch.object(scheduler, "_prune_missing_source_records"),
+            patch.object(scheduler, "_reconcile_missing_objects"),
         ):
             scheduler._scan_remote(FakeDb(), job, source, "default")
 
@@ -191,7 +191,7 @@ class RemoteAutoScanTest(unittest.TestCase):
             def rollback(self) -> None:
                 return None
 
-        def fail_scan(_db, current_job, _source, _space_id):
+        def fail_scan(_db, current_job, _source, _space_id, **_kwargs):
             current_job.last_error = "入库失败：测试错误"
 
         with (

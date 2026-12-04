@@ -1,0 +1,2786 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from hashlib import sha256
+from typing import Any, Iterable
+
+import httpx
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, aliased
+
+from ..models import utc_now
+from .alignment import canonical_entity_key
+from .graph_projection import (
+    GraphProjectionAdapter,
+    GraphProjectionError,
+    assertion_projection_payload,
+    entity_projection_payload,
+    outbox_event,
+    reconcile,
+    sync_status,
+)
+from .lexicon import normalize_term
+from .models import (
+    Assertion,
+    AssertionEvidence,
+    AssertionRelationMention,
+    AssertionRole,
+    AuditLog,
+    Entity,
+    EntityAlias,
+    EntityMention,
+    EntityMergeHistory,
+    EntityResolutionDecision,
+    EntitySplitHistory,
+    EventAlignment,
+    Evidence,
+    ExtractionRun,
+    GraphDeadLetter,
+    GraphOutbox,
+    GraphProjectionVersion,
+    GraphSyncState,
+    HardCase,
+    Predicate,
+    RelationLexicon,
+    RelationMention,
+    Report,
+    ReportAcl,
+    ReportChunk,
+    ReportEvent,
+    ReportVersion,
+    ReviewDecision,
+    TermLexicon,
+)
+from .schemas import (
+    ENTITY_TYPES,
+    EntityMergeRequest,
+    EntitySplitRequest,
+    HardCaseRequest,
+    LexiconEntryInput,
+    ReportAclRequest,
+    ReviewRequest,
+)
+from .security import (
+    Viewer,
+    audit,
+    can_review_report,
+    ensure_report_visible,
+    redact,
+    visible_report_ids,
+)
+
+
+def _dt(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.isoformat()
+
+
+def _page_result(
+    entries: list[dict[str, Any]],
+    *,
+    page: int,
+    page_size: int,
+    total: int,
+) -> dict[str, Any]:
+    return {
+        "entries": entries,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "next_cursor": None,
+    }
+
+
+def _visible_report_clause(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+):
+    visible = visible_report_ids(db, space_id=space_id, viewer=viewer)
+    return None if visible is None else Report.id.in_(visible)
+
+
+def _report_ids_from_clause(db: Session, *, space_id: str, viewer: Viewer):
+    visible = visible_report_ids(db, space_id=space_id, viewer=viewer)
+    return None if visible is None else visible
+
+
+def get_report(
+    db: Session,
+    *,
+    space_id: str,
+    report_id: str,
+    viewer: Viewer,
+) -> Report:
+    report = db.get(Report, report_id)
+    if report is None or report.space_id != space_id or report.deleted_at is not None:
+        raise LookupError("报文不存在")
+    ensure_report_visible(db, report, viewer)
+    return report
+
+
+def _latest_run(db: Session, report_id: str) -> ExtractionRun | None:
+    return db.scalar(
+        select(ExtractionRun)
+        .where(ExtractionRun.report_id == report_id)
+        .order_by(ExtractionRun.created_at.desc())
+        .limit(1)
+    )
+
+
+def _serialize_run(run: ExtractionRun | None) -> dict[str, Any] | None:
+    if run is None:
+        return None
+    return {
+        "id": run.id,
+        "status": run.status,
+        "stage": run.current_stage,
+        "stage_status": run.stage_status or {},
+        "pipeline_version": run.pipeline_version,
+        "model_version": run.model_version,
+        "prompt_version": run.prompt_version,
+        "lexicon_version": run.lexicon_version,
+        "ontology_version": run.ontology_version,
+        "counts": run.counts or {},
+        "warnings": run.warnings or [],
+        "error_message": run.error_message,
+        "retry_count": run.retry_count,
+        "started_at": _dt(run.started_at),
+        "finished_at": _dt(run.finished_at),
+        "created_at": _dt(run.created_at),
+    }
+
+
+def compare_extraction_runs(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    report_id: str,
+    left_run_id: str,
+    right_run_id: str,
+) -> dict[str, Any]:
+    get_report(
+        db,
+        space_id=space_id,
+        report_id=report_id,
+        viewer=viewer,
+    )
+    left = db.get(ExtractionRun, left_run_id)
+    right = db.get(ExtractionRun, right_run_id)
+    if (
+        left is None
+        or right is None
+        or left.space_id != space_id
+        or right.space_id != space_id
+        or left.report_id != report_id
+        or right.report_id != report_id
+    ):
+        raise LookupError("抽取运行不存在或不属于该报文")
+
+    def ids(run_id: str, model) -> set[str]:
+        return {
+            item.id
+            for item in db.scalars(
+                select(model).where(model.extraction_run_id == run_id)
+            ).all()
+        }
+
+    left_mentions = ids(left_run_id, EntityMention)
+    right_mentions = ids(right_run_id, EntityMention)
+    left_assertions = ids(left_run_id, Assertion)
+    right_assertions = ids(right_run_id, Assertion)
+    left_events = {
+        item.event_id
+        for item in db.scalars(
+            select(Assertion).where(
+                Assertion.extraction_run_id == left_run_id,
+                Assertion.event_id.is_not(None),
+            )
+        ).all()
+    }
+    right_events = {
+        item.event_id
+        for item in db.scalars(
+            select(Assertion).where(
+                Assertion.extraction_run_id == right_run_id,
+                Assertion.event_id.is_not(None),
+            )
+        ).all()
+    }
+    return {
+        "report_id": report_id,
+        "left": _serialize_run(left),
+        "right": _serialize_run(right),
+        "counts_delta": {
+            key: int((right.counts or {}).get(key, 0))
+            - int((left.counts or {}).get(key, 0))
+            for key in set(left.counts or {}) | set(right.counts or {})
+        },
+        "differences": {
+            "mentions_added": sorted(right_mentions - left_mentions),
+            "mentions_removed": sorted(left_mentions - right_mentions),
+            "assertions_added": sorted(right_assertions - left_assertions),
+            "assertions_removed": sorted(left_assertions - right_assertions),
+            "events_added": sorted(right_events - left_events),
+            "events_removed": sorted(left_events - right_events),
+        },
+    }
+
+
+def list_reports(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    page: int,
+    page_size: int,
+    q: str = "",
+    status: str = "",
+    report_type: str = "",
+) -> dict[str, Any]:
+    filters = [
+        Report.space_id == space_id,
+        Report.deleted_at.is_(None),
+    ]
+    visible_clause = _visible_report_clause(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+    )
+    if visible_clause is not None:
+        filters.append(visible_clause)
+    if q.strip():
+        pattern = f"%{q.strip()}%"
+        filters.append(
+            or_(
+                Report.title.ilike(pattern),
+                Report.issuer.ilike(pattern),
+                Report.receiver.ilike(pattern),
+            )
+        )
+    if status:
+        filters.append(Report.parse_status == status)
+    if report_type:
+        filters.append(Report.report_type == report_type)
+    total = db.scalar(select(func.count(Report.id)).where(*filters)) or 0
+    reports = list(
+        db.scalars(
+            select(Report)
+            .where(*filters)
+            .order_by(Report.created_at.desc(), Report.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+    )
+    entries = []
+    for report in reports:
+        run = _latest_run(db, report.id)
+        report_sync = db.scalar(
+            select(GraphOutbox)
+            .where(
+                GraphOutbox.space_id == space_id,
+                GraphOutbox.aggregate_type == "report",
+                GraphOutbox.aggregate_id == report.id,
+            )
+            .order_by(GraphOutbox.created_at.desc())
+            .limit(1)
+        )
+        entries.append(
+            {
+                "id": report.id,
+                "title": report.title,
+                "report_type": report.report_type,
+                "issuer": report.issuer,
+                "issuer_or_owner": report.issuer or report.owner_subject,
+                "classification": report.classification,
+                "security_scope": report.security_scope,
+                "parse_status": report.parse_status,
+                "parse_error": report.parse_error,
+                "issued_at": _dt(report.issued_at),
+                "received_at": _dt(report.received_at),
+                "created_at": _dt(report.created_at),
+                "page_count": report.page_count,
+                "current_version_id": report.current_version_id,
+                "latest_run": _serialize_run(run),
+                "entity_count": run.counts.get("entities", 0) if run else 0,
+                "relation_count": run.counts.get("assertions", 0) if run else 0,
+                "event_count": run.counts.get("events", 0) if run else 0,
+                "time_count": run.counts.get("relations", 0) if run else 0,
+                "graph_sync_status": (
+                    report_sync.status
+                    if report_sync is not None
+                    else "not_started"
+                ),
+            }
+        )
+    return _page_result(
+        entries,
+        page=page,
+        page_size=page_size,
+        total=int(total),
+    )
+
+
+def report_detail(
+    db: Session,
+    *,
+    space_id: str,
+    report_id: str,
+    viewer: Viewer,
+) -> dict[str, Any]:
+    report = get_report(
+        db,
+        space_id=space_id,
+        report_id=report_id,
+        viewer=viewer,
+    )
+    version = (
+        db.get(ReportVersion, report.current_version_id)
+        if report.current_version_id
+        else None
+    )
+    runs = list(
+        db.scalars(
+            select(ExtractionRun)
+            .where(ExtractionRun.report_id == report.id)
+            .order_by(ExtractionRun.created_at.desc())
+        ).all()
+    )
+    chunks = list(
+        db.scalars(
+            select(ReportChunk)
+            .where(ReportChunk.report_id == report.id)
+            .order_by(
+                ReportChunk.extraction_run_id.desc(),
+                ReportChunk.chunk_index.asc(),
+            )
+            .limit(100)
+        ).all()
+    )
+    mentions = list(
+        db.scalars(
+            select(EntityMention)
+            .where(EntityMention.report_id == report.id)
+            .order_by(EntityMention.created_at.asc())
+            .limit(500)
+        ).all()
+    )
+    assertions = list(
+        db.scalars(
+            select(Assertion)
+            .join(
+                ReportVersion,
+                ReportVersion.id == Assertion.report_version_id,
+            )
+            .where(ReportVersion.report_id == report.id)
+            .order_by(Assertion.occurred_at.desc(), Assertion.created_at.desc())
+            .limit(500)
+        ).all()
+    )
+    events = list(
+        db.scalars(
+            select(ReportEvent)
+            .join(Assertion, Assertion.event_id == ReportEvent.id)
+            .join(
+                ReportVersion,
+                ReportVersion.id == Assertion.report_version_id,
+            )
+            .where(
+                ReportVersion.report_id == report.id,
+                ReportEvent.deleted_at.is_(None),
+            )
+            .distinct()
+            .limit(500)
+        ).all()
+    )
+    reviews = list(
+        db.scalars(
+            select(ReviewDecision)
+            .where(
+                ReviewDecision.space_id == space_id,
+                ReviewDecision.target_id.in_(
+                    [
+                        *[item.id for item in mentions],
+                        *[item.id for item in assertions],
+                        *[item.id for item in events],
+                    ]
+                ),
+            )
+            .order_by(ReviewDecision.reviewed_at.desc())
+            .limit(100)
+        ).all()
+    )
+    return {
+        "id": report.id,
+        "title": report.title,
+        "report_type": report.report_type,
+        "issuer": report.issuer,
+        "receiver": report.receiver,
+        "classification": report.classification,
+        "security_scope": report.security_scope,
+        "parse_status": report.parse_status,
+        "parse_error": report.parse_error,
+        "source_uri": report.source_uri,
+        "file_fingerprint": report.file_fingerprint,
+        "media_type": report.media_type,
+        "page_count": report.page_count,
+        "issued_at": _dt(report.issued_at),
+        "received_at": _dt(report.received_at),
+        "created_at": _dt(report.created_at),
+        "version": (
+            {
+                "id": version.id,
+                "version_number": version.version_number,
+                "parser_version": version.parser_version,
+                "pipeline_version": version.pipeline_version,
+                "model_version": version.model_version,
+                "prompt_version": version.prompt_version,
+                "lexicon_version": version.lexicon_version,
+                "ontology_version": version.ontology_version,
+                "parse_metadata": version.parse_metadata or {},
+                "parse_warnings": version.parse_warnings or [],
+                "created_at": _dt(version.created_at),
+            }
+            if version
+            else None
+        ),
+        "runs": [_serialize_run(item) for item in runs],
+        "chunks": [
+            {
+                "id": item.id,
+                "chunk_index": item.chunk_index,
+                "page_start": item.page_start,
+                "page_end": item.page_end,
+                "paragraph_start": item.paragraph_start,
+                "paragraph_end": item.paragraph_end,
+                "char_start": item.char_start,
+                "char_end": item.char_end,
+                "text": item.text,
+                "metadata": item.chunk_metadata or {},
+            }
+            for item in chunks
+        ],
+        "mentions": [_serialize_mention(db, item) for item in mentions],
+        "assertions": [_serialize_assertion(db, item) for item in assertions],
+        "events": [_serialize_event(db, item) for item in events],
+        "review_items": [
+            {
+                "id": item.id,
+                "target_type": item.target_type,
+                "target_id": item.target_id,
+                "decision": item.decision,
+                "previous_status": item.previous_status,
+                "new_status": item.new_status,
+                "reason": item.reason,
+                "reviewer": item.reviewer,
+                "reviewed_at": _dt(item.reviewed_at),
+            }
+            for item in reviews
+        ],
+    }
+
+
+def _serialize_mention(db: Session, mention: EntityMention) -> dict[str, Any]:
+    entity = db.get(Entity, mention.entity_id) if mention.entity_id else None
+    evidence = db.get(Evidence, mention.evidence_id)
+    return {
+        "id": mention.id,
+        "surface_form": mention.surface_form,
+        "candidate_types": mention.candidate_types or [],
+        "normalized_form": mention.normalized_form,
+        "attributes": mention.attributes_json or {},
+        "entity_id": mention.entity_id,
+        "entity_name": entity.canonical_name if entity else None,
+        "alignment_method": mention.alignment_method,
+        "alignment_confidence": mention.alignment_confidence,
+        "confidence": mention.confidence,
+        "status": mention.status,
+        "evidence": _serialize_evidence(evidence),
+    }
+
+
+def _serialize_evidence(evidence: Evidence | None) -> dict[str, Any] | None:
+    if evidence is None:
+        return None
+    return {
+        "id": evidence.id,
+        "report_id": evidence.report_id,
+        "chunk_id": evidence.chunk_id,
+        "page_number": evidence.page_number,
+        "paragraph_number": evidence.paragraph_number,
+        "char_start": evidence.char_start,
+        "char_end": evidence.char_end,
+        "quote": evidence.quote,
+        "extraction_model": evidence.extraction_model,
+        "extraction_version": evidence.extraction_version,
+        "prompt_version": evidence.prompt_version,
+        "lexicon_version": evidence.lexicon_version,
+        "ontology_version": evidence.ontology_version,
+    }
+
+
+def _serialize_assertion(db: Session, assertion: Assertion) -> dict[str, Any]:
+    subject = db.get(Entity, assertion.subject_entity_id)
+    obj = db.get(Entity, assertion.object_entity_id) if assertion.object_entity_id else None
+    predicate = db.get(Predicate, assertion.predicate_id)
+    event = db.get(ReportEvent, assertion.event_id) if assertion.event_id else None
+    evidence_ids = list(
+        db.scalars(
+            select(AssertionEvidence.evidence_id)
+            .where(AssertionEvidence.assertion_id == assertion.id)
+            .limit(20)
+        ).all()
+    )
+    evidence = [
+        _serialize_evidence(db.get(Evidence, evidence_id))
+        for evidence_id in evidence_ids
+    ]
+    roles = [
+        {
+            "role_name": item.role_name,
+            "entity_id": item.entity_id,
+            "entity_name": (
+                db.get(Entity, item.entity_id).canonical_name
+                if item.entity_id and db.get(Entity, item.entity_id)
+                else ""
+            ),
+            "value": item.value or {},
+        }
+        for item in db.scalars(
+            select(AssertionRole).where(
+                AssertionRole.assertion_id == assertion.id
+            )
+        ).all()
+    ]
+    return {
+        "id": assertion.id,
+        "subject_entity_id": assertion.subject_entity_id,
+        "subject_name": subject.canonical_name if subject else "",
+        "predicate_id": assertion.predicate_id,
+        "predicate": predicate.canonical_name if predicate else "",
+        "object_entity_id": assertion.object_entity_id,
+        "object_name": obj.canonical_name if obj else "",
+        "event_id": assertion.event_id,
+        "event_title": event.title if event else "",
+        "valid_from": _dt(assertion.valid_from),
+        "valid_to": _dt(assertion.valid_to),
+        "occurred_at": _dt(assertion.occurred_at),
+        "observed_at": _dt(assertion.observed_at),
+        "reported_at": _dt(assertion.reported_at),
+        "processed_at": _dt(assertion.processed_at),
+        "lower_bound": _dt(assertion.lower_bound),
+        "upper_bound": _dt(assertion.upper_bound),
+        "time_granularity": assertion.time_granularity,
+        "time_raw_text": assertion.time_raw_text,
+        "timezone": assertion.timezone,
+        "modality": assertion.modality,
+        "source_stance": assertion.source_stance,
+        "reported_source": assertion.reported_source,
+        "certainty": assertion.certainty,
+        "confidence": assertion.confidence,
+        "credibility": assertion.credibility,
+        "status": assertion.status,
+        "evidence_count": assertion.evidence_count,
+        "support_count": assertion.support_count,
+        "contradict_count": assertion.contradict_count,
+        "version": assertion.version,
+        "graph_sync_status": assertion.graph_sync_status,
+        "roles": roles,
+        "evidence": evidence,
+    }
+
+
+def _serialize_event(db: Session, event: ReportEvent) -> dict[str, Any]:
+    location = (
+        db.get(Entity, event.location_entity_id)
+        if event.location_entity_id
+        else None
+    )
+    participants = [
+        db.get(Entity, entity_id)
+        for entity_id in event.participant_entity_ids or []
+    ]
+    return {
+        "id": event.id,
+        "event_type": event.event_type,
+        "title": event.title,
+        "time_start": _dt(event.time_start),
+        "time_end": _dt(event.time_end),
+        "time_granularity": event.time_granularity,
+        "location_entity_id": event.location_entity_id,
+        "location_name": location.canonical_name if location else "",
+        "participants": [
+            {
+                "id": item.id,
+                "name": item.canonical_name,
+                "entity_type": item.entity_type,
+            }
+            for item in participants
+            if item is not None
+        ],
+        "attributes": event.attributes_json or {},
+        "status": event.status,
+        "confidence": event.confidence,
+        "review_status": event.review_status,
+        "version": event.version,
+    }
+
+
+def list_entities(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    page: int,
+    page_size: int,
+    q: str = "",
+    entity_type: str = "",
+    status: str = "",
+    report_id: str = "",
+    include_attributes: bool = False,
+) -> dict[str, Any]:
+    statement = select(Entity).where(
+        Entity.space_id == space_id,
+        Entity.deleted_at.is_(None),
+    )
+    if q.strip():
+        pattern = f"%{q.strip()}%"
+        statement = statement.where(
+            or_(
+                Entity.canonical_name.ilike(pattern),
+                Entity.canonical_key.ilike(pattern),
+            )
+        )
+    if entity_type:
+        statement = statement.where(Entity.entity_type == entity_type)
+    if status:
+        statement = statement.where(Entity.status == status)
+    if report_id:
+        get_report(
+            db,
+            space_id=space_id,
+            report_id=report_id,
+            viewer=viewer,
+        )
+        statement = statement.where(
+            Entity.id.in_(
+                select(EntityMention.entity_id).where(
+                    EntityMention.report_id == report_id,
+                    EntityMention.entity_id.is_not(None),
+                )
+            )
+        )
+    else:
+        visible = _report_ids_from_clause(
+            db,
+            space_id=space_id,
+            viewer=viewer,
+        )
+        if visible is not None:
+            statement = statement.where(
+                Entity.id.in_(
+                    select(EntityMention.entity_id).where(
+                        EntityMention.report_id.in_(visible)
+                    )
+                )
+            )
+    total = db.scalar(select(func.count()).select_from(statement.subquery())) or 0
+    entities = list(
+        db.scalars(
+            statement.order_by(
+                Entity.updated_at.desc(),
+                Entity.canonical_name.asc(),
+            )
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+    )
+    entries = []
+    for entity in entities:
+        aliases = list(
+            db.scalars(
+                select(EntityAlias.alias)
+                .where(EntityAlias.entity_id == entity.id)
+                .order_by(EntityAlias.created_at.asc())
+                .limit(50)
+            ).all()
+        )
+        source_report_count = db.scalar(
+            select(func.count(func.distinct(EntityMention.report_id))).where(
+                EntityMention.entity_id == entity.id
+            )
+        ) or 0
+        relation_count = db.scalar(
+            select(func.count(Assertion.id)).where(
+                Assertion.space_id == space_id,
+                or_(
+                    Assertion.subject_entity_id == entity.id,
+                    Assertion.object_entity_id == entity.id,
+                ),
+            )
+        ) or 0
+        entry = {
+                "id": entity.id,
+                "entity_type": entity.entity_type,
+                "canonical_name": entity.canonical_name,
+                "canonical_key": entity.canonical_key,
+                "aliases": aliases,
+                "status": entity.status,
+                "review_status": entity.review_status,
+                "confidence": entity.confidence,
+                "source_report_count": source_report_count,
+                "relation_count": relation_count,
+                "graph_sync_status": entity.graph_sync_status,
+                "version": entity.version,
+                "updated_at": _dt(entity.updated_at),
+            }
+        if include_attributes:
+            entry["attributes"] = entity.attributes_json or {}
+        entries.append(entry)
+    return _page_result(
+        entries,
+        page=page,
+        page_size=page_size,
+        total=int(total),
+    )
+
+
+def entity_detail(
+    db: Session,
+    *,
+    space_id: str,
+    entity_id: str,
+    viewer: Viewer,
+) -> dict[str, Any]:
+    entity = db.get(Entity, entity_id)
+    if entity is None or entity.space_id != space_id or entity.deleted_at is not None:
+        raise LookupError("实体不存在")
+    visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
+    mention_filters = [
+        EntityMention.space_id == space_id,
+        EntityMention.entity_id == entity.id,
+    ]
+    if visible is not None:
+        mention_filters.append(EntityMention.report_id.in_(visible))
+    mentions = list(
+        db.scalars(
+            select(EntityMention)
+            .where(*mention_filters)
+            .order_by(EntityMention.created_at.desc())
+            .limit(200)
+        ).all()
+    )
+    if visible is not None and not mentions and entity.status != "merged":
+        raise LookupError("实体不存在")
+    assertions = list(
+        db.scalars(
+            select(Assertion)
+            .where(
+                Assertion.space_id == space_id,
+                or_(
+                    Assertion.subject_entity_id == entity.id,
+                    Assertion.object_entity_id == entity.id,
+                ),
+            )
+            .order_by(Assertion.occurred_at.desc())
+            .limit(200)
+        ).all()
+    )
+    aliases = list(
+        db.scalars(
+            select(EntityAlias)
+            .where(EntityAlias.entity_id == entity.id)
+            .order_by(EntityAlias.created_at.asc())
+        ).all()
+    )
+    decisions = list(
+        db.scalars(
+            select(EntityResolutionDecision)
+            .where(EntityResolutionDecision.source_entity_id == entity.id)
+            .order_by(EntityResolutionDecision.created_at.desc())
+            .limit(20)
+        ).all()
+    )
+    report_ids = {item.report_id for item in mentions}
+    classifications = {
+        item.classification
+        for item in (
+            db.get(Report, report_id)
+            for report_id in report_ids
+        )
+        if item is not None
+    }
+    classification = (
+        "top_secret"
+        if "top_secret" in classifications
+        else "secret"
+        if "secret" in classifications
+        else "internal"
+    )
+    return {
+        **next(
+            (
+                item
+                for item in list_entities(
+                    db,
+                    space_id=space_id,
+                    viewer=viewer,
+                    page=1,
+                    page_size=1,
+                    q=entity.canonical_name,
+                )["entries"]
+                if item["id"] == entity.id
+            ),
+            {
+                "id": entity.id,
+                "entity_type": entity.entity_type,
+                "canonical_name": entity.canonical_name,
+                "status": entity.status,
+                "confidence": entity.confidence,
+            },
+        ),
+        "aliases": [
+            {
+                "id": item.id,
+                "alias": item.alias,
+                "alias_type": item.alias_type,
+                "scope": item.scope,
+                "valid_from": _dt(item.valid_from),
+                "valid_to": _dt(item.valid_to),
+                "confidence": item.confidence,
+                "review_status": item.review_status,
+            }
+            for item in aliases
+        ],
+        "attributes": redact(
+            entity.attributes_json or {},
+            classification=classification,
+            viewer=viewer,
+        ),
+        "mentions": [_serialize_mention(db, item) for item in mentions],
+        "assertions": [_serialize_assertion(db, item) for item in assertions],
+        "resolution_decisions": [
+            {
+                "id": item.id,
+                "selected_entity_id": item.selected_entity_id,
+                "decision": item.decision,
+                "confidence": item.confidence,
+                "automatic": item.automatic,
+                "rationale": item.rationale,
+                "review_status": item.review_status,
+                "created_at": _dt(item.created_at),
+            }
+            for item in decisions
+        ],
+    }
+
+
+def list_assertions(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    page: int,
+    page_size: int,
+    predicate: str = "",
+    subject_entity_id: str = "",
+    object_entity_id: str = "",
+    status: str = "",
+    q: str = "",
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+) -> dict[str, Any]:
+    statement = select(Assertion).where(Assertion.space_id == space_id)
+    visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
+    if visible is not None:
+        statement = statement.where(
+            Assertion.report_version_id.in_(
+                select(ReportVersion.id).where(
+                    ReportVersion.report_id.in_(visible)
+                )
+            )
+        )
+    if predicate:
+        statement = statement.join(
+            Predicate,
+            Predicate.id == Assertion.predicate_id,
+        ).where(Predicate.canonical_name == predicate)
+    if subject_entity_id:
+        statement = statement.where(
+            Assertion.subject_entity_id == subject_entity_id
+        )
+    if object_entity_id:
+        statement = statement.where(
+            Assertion.object_entity_id == object_entity_id
+        )
+    if status:
+        statement = statement.where(Assertion.status == status)
+    if start_at:
+        statement = statement.where(
+            or_(
+                Assertion.occurred_at >= start_at,
+                Assertion.valid_to >= start_at,
+            )
+        )
+    if end_at:
+        statement = statement.where(
+            or_(
+                Assertion.occurred_at <= end_at,
+                Assertion.valid_from <= end_at,
+            )
+        )
+    if q.strip():
+        pattern = f"%{q.strip()}%"
+        statement = statement.where(
+            or_(
+                Assertion.time_raw_text.ilike(pattern),
+                Assertion.reported_source.ilike(pattern),
+            )
+        )
+    total = db.scalar(select(func.count()).select_from(statement.subquery())) or 0
+    assertions = list(
+        db.scalars(
+            statement.order_by(
+                Assertion.occurred_at.desc(),
+                Assertion.created_at.desc(),
+            )
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+    )
+    return _page_result(
+        [_serialize_assertion(db, item) for item in assertions],
+        page=page,
+        page_size=page_size,
+        total=int(total),
+    )
+
+
+def assertion_detail(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    assertion_id: str,
+) -> dict[str, Any]:
+    assertion = db.get(Assertion, assertion_id)
+    if assertion is None or assertion.space_id != space_id:
+        raise LookupError("关系事实不存在")
+    version = db.get(ReportVersion, assertion.report_version_id)
+    report = db.get(Report, version.report_id) if version else None
+    if report is None:
+        raise LookupError("关系事实来源报文不存在")
+    ensure_report_visible(db, report, viewer)
+    return _serialize_assertion(db, assertion)
+
+
+def list_events(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    page: int,
+    page_size: int,
+    q: str = "",
+    status: str = "",
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+) -> dict[str, Any]:
+    statement = select(ReportEvent).where(
+        ReportEvent.space_id == space_id,
+        ReportEvent.deleted_at.is_(None),
+    )
+    visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
+    if visible is not None:
+        statement = statement.where(
+            ReportEvent.id.in_(
+                select(Assertion.event_id)
+                .join(
+                    ReportVersion,
+                    ReportVersion.id == Assertion.report_version_id,
+                )
+                .where(
+                    ReportVersion.report_id.in_(visible),
+                    Assertion.event_id.is_not(None),
+                )
+            )
+        )
+    if q.strip():
+        statement = statement.where(
+            ReportEvent.title.ilike(f"%{q.strip()}%")
+        )
+    if status:
+        statement = statement.where(ReportEvent.review_status == status)
+    if start_at:
+        statement = statement.where(ReportEvent.time_end >= start_at)
+    if end_at:
+        statement = statement.where(ReportEvent.time_start <= end_at)
+    total = db.scalar(select(func.count()).select_from(statement.subquery())) or 0
+    events = list(
+        db.scalars(
+            statement.order_by(
+                ReportEvent.time_start.desc(),
+                ReportEvent.created_at.desc(),
+            )
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+    )
+    return _page_result(
+        [_serialize_event(db, item) for item in events],
+        page=page,
+        page_size=page_size,
+        total=int(total),
+    )
+
+
+def event_detail(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    event_id: str,
+) -> dict[str, Any]:
+    event = db.get(ReportEvent, event_id)
+    if event is None or event.space_id != space_id:
+        raise LookupError("事件不存在")
+    assertion = db.scalar(
+        select(Assertion).where(
+            Assertion.space_id == space_id,
+            Assertion.event_id == event.id,
+        ).limit(1)
+    )
+    version = (
+        db.get(ReportVersion, assertion.report_version_id)
+        if assertion is not None
+        else None
+    )
+    report = db.get(Report, version.report_id) if version else None
+    if report is not None:
+        ensure_report_visible(db, report, viewer)
+    return _serialize_event(db, event)
+
+
+def timeline(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    report_id: str = "",
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+) -> dict[str, Any]:
+    assertion_statement = select(Assertion).where(Assertion.space_id == space_id)
+    if report_id:
+        report = get_report(
+            db,
+            space_id=space_id,
+            report_id=report_id,
+            viewer=viewer,
+        )
+        assertion_statement = assertion_statement.where(
+            Assertion.report_version_id.in_(
+                select(ReportVersion.id).where(
+                    ReportVersion.report_id == report.id
+                )
+            )
+        )
+    else:
+        visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
+        if visible is not None:
+            assertion_statement = assertion_statement.where(
+                Assertion.report_version_id.in_(
+                    select(ReportVersion.id).where(
+                        ReportVersion.report_id.in_(visible)
+                    )
+                )
+            )
+    if start_at:
+        assertion_statement = assertion_statement.where(
+            Assertion.valid_to >= start_at
+        )
+    if end_at:
+        assertion_statement = assertion_statement.where(
+            Assertion.valid_from <= end_at
+        )
+    assertions = list(
+        db.scalars(
+            assertion_statement.order_by(Assertion.occurred_at.asc()).limit(1000)
+        ).all()
+    )
+    items = []
+    seen_events: set[str] = set()
+    for assertion in assertions:
+        if assertion.event_id and assertion.event_id not in seen_events:
+            seen_events.add(assertion.event_id)
+            event = db.get(ReportEvent, assertion.event_id)
+            if event:
+                items.append(
+                    {
+                        "kind": "event",
+                        "id": event.id,
+                        "title": event.title,
+                        "start": _dt(event.time_start),
+                        "end": _dt(event.time_end),
+                        "granularity": event.time_granularity,
+                        "confidence": event.confidence,
+                        "status": event.review_status,
+                    }
+                )
+        items.append(
+            {
+                "kind": "assertion",
+                "id": assertion.id,
+                "title": _assertion_title(db, assertion),
+                "start": _dt(assertion.occurred_at or assertion.valid_from),
+                "end": _dt(assertion.valid_to or assertion.occurred_at),
+                "occurred_at": _dt(assertion.occurred_at),
+                "observed_at": _dt(assertion.observed_at),
+                "reported_at": _dt(assertion.reported_at),
+                "processed_at": _dt(assertion.processed_at),
+                "lower_bound": _dt(assertion.lower_bound),
+                "upper_bound": _dt(assertion.upper_bound),
+                "granularity": assertion.time_granularity,
+                "time_raw_text": assertion.time_raw_text,
+                "modality": assertion.modality,
+                "source_stance": assertion.source_stance,
+                "confidence": assertion.confidence,
+                "status": assertion.status,
+            }
+        )
+    items.sort(key=lambda item: item.get("start") or "")
+    return {"entries": items, "total": len(items), "next_cursor": None}
+
+
+def _assertion_title(db: Session, assertion: Assertion) -> str:
+    subject = db.get(Entity, assertion.subject_entity_id)
+    obj = db.get(Entity, assertion.object_entity_id) if assertion.object_entity_id else None
+    predicate = db.get(Predicate, assertion.predicate_id)
+    return (
+        f"{subject.canonical_name if subject else assertion.subject_entity_id} "
+        f"{predicate.canonical_name if predicate else assertion.predicate_id} "
+        f"{obj.canonical_name if obj else ''}"
+    ).strip()
+
+
+def evidence_detail(
+    db: Session,
+    *,
+    space_id: str,
+    evidence_id: str,
+    viewer: Viewer,
+) -> dict[str, Any]:
+    evidence = db.get(Evidence, evidence_id)
+    if evidence is None or evidence.space_id != space_id:
+        raise LookupError("证据不存在")
+    report = get_report(
+        db,
+        space_id=space_id,
+        report_id=evidence.report_id,
+        viewer=viewer,
+    )
+    chunk = db.get(ReportChunk, evidence.chunk_id)
+    return {
+        "evidence": _serialize_evidence(evidence),
+        "report": {
+            "id": report.id,
+            "title": report.title,
+            "source_uri": report.source_uri,
+            "classification": report.classification,
+        },
+        "chunk": {
+            "id": chunk.id,
+            "text": chunk.text,
+            "char_start": chunk.char_start,
+            "char_end": chunk.char_end,
+            "page_start": chunk.page_start,
+            "page_end": chunk.page_end,
+            "paragraph_start": chunk.paragraph_start,
+            "paragraph_end": chunk.paragraph_end,
+        }
+        if chunk
+        else None,
+    }
+
+
+def subgraph(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    entity_id: str,
+    hops: int = 1,
+    max_nodes: int = 100,
+    include_unreviewed: bool = False,
+    mode: str = "canonical",
+    relation_types: Iterable[str] = (),
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    graph_adapter: GraphProjectionAdapter | None = None,
+) -> dict[str, Any]:
+    entity = db.get(Entity, entity_id)
+    if entity is None or entity.space_id != space_id or entity.deleted_at is not None:
+        raise LookupError("实体不存在")
+    visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
+    if graph_adapter is not None and mode == "canonical" and visible is None:
+        try:
+            projected = graph_adapter.query_subgraph(
+                space_id=space_id,
+                entity_id=entity_id,
+                hops=hops,
+                max_nodes=max_nodes,
+            )
+            if projected.get("nodes"):
+                for edge in projected.get("edges", []):
+                    predicate = db.get(
+                        Predicate,
+                        str(edge.get("predicate_id") or ""),
+                    )
+                    if predicate is not None:
+                        edge["label"] = predicate.canonical_name
+                status = sync_status(db, space_id=space_id)
+                projected["projection"] = {
+                    "lag_seconds": status.lag_seconds,
+                    "failed": status.failed + status.dead_letter,
+                    "degraded": False,
+                }
+                return projected
+        except (
+            GraphProjectionError,
+            FileNotFoundError,
+            httpx.HTTPError,
+            KeyError,
+            ValueError,
+        ):
+            pass
+    allowed_statuses = (
+        {"published", "review", "candidate"}
+        if include_unreviewed
+        else {"published"}
+    )
+    allowed_entity_statuses = (
+        {"active", "candidate"}
+        if include_unreviewed
+        else {"active"}
+    )
+    relation_type_set = set(relation_types)
+    node_ids = {entity.id}
+    frontier = {entity.id}
+    selected_assertions: dict[str, Assertion] = {}
+    for _ in range(max(1, min(3, hops))):
+        if not frontier or len(node_ids) >= max_nodes:
+            break
+        edge_filters = [
+            Assertion.space_id == space_id,
+            Assertion.status.in_(allowed_statuses),
+            Assertion.deleted_at.is_(None),
+            or_(
+                Assertion.subject_entity_id.in_(frontier),
+                Assertion.object_entity_id.in_(frontier),
+            ),
+        ]
+        if mode != "evidence":
+            edge_filters.append(Assertion.confidence >= 0.72)
+        if relation_type_set:
+            edge_filters.append(
+                Assertion.predicate_id.in_(
+                    select(Predicate.id).where(
+                        Predicate.space_id == space_id,
+                        Predicate.canonical_name.in_(relation_type_set),
+                    )
+                )
+            )
+        if start_at:
+            edge_filters.append(Assertion.valid_to >= start_at)
+        if end_at:
+            edge_filters.append(Assertion.valid_from <= end_at)
+        if visible is not None:
+            edge_filters.append(
+                Assertion.report_version_id.in_(
+                    select(ReportVersion.id).where(
+                        ReportVersion.report_id.in_(visible)
+                    )
+                )
+            )
+        edges = list(
+            db.scalars(
+                select(Assertion)
+                .where(*edge_filters)
+                .order_by(Assertion.confidence.desc())
+                .limit(max_nodes)
+            ).all()
+        )
+        next_frontier: set[str] = set()
+        for edge in edges:
+            selected_assertions[edge.id] = edge
+            for value in (edge.subject_entity_id, edge.object_entity_id):
+                if value and value not in node_ids:
+                    boundary = db.get(Entity, value)
+                    if boundary and boundary.status in allowed_entity_statuses:
+                        node_ids.add(value)
+                        next_frontier.add(value)
+        frontier = next_frontier
+    nodes = []
+    for node_id in node_ids:
+        node = db.get(Entity, node_id)
+        if node is None:
+            continue
+        nodes.append(
+            {
+                "id": node.id,
+                "kind": "entity",
+                "label": node.canonical_name,
+                "entity_type": node.entity_type,
+                "status": node.status,
+                "confidence": node.confidence,
+            }
+        )
+    event_ids = {
+        assertion.event_id
+        for assertion in selected_assertions.values()
+        if assertion.event_id
+    }
+    for event_id in event_ids:
+        event = db.get(ReportEvent, event_id)
+        if event:
+            nodes.append(
+                {
+                    "id": event.id,
+                    "kind": "event",
+                    "label": event.title,
+                    "entity_type": "Event",
+                    "status": event.review_status,
+                    "confidence": event.confidence,
+                }
+            )
+    if mode == "evidence":
+        evidence_edges: list[dict[str, Any]] = []
+        evidence_ids = {
+            association.evidence_id
+            for assertion in selected_assertions.values()
+            for association in db.scalars(
+                select(AssertionEvidence).where(
+                    AssertionEvidence.assertion_id == assertion.id
+                )
+            ).all()
+        }
+        for evidence_id in evidence_ids:
+            evidence = db.get(Evidence, evidence_id)
+            if evidence:
+                chunk = db.get(ReportChunk, evidence.chunk_id)
+                report = db.get(Report, evidence.report_id)
+                if chunk:
+                    nodes.append(
+                        {
+                            "id": chunk.id,
+                            "kind": "report_chunk",
+                            "label": f"Chunk {chunk.chunk_index}",
+                            "entity_type": "ReportChunk",
+                            "status": "source",
+                            "confidence": 1.0,
+                        }
+                    )
+                    evidence_edges.append(
+                        {
+                            "id": f"{chunk.id}:evidence:{evidence.id}",
+                            "source": chunk.id,
+                            "target": evidence.id,
+                            "label": "EVIDENCE_FOR",
+                            "predicate_id": "",
+                            "assertion_id": "",
+                            "event_id": None,
+                            "kind": "direct",
+                            "occurred_at": None,
+                            "valid_from": None,
+                            "valid_to": None,
+                            "modality": "actual",
+                            "confidence": 1.0,
+                            "status": "source",
+                        }
+                    )
+                if report:
+                    if not any(item["id"] == report.id for item in nodes):
+                        nodes.append(
+                            {
+                                "id": report.id,
+                                "kind": "report",
+                                "label": report.title,
+                                "entity_type": "Report",
+                                "status": report.parse_status,
+                                "confidence": 1.0,
+                            }
+                        )
+                    if chunk:
+                        evidence_edges.append(
+                            {
+                                "id": f"{report.id}:contains:{chunk.id}",
+                                "source": report.id,
+                                "target": chunk.id,
+                                "label": "CONTAINS",
+                                "predicate_id": "",
+                                "assertion_id": "",
+                                "event_id": None,
+                                "kind": "direct",
+                                "occurred_at": None,
+                                "valid_from": None,
+                                "valid_to": None,
+                                "modality": "actual",
+                                "confidence": 1.0,
+                                "status": "source",
+                            }
+                        )
+                nodes.append(
+                    {
+                        "id": evidence.id,
+                        "kind": "evidence",
+                        "label": evidence.quote[:80],
+                        "entity_type": "Evidence",
+                        "status": "source",
+                        "confidence": 1.0,
+                    }
+                )
+        for assertion in selected_assertions.values():
+            nodes.append(
+                {
+                    "id": assertion.id,
+                    "kind": "assertion",
+                    "label": _assertion_title(db, assertion),
+                    "entity_type": "Assertion",
+                    "status": assertion.status,
+                    "confidence": assertion.confidence,
+                }
+            )
+            evidence_edges.extend(
+                [
+                    {
+                        "id": f"{assertion.subject_entity_id}:subject:{assertion.id}",
+                        "source": assertion.subject_entity_id,
+                        "target": assertion.id,
+                        "label": "SUBJECT",
+                        "predicate_id": assertion.predicate_id,
+                        "assertion_id": assertion.id,
+                        "event_id": assertion.event_id,
+                        "kind": "direct",
+                        "occurred_at": None,
+                        "valid_from": None,
+                        "valid_to": None,
+                        "modality": assertion.modality,
+                        "confidence": assertion.confidence,
+                        "status": assertion.status,
+                    },
+                    {
+                        "id": f"{assertion.id}:object:{assertion.object_entity_id or assertion.event_id}",
+                        "source": assertion.id,
+                        "target": assertion.object_entity_id or assertion.event_id,
+                        "label": "OBJECT" if assertion.object_entity_id else "REFERS_TO_EVENT",
+                        "predicate_id": assertion.predicate_id,
+                        "assertion_id": assertion.id,
+                        "event_id": assertion.event_id,
+                        "kind": "event" if assertion.event_id else "direct",
+                        "occurred_at": _dt(assertion.occurred_at),
+                        "valid_from": _dt(assertion.valid_from),
+                        "valid_to": _dt(assertion.valid_to),
+                        "modality": assertion.modality,
+                        "confidence": assertion.confidence,
+                        "status": assertion.status,
+                    },
+                ]
+            )
+            for association in db.scalars(
+                select(AssertionEvidence).where(
+                    AssertionEvidence.assertion_id == assertion.id
+                )
+            ).all():
+                evidence_edges.append(
+                    {
+                        "id": f"{assertion.id}:evidence:{association.evidence_id}",
+                        "source": assertion.id,
+                        "target": association.evidence_id,
+                        "label": "SUPPORTED_BY",
+                        "predicate_id": "",
+                        "assertion_id": assertion.id,
+                        "event_id": None,
+                        "kind": "direct",
+                        "occurred_at": None,
+                        "valid_from": None,
+                        "valid_to": None,
+                        "modality": "actual",
+                        "confidence": 1.0,
+                        "status": "source",
+                    }
+                )
+    graph_edges = []
+    for assertion in selected_assertions.values():
+        predicate = db.get(Predicate, assertion.predicate_id)
+        graph_edges.append(
+            {
+                "id": assertion.id,
+                "source": assertion.subject_entity_id,
+                "target": assertion.object_entity_id or assertion.event_id,
+                "label": predicate.canonical_name if predicate else "",
+                "predicate_id": assertion.predicate_id,
+                "assertion_id": assertion.id,
+                "event_id": assertion.event_id,
+                "kind": (
+                    "event"
+                    if assertion.event_id
+                    else "inferred"
+                    if assertion.confidence < 0.85
+                    else "direct"
+                ),
+                "occurred_at": _dt(assertion.occurred_at),
+                "valid_from": _dt(assertion.valid_from),
+                "valid_to": _dt(assertion.valid_to),
+                "modality": assertion.modality,
+                "confidence": assertion.confidence,
+                "status": assertion.status,
+            }
+        )
+    sync = sync_status(db, space_id=space_id)
+    if mode == "evidence":
+        graph_edges.extend(evidence_edges)
+    return {
+        "root_entity_id": entity_id,
+        "nodes": nodes,
+        "edges": graph_edges,
+        "truncated": len(node_ids) >= max_nodes,
+        "mode": mode,
+        "projection": {
+            "lag_seconds": sync.lag_seconds,
+            "failed": sync.failed + sync.dead_letter,
+            "degraded": sync.failed + sync.dead_letter > 0,
+        },
+    }
+
+
+def _find_report_for_target(
+    db: Session,
+    *,
+    target_type: str,
+    target_id: str,
+) -> Report:
+    if target_type == "entity":
+        mention = db.scalar(
+            select(EntityMention)
+            .where(EntityMention.entity_id == target_id)
+            .order_by(EntityMention.created_at.desc())
+            .limit(1)
+        )
+        report_id = mention.report_id if mention else ""
+    elif target_type in {"assertion", "time"}:
+        assertion = db.get(Assertion, target_id)
+        version = (
+            db.get(ReportVersion, assertion.report_version_id)
+            if assertion
+            else None
+        )
+        report_id = version.report_id if version else ""
+    elif target_type == "event":
+        assertion = db.scalar(
+            select(Assertion)
+            .where(Assertion.event_id == target_id)
+            .limit(1)
+        )
+        version = (
+            db.get(ReportVersion, assertion.report_version_id)
+            if assertion
+            else None
+        )
+        report_id = version.report_id if version else ""
+    elif target_type == "publish":
+        assertion = db.get(Assertion, target_id)
+        version = (
+            db.get(ReportVersion, assertion.report_version_id)
+            if assertion
+            else None
+        )
+        report_id = version.report_id if version else ""
+    else:
+        report_id = ""
+    report = db.get(Report, report_id) if report_id else None
+    if report is None:
+        raise LookupError("审核目标不存在")
+    return report
+
+
+def decide_review(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    payload: ReviewRequest,
+) -> dict[str, Any]:
+    report = _find_report_for_target(
+        db,
+        target_type=payload.target_type,
+        target_id=payload.target_id,
+    )
+    if report.space_id != space_id or not can_review_report(db, report, viewer):
+        raise PermissionError("无权审核该目标")
+    target: Entity | Assertion | ReportEvent | None = None
+    previous_status = ""
+    new_status = ""
+    if payload.target_type == "entity":
+        target = db.get(Entity, payload.target_id)
+        if target is None:
+            raise LookupError("实体不存在")
+        previous_status = target.review_status
+        _apply_entity_correction(db, target, payload)
+        if payload.decision in {"approve", "publish"}:
+            target.review_status = "approved"
+            target.status = "active"
+            new_status = "approved"
+            target.version += 1
+            _queue_entity(db, target, space_id=space_id)
+        elif payload.decision in {"reject", "withdraw"}:
+            target.review_status = "rejected"
+            target.status = "rejected"
+            new_status = "rejected"
+            target.version += 1
+            _queue_delete(
+                db,
+                space_id=space_id,
+                aggregate_type="entity",
+                aggregate_id=target.id,
+                version=target.version,
+            )
+        elif payload.decision.startswith("correct"):
+            target.review_status = "pending"
+            target.status = "candidate"
+            new_status = "candidate"
+            target.version += 1
+    elif payload.target_type in {"assertion", "time"}:
+        target = db.get(Assertion, payload.target_id)
+        if target is None:
+            raise LookupError("关系事实不存在")
+        previous_status = target.status
+        _apply_assertion_correction(db, target, payload)
+        if payload.decision in {"approve", "publish"}:
+            target.status = "published"
+            new_status = "published"
+            target.version += 1
+            target.graph_sync_status = "pending"
+            _queue_assertion(db, target, space_id=space_id)
+        elif payload.decision in {"reject", "withdraw"}:
+            target.status = "rejected" if payload.decision == "reject" else "withdrawn"
+            new_status = target.status
+            target.version += 1
+            target.graph_sync_status = "pending"
+            _queue_delete(
+                db,
+                space_id=space_id,
+                aggregate_type="assertion",
+                aggregate_id=target.id,
+                version=target.version,
+            )
+        elif payload.decision.startswith("correct"):
+            target.status = "review"
+            new_status = "review"
+            target.version += 1
+    elif payload.target_type == "event":
+        target = db.get(ReportEvent, payload.target_id)
+        if target is None:
+            raise LookupError("事件不存在")
+        previous_status = target.review_status
+        _apply_event_correction(db, target, payload)
+        if payload.decision in {"approve", "publish"}:
+            target.review_status = "approved"
+            target.status = "active"
+            new_status = "approved"
+            target.version += 1
+            _queue_event(db, target, space_id=space_id)
+        elif payload.decision in {"reject", "withdraw"}:
+            target.review_status = "rejected"
+            target.status = "rejected"
+            new_status = "rejected"
+            target.version += 1
+            _queue_delete(
+                db,
+                space_id=space_id,
+                aggregate_type="event",
+                aggregate_id=target.id,
+                version=target.version,
+            )
+        elif payload.decision.startswith("correct"):
+            target.review_status = "pending"
+            target.status = "candidate"
+            new_status = "candidate"
+            target.version += 1
+    elif payload.target_type == "publish":
+        target = db.get(Assertion, payload.target_id)
+        if target is None:
+            raise LookupError("发布目标不存在")
+        previous_status = target.status
+        target.status = (
+            "published"
+            if payload.decision in {"approve", "publish"}
+            else "withdrawn"
+        )
+        new_status = target.status
+        target.version += 1
+        target.graph_sync_status = "pending"
+        if target.status == "published":
+            _queue_assertion(db, target, space_id=space_id)
+        else:
+            _queue_delete(
+                db,
+                space_id=space_id,
+                aggregate_type="assertion",
+                aggregate_id=target.id,
+                version=target.version,
+            )
+    if target is None:
+        raise LookupError("审核目标不存在")
+    decision = ReviewDecision(
+        space_id=space_id,
+        target_type=payload.target_type,
+        target_id=payload.target_id,
+        decision=payload.decision,
+        previous_status=previous_status,
+        new_status=new_status,
+        reason=payload.reason,
+        reviewer=viewer.subject,
+    )
+    db.add(decision)
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action=f"report.review.{payload.decision}",
+        target_type=payload.target_type,
+        target_id=payload.target_id,
+        detail={
+            "previous_status": previous_status,
+            "new_status": new_status,
+            "reason": payload.reason,
+        },
+    )
+    db.commit()
+    db.refresh(decision)
+    return {
+        "id": decision.id,
+        "target_type": decision.target_type,
+        "target_id": decision.target_id,
+        "decision": decision.decision,
+        "previous_status": decision.previous_status,
+        "new_status": decision.new_status,
+        "reviewer": decision.reviewer,
+        "reviewed_at": _dt(decision.reviewed_at),
+    }
+
+
+def _apply_assertion_correction(
+    db: Session,
+    assertion: Assertion,
+    payload: ReviewRequest,
+) -> None:
+    correction = payload.correction
+    if payload.decision == "correct_direction":
+        assertion.subject_entity_id, assertion.object_entity_id = (
+            assertion.object_entity_id or assertion.subject_entity_id,
+            assertion.subject_entity_id,
+        )
+    if not correction:
+        return
+    for field in ("subject_entity_id", "object_entity_id"):
+        value = correction.get(field)
+        if isinstance(value, str) and value:
+            setattr(assertion, field, value)
+    predicate_name = str(correction.get("predicate") or "").strip()
+    if predicate_name:
+        predicate = db.scalar(
+            select(Predicate).where(
+                Predicate.space_id == assertion.space_id,
+                Predicate.canonical_name == predicate_name,
+            ).limit(1)
+        )
+        if predicate:
+            assertion.predicate_id = predicate.id
+            raw = str(correction.get("predicate_raw") or "").strip()
+            if raw and raw not in (predicate.examples or []):
+                predicate.examples = [*(predicate.examples or []), raw]
+                predicate.version += 1
+                previous_version = db.scalar(
+                    select(func.max(RelationLexicon.version)).where(
+                        RelationLexicon.space_id == assertion.space_id,
+                        RelationLexicon.surface_form == raw,
+                        RelationLexicon.scope == "default",
+                    )
+                ) or 0
+                db.add(
+                    RelationLexicon(
+                        space_id=assertion.space_id,
+                        surface_form=raw,
+                        canonical_predicate_name=predicate.canonical_name,
+                        inverse_predicate_id=predicate.inverse_predicate_id,
+                        source_type_constraint=predicate.source_type_constraint
+                        or [],
+                        target_type_constraint=predicate.target_type_constraint
+                        or [],
+                        scope="default",
+                        examples=[raw],
+                        negative_examples=[],
+                        review_status="approved",
+                        version=previous_version + 1,
+                    )
+                )
+    for field in (
+        "occurred_at",
+        "valid_from",
+        "valid_to",
+        "observed_at",
+        "reported_at",
+        "lower_bound",
+        "upper_bound",
+    ):
+        value = correction.get(field)
+        if isinstance(value, str) and value:
+            setattr(assertion, field, _parse_datetime(value))
+    for field in ("modality", "source_stance", "time_granularity", "timezone"):
+        value = correction.get(field)
+        if isinstance(value, str) and value:
+            setattr(assertion, field, value)
+    credibility = correction.get("credibility")
+    if isinstance(credibility, (int, float)):
+        assertion.credibility = max(0.0, min(1.0, float(credibility)))
+
+
+def _apply_entity_correction(
+    db: Session,
+    entity: Entity,
+    payload: ReviewRequest,
+) -> None:
+    correction = payload.correction
+    if not correction:
+        return
+    old_name = entity.canonical_name
+    new_type = str(correction.get("entity_type") or entity.entity_type)
+    new_name = str(correction.get("canonical_name") or entity.canonical_name)
+    if new_type not in ENTITY_TYPES:
+        raise ValueError(f"不支持的实体类型：{new_type}")
+    new_key = canonical_entity_key(new_type, new_name)
+    duplicate = db.scalar(
+        select(Entity.id).where(
+            Entity.space_id == entity.space_id,
+            Entity.entity_type == new_type,
+            Entity.canonical_key == new_key,
+            Entity.id != entity.id,
+        ).limit(1)
+    )
+    if duplicate:
+        raise ValueError("修正后的实体与现有实体重复，请先执行合并")
+    entity.entity_type = new_type
+    entity.canonical_name = new_name
+    entity.canonical_key = new_key
+    attributes = correction.get("attributes")
+    if isinstance(attributes, dict):
+        entity.attributes_json = {
+            **(entity.attributes_json or {}),
+            **attributes,
+        }
+    if old_name != new_name:
+        existing = db.scalar(
+            select(EntityAlias.id).where(
+                EntityAlias.entity_id == entity.id,
+                EntityAlias.alias == old_name,
+            ).limit(1)
+        )
+        if existing is None:
+            db.add(
+                EntityAlias(
+                    space_id=entity.space_id,
+                    entity_id=entity.id,
+                    alias=old_name,
+                    alias_type="corrected",
+                    confidence=1.0,
+                    review_status="approved",
+                )
+            )
+    surface = str(correction.get("lexicon_surface") or "").strip()
+    meaning = str(correction.get("lexicon_meaning") or "").strip()
+    if surface and meaning:
+        _append_lexicon_feedback(
+            db,
+            space_id=entity.space_id,
+            surface=surface,
+            meaning=meaning,
+            entity_type=new_type,
+        )
+
+
+def _apply_event_correction(
+    db: Session,
+    event: ReportEvent,
+    payload: ReviewRequest,
+) -> None:
+    correction = payload.correction
+    if not correction:
+        return
+    for field in ("time_start", "time_end"):
+        value = correction.get(field)
+        if isinstance(value, str) and value:
+            setattr(event, field, _parse_datetime(value))
+    location_entity_id = correction.get("location_entity_id")
+    if isinstance(location_entity_id, str):
+        event.location_entity_id = location_entity_id or None
+    title = correction.get("title")
+    if isinstance(title, str) and title.strip():
+        event.title = title.strip()
+
+
+def _append_lexicon_feedback(
+    db: Session,
+    *,
+    space_id: str,
+    surface: str,
+    meaning: str,
+    entity_type: str,
+) -> None:
+    previous_version = db.scalar(
+        select(func.max(TermLexicon.version)).where(
+            TermLexicon.space_id == space_id,
+            TermLexicon.surface_form == surface,
+            TermLexicon.scope == "default",
+        )
+    ) or 0
+    normalized_surface = normalize_term(surface)
+    latest = db.scalar(
+        select(TermLexicon)
+        .where(
+            TermLexicon.space_id == space_id,
+            TermLexicon.scope == "default",
+        )
+        .order_by(TermLexicon.version.desc())
+    )
+    if (
+        latest is not None
+        and normalize_term(latest.surface_form) == normalized_surface
+        and latest.canonical_meaning == meaning
+        and latest.entity_type == entity_type
+    ):
+        return
+    db.add(
+        TermLexicon(
+            space_id=space_id,
+            surface_form=surface,
+            canonical_meaning=meaning,
+            entity_type=entity_type,
+            aliases=[],
+            abbreviations=[],
+            phonetic_keys=[],
+            scope="default",
+            confidence=1.0,
+            examples=[],
+            negative_examples=[],
+            review_status="approved",
+            version=previous_version + 1,
+        )
+    )
+
+
+def _parse_datetime(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _queue_entity(db: Session, entity: Entity, *, space_id: str) -> None:
+    db.add(
+        outbox_event(
+            space_id=space_id,
+            aggregate_type="entity",
+            aggregate_id=entity.id,
+            operation="upsert",
+            version=entity.version,
+            payload=entity_projection_payload(entity),
+        )
+    )
+
+
+def _queue_event(db: Session, event: ReportEvent, *, space_id: str) -> None:
+    db.add(
+        outbox_event(
+            space_id=space_id,
+            aggregate_type="event",
+            aggregate_id=event.id,
+            operation="upsert",
+            version=event.version,
+            payload={
+                "space_id": space_id,
+                "id": event.id,
+                "kind": "event",
+                "event_type": event.event_type,
+                "title": event.title,
+                "time_start": event.time_start,
+                "time_end": event.time_end,
+                "participant_entity_ids": event.participant_entity_ids or [],
+                "version": event.version,
+            },
+        )
+    )
+
+
+def _queue_assertion(db: Session, assertion: Assertion, *, space_id: str) -> None:
+    db.add(
+        outbox_event(
+            space_id=space_id,
+            aggregate_type="assertion",
+            aggregate_id=assertion.id,
+            operation="upsert",
+            version=assertion.version,
+            payload=assertion_projection_payload(
+                assertion,
+                predicate_name=(
+                    db.get(Predicate, assertion.predicate_id).canonical_name
+                    if db.get(Predicate, assertion.predicate_id)
+                    else ""
+                ),
+            ),
+        )
+    )
+
+
+def _queue_delete(
+    db: Session,
+    *,
+    space_id: str,
+    aggregate_type: str,
+    aggregate_id: str,
+    version: int,
+) -> None:
+    db.add(
+        outbox_event(
+            space_id=space_id,
+            aggregate_type=aggregate_type,
+            aggregate_id=aggregate_id,
+            operation="delete",
+            version=version,
+            payload={
+                "space_id": space_id,
+                "id": aggregate_id,
+                "kind": aggregate_type,
+                "deleted": True,
+            },
+        )
+    )
+
+
+def merge_entities(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    payload: EntityMergeRequest,
+) -> dict[str, Any]:
+    if payload.source_entity_id == payload.target_entity_id:
+        raise ValueError("合并源和目标不能相同")
+    source = db.get(Entity, payload.source_entity_id)
+    target = db.get(Entity, payload.target_entity_id)
+    if (
+        source is None
+        or target is None
+        or source.space_id != space_id
+        or target.space_id != space_id
+    ):
+        raise LookupError("实体不存在")
+    report = _find_report_for_target(
+        db,
+        target_type="entity",
+        target_id=source.id,
+    )
+    if not can_review_report(db, report, viewer):
+        raise PermissionError("无权合并该实体")
+    mentions = list(
+        db.scalars(
+            select(EntityMention).where(
+                EntityMention.space_id == space_id,
+                EntityMention.entity_id == source.id,
+            )
+        ).all()
+    )
+    relation_count = db.scalar(
+        select(func.count(Assertion.id)).where(
+            Assertion.space_id == space_id,
+            or_(
+                Assertion.subject_entity_id == source.id,
+                Assertion.object_entity_id == source.id,
+                Assertion.speaker_entity_id == source.id,
+            ),
+        )
+    ) or 0
+    before = {
+        "source_name": source.canonical_name,
+        "target_name": target.canonical_name,
+        "mention_count": len(mentions),
+        "relation_count": relation_count,
+    }
+    for mention in mentions:
+        mention.entity_id = target.id
+    for assertion in db.scalars(
+        select(Assertion).where(
+            Assertion.space_id == space_id,
+            or_(
+                Assertion.subject_entity_id == source.id,
+                Assertion.object_entity_id == source.id,
+                Assertion.speaker_entity_id == source.id,
+            ),
+        )
+    ).all():
+        if assertion.subject_entity_id == source.id:
+            assertion.subject_entity_id = target.id
+        if assertion.object_entity_id == source.id:
+            assertion.object_entity_id = target.id
+        if assertion.speaker_entity_id == source.id:
+            assertion.speaker_entity_id = target.id
+        assertion.version += 1
+        assertion.graph_sync_status = "pending"
+        _queue_assertion(db, assertion, space_id=space_id)
+    for role in db.scalars(
+        select(AssertionRole).where(AssertionRole.entity_id == source.id)
+    ).all():
+        role.entity_id = target.id
+    old_alias = payload.redirection_alias.strip() or source.canonical_name
+    if not db.scalar(
+        select(EntityAlias.id).where(
+            EntityAlias.entity_id == target.id,
+            EntityAlias.alias == old_alias,
+        ).limit(1)
+    ):
+        db.add(
+            EntityAlias(
+                space_id=space_id,
+                entity_id=target.id,
+                alias=old_alias,
+                alias_type="merged_redirect",
+                confidence=1.0,
+                review_status="approved",
+            )
+        )
+    source.status = "merged"
+    source.review_status = "approved"
+    source.redirect_to_id = target.id
+    source.version += 1
+    target.version += 1
+    _queue_entity(db, target, space_id=space_id)
+    _queue_delete(
+        db,
+        space_id=space_id,
+        aggregate_type="entity",
+        aggregate_id=source.id,
+        version=source.version,
+    )
+    history = EntityMergeHistory(
+        space_id=space_id,
+        source_entity_id=source.id,
+        target_entity_id=target.id,
+        reason=payload.reason,
+        operator=viewer.subject,
+        affected_relation_count=int(relation_count),
+        before_snapshot=before,
+        after_snapshot={
+            "source_status": source.status,
+            "target_name": target.canonical_name,
+            "redirect_to_id": target.id,
+        },
+    )
+    db.add(history)
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.entity.merge",
+        target_type="entity",
+        target_id=source.id,
+        detail={"target_entity_id": target.id, "reason": payload.reason},
+    )
+    db.commit()
+    return {
+        "source_entity_id": source.id,
+        "target_entity_id": target.id,
+        "affected_mentions": len(mentions),
+        "affected_relations": int(relation_count),
+        "redirect_to_id": target.id,
+        "graph_source_version": source.version,
+        "graph_target_version": target.version,
+    }
+
+
+def split_entity(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    payload: EntitySplitRequest,
+) -> dict[str, Any]:
+    source = db.get(Entity, payload.source_entity_id)
+    if source is None or source.space_id != space_id:
+        raise LookupError("实体不存在")
+    report = _find_report_for_target(
+        db,
+        target_type="entity",
+        target_id=source.id,
+    )
+    if not can_review_report(db, report, viewer):
+        raise PermissionError("无权拆分该实体")
+    mentions = list(
+        db.scalars(
+            select(EntityMention).where(
+                EntityMention.space_id == space_id,
+                EntityMention.entity_id == source.id,
+                EntityMention.id.in_(payload.mention_ids),
+            )
+        ).all()
+    )
+    if len(mentions) != len(set(payload.mention_ids)):
+        raise ValueError("部分提及不属于该实体")
+    new_entity = Entity(
+        space_id=space_id,
+        entity_type=payload.entity_type,
+        canonical_name=payload.canonical_name,
+        canonical_key=canonical_entity_key(
+            payload.entity_type,
+            payload.canonical_name,
+        ),
+        attributes_json={},
+        status="active",
+        confidence=1.0,
+        review_status="approved",
+        version=1,
+    )
+    db.add(new_entity)
+    db.flush()
+    db.add(
+        EntityAlias(
+            space_id=space_id,
+            entity_id=new_entity.id,
+            alias=payload.canonical_name,
+            alias_type="canonical",
+            confidence=1.0,
+            review_status="approved",
+        )
+    )
+    mention_ids = {item.id for item in mentions}
+    for mention in mentions:
+        mention.entity_id = new_entity.id
+    affected_assertions: set[str] = set()
+    for association in db.scalars(
+        select(AssertionRelationMention)
+        .join(
+            RelationMention,
+            RelationMention.id == AssertionRelationMention.relation_mention_id,
+        )
+        .where(
+            or_(
+                RelationMention.subject_mention_id.in_(mention_ids),
+                RelationMention.object_mention_id.in_(mention_ids),
+            )
+        )
+    ).all():
+        assertion = db.get(Assertion, association.assertion_id)
+        relation = db.get(RelationMention, association.relation_mention_id)
+        if assertion is None or relation is None:
+            continue
+        if relation.subject_mention_id in mention_ids:
+            assertion.subject_entity_id = new_entity.id
+        if relation.object_mention_id in mention_ids:
+            assertion.object_entity_id = new_entity.id
+        assertion.version += 1
+        assertion.graph_sync_status = "pending"
+        affected_assertions.add(assertion.id)
+        _queue_assertion(db, assertion, space_id=space_id)
+    source.version += 1
+    _queue_entity(db, source, space_id=space_id)
+    _queue_entity(db, new_entity, space_id=space_id)
+    history = EntitySplitHistory(
+        space_id=space_id,
+        source_entity_id=source.id,
+        new_entity_id=new_entity.id,
+        mention_ids=sorted(mention_ids),
+        reason=payload.reason,
+        operator=viewer.subject,
+        affected_relation_count=len(affected_assertions),
+        before_snapshot={
+            "source_name": source.canonical_name,
+            "source_relation_count": db.scalar(
+                select(func.count(Assertion.id)).where(
+                    or_(
+                        Assertion.subject_entity_id == source.id,
+                        Assertion.object_entity_id == source.id,
+                    )
+                )
+            )
+            or 0,
+        },
+        after_snapshot={
+            "new_entity_id": new_entity.id,
+            "new_entity_name": new_entity.canonical_name,
+        },
+    )
+    db.add(history)
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.entity.split",
+        target_type="entity",
+        target_id=source.id,
+        detail={
+            "new_entity_id": new_entity.id,
+            "mention_ids": sorted(mention_ids),
+            "reason": payload.reason,
+        },
+    )
+    db.commit()
+    return {
+        "source_entity_id": source.id,
+        "new_entity_id": new_entity.id,
+        "affected_mentions": len(mentions),
+        "affected_relations": len(affected_assertions),
+    }
+
+
+def list_terms(
+    db: Session,
+    *,
+    space_id: str,
+    q: str = "",
+    page: int = 1,
+    page_size: int = 50,
+) -> dict[str, Any]:
+    filters = [TermLexicon.space_id == space_id]
+    if q.strip():
+        pattern = f"%{q.strip()}%"
+        filters.append(
+            or_(
+                TermLexicon.surface_form.ilike(pattern),
+                TermLexicon.canonical_meaning.ilike(pattern),
+            )
+        )
+    total = db.scalar(
+        select(func.count(TermLexicon.id)).where(*filters)
+    ) or 0
+    terms = list(
+        db.scalars(
+            select(TermLexicon)
+            .where(*filters)
+            .order_by(
+                TermLexicon.surface_form.asc(),
+                TermLexicon.version.desc(),
+            )
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+    )
+    return _page_result(
+        [_serialize_term(item) for item in terms],
+        page=page,
+        page_size=page_size,
+        total=int(total),
+    )
+
+
+def _serialize_term(term: TermLexicon) -> dict[str, Any]:
+    return {
+        "id": term.id,
+        "surface_form": term.surface_form,
+        "canonical_meaning": term.canonical_meaning,
+        "entity_type": term.entity_type,
+        "aliases": term.aliases or [],
+        "abbreviations": term.abbreviations or [],
+        "phonetic_keys": term.phonetic_keys or [],
+        "scope": term.scope,
+        "valid_from": _dt(term.valid_from),
+        "valid_to": _dt(term.valid_to),
+        "confidence": term.confidence,
+        "examples": term.examples or [],
+        "negative_examples": term.negative_examples or [],
+        "review_status": term.review_status,
+        "version": term.version,
+        "updated_at": _dt(term.updated_at),
+    }
+
+
+def create_term(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    payload: LexiconEntryInput,
+) -> dict[str, Any]:
+    previous_version = db.scalar(
+        select(func.max(TermLexicon.version)).where(
+            TermLexicon.space_id == space_id,
+            TermLexicon.surface_form == payload.surface_form,
+            TermLexicon.scope == payload.scope,
+        )
+    ) or 0
+    term = TermLexicon(
+        space_id=space_id,
+        surface_form=payload.surface_form,
+        canonical_meaning=payload.canonical_meaning,
+        entity_type=payload.entity_type,
+        aliases=payload.aliases,
+        abbreviations=payload.abbreviations,
+        phonetic_keys=payload.phonetic_keys,
+        scope=payload.scope,
+        valid_from=payload.valid_from,
+        valid_to=payload.valid_to,
+        confidence=payload.confidence,
+        examples=payload.examples,
+        negative_examples=payload.negative_examples,
+        review_status=payload.review_status,
+        version=previous_version + 1,
+    )
+    db.add(term)
+    db.flush()
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.lexicon.create",
+        target_type="term",
+        target_id=term.id,
+        detail={"surface_form": payload.surface_form, "version": term.version},
+    )
+    db.commit()
+    db.refresh(term)
+    return _serialize_term(term)
+
+
+def update_term(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    term_id: str,
+    payload: LexiconEntryInput,
+) -> dict[str, Any]:
+    term = db.get(TermLexicon, term_id)
+    if term is None or term.space_id != space_id:
+        raise LookupError("术语不存在")
+    requested = payload.model_copy(update={"surface_form": term.surface_form})
+    return create_term(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        payload=requested,
+    )
+
+
+def sync_overview(db: Session, *, space_id: str) -> dict[str, Any]:
+    status = sync_status(db, space_id=space_id)
+    return {
+        **status.__dict__,
+        "projection_versions": [
+            {
+                "id": item.id,
+                "version": item.version,
+                "status": item.status,
+                "summary": item.summary or {},
+                "error": item.error,
+                "started_at": _dt(item.started_at),
+                "activated_at": _dt(item.activated_at),
+                "finished_at": _dt(item.finished_at),
+            }
+            for item in db.scalars(
+                select(GraphProjectionVersion)
+                .where(GraphProjectionVersion.space_id == space_id)
+                .order_by(GraphProjectionVersion.started_at.desc())
+                .limit(20)
+            ).all()
+        ],
+    }
+
+
+def list_dead_letters(
+    db: Session,
+    *,
+    space_id: str,
+    page: int,
+    page_size: int,
+) -> dict[str, Any]:
+    filters = [
+        GraphDeadLetter.space_id == space_id,
+        GraphDeadLetter.replayed.is_(False),
+    ]
+    total = db.scalar(
+        select(func.count(GraphDeadLetter.id)).where(*filters)
+    ) or 0
+    entries = [
+        {
+            "id": item.id,
+            "outbox_id": item.outbox_id,
+            "aggregate_type": item.aggregate_type,
+            "aggregate_id": item.aggregate_id,
+            "version": item.version,
+            "error": item.error,
+            "retry_count": item.retry_count,
+            "created_at": _dt(item.created_at),
+        }
+        for item in db.scalars(
+            select(GraphDeadLetter)
+            .where(*filters)
+            .order_by(GraphDeadLetter.created_at.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+    ]
+    return _page_result(
+        entries,
+        page=page,
+        page_size=page_size,
+        total=int(total),
+    )
+
+
+def reconcile_projection(db: Session, *, space_id: str) -> dict[str, Any]:
+    return reconcile(db, space_id=space_id)
+
+
+def list_audit_logs(
+    db: Session,
+    *,
+    space_id: str,
+    page: int,
+    page_size: int,
+    action: str = "",
+) -> dict[str, Any]:
+    filters = [AuditLog.space_id == space_id]
+    if action:
+        filters.append(AuditLog.action == action)
+    total = db.scalar(select(func.count(AuditLog.id)).where(*filters)) or 0
+    entries = [
+        {
+            "id": item.id,
+            "actor": item.actor,
+            "action": item.action,
+            "target_type": item.target_type,
+            "target_id": item.target_id,
+            "detail": item.detail or {},
+            "trace_id": item.trace_id,
+            "created_at": _dt(item.created_at),
+        }
+        for item in db.scalars(
+            select(AuditLog)
+            .where(*filters)
+            .order_by(AuditLog.created_at.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+    ]
+    return _page_result(
+        entries,
+        page=page,
+        page_size=page_size,
+        total=int(total),
+    )
+
+
+def set_report_acl(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    report_id: str,
+    payload: ReportAclRequest,
+) -> dict[str, Any]:
+    report = db.get(Report, report_id)
+    if report is None or report.space_id != space_id:
+        raise LookupError("报文不存在")
+    if not viewer.is_admin and report.owner_subject != viewer.subject:
+        raise PermissionError("只有报文所有者或管理员可以配置访问权限")
+    acl = db.scalar(
+        select(ReportAcl).where(
+            ReportAcl.report_id == report_id,
+            ReportAcl.subject == payload.subject,
+        ).limit(1)
+    )
+    if acl is None:
+        acl = ReportAcl(
+            space_id=space_id,
+            report_id=report_id,
+            subject=payload.subject,
+        )
+        db.add(acl)
+    acl.can_view = payload.can_view
+    acl.can_review = payload.can_review
+    acl.can_export = payload.can_export
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.acl.set",
+        target_type="report",
+        target_id=report_id,
+        detail=payload.model_dump(),
+    )
+    db.commit()
+    return {
+        "id": acl.id,
+        "report_id": report_id,
+        "subject": acl.subject,
+        "can_view": acl.can_view,
+        "can_review": acl.can_review,
+        "can_export": acl.can_export,
+    }
+
+
+def report_acls(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    report_id: str,
+) -> list[dict[str, Any]]:
+    report = db.get(Report, report_id)
+    if report is None or report.space_id != space_id:
+        raise LookupError("报文不存在")
+    if not viewer.is_admin and report.owner_subject != viewer.subject:
+        raise PermissionError("只有报文所有者或管理员可以查看访问权限")
+    return [
+        {
+            "id": item.id,
+            "subject": item.subject,
+            "can_view": item.can_view,
+            "can_review": item.can_review,
+            "can_export": item.can_export,
+            "created_at": _dt(item.created_at),
+        }
+        for item in db.scalars(
+            select(ReportAcl)
+            .where(
+                ReportAcl.space_id == space_id,
+                ReportAcl.report_id == report_id,
+            )
+            .order_by(ReportAcl.created_at.asc())
+        ).all()
+    ]
+
+
+def create_hard_case(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    payload: HardCaseRequest,
+) -> dict[str, Any]:
+    report = None
+    if payload.report_id:
+        report = get_report(
+            db,
+            space_id=space_id,
+            report_id=payload.report_id,
+            viewer=viewer,
+        )
+    hard_case = HardCase(
+        space_id=space_id,
+        report_id=payload.report_id,
+        target_type=payload.target_type,
+        target_id=payload.target_id,
+        reason=payload.reason,
+        notes=payload.notes,
+        tags=payload.tags,
+        status="open",
+        created_by=viewer.subject,
+    )
+    db.add(hard_case)
+    db.flush()
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.hard_case.create",
+        target_type=payload.target_type,
+        target_id=payload.target_id,
+        detail={
+            "hard_case_id": hard_case.id,
+            "report_id": report.id if report else None,
+            "tags": payload.tags,
+        },
+    )
+    db.commit()
+    return _serialize_hard_case(hard_case)
+
+
+def list_hard_cases(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    status: str = "",
+    page: int = 1,
+    page_size: int = 20,
+) -> dict[str, Any]:
+    filters = [HardCase.space_id == space_id]
+    visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
+    if visible is not None:
+        filters.append(
+            or_(
+                HardCase.report_id.in_(visible),
+                HardCase.report_id.is_(None),
+            )
+        )
+    if status:
+        filters.append(HardCase.status == status)
+    total = db.scalar(select(func.count(HardCase.id)).where(*filters)) or 0
+    entries = [
+        _serialize_hard_case(item)
+        for item in db.scalars(
+            select(HardCase)
+            .where(*filters)
+            .order_by(HardCase.created_at.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+    ]
+    return _page_result(
+        entries,
+        page=page,
+        page_size=page_size,
+        total=int(total),
+    )
+
+
+def resolve_hard_case(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    hard_case_id: str,
+) -> dict[str, Any]:
+    hard_case = db.get(HardCase, hard_case_id)
+    if hard_case is None or hard_case.space_id != space_id:
+        raise LookupError("困难样本不存在")
+    hard_case.status = "resolved"
+    hard_case.resolved_at = utc_now()
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.hard_case.resolve",
+        target_type="hard_case",
+        target_id=hard_case.id,
+        detail={"target_type": hard_case.target_type, "target_id": hard_case.target_id},
+    )
+    db.commit()
+    return _serialize_hard_case(hard_case)
+
+
+def _serialize_hard_case(item: HardCase) -> dict[str, Any]:
+    return {
+        "id": item.id,
+        "report_id": item.report_id,
+        "target_type": item.target_type,
+        "target_id": item.target_id,
+        "reason": item.reason,
+        "notes": item.notes,
+        "tags": item.tags or [],
+        "status": item.status,
+        "created_by": item.created_by,
+        "created_at": _dt(item.created_at),
+        "resolved_at": _dt(item.resolved_at),
+    }

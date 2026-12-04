@@ -1,0 +1,399 @@
+from __future__ import annotations
+
+import fnmatch
+import posixpath
+import stat
+from ftplib import FTP, FTP_TLS
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from .config import MCP_ALLOWED_ROOTS
+from .data_source_service import resolved_source_config
+from .dataset_naming import data_type_group_for_dataset, data_type_group_for_file
+from .dataset_service import resolve_dataset_reference
+from .models import DataSource, DataSourceRoute, Dataset
+from .source_connectors import inspect_database_catalog, load_sftp_private_key
+
+
+MATCH_KEYS = {"file_type", "source_kind", "filename_pattern", "table_name"}
+FILE_TYPES = {
+    "csv",
+    "excel",
+    "pdf",
+    "document",
+    "image",
+    "video",
+    "tabular_group",
+    "document_group",
+    "media_group",
+}
+
+
+def route_signature(match: dict[str, Any]) -> str:
+    return "|".join(
+        f"{key}={str(match[key]).strip().casefold()}"
+        for key in sorted(match)
+        if str(match[key]).strip()
+    )
+
+
+def validate_route_match(match: dict[str, Any]) -> dict[str, Any]:
+    normalized = {
+        str(key).strip(): str(value).strip()
+        for key, value in (match or {}).items()
+        if str(key).strip() and str(value).strip()
+    }
+    unknown = set(normalized) - MATCH_KEYS
+    if unknown:
+        raise ValueError("不支持的匹配字段：" + "、".join(sorted(unknown)))
+    if not normalized:
+        raise ValueError("路由必须至少包含一个匹配条件")
+    file_type = normalized.get("file_type", "").casefold()
+    if file_type and file_type not in FILE_TYPES:
+        raise ValueError(f"不支持的文件类型匹配条件：{file_type}")
+    if file_type:
+        normalized["file_type"] = file_type
+    return normalized
+
+
+def plan_source_routes(
+    db: Session,
+    *,
+    source: DataSource,
+    routes: list[Any],
+) -> dict[str, Any]:
+    planned: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    signatures: set[str] = set()
+    for route in routes:
+        match = validate_route_match(
+            route.match.model_dump(exclude_none=True)
+            if hasattr(route.match, "model_dump")
+            else dict(route.match)
+        )
+        signature = route_signature(match)
+        if signature in signatures:
+            raise ValueError(f"存在重复路由条件：{signature}")
+        signatures.add(signature)
+        reference = route.target_dataset_id.strip() or route.target_dataset_ref.strip()
+        if not reference:
+            raise ValueError("路由必须明确指定目标数据集 ID 或名称")
+        resolved = resolve_dataset_reference(db, reference)
+        if resolved["status"] == "ambiguous":
+            raise ValueError("路由目标数据集名称存在多个候选，请改用数据集 ID")
+        if resolved["status"] != "resolved":
+            raise ValueError(f"路由目标数据集不存在：{reference}")
+        dataset: Dataset = resolved["dataset"]
+        if (
+            match.get("file_type")
+            and data_type_group_for_file(match["file_type"]) != "unknown"
+            and dataset.data_type
+            and data_type_group_for_file(match["file_type"])
+            not in {
+                data_type_group_for_dataset(dataset.data_type),
+                "mixed_group",
+            }
+        ):
+            warnings.append(
+                f"{signature} 的文件类型与数据集 {dataset.name} "
+                f"({dataset.data_type}) 可能不兼容"
+            )
+        planned.append(
+            {
+                "source_id": source.id,
+                "match": match,
+                "signature": signature,
+                "target_dataset_id": dataset.id,
+                "target_dataset_name": dataset.name,
+                "template_code": route.template_code.strip() or "auto",
+                "enabled": bool(route.enabled),
+            }
+        )
+    return {
+        "source_id": source.id,
+        "routes": planned,
+        "warnings": warnings,
+    }
+
+
+def create_source_routes(
+    db: Session,
+    *,
+    source: DataSource,
+    routes: list[Any],
+) -> list[DataSourceRoute]:
+    plan = plan_source_routes(db, source=source, routes=routes)
+    created: list[DataSourceRoute] = []
+    for planned in plan["routes"]:
+        existing = db.scalar(
+            select(DataSourceRoute).where(
+                DataSourceRoute.source_id == source.id,
+                DataSourceRoute.signature == planned["signature"],
+            )
+        )
+        if existing is not None:
+            existing.match = planned["match"]
+            existing.target_dataset_id = planned["target_dataset_id"]
+            existing.template_code = planned["template_code"]
+            existing.enabled = planned["enabled"]
+            created.append(existing)
+            continue
+        route = DataSourceRoute(
+            source_id=source.id,
+            match=planned["match"],
+            signature=planned["signature"],
+            target_dataset_id=planned["target_dataset_id"],
+            template_code=planned["template_code"],
+            enabled=planned["enabled"],
+        )
+        db.add(route)
+        created.append(route)
+    db.commit()
+    for route in created:
+        db.refresh(route)
+    return created
+
+
+def source_routes(db: Session, source_id: str) -> list[DataSourceRoute]:
+    return list(
+        db.scalars(
+            select(DataSourceRoute)
+            .where(DataSourceRoute.source_id == source_id)
+            .order_by(DataSourceRoute.created_at.asc())
+        ).all()
+    )
+
+
+def resolve_route(
+    db: Session,
+    *,
+    source_id: str,
+    file_type: str,
+    filename: str = "",
+    source_kind: str = "file",
+    table_name: str = "",
+) -> tuple[DataSourceRoute | None, list[str]]:
+    warnings: list[str] = []
+    candidates: list[tuple[int, DataSourceRoute]] = []
+    group = data_type_group_for_file(file_type)
+    for route in source_routes(db, source_id):
+        if not route.enabled:
+            continue
+        match = route.match or {}
+        if match.get("file_type") and match["file_type"] not in {file_type, group}:
+            continue
+        if (
+            match.get("source_kind")
+            and match["source_kind"].casefold() != source_kind.casefold()
+        ):
+            continue
+        if (
+            match.get("filename_pattern")
+            and not fnmatch.fnmatch(filename, match["filename_pattern"])
+        ):
+            continue
+        if match.get("table_name") and match["table_name"] != table_name:
+            continue
+        candidates.append((len(match), route))
+    if not candidates:
+        return None, warnings
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    if len(candidates) > 1 and candidates[0][0] == candidates[1][0]:
+        warnings.append("多个路由具有相同优先级，已按创建顺序选择第一条")
+    return candidates[0][1], warnings
+
+
+def route_scan_file(
+    db: Session,
+    *,
+    job: Any,
+    file_type: str,
+    filename: str,
+    table_name: str = "",
+) -> tuple[str, str]:
+    if job.routing_mode != "routes":
+        if not job.dataset_id:
+            raise ValueError("扫描任务缺少目标数据集")
+        template_code = (
+            job.template_code
+            if job.template_code != "auto"
+            else {
+                "csv": "tabular_standard",
+                "excel": "tabular_standard",
+                "pdf": "document_standard",
+                "document": "document_standard",
+                "image": "media_standard",
+                "video": "media_standard",
+            }.get(file_type, "document_standard")
+        )
+        return job.dataset_id, template_code
+    route, warnings = resolve_route(
+        db,
+        source_id=job.source_id,
+        file_type=file_type,
+        filename=filename,
+        source_kind=job.scan_type,
+        table_name=table_name,
+    )
+    if route is None:
+        raise ValueError(
+            f"混合类型扫描没有匹配路由：{filename or file_type}；"
+            "请先配置数据源路由"
+        )
+    if warnings:
+        job.last_error = "；".join(warnings)
+    return route.target_dataset_id, route.template_code
+
+
+def inspect_source_catalog(source: DataSource) -> dict[str, Any]:
+    config = resolved_source_config(source)
+    if source.source_type in {"mysql", "postgres", "postgresql"}:
+        catalog = inspect_database_catalog(
+            source.source_type,
+            config,
+        )
+        tables = list(catalog.get("tables") or [])
+        return {
+            "source_id": source.id,
+            "source_type": source.source_type,
+            "tables": tables[:200],
+            "schema_name": catalog.get("schema_name") or "",
+            "truncated": len(tables) > 200,
+        }
+    if source.source_type == "local_dir":
+        raw_path = str(config.get("path") or "").strip()
+        if not raw_path:
+            raise ValueError("本地目录数据源缺少 path")
+        root = Path(raw_path).expanduser().resolve()
+        allowed = [
+            Path(item).expanduser().resolve()
+            for item in MCP_ALLOWED_ROOTS
+            if str(item).strip()
+        ]
+        if not any(root.is_relative_to(item) for item in allowed):
+            raise PermissionError("本地目录不在允许根目录内")
+        if not root.is_dir():
+            raise FileNotFoundError(f"本地目录不存在：{root}")
+        files = [
+            {
+                "name": item.name,
+                "path": str(item),
+                "is_directory": item.is_dir(),
+                "size": item.stat().st_size if item.is_file() else 0,
+            }
+            for item in sorted(root.iterdir(), key=lambda value: value.name)
+            if not item.name.startswith(".") and not item.is_symlink()
+        ]
+        return {
+            "source_id": source.id,
+            "source_type": source.source_type,
+            "files": files[:500],
+            "truncated": len(files) > 500,
+        }
+    if source.source_type in {"ftp", "sftp"}:
+        config = resolved_source_config(source)
+        host = str(config.get("host") or "").strip()
+        if not host:
+            raise ValueError("FTP/SFTP 数据源缺少主机地址")
+        remote_path = str(config.get("path") or ".").strip() or "."
+        port = int(
+            config.get("port") or (22 if source.source_type == "sftp" else 21)
+        )
+        entries: list[dict[str, Any]] = []
+        if source.source_type == "sftp":
+            try:
+                import paramiko
+            except ImportError as error:
+                raise RuntimeError("SFTP 目录读取需要 paramiko") from error
+            private_key = str(config.get("private_key") or "")
+            transport = paramiko.Transport((host, port))
+            try:
+                transport.connect(
+                    username=str(config.get("username") or ""),
+                    password=(
+                        None
+                        if private_key
+                        else str(config.get("password") or "")
+                    ),
+                    pkey=load_sftp_private_key(private_key)
+                    if private_key
+                    else None,
+                )
+                client = paramiko.SFTPClient.from_transport(transport)
+                try:
+                    for attr in client.listdir_attr(remote_path)[:200]:
+                        entries.append(
+                            {
+                                "name": attr.filename,
+                                "path": posixpath.join(remote_path, attr.filename),
+                                "is_directory": bool(
+                                    attr.st_mode
+                                    and stat.S_ISDIR(attr.st_mode)
+                                ),
+                                "size": int(attr.st_size or 0),
+                            }
+                        )
+                finally:
+                    client.close()
+            finally:
+                transport.close()
+        else:
+            client = (
+                FTP_TLS()
+                if config.get("use_tls")
+                else FTP()
+            )
+            client.connect(host, port, timeout=30)
+            client.login(
+                str(config.get("username") or "anonymous"),
+                str(config.get("password") or ""),
+            )
+            if isinstance(client, FTP_TLS):
+                client.prot_p()
+            try:
+                for name in client.nlst(remote_path)[:200]:
+                    basename = posixpath.basename(name)
+                    if basename in {".", ".."}:
+                        continue
+                    entries.append(
+                        {
+                            "name": basename,
+                            "path": name,
+                            "is_directory": False,
+                            "size": 0,
+                        }
+                    )
+            finally:
+                client.quit()
+        return {
+            "source_id": source.id,
+            "source_type": source.source_type,
+            "path": remote_path,
+            "entries": entries,
+            "truncated": len(entries) >= 200,
+        }
+    if source.source_type == "api":
+        config = resolved_source_config(source)
+        return {
+            "source_id": source.id,
+            "source_type": "api",
+            "method": str(config.get("method") or "GET"),
+            "record_path": str(config.get("record_path") or ""),
+            "pagination_type": str(
+                config.get("pagination_type") or "none"
+            ),
+            "page_size": int(config.get("page_size") or 100),
+            "max_pages": int(config.get("max_pages") or 1),
+            "configured": bool(config.get("url")),
+        }
+    if source.source_type == "upload":
+        return {
+            "source_id": source.id,
+            "source_type": "upload",
+            "entries": [],
+            "truncated": False,
+        }
+    raise ValueError(f"{source.source_type} 数据源暂不支持目录或表枚举")

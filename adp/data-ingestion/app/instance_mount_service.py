@@ -642,6 +642,25 @@ def mark_dataset_mounts_stale(
     )
 
 
+def mark_source_object_mounts_stale(
+    db: Session,
+    *,
+    source_space_id: str,
+    dataset_id: str,
+    source_object: str,
+    actor: str,
+) -> int:
+    return _mark_source_scope_stale(
+        db,
+        filters=[
+            InstanceMountSource.source_space_id == source_space_id,
+            InstanceMountSource.dataset_id == dataset_id,
+            InstanceMountSource.source_object == source_object,
+        ],
+        actor=actor,
+    )
+
+
 def mark_run_mounts_stale(
     db: Session,
     *,

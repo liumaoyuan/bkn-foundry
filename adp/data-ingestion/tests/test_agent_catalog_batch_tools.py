@@ -1,0 +1,270 @@
+# Copyright openbkn.ai
+#
+# Licensed under the OpenBKN License. See LICENSE-OPENBKN.txt in the project root.
+
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch
+
+from app import mcp_server
+from app.agent_catalog import (
+    MCP_TOOLS,
+    REPORT_AGENT_KEY,
+    TOOL_INPUT_DETAILS,
+    get_agent_manifest,
+    get_skill_content,
+    tool_allowed_for_profile,
+)
+from app.agent_runtime import WRITE_TOOLS
+from app.mcp_server import mcp
+from app.schemas import BatchGroupSpec, SourceRouteSpec
+
+
+class AgentCatalogBatchToolsTest(unittest.TestCase):
+    def test_batch_and_source_tools_are_documented(self) -> None:
+        expected = {
+            "report_graph_capabilities",
+            "report_graph_rules",
+            "upload_report_rule_file",
+            "activate_report_rule",
+            "list_report_graph_reports",
+            "get_report_graph_report",
+            "ingest_report_file",
+            "retry_report_graph_run",
+            "list_report_graph_entities",
+            "list_report_graph_assertions",
+            "get_report_graph_timeline",
+            "get_report_graph_subgraph",
+            "get_report_graph_sync",
+            "review_report_graph",
+            "inspect_attachments",
+            "plan_batch_ingestion",
+            "create_datasets_batch",
+            "ingest_batch",
+            "get_batch_status",
+            "retry_batch_items",
+            "cancel_batch",
+            "find_dataset_by_name",
+            "get_dataset",
+            "validate_dataset_name",
+            "create_dataset",
+            "list_sources",
+            "get_source",
+            "test_source",
+            "create_source",
+            "update_source",
+            "list_source_tables",
+            "plan_source_ingestion",
+            "plan_source_routes",
+            "create_source_routes",
+            "get_source_routes",
+        }
+        tool_names = {tool["name"] for tool in MCP_TOOLS}
+        self.assertTrue(expected.issubset(tool_names))
+        self.assertTrue(expected.issubset(TOOL_INPUT_DETAILS))
+
+    def test_report_graph_tools_are_documented_and_isolated(self) -> None:
+        report_tools = {
+            "report_graph_capabilities",
+            "report_graph_rules",
+            "upload_report_rule_file",
+            "activate_report_rule",
+            "list_report_graph_reports",
+            "get_report_graph_report",
+            "ingest_report_file",
+            "retry_report_graph_run",
+            "list_report_graph_entities",
+            "list_report_graph_assertions",
+            "get_report_graph_timeline",
+            "get_report_graph_subgraph",
+            "get_report_graph_sync",
+            "review_report_graph",
+        }
+        tool_names = {tool["name"] for tool in MCP_TOOLS}
+        self.assertTrue(report_tools.issubset(tool_names))
+        for name in report_tools - {"api_health"}:
+            self.assertTrue(
+                tool_allowed_for_profile(name, "message-graph-extraction")
+            )
+            self.assertFalse(tool_allowed_for_profile(name, "data-ingestion"))
+
+    def test_agent_manifests_and_skills_are_independent(self) -> None:
+        ingestion = get_agent_manifest()
+        report = get_agent_manifest(agent_key=REPORT_AGENT_KEY)
+        ingestion_tools = {tool["name"] for tool in ingestion["tools"]}
+        report_tools = {tool["name"] for tool in report["tools"]}
+        self.assertEqual(ingestion["agent_key"], "marine-data-ingestion-agent")
+        self.assertEqual(report["agent_key"], REPORT_AGENT_KEY)
+        self.assertEqual(ingestion["skill"]["name"], "multisource-ingestion")
+        self.assertEqual(report["skill"]["name"], "message-graph-extraction")
+        self.assertFalse(ingestion_tools & report_tools)
+        self.assertIn("ingest_batch", ingestion_tools)
+        self.assertIn("ingest_report_file", report_tools)
+        self.assertTrue(get_skill_content(agent_key=REPORT_AGENT_KEY)["loaded"])
+
+    def test_batch_writes_require_approval(self) -> None:
+        self.assertTrue(
+            {
+                "create_datasets_batch",
+                "ingest_batch",
+                "retry_batch_items",
+                "cancel_batch",
+                "create_dataset",
+                "create_source",
+                "update_source",
+                "create_source_routes",
+            }.issubset(WRITE_TOOLS)
+        )
+
+    def test_ingestion_and_message_graph_tool_profiles_are_isolated(self) -> None:
+        self.assertTrue(
+            tool_allowed_for_profile(
+                "ingest_batch",
+                "data-ingestion",
+            )
+        )
+        self.assertFalse(
+            tool_allowed_for_profile(
+                "ingest_batch",
+                "message-graph-extraction",
+            )
+        )
+        self.assertFalse(
+            tool_allowed_for_profile(
+                "get_dataset_record_changes",
+                "message-graph-extraction",
+            )
+        )
+        self.assertTrue(
+            tool_allowed_for_profile(
+                "ingest_report_file",
+                "message-graph-extraction",
+            )
+        )
+        self.assertFalse(
+            tool_allowed_for_profile(
+                "ingest_report_file",
+                "data-ingestion",
+            )
+        )
+        self.assertFalse(tool_allowed_for_profile("api_health", "unknown"))
+
+    def test_mcp_batch_and_route_tools_send_typed_nested_payloads(self) -> None:
+        with patch.object(
+            mcp_server,
+            "_request",
+            return_value={"id": "plan-1"},
+        ) as request:
+            mcp_server.plan_batch_ingestion(
+                data_space_id="default",
+                attachment_ids=["attachment-1"],
+                groups=[
+                    BatchGroupSpec(
+                        data_type_group="tabular_group",
+                        template_code="tabular_standard",
+                        attachment_ids=["attachment-1"],
+                        target_dataset_id="dataset-1",
+                    )
+                ],
+            )
+            body = request.call_args.kwargs["json"]
+            self.assertEqual(
+                body["groups"][0]["target_dataset_id"],
+                "dataset-1",
+            )
+            self.assertEqual(
+                body["groups"][0]["dataset_action"],
+                "use_existing",
+            )
+
+        with patch.object(
+            mcp_server,
+            "_request",
+            return_value={"routes": []},
+        ) as request:
+            mcp_server.plan_source_routes(
+                "source-1",
+                [
+                    SourceRouteSpec(
+                        match={"file_type": "csv"},
+                        target_dataset_id="dataset-1",
+                        template_code="tabular_standard",
+                    )
+                ],
+            )
+            body = request.call_args.kwargs["json"]
+            self.assertEqual(
+                body["routes"][0]["match"]["file_type"],
+                "csv",
+            )
+
+        with patch.object(
+            mcp_server,
+            "_request",
+            return_value={"id": "job-1"},
+        ) as request:
+            mcp_server.create_scan_job(
+                name="Routed scan",
+                source_id="source-1",
+                scan_type="local",
+                routing_mode="routes",
+            )
+            body = request.call_args.kwargs["json"]
+            self.assertIsNone(body["dataset_id"])
+            self.assertEqual(body["routing_mode"], "routes")
+
+
+class RegisteredMcpSchemaTest(unittest.IsolatedAsyncioTestCase):
+    async def test_new_tools_are_registered_with_object_input_schemas(self) -> None:
+        tools = {
+            tool.name: tool
+            for tool in await mcp.list_tools()
+        }
+        self.assertEqual(
+            set(tools),
+            {tool["name"] for tool in MCP_TOOLS},
+        )
+        expected = {
+            "inspect_attachments",
+            "plan_batch_ingestion",
+            "create_datasets_batch",
+            "ingest_batch",
+            "get_batch_status",
+            "retry_batch_items",
+            "cancel_batch",
+            "find_dataset_by_name",
+            "validate_dataset_name",
+            "create_dataset",
+            "list_sources",
+            "get_source",
+            "test_source",
+            "create_source",
+            "update_source",
+            "list_source_tables",
+            "plan_source_ingestion",
+            "plan_source_routes",
+            "create_source_routes",
+            "get_source_routes",
+        }
+        self.assertTrue(expected.issubset(tools))
+        for name in expected:
+            schema = tools[name].inputSchema
+            self.assertEqual(schema.get("type"), "object")
+            self.assertIn("properties", schema)
+        self.assertIn(
+            "BatchGroupSpec",
+            tools["plan_batch_ingestion"].inputSchema["$defs"],
+        )
+        self.assertIn(
+            "DatasetCreateSpec",
+            tools["plan_batch_ingestion"].inputSchema["$defs"],
+        )
+        self.assertIn(
+            "SourceRouteSpec",
+            tools["plan_source_routes"].inputSchema["$defs"],
+        )
+        self.assertIn(
+            "SourceRouteMatch",
+            tools["plan_source_routes"].inputSchema["$defs"],
+        )

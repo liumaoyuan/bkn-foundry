@@ -85,11 +85,37 @@ def required_operation(request: Request) -> str:
         return "delete"
     if path.startswith("/api/runs/") and method == "DELETE":
         return "delete"
+    if path.startswith("/api/agent/batches"):
+        if method == "GET":
+            return "agent_use"
+        if path.endswith("/datasets") or path.endswith("/execute"):
+            return "create"
+        if path.endswith("/approve") or path.endswith("/retry") or path.endswith("/cancel"):
+            return "task_manage"
+        return "agent_use"
     if path.startswith("/api/agent"):
         return "agent_use"
+    if path.startswith("/api/report-graph"):
+        if method == "GET":
+            return "view"
+        if path == "/api/report-graph/reports" and method == "POST":
+            return "create"
+        if any(
+            marker in path
+            for marker in (
+                "/sync",
+                "/evaluation",
+            )
+        ):
+            return "task_manage"
+        return "modify"
     if path.startswith("/api/auto-scan/jobs"):
         return "view" if method == "GET" else "task_manage"
     if path.startswith("/api/instance-mounts"):
+        return "view" if method == "GET" else "modify"
+    if path.startswith("/api/source-routes"):
+        if path.endswith("/plan"):
+            return "view"
         return "view" if method == "GET" else "modify"
     if path == "/api/runs" and method == "POST":
         return "create"
@@ -97,10 +123,14 @@ def required_operation(request: Request) -> str:
         return "create"
     if path.startswith("/api/runs/") and path.endswith("/retry"):
         return "task_manage"
+    if path == "/api/uploads/inspect":
+        return "view"
     if path.startswith("/api/uploads"):
         return "create"
     if path.startswith("/api/sources"):
         if method == "GET":
+            return "view"
+        if path.endswith("/ingestion-plan"):
             return "view"
         if method == "POST" and path == "/api/sources":
             return "create"

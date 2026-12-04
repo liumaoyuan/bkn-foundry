@@ -1,0 +1,1357 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+import hashlib
+import json
+import os
+from typing import Any, Protocol
+from urllib.parse import quote
+
+import httpx
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from ..config import BKN_GATEWAY_URL, INTERNAL_SERVICE_TOKEN
+from ..models import utc_now
+from .models import (
+    Assertion,
+    Entity,
+    EntityAlias,
+    Evidence,
+    GraphDeadLetter,
+    GraphOutbox,
+    GraphProjectionVersion,
+    GraphSyncState,
+    Predicate,
+    Report,
+    ReportChunk,
+    ReportEvent,
+    ReportVersion,
+)
+
+
+DEFAULT_BKN_NETWORK_ID = os.getenv(
+    "REPORT_GRAPH_BKN_NETWORK_ID",
+    "report_graph",
+).strip()
+DEFAULT_PROJECTION_CATALOG = os.getenv(
+    "REPORT_GRAPH_PROJECTION_CATALOG",
+    "report_graph_projection",
+).strip()
+DEFAULT_PROJECTION_OBJECT_TYPE = os.getenv(
+    "REPORT_GRAPH_PROJECTION_OBJECT_TYPE",
+    "report_graph_projection",
+).strip()
+MAX_RETRIES = 8
+
+
+class GraphProjectionError(RuntimeError):
+    pass
+
+
+class GraphProjectionAdapter(Protocol):
+    def upsert(
+        self,
+        *,
+        aggregate_type: str,
+        aggregate_id: str,
+        operation: str,
+        version: int,
+        payload: dict[str, Any],
+    ) -> None: ...
+
+    def query_subgraph(
+        self,
+        *,
+        space_id: str,
+        entity_id: str,
+        hops: int,
+        max_nodes: int,
+    ) -> dict[str, Any]: ...
+
+
+class InMemoryGraphProjectionAdapter:
+    """Deterministic adapter used by tests and local verification."""
+
+    def __init__(self) -> None:
+        self.documents: dict[tuple[str, str], dict[str, Any]] = {}
+        self.failures: list[Exception] = []
+
+    def upsert(
+        self,
+        *,
+        aggregate_type: str,
+        aggregate_id: str,
+        operation: str,
+        version: int,
+        payload: dict[str, Any],
+    ) -> None:
+        if self.failures:
+            raise self.failures.pop(0)
+        current = self.documents.get((aggregate_type, aggregate_id))
+        if current is not None and int(current["version"]) >= version:
+            return
+        self.documents[(aggregate_type, aggregate_id)] = {
+            "aggregate_type": aggregate_type,
+            "aggregate_id": aggregate_id,
+            "operation": operation,
+            "version": version,
+            "payload": payload,
+        }
+
+    def query_subgraph(
+        self,
+        *,
+        space_id: str,
+        entity_id: str,
+        hops: int,
+        max_nodes: int,
+    ) -> dict[str, Any]:
+        selected = [
+            item
+            for item in self.documents.values()
+            if item["operation"] != "delete"
+        ]
+        nodes = {
+            item["aggregate_id"]: item["payload"]
+            for item in selected
+            if item["aggregate_type"] == "entity"
+            and item["payload"].get("space_id") == space_id
+        }
+        edges = [
+            item["payload"]
+            for item in selected
+            if item["aggregate_type"] == "assertion"
+            and item["payload"].get("space_id") == space_id
+        ]
+        visible = {entity_id}
+        frontier = {entity_id}
+        for _ in range(max(1, min(3, hops))):
+            neighbours = {
+                value
+                for edge in edges
+                if edge.get("subject_entity_id") in frontier
+                or edge.get("object_entity_id") in frontier
+                for value in (
+                    edge.get("subject_entity_id"),
+                    edge.get("object_entity_id"),
+                )
+                if value and value not in visible
+            }
+            visible.update(neighbours)
+            frontier = neighbours
+            if len(visible) >= max_nodes:
+                break
+        visible = set(list(visible)[:max_nodes])
+        return {
+            "nodes": [
+                {"id": key, **value}
+                for key, value in nodes.items()
+                if key in visible
+            ],
+            "edges": [
+                edge
+                for edge in edges
+                if edge.get("subject_entity_id") in visible
+                and edge.get("object_entity_id") in visible
+            ],
+            "truncated": len(visible) >= max_nodes,
+        }
+
+
+class BKNRestGraphProjectionAdapter:
+    """Write the graph projection into the existing BKN/Vega gateway."""
+
+    def __init__(
+        self,
+        *,
+        gateway_url: str = BKN_GATEWAY_URL,
+        network_id: str = DEFAULT_BKN_NETWORK_ID,
+        catalog_id: str = DEFAULT_PROJECTION_CATALOG,
+        object_type_id: str = DEFAULT_PROJECTION_OBJECT_TYPE,
+        client: httpx.Client | None = None,
+    ) -> None:
+        self.gateway_url = gateway_url.rstrip("/")
+        self.network_id = network_id
+        self.catalog_id = catalog_id
+        self.object_type_id = object_type_id
+        suffix = hashlib.sha256(network_id.encode("utf-8")).hexdigest()[:12]
+        self.resource_id = f"report_graph_projection_{suffix}"
+        self._client = client
+        self._schema_ready = False
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        if INTERNAL_SERVICE_TOKEN:
+            headers["Authorization"] = f"Bearer {INTERNAL_SERVICE_TOKEN}"
+        self.headers = headers
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        owns_client = self._client is None
+        client = self._client or httpx.Client(
+            base_url=self.gateway_url,
+            headers=self.headers,
+            timeout=httpx.Timeout(30, connect=5),
+            follow_redirects=True,
+        )
+        try:
+            response = client.request(method, path, **kwargs)
+            if response.status_code == 404:
+                raise FileNotFoundError(path)
+            if response.is_error:
+                raise GraphProjectionError(
+                    f"{method} {path} HTTP {response.status_code}: "
+                    f"{response.text[:500]}"
+                )
+            if not response.content:
+                return {}
+            payload = response.json()
+            return payload if isinstance(payload, dict) else {"entries": payload}
+        finally:
+            if owns_client:
+                client.close()
+
+    def _optional_get(self, path: str) -> dict[str, Any] | None:
+        try:
+            return self._request("GET", path)
+        except FileNotFoundError:
+            return None
+
+    @property
+    def _resource_path(self) -> str:
+        return f"/api/vega-backend/v1/resources/{quote(self.resource_id, safe='')}"
+
+    def _ensure_schema(self) -> None:
+        if self._schema_ready:
+            return
+        catalog_path = f"/api/vega-backend/v1/catalogs/{quote(self.catalog_id, safe='')}"
+        if self._optional_get(catalog_path) is None:
+            try:
+                self._request(
+                    "POST",
+                    "/api/vega-backend/v1/catalogs",
+                    json={
+                        "id": self.catalog_id,
+                        "name": self.catalog_id,
+                        "tags": ["report-graph"],
+                        "description": "报文图谱事实源的可重建查询投影",
+                        "enabled": True,
+                        "connector_type": "",
+                        "connector_config": {},
+                    },
+                )
+            except GraphProjectionError:
+                if self._optional_get(catalog_path) is None:
+                    raise
+        if self._optional_get(self._resource_path) is None:
+            self._request(
+                "POST",
+                "/api/vega-backend/v1/resources",
+                json={
+                    "id": self.resource_id,
+                    "catalog_id": self.catalog_id,
+                    "built_in": False,
+                    "category": "dataset",
+                    "name": self.resource_id,
+                    "description": "报文、实体、事件和断言图投影",
+                    "enabled": True,
+                    "status": "active",
+                    "tags": ["report-graph", "projection"],
+                    "schema_definition": self._resource_schema(),
+                },
+            )
+        self._schema_ready = True
+
+    def _resource_schema(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": name,
+                "display_name": name,
+                "type": data_type,
+                "description": "",
+                "original_name": name,
+                "features": [],
+                "attributes": {},
+            }
+            for name, data_type in (
+                ("id", "string"),
+                ("space_id", "string"),
+                ("aggregate_type", "string"),
+                ("aggregate_id", "string"),
+                ("operation", "string"),
+                ("version", "integer"),
+                ("payload_json", "json"),
+                ("payload_hash", "string"),
+            )
+        ]
+
+    def upsert(
+        self,
+        *,
+        aggregate_type: str,
+        aggregate_id: str,
+        operation: str,
+        version: int,
+        payload: dict[str, Any],
+    ) -> None:
+        self._ensure_schema()
+        document_id = (
+            f"rg_{aggregate_type}_{payload.get('space_id', 'space')}_{aggregate_id}"
+        )
+        payload_hash = hashlib.sha256(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        self._delete_document(document_id)
+        self._request(
+            "POST",
+            f"{self._resource_path}/data",
+            headers={"x-http-method-override": "POST"},
+            json={
+                "id": document_id,
+                "space_id": str(payload.get("space_id") or ""),
+                "aggregate_type": aggregate_type,
+                "aggregate_id": aggregate_id,
+                "operation": operation,
+                "version": version,
+                "payload_json": payload,
+                "payload_hash": payload_hash,
+            },
+        )
+
+    def _delete_document(self, document_id: str) -> None:
+        response = httpx.Client(
+            base_url=self.gateway_url,
+            headers=self.headers,
+            timeout=httpx.Timeout(20, connect=5),
+            follow_redirects=True,
+        )
+        try:
+            result = response.request(
+                "POST",
+                f"{self._resource_path}/data",
+                headers={"x-http-method-override": "DELETE"},
+                json={
+                    "filter_condition": {
+                        "field": "id",
+                        "operation": "in",
+                        "value": [document_id],
+                    }
+                },
+            )
+            if result.status_code not in {200, 204, 404}:
+                raise GraphProjectionError(
+                    f"删除旧投影 HTTP {result.status_code}: {result.text[:300]}"
+                )
+        finally:
+            response.close()
+
+    def query_subgraph(
+        self,
+        *,
+        space_id: str,
+        entity_id: str,
+        hops: int,
+        max_nodes: int,
+    ) -> dict[str, Any]:
+        self._ensure_schema()
+        result = self._request(
+            "POST",
+            f"{self._resource_path}/data",
+            headers={"x-http-method-override": "GET"},
+            json={
+                "offset": 0,
+                "limit": max(100, min(10000, max_nodes * 8)),
+                "filter_condition": {
+                    "operation": "eq",
+                    "field": "space_id",
+                    "value": space_id,
+                },
+                "output_fields": [
+                    "id",
+                    "aggregate_type",
+                    "aggregate_id",
+                    "operation",
+                    "version",
+                    "payload_json",
+                ],
+                "need_total": False,
+            },
+        )
+        raw_entries = result.get("entries")
+        entries = raw_entries if isinstance(raw_entries, list) else []
+        nodes_by_id: dict[str, dict[str, Any]] = {}
+        edges: list[dict[str, Any]] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            payload = entry.get("payload_json")
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+            if not isinstance(payload, dict) or payload.get("deleted"):
+                continue
+            aggregate_type = str(entry.get("aggregate_type") or "")
+            if aggregate_type == "entity":
+                node_id = str(payload.get("id") or "")
+                if node_id:
+                    nodes_by_id[node_id] = {
+                        "id": node_id,
+                        "kind": "entity",
+                        "label": str(payload.get("canonical_name") or node_id),
+                        "entity_type": str(payload.get("entity_type") or "Other"),
+                        "status": str(payload.get("status") or "active"),
+                        "confidence": float(payload.get("confidence") or 0.0),
+                    }
+            elif aggregate_type == "event":
+                node_id = str(payload.get("id") or "")
+                if node_id:
+                    nodes_by_id[node_id] = {
+                        "id": node_id,
+                        "kind": "event",
+                        "label": str(payload.get("title") or node_id),
+                        "entity_type": "Event",
+                        "status": "approved",
+                        "confidence": 1.0,
+                    }
+            elif aggregate_type == "report":
+                node_id = str(payload.get("id") or "")
+                if node_id:
+                    nodes_by_id[node_id] = {
+                        "id": node_id,
+                        "kind": "report",
+                        "label": str(payload.get("title") or node_id),
+                        "entity_type": "Report",
+                        "status": str(payload.get("status") or "success"),
+                        "confidence": 1.0,
+                    }
+            elif aggregate_type == "report_chunk":
+                node_id = str(payload.get("id") or "")
+                report_id = str(payload.get("report_id") or "")
+                if node_id:
+                    nodes_by_id[node_id] = {
+                        "id": node_id,
+                        "kind": "report_chunk",
+                        "label": f"Chunk {payload.get('chunk_index', '')}",
+                        "entity_type": "ReportChunk",
+                        "status": "source",
+                        "confidence": 1.0,
+                    }
+                    if report_id:
+                        edges.append(
+                            {
+                                "id": f"{report_id}:contains:{node_id}",
+                                "source": report_id,
+                                "target": node_id,
+                                "label": "CONTAINS",
+                                "predicate_id": "",
+                                "assertion_id": "",
+                                "event_id": None,
+                                "kind": "direct",
+                                "occurred_at": None,
+                                "valid_from": None,
+                                "valid_to": None,
+                                "modality": "actual",
+                                "confidence": 1.0,
+                                "status": "published",
+                            }
+                        )
+            elif aggregate_type == "evidence":
+                node_id = str(payload.get("id") or "")
+                chunk_id = str(payload.get("chunk_id") or "")
+                if node_id:
+                    nodes_by_id[node_id] = {
+                        "id": node_id,
+                        "kind": "evidence",
+                        "label": str(payload.get("quote") or node_id)[:80],
+                        "entity_type": "Evidence",
+                        "status": "source",
+                        "confidence": 1.0,
+                    }
+                    if chunk_id:
+                        edges.append(
+                            {
+                                "id": f"{chunk_id}:evidence:{node_id}",
+                                "source": chunk_id,
+                                "target": node_id,
+                                "label": "EVIDENCE_FOR",
+                                "predicate_id": "",
+                                "assertion_id": "",
+                                "event_id": None,
+                                "kind": "direct",
+                                "occurred_at": None,
+                                "valid_from": None,
+                                "valid_to": None,
+                                "modality": "actual",
+                                "confidence": 1.0,
+                                "status": "published",
+                            }
+                        )
+            elif aggregate_type == "alias":
+                node_id = str(payload.get("id") or "")
+                entity_id = str(payload.get("entity_id") or "")
+                if node_id:
+                    nodes_by_id[node_id] = {
+                        "id": node_id,
+                        "kind": "alias",
+                        "label": str(payload.get("alias") or node_id),
+                        "entity_type": "Alias",
+                        "status": "approved",
+                        "confidence": float(payload.get("confidence") or 1.0),
+                    }
+                    if entity_id:
+                        edges.append(
+                            {
+                                "id": f"{entity_id}:alias:{node_id}",
+                                "source": entity_id,
+                                "target": node_id,
+                                "label": "HAS_ALIAS",
+                                "predicate_id": "",
+                                "assertion_id": "",
+                                "event_id": None,
+                                "kind": "direct",
+                                "occurred_at": None,
+                                "valid_from": None,
+                                "valid_to": None,
+                                "modality": "actual",
+                                "confidence": 1.0,
+                                "status": "published",
+                            }
+                        )
+            elif aggregate_type == "time_point":
+                node_id = str(payload.get("id") or "")
+                if node_id:
+                    nodes_by_id[node_id] = {
+                        "id": node_id,
+                        "kind": "time",
+                        "label": str(payload.get("time") or node_id),
+                        "entity_type": "TimePoint",
+                        "status": "published",
+                        "confidence": 1.0,
+                    }
+            elif aggregate_type == "assertion":
+                edges.append(
+                    {
+                        "id": str(payload.get("id") or entry.get("id") or ""),
+                        "source": str(payload.get("subject_entity_id") or ""),
+                        "target": payload.get("object_entity_id")
+                        or payload.get("event_id"),
+                        "label": str(
+                            payload.get("predicate_name")
+                            or payload.get("predicate_id")
+                            or ""
+                        ),
+                        "predicate_id": str(payload.get("predicate_id") or ""),
+                        "assertion_id": str(payload.get("id") or ""),
+                        "event_id": payload.get("event_id"),
+                        "kind": (
+                            "event"
+                            if payload.get("event_id")
+                            else "inferred"
+                            if float(payload.get("confidence") or 0) < 0.85
+                            else "direct"
+                        ),
+                        "occurred_at": payload.get("occurred_at"),
+                        "valid_from": payload.get("valid_from"),
+                        "valid_to": payload.get("valid_to"),
+                        "modality": str(payload.get("modality") or "actual"),
+                        "confidence": float(payload.get("confidence") or 0.0),
+                        "status": str(payload.get("status") or "published"),
+                    }
+                )
+                if payload.get("event_id"):
+                    for time_id in payload.get("time_point_ids") or []:
+                        edges.append(
+                            {
+                                "id": f"{payload['event_id']}:time:{time_id}",
+                                "source": str(payload["event_id"]),
+                                "target": str(time_id),
+                                "label": "OCCURRED_AT",
+                                "predicate_id": "",
+                                "assertion_id": str(payload.get("id") or ""),
+                                "event_id": payload.get("event_id"),
+                                "kind": "event",
+                                "occurred_at": payload.get("occurred_at"),
+                                "valid_from": None,
+                                "valid_to": None,
+                                "modality": str(payload.get("modality") or "actual"),
+                                "confidence": float(payload.get("confidence") or 0.0),
+                                "status": str(payload.get("status") or "published"),
+                            }
+                        )
+        selected = {entity_id}
+        frontier = {entity_id}
+        selected_edges: dict[str, dict[str, Any]] = {}
+        for _ in range(max(1, min(3, hops))):
+            neighbours = {
+                value
+                for edge in edges
+                if edge.get("source") in frontier
+                or edge.get("target") in frontier
+                for value in (edge.get("source"), edge.get("target"))
+                if value and value not in selected
+            }
+            for edge in edges:
+                if (
+                    edge.get("source") in selected
+                    and edge.get("target") in selected | neighbours
+                ) or (
+                    edge.get("target") in selected
+                    and edge.get("source") in selected | neighbours
+                ):
+                    selected_edges[str(edge["id"])] = edge
+            selected.update(neighbours)
+            frontier = neighbours
+            if len(selected) >= max_nodes:
+                break
+        selected = set(list(selected)[:max_nodes])
+        return {
+            "root_entity_id": entity_id,
+            "nodes": [
+                node
+                for node_id, node in nodes_by_id.items()
+                if node_id in selected
+            ],
+            "edges": [
+                edge
+                for edge in selected_edges.values()
+                if edge.get("source") in selected and edge.get("target") in selected
+            ],
+            "truncated": len(selected) >= max_nodes,
+            "mode": "canonical",
+            "projection": {
+                "lag_seconds": 0.0,
+                "failed": 0,
+                "degraded": False,
+            },
+        }
+
+
+@dataclass(frozen=True)
+class OutboxProcessResult:
+    processed: int
+    succeeded: int
+    skipped: int
+    failed: int
+    dead_lettered: int
+
+
+@dataclass(frozen=True)
+class OutboxStatus:
+    pending: int
+    processing: int
+    failed: int
+    dead_letter: int
+    synced: int
+    lag_seconds: float
+    dead_letter_count: int
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {
+            str(key): _json_safe(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(item) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def outbox_event(
+    *,
+    space_id: str,
+    aggregate_type: str,
+    aggregate_id: str,
+    operation: str,
+    version: int,
+    payload: dict[str, Any],
+) -> GraphOutbox:
+    payload = _json_safe(payload)
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+        separators=(",", ":"),
+    )
+    return GraphOutbox(
+        space_id=space_id,
+        aggregate_type=aggregate_type,
+        aggregate_id=aggregate_id,
+        operation=operation,
+        version=version,
+        payload={"space_id": space_id, **payload},
+        payload_hash=hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
+        status="pending",
+        next_retry_at=utc_now(),
+    )
+
+
+def process_outbox(
+    db: Session,
+    adapter: GraphProjectionAdapter,
+    *,
+    space_id: str,
+    limit: int = 100,
+    worker_id: str = "report-graph-worker",
+    max_attempts: int = MAX_RETRIES,
+) -> OutboxProcessResult:
+    now = utc_now()
+    events = list(
+        db.scalars(
+            select(GraphOutbox)
+            .where(
+                GraphOutbox.space_id == space_id,
+                GraphOutbox.status.in_(("pending", "failed")),
+                or_due(now),
+            )
+            .order_by(GraphOutbox.created_at.asc(), GraphOutbox.id.asc())
+            .limit(limit)
+        ).all()
+    )
+    succeeded = skipped = failed = dead_lettered = 0
+    for event in events:
+        event.status = "processing"
+        event.locked_by = worker_id
+        event.locked_at = now
+        db.commit()
+        state = db.scalar(
+            select(GraphSyncState).where(
+                GraphSyncState.space_id == event.space_id,
+                GraphSyncState.aggregate_type == event.aggregate_type,
+                GraphSyncState.aggregate_id == event.aggregate_id,
+            ).limit(1)
+        )
+        if state is not None and state.synced_version >= event.version:
+            event.status = "synced"
+            event.processed_at = utc_now()
+            db.commit()
+            skipped += 1
+            continue
+        try:
+            adapter.upsert(
+                aggregate_type=event.aggregate_type,
+                aggregate_id=event.aggregate_id,
+                operation=event.operation,
+                version=event.version,
+                payload=event.payload,
+            )
+            if state is None:
+                state = GraphSyncState(
+                    space_id=event.space_id,
+                    aggregate_type=event.aggregate_type,
+                    aggregate_id=event.aggregate_id,
+                )
+                db.add(state)
+            state.synced_version = event.version
+            state.payload_hash = event.payload_hash
+            state.status = "synced"
+            state.last_error = ""
+            state.synced_at = utc_now()
+            event.status = "synced"
+            event.processed_at = utc_now()
+            mark_aggregate_synced(db, event)
+            db.commit()
+            succeeded += 1
+        except Exception as error:
+            db.rollback()
+            event = db.get(GraphOutbox, event.id)
+            if event is None:
+                continue
+            event.retry_count += 1
+            event.last_error = f"{type(error).__name__}: {error}"
+            if event.retry_count >= max_attempts:
+                event.status = "dead"
+                dead_letter = GraphDeadLetter(
+                    space_id=event.space_id,
+                    outbox_id=event.id,
+                    aggregate_type=event.aggregate_type,
+                    aggregate_id=event.aggregate_id,
+                    version=event.version,
+                    payload=event.payload,
+                    error=event.last_error,
+                    retry_count=event.retry_count,
+                )
+                db.add(dead_letter)
+                dead_lettered += 1
+            else:
+                event.status = "failed"
+                event.next_retry_at = utc_now() + timedelta(
+                    seconds=min(3600, 2 ** min(event.retry_count, 10))
+                )
+            if state is None:
+                state = GraphSyncState(
+                    space_id=event.space_id,
+                    aggregate_type=event.aggregate_type,
+                    aggregate_id=event.aggregate_id,
+                )
+                db.add(state)
+            state.status = "dead" if event.status == "dead" else "failed"
+            state.last_error = event.last_error
+            mark_aggregate_failed(db, event)
+            db.commit()
+            failed += 1
+    return OutboxProcessResult(
+        processed=len(events),
+        succeeded=succeeded,
+        skipped=skipped,
+        failed=failed,
+        dead_lettered=dead_lettered,
+    )
+
+
+def or_due(now: datetime):
+    from sqlalchemy import or_
+
+    return or_(
+        GraphOutbox.next_retry_at.is_(None),
+        GraphOutbox.next_retry_at <= now,
+    )
+
+
+def mark_aggregate_synced(db: Session, event: GraphOutbox) -> None:
+    if event.aggregate_type == "entity":
+        entity = db.get(Entity, event.aggregate_id)
+        if entity is not None:
+            entity.graph_sync_status = "synced"
+    elif event.aggregate_type == "assertion":
+        assertion = db.get(Assertion, event.aggregate_id)
+        if assertion is not None:
+            assertion.graph_sync_status = "synced"
+
+
+def mark_aggregate_failed(db: Session, event: GraphOutbox) -> None:
+    if event.aggregate_type == "entity":
+        entity = db.get(Entity, event.aggregate_id)
+        if entity is not None:
+            entity.graph_sync_status = "failed"
+    elif event.aggregate_type == "assertion":
+        assertion = db.get(Assertion, event.aggregate_id)
+        if assertion is not None:
+            assertion.graph_sync_status = "failed"
+
+
+def sync_status(db: Session, *, space_id: str) -> OutboxStatus:
+    counts = {
+        status: int(count or 0)
+        for status, count in db.execute(
+            select(GraphOutbox.status, func.count(GraphOutbox.id))
+            .where(GraphOutbox.space_id == space_id)
+            .group_by(GraphOutbox.status)
+        ).all()
+    }
+    oldest = db.scalar(
+        select(func.min(GraphOutbox.created_at)).where(
+            GraphOutbox.space_id == space_id,
+            GraphOutbox.status.in_(("pending", "processing", "failed")),
+        )
+    )
+    lag = max(0.0, (datetime.now(UTC) - oldest).total_seconds()) if oldest else 0.0
+    dead_letter_count = db.scalar(
+        select(func.count(GraphDeadLetter.id)).where(
+            GraphDeadLetter.space_id == space_id,
+            GraphDeadLetter.replayed.is_(False),
+        )
+    ) or 0
+    return OutboxStatus(
+        pending=counts.get("pending", 0),
+        processing=counts.get("processing", 0),
+        failed=counts.get("failed", 0),
+        dead_letter=counts.get("dead", 0),
+        synced=counts.get("synced", 0),
+        lag_seconds=round(lag, 1),
+        dead_letter_count=int(dead_letter_count),
+    )
+
+
+def replay_dead_letter(db: Session, *, space_id: str, dead_letter_id: str) -> GraphOutbox:
+    dead_letter = db.get(GraphDeadLetter, dead_letter_id)
+    if dead_letter is None or dead_letter.space_id != space_id:
+        raise LookupError("死信不存在")
+    outbox = db.get(GraphOutbox, dead_letter.outbox_id)
+    if outbox is None:
+        raise LookupError("对应 Outbox 记录不存在")
+    outbox.status = "pending"
+    outbox.retry_count = 0
+    outbox.next_retry_at = utc_now()
+    outbox.last_error = ""
+    dead_letter.replayed = True
+    dead_letter.replayed_at = utc_now()
+    db.commit()
+    db.refresh(outbox)
+    return outbox
+
+
+def reconcile(db: Session, *, space_id: str) -> dict[str, Any]:
+    outbox_max = {
+        (aggregate_type, aggregate_id): int(version or 0)
+        for aggregate_type, aggregate_id, version in db.execute(
+            select(
+                GraphOutbox.aggregate_type,
+                GraphOutbox.aggregate_id,
+                func.max(GraphOutbox.version),
+            )
+            .where(
+                GraphOutbox.space_id == space_id,
+                GraphOutbox.status == "synced",
+            )
+            .group_by(
+                GraphOutbox.aggregate_type,
+                GraphOutbox.aggregate_id,
+            )
+        ).all()
+    }
+    state_values = {
+        (item.aggregate_type, item.aggregate_id): item.synced_version
+        for item in db.scalars(
+            select(GraphSyncState).where(GraphSyncState.space_id == space_id)
+        ).all()
+    }
+    drift = [
+        {
+            "aggregate_type": key[0],
+            "aggregate_id": key[1],
+            "outbox_version": version,
+            "graph_version": state_values.get(key, 0),
+        }
+        for key, version in outbox_max.items()
+        if state_values.get(key, 0) != version
+    ]
+    return {
+        "space_id": space_id,
+        "outbox_aggregates": len(outbox_max),
+        "graph_aggregates": len(state_values),
+        "drift_count": len(drift),
+        "drift": drift[:200],
+        "consistent": not drift and len(outbox_max) == len(state_values),
+    }
+
+
+def rebuild_projection(
+    db: Session,
+    *,
+    space_id: str,
+    projection_version: str,
+) -> GraphProjectionVersion:
+    run = GraphProjectionVersion(
+        space_id=space_id,
+        version=projection_version,
+        status="building",
+    )
+    db.add(run)
+    db.flush()
+    entities = list(
+        db.scalars(
+            select(Entity).where(
+                Entity.space_id == space_id,
+                Entity.deleted_at.is_(None),
+                Entity.status == "active",
+                Entity.review_status == "approved",
+            )
+        ).all()
+    )
+    assertions = list(
+        db.scalars(
+            select(Assertion).where(
+                Assertion.space_id == space_id,
+                Assertion.deleted_at.is_(None),
+                Assertion.status == "published",
+                Assertion.confidence >= 0.72,
+            )
+        ).all()
+    )
+    events = list(
+        db.scalars(
+            select(ReportEvent).where(
+                ReportEvent.space_id == space_id,
+                ReportEvent.deleted_at.is_(None),
+                ReportEvent.review_status == "approved",
+            )
+        ).all()
+    )
+    reports = list(
+        db.scalars(
+            select(Report).where(
+                Report.space_id == space_id,
+                Report.deleted_at.is_(None),
+            )
+        ).all()
+    )
+    chunks = list(
+        db.scalars(
+            select(ReportChunk).where(ReportChunk.space_id == space_id)
+        ).all()
+    )
+    evidence_items = list(
+        db.scalars(
+            select(Evidence).where(Evidence.space_id == space_id)
+        ).all()
+    )
+    aliases = list(
+        db.scalars(
+            select(EntityAlias).where(
+                EntityAlias.space_id == space_id,
+                EntityAlias.review_status == "approved",
+            )
+        ).all()
+    )
+    version_numbers = {
+        item.id: item.version_number
+        for item in db.scalars(
+            select(ReportVersion).where(
+                ReportVersion.report_id.in_([report.id for report in reports])
+            )
+        ).all()
+    }
+    for entity in entities:
+        _stage_rebuild_event(
+            db,
+            outbox_event(
+                space_id=space_id,
+                aggregate_type="entity",
+                aggregate_id=entity.id,
+                operation="upsert",
+                version=entity.version,
+                payload=entity_projection_payload(entity),
+            ),
+        )
+    for assertion in assertions:
+        predicate = db.get(Predicate, assertion.predicate_id)
+        _stage_rebuild_event(
+            db,
+            outbox_event(
+                space_id=space_id,
+                aggregate_type="assertion",
+                aggregate_id=assertion.id,
+                operation="upsert",
+                version=assertion.version,
+                payload=assertion_projection_payload(
+                    assertion,
+                    predicate_name=predicate.canonical_name if predicate else "",
+                ),
+            ),
+        )
+    for event in events:
+        _stage_rebuild_event(
+            db,
+            outbox_event(
+                space_id=space_id,
+                aggregate_type="event",
+                aggregate_id=event.id,
+                operation="upsert",
+                version=event.version,
+                payload={
+                    "space_id": space_id,
+                    "id": event.id,
+                    "event_type": event.event_type,
+                    "title": event.title,
+                    "time_start": event.time_start,
+                    "time_end": event.time_end,
+                    "participants": event.participant_entity_ids or [],
+                },
+            ),
+        )
+    for report in reports:
+        _stage_rebuild_event(
+            db,
+            outbox_event(
+                space_id=space_id,
+                aggregate_type="report",
+                aggregate_id=report.id,
+                operation="upsert",
+                version=version_numbers.get(report.current_version_id, 1),
+                payload=report_projection_payload(
+                    report,
+                    version_number=version_numbers.get(
+                        report.current_version_id,
+                        1,
+                    ),
+                ),
+            ),
+        )
+    for chunk in chunks:
+        _stage_rebuild_event(
+            db,
+            outbox_event(
+                space_id=space_id,
+                aggregate_type="report_chunk",
+                aggregate_id=chunk.id,
+                operation="upsert",
+                version=1,
+                payload=chunk_projection_payload(chunk),
+            ),
+        )
+    for item in evidence_items:
+        _stage_rebuild_event(
+            db,
+            outbox_event(
+                space_id=space_id,
+                aggregate_type="evidence",
+                aggregate_id=item.id,
+                operation="upsert",
+                version=1,
+                payload=evidence_projection_payload(item),
+            ),
+        )
+    for alias in aliases:
+        _stage_rebuild_event(
+            db,
+            outbox_event(
+                space_id=space_id,
+                aggregate_type="alias",
+                aggregate_id=alias.id,
+                operation="upsert",
+                version=1,
+                payload=alias_projection_payload(alias),
+            ),
+        )
+    time_points: dict[str, tuple[datetime, str]] = {}
+    for assertion in assertions:
+        value = assertion.occurred_at or assertion.valid_from
+        if value is None:
+            continue
+        time_id = hashlib.sha256(
+            (
+                f"{space_id}:{value.isoformat()}:"
+                f"{assertion.time_granularity}"
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+        time_points[time_id] = (value, assertion.time_granularity)
+    for time_id, (value, granularity) in time_points.items():
+        _stage_rebuild_event(
+            db,
+            outbox_event(
+                space_id=space_id,
+                aggregate_type="time_point",
+                aggregate_id=time_id,
+                operation="upsert",
+                version=1,
+                payload=time_point_projection_payload(
+                    space_id=space_id,
+                    time_id=time_id,
+                    value=value,
+                    granularity=granularity,
+                ),
+            ),
+        )
+    run.summary = {
+        "entities": len(entities),
+        "assertions": len(assertions),
+        "events": len(events),
+        "reports": len(reports),
+        "chunks": len(chunks),
+        "evidence": len(evidence_items),
+        "aliases": len(aliases),
+        "time_points": len(time_points),
+        "projection_version": projection_version,
+    }
+    run.status = "ready"
+    run.finished_at = utc_now()
+    db.commit()
+    db.refresh(run)
+    return run
+
+
+def activate_projection_version(
+    db: Session,
+    *,
+    space_id: str,
+    projection_id: str,
+) -> GraphProjectionVersion:
+    target = db.get(GraphProjectionVersion, projection_id)
+    if target is None or target.space_id != space_id:
+        raise LookupError("投影版本不存在")
+    if target.status not in {"ready", "partial", "inactive", "rolled_back"}:
+        raise ValueError("投影版本尚未完成或当前不可切换")
+    for item in db.scalars(
+        select(GraphProjectionVersion).where(
+            GraphProjectionVersion.space_id == space_id,
+            GraphProjectionVersion.id != target.id,
+            GraphProjectionVersion.status == "active",
+        )
+    ).all():
+        item.status = "inactive"
+    target.status = "active"
+    target.activated_at = utc_now()
+    db.commit()
+    db.refresh(target)
+    return target
+
+
+def _stage_rebuild_event(db: Session, candidate: GraphOutbox) -> None:
+    existing = db.scalar(
+        select(GraphOutbox).where(
+            GraphOutbox.space_id == candidate.space_id,
+            GraphOutbox.aggregate_type == candidate.aggregate_type,
+            GraphOutbox.aggregate_id == candidate.aggregate_id,
+            GraphOutbox.version == candidate.version,
+        ).limit(1)
+    )
+    if existing is None:
+        db.add(candidate)
+        outbox = candidate
+    else:
+        existing.operation = candidate.operation
+        existing.payload = candidate.payload
+        existing.payload_hash = candidate.payload_hash
+        existing.status = "pending"
+        existing.retry_count = 0
+        existing.next_retry_at = utc_now()
+        existing.locked_by = ""
+        existing.locked_at = None
+        existing.last_error = ""
+        existing.processed_at = None
+        outbox = existing
+    state = db.scalar(
+        select(GraphSyncState).where(
+            GraphSyncState.space_id == outbox.space_id,
+            GraphSyncState.aggregate_type == outbox.aggregate_type,
+            GraphSyncState.aggregate_id == outbox.aggregate_id,
+        ).limit(1)
+    )
+    if state is not None:
+        state.synced_version = 0
+        state.status = "pending"
+
+
+def entity_projection_payload(entity: Entity) -> dict[str, Any]:
+    return {
+        "space_id": entity.space_id,
+        "id": entity.id,
+        "kind": "entity",
+        "entity_type": entity.entity_type,
+        "canonical_name": entity.canonical_name,
+        "attributes": entity.attributes_json or {},
+        "confidence": entity.confidence,
+        "status": entity.status,
+    }
+
+
+def report_projection_payload(
+    report: Report,
+    *,
+    version_number: int,
+) -> dict[str, Any]:
+    return {
+        "space_id": report.space_id,
+        "id": report.id,
+        "kind": "report",
+        "title": report.title,
+        "report_type": report.report_type,
+        "version_number": version_number,
+        "issued_at": report.issued_at,
+        "classification": report.classification,
+        "security_scope": report.security_scope,
+        "status": report.parse_status,
+    }
+
+
+def chunk_projection_payload(chunk: ReportChunk) -> dict[str, Any]:
+    return {
+        "space_id": chunk.space_id,
+        "id": chunk.id,
+        "kind": "report_chunk",
+        "report_id": chunk.report_id,
+        "chunk_index": chunk.chunk_index,
+        "page_start": chunk.page_start,
+        "page_end": chunk.page_end,
+        "char_start": chunk.char_start,
+        "char_end": chunk.char_end,
+        "text": chunk.text,
+    }
+
+
+def evidence_projection_payload(evidence: Evidence) -> dict[str, Any]:
+    return {
+        "space_id": evidence.space_id,
+        "id": evidence.id,
+        "kind": "evidence",
+        "report_id": evidence.report_id,
+        "chunk_id": evidence.chunk_id,
+        "page_number": evidence.page_number,
+        "paragraph_number": evidence.paragraph_number,
+        "char_start": evidence.char_start,
+        "char_end": evidence.char_end,
+        "quote": evidence.quote,
+    }
+
+
+def alias_projection_payload(alias: EntityAlias) -> dict[str, Any]:
+    return {
+        "space_id": alias.space_id,
+        "id": alias.id,
+        "kind": "alias",
+        "entity_id": alias.entity_id,
+        "alias": alias.alias,
+        "alias_type": alias.alias_type,
+        "scope": alias.scope,
+        "confidence": alias.confidence,
+    }
+
+
+def time_point_projection_payload(
+    *,
+    space_id: str,
+    time_id: str,
+    value: datetime,
+    granularity: str,
+) -> dict[str, Any]:
+    return {
+        "space_id": space_id,
+        "id": time_id,
+        "kind": "time_point",
+        "time": value,
+        "granularity": granularity,
+    }
+
+
+def assertion_projection_payload(
+    assertion: Assertion,
+    *,
+    predicate_name: str = "",
+) -> dict[str, Any]:
+    time_value = assertion.occurred_at or assertion.valid_from
+    time_id = (
+        hashlib.sha256(
+            (
+                f"{assertion.space_id}:{time_value.isoformat()}:"
+                f"{assertion.time_granularity}"
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+        if time_value is not None
+        else ""
+    )
+    return {
+        "space_id": assertion.space_id,
+        "id": assertion.id,
+        "kind": "assertion",
+        "subject_entity_id": assertion.subject_entity_id,
+        "predicate_id": assertion.predicate_id,
+        "predicate_name": predicate_name,
+        "object_entity_id": assertion.object_entity_id,
+        "event_id": assertion.event_id,
+        "occurred_at": assertion.occurred_at,
+        "valid_from": assertion.valid_from,
+        "valid_to": assertion.valid_to,
+        "modality": assertion.modality,
+        "source_stance": assertion.source_stance,
+        "confidence": assertion.confidence,
+        "credibility": assertion.credibility,
+        "status": assertion.status,
+        "evidence_count": assertion.evidence_count,
+        "version": assertion.version,
+        "time_point_ids": [time_id] if time_id else [],
+    }

@@ -1,5 +1,20 @@
 # 独立数据库数据空间
 
+## 2026-12-04 可靠性结构迁移
+
+已有数据空间升级前需执行
+`migrations/mariadb/20261204_data_reliability.sql`。该 SQL 只新增扫描执行历史、
+变化事件以及文档/媒体质量与派生文件字段，不删除或重写用户业务表。集中部署时应
+对 `data_spaces` 中的每个数据空间 schema 执行一次。
+
+多源路由与持久化 Agent 批次还需继续执行
+`migrations/mariadb/20261204_multisource_routing_and_batches.sql`，以创建
+`data_source_routes` 和 `agent_batch_*` 表，并将 `auto_scan_jobs.dataset_id`
+调整为可空、增加 `routing_mode`。
+
+服务启动时也会执行等价的增量列检查，便于单机开发数据库自动恢复；生产发布仍应
+保留并审计上述显式 SQL 迁移。
+
 ## 1. 目标
 
 多源数据入库支持按业务领域建立不同数据空间。每个数据空间连接一个独立的

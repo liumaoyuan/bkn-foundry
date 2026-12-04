@@ -22,16 +22,24 @@ def find_duplicate_ingestion_run(
     *,
     dataset_id: str,
     fingerprint: str,
+    source_id: str | None = None,
+    source_object: str | None = None,
 ) -> IngestionRun | None:
     if not fingerprint:
         return None
-    return db.scalar(
-        select(IngestionRun)
-        .where(
-            IngestionRun.dataset_id == dataset_id,
-            IngestionRun.fingerprint == fingerprint,
-            IngestionRun.status.in_(["queued", "running", "success"]),
+    statement = select(IngestionRun).where(
+        IngestionRun.dataset_id == dataset_id,
+        IngestionRun.fingerprint == fingerprint,
+        IngestionRun.status.in_(["queued", "running", "success"]),
+    )
+    if source_id is not None:
+        statement = statement.where(IngestionRun.source_id == source_id)
+    if source_object is not None:
+        statement = statement.where(
+            IngestionRun.source_object == source_object
         )
+    return db.scalar(
+        statement
         .order_by(IngestionRun.created_at.desc())
         .limit(1)
     )

@@ -4,6 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .models import DataSource, Dataset, PipelineTemplate
+from .report_graph.template import REPORT_GRAPH_PIPELINE_TEMPLATE
 
 
 def pipeline_step(
@@ -33,6 +34,7 @@ def pipeline_step(
 
 
 TEMPLATES = [
+    REPORT_GRAPH_PIPELINE_TEMPLATE,
     {
         "code": "tabular_standard",
         "name": "结构化表格入库",

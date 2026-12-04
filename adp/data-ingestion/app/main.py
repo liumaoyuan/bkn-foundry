@@ -46,12 +46,18 @@ from .downstream_contract import (
     stable_record_id,
 )
 from .file_inspector import inspect_file
+from .tabular_plan import SheetParsePlan
 from .dataset_service import (
     create_dataset_record,
+    dataset_name_conflict,
     prepare_excel_sheet_runs,
+    resolve_dataset_reference,
 )
-from .dataset_naming import dataset_slug
+from .dataset_naming import dataset_slug, normalize_dataset_name
 from .models import (
+    AgentBatchItem,
+    AgentBatchPlan,
+    AgentBatchRun,
     AutoScanJob,
     DataAsset,
     DataQualityCheck,
@@ -61,6 +67,8 @@ from .models import (
     DatasetRecord,
     IngestionRun,
     PipelineTemplate,
+    SPACE_TABLE_NAMES,
+    DataSourceRoute,
     StageRun,
     utc_now,
 )
@@ -87,6 +95,8 @@ from .schemas import (
     DataSourceCreate,
     DataSourceUpdate,
     DatasetOut,
+    DatasetNameValidationOut,
+    DatasetResolveOut,
     DatasetUpdate,
     DatasetRecordOut,
     DatasetRecordChangesOut,
@@ -98,14 +108,17 @@ from .schemas import (
 )
 from .seed import TEMPLATES, seed_database
 from .storage import storage
-from .agent_catalog import get_agent_manifest, get_skill_content
+from .agent_catalog import AGENT_PROFILES, get_agent_manifest, get_skill_content
 from .agent_api import router as agent_router
+from .agent_batch_api import router as agent_batch_router
 from .auto_scan import auto_scan_scheduler
 from .auto_scan_api import router as auto_scan_router
 from .bootstrap_api import router as bootstrap_router
 from .capability_api import router as capability_router
 from .instance_mount_api import router as instance_mount_router
+from .report_graph.router import router as report_graph_router
 from .space_api import router as space_router
+from .source_route_api import router as source_route_router
 from .auth import PlatformAuthMiddleware
 from .config import CORS_ALLOW_ORIGINS
 from .ingestion_service import (
@@ -365,6 +378,7 @@ if CORS_ALLOW_ORIGINS:
             "Content-Type",
             "Accept-Language",
             "X-Data-Ingestion-Space",
+            "x-data-ingestion-agent-session-id",
             "x-trace-id",
         ],
     )
@@ -373,8 +387,11 @@ app.include_router(bootstrap_router)
 app.include_router(capability_router)
 app.include_router(instance_mount_router)
 app.include_router(agent_router)
+app.include_router(agent_batch_router)
 app.include_router(auto_scan_router)
 app.include_router(space_router)
+app.include_router(source_route_router)
+app.include_router(report_graph_router)
 
 
 def serialize_run(run: IngestionRun) -> dict[str, Any]:
@@ -386,6 +403,7 @@ def template_types_text(types: list[str]) -> str:
         "csv": "CSV",
         "excel": "Excel",
         "pdf": "PDF",
+        "txt": "TXT",
         "document": "DOCX",
         "image": "图片",
         "video": "视频",
@@ -436,6 +454,11 @@ def health() -> dict[str, str]:
     }
 
 
+@app.get("/api/internal-tables")
+def internal_tables() -> dict[str, list[str]]:
+    return {"tables": sorted(SPACE_TABLE_NAMES)}
+
+
 @app.get("/api/storage/info")
 def storage_info(
     request: Request,
@@ -455,13 +478,23 @@ def storage_info(
 
 
 @app.get("/api/agent/manifest")
-def agent_manifest(db: Session = Depends(get_control_db)) -> dict[str, Any]:
-    return get_agent_manifest(db)
+def agent_manifest(
+    agent_key: str = "marine-data-ingestion-agent",
+    db: Session = Depends(get_control_db),
+) -> dict[str, Any]:
+    if agent_key not in AGENT_PROFILES:
+        raise HTTPException(status_code=400, detail="不支持的 Agent 类型")
+    return get_agent_manifest(db, agent_key)
 
 
 @app.get("/api/agent/skill")
-def agent_skill(db: Session = Depends(get_control_db)) -> dict[str, Any]:
-    return get_skill_content(db)
+def agent_skill(
+    agent_key: str = "marine-data-ingestion-agent",
+    db: Session = Depends(get_control_db),
+) -> dict[str, Any]:
+    if agent_key not in AGENT_PROFILES:
+        raise HTTPException(status_code=400, detail="不支持的 Agent 类型")
+    return get_skill_content(db, agent_key)
 
 
 @app.get("/api/overview")
@@ -505,13 +538,51 @@ def datasets(
     q: Annotated[str | None, Query()] = None,
     db: Session = Depends(get_db),
 ) -> list[Dataset]:
-    statement = select(Dataset).order_by(Dataset.created_at.asc())
+    statement = (
+        select(Dataset)
+        .options(selectinload(Dataset.publication))
+        .order_by(Dataset.created_at.asc())
+    )
     if q:
         like = f"%{q}%"
         statement = statement.where(
             or_(Dataset.name.like(like), Dataset.description.like(like))
         )
     return list(db.scalars(statement).all())
+
+
+@app.get("/api/datasets/resolve", response_model=DatasetResolveOut)
+def resolve_dataset(
+    ref: Annotated[str, Query(min_length=1)],
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return resolve_dataset_reference(db, ref)
+
+
+@app.get("/api/datasets/validate-name", response_model=DatasetNameValidationOut)
+def validate_dataset_name(
+    name: Annotated[str, Query()],
+    dataset_id: Annotated[str | None, Query()] = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    normalized = str(name or "").strip()
+    conflict = (
+        dataset_name_conflict(
+            db,
+            normalized,
+            exclude_dataset_id=dataset_id or "",
+        )
+        if normalized
+        else None
+    )
+    return {
+        "name": normalized,
+        "normalized_name": normalize_dataset_name(normalized),
+        "valid": bool(normalized) and len(normalized) <= 120,
+        "available": bool(normalized) and len(normalized) <= 120 and conflict is None,
+        "conflict_dataset_id": conflict.id if conflict else None,
+        "conflict_dataset_name": conflict.name if conflict else "",
+    }
 
 
 @app.post("/api/datasets", response_model=DatasetOut)
@@ -566,6 +637,18 @@ def update_dataset(
     values = payload.model_dump(exclude_unset=True)
     if "name" in values and values["name"] is not None:
         name = str(values["name"]).strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="数据集名称不能为空")
+        conflict = dataset_name_conflict(
+            db,
+            name,
+            exclude_dataset_id=dataset.id,
+        )
+        if conflict is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="同一数据空间内已存在规范化名称相同的数据集",
+            )
         slug = dataset_slug(name, fallback=dataset.slug)
         duplicate = db.scalar(
             select(Dataset.id).where(
@@ -576,6 +659,7 @@ def update_dataset(
         if duplicate:
             raise HTTPException(status_code=409, detail="同名数据集已存在")
         dataset.name = name
+        dataset.name_normalized = normalize_dataset_name(name)
         dataset.slug = slug
         dataset.target_table = slug.replace("-", "_")[:120]
     if "description" in values and values["description"] is not None:
@@ -657,6 +741,21 @@ def delete_dataset(
     )
     if active:
         raise HTTPException(status_code=409, detail="数据集仍有运行中的入库任务")
+    active_batch = db.scalar(
+        select(AgentBatchItem.id)
+        .join(
+            AgentBatchPlan,
+            AgentBatchPlan.id == AgentBatchItem.plan_id,
+        )
+        .where(
+            AgentBatchItem.target_dataset_id == dataset_id,
+            AgentBatchItem.status.in_(["queued", "running"]),
+            AgentBatchPlan.status.in_(["approved", "running"]),
+        )
+        .limit(1)
+    )
+    if active_batch:
+        raise HTTPException(status_code=409, detail="数据集仍被待执行或运行中的入库批次引用")
     run_ids = list(
         db.scalars(select(IngestionRun.id).where(IngestionRun.dataset_id == dataset_id))
     )
@@ -679,6 +778,9 @@ def delete_dataset(
             if path
         )
     try:
+        db.query(DataSourceRoute).filter(
+            DataSourceRoute.target_dataset_id == dataset_id
+        ).delete(synchronize_session=False)
         db.query(AutoScanJob).filter(AutoScanJob.dataset_id == dataset_id).delete(
             synchronize_session=False
         )
@@ -689,6 +791,9 @@ def delete_dataset(
             DataQualityCheck.dataset_id == dataset_id
         ).delete(synchronize_session=False)
         if run_ids:
+            db.query(AgentBatchRun).filter(
+                AgentBatchRun.run_id.in_(run_ids)
+            ).delete(synchronize_session=False)
             db.query(DataAsset).filter(DataAsset.run_id.in_(run_ids)).delete(
                 synchronize_session=False
             )
@@ -698,6 +803,9 @@ def delete_dataset(
         db.query(DatasetRecord).filter(DatasetRecord.dataset_id == dataset_id).delete(
             synchronize_session=False
         )
+        db.query(AgentBatchRun).filter(
+            AgentBatchRun.dataset_id == dataset_id
+        ).delete(synchronize_session=False)
         if run_ids:
             db.query(IngestionRun).filter(IngestionRun.id.in_(run_ids)).delete(
                 synchronize_session=False
@@ -1358,6 +1466,9 @@ def delete_source(source_id: str, db: Session = Depends(get_db)) -> Response:
     if source is None:
         raise HTTPException(status_code=404, detail="数据源不存在")
     try:
+        db.query(DataSourceRoute).filter(
+            DataSourceRoute.source_id == source_id
+        ).delete(synchronize_session=False)
         db.query(AutoScanJob).filter(AutoScanJob.source_id == source_id).delete(
             synchronize_session=False
         )
@@ -1530,11 +1641,17 @@ def delete_run(
 @app.post("/api/uploads/inspect", response_model=InspectionOut)
 async def inspect_upload(
     file: Annotated[UploadFile, File()],
+    sheet_plans: Annotated[str, Form()] = "",
 ) -> dict[str, Any]:
     filename = Path(file.filename or "unnamed").name
     content = await read_upload_bytes(file)
     try:
-        return inspect_file(filename, content)
+        parsed_plans = (
+            json.loads(sheet_plans) if sheet_plans.strip() else None
+        )
+        if parsed_plans is not None and not isinstance(parsed_plans, (dict, list)):
+            raise ValueError("sheet_plans 必须是对象或数组")
+        return inspect_file(filename, content, sheet_plans=parsed_plans)
     except Exception as error:
         raise HTTPException(
             status_code=422,
@@ -1550,6 +1667,7 @@ async def create_run(
     dataset_id: Annotated[str, Form()],
     template_code: Annotated[str, Form()] = "tabular_standard",
     source_id: Annotated[str | None, Form()] = None,
+    parse_plan: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     filename = Path(file.filename or "unnamed").name
@@ -1570,6 +1688,24 @@ async def create_run(
         }
 
     try:
+        parsed_plan = (
+            json.loads(parse_plan) if parse_plan.strip() else None
+        )
+        if parsed_plan is not None and not isinstance(parsed_plan, dict):
+            raise ValueError("parse_plan 必须是 JSON 对象")
+        resolved_plan = SheetParsePlan.from_value(
+            parsed_plan,
+            sheet_name=str((parsed_plan or {}).get("sheet_name") or ""),
+        )
+        inspection = inspect_file(
+            filename,
+            content,
+            sheet_plans=(
+                {resolved_plan.sheet_name or filename: resolved_plan.as_dict()}
+                if parsed_plan is not None
+                else None
+            ),
+        )
         run = create_ingestion_run(
             db,
             filename=filename,
@@ -1582,7 +1718,12 @@ async def create_run(
             source_context={
                 "kind": "file",
                 "filename": filename,
+                **resolved_plan.as_dict(),
+                "parse_plan": resolved_plan.as_dict(),
+                "sheet_title": inspection.get("sheet_title", ""),
+                "preamble_text": inspection.get("preamble_text", []),
             },
+            inspection_override=inspection,
         )
     except IngestionValidationError as error:
         raise HTTPException(
@@ -1602,6 +1743,7 @@ async def create_excel_sheet_runs(
     template_code: Annotated[str, Form()] = "tabular_standard",
     source_id: Annotated[str | None, Form()] = None,
     sheet_names: Annotated[str, Form()] = "[]",
+    sheet_plans: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     filename = Path(file.filename or "unnamed").name
@@ -1610,9 +1752,6 @@ async def create_excel_sheet_runs(
     if base_dataset is None:
         raise HTTPException(status_code=404, detail="命名基准数据集不存在")
     try:
-        inspection = inspect_file(filename, content)
-        if inspection["file_type"] != "excel":
-            raise ValueError("当前文件不是 Excel 工作簿")
         try:
             parsed_sheet_names = json.loads(sheet_names)
         except (TypeError, ValueError) as error:
@@ -1624,6 +1763,24 @@ async def create_excel_sheet_runs(
             for item in parsed_sheet_names
             if str(item).strip()
         ]
+        try:
+            parsed_sheet_plans = (
+                json.loads(sheet_plans) if sheet_plans.strip() else None
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError("sheet_plans 不是合法 JSON") from error
+        if parsed_sheet_plans is not None and not isinstance(
+            parsed_sheet_plans,
+            (dict, list),
+        ):
+            raise ValueError("sheet_plans 必须是对象或数组")
+        inspection = inspect_file(
+            filename,
+            content,
+            sheet_plans=parsed_sheet_plans,
+        )
+        if inspection["file_type"] != "excel":
+            raise ValueError("当前文件不是 Excel 工作簿")
         source = db.get(DataSource, source_id) if source_id else None
         plans = prepare_excel_sheet_runs(
             db,
@@ -1641,6 +1798,7 @@ async def create_excel_sheet_runs(
                 "source_id": source_id,
             },
             inspection=inspection,
+            sheet_plans=parsed_sheet_plans,
         )
     except IngestionValidationError as error:
         raise HTTPException(
@@ -1830,8 +1988,8 @@ def preview_source_asset(run_id: str, db: Session = Depends(get_db)) -> Response
     run = db.get(IngestionRun, run_id)
     if run is None or not run.source_path:
         raise HTTPException(status_code=404, detail="原始文件不存在")
-    if run.file_type != "image":
-        raise HTTPException(status_code=415, detail="当前资源不是可预览图片")
+    if run.file_type not in {"image", "video"}:
+        raise HTTPException(status_code=415, detail="当前资源不是可预览图片或视频")
     if not storage.exists(run.source_path):
         raise HTTPException(status_code=404, detail="原始文件已丢失")
     try:
@@ -1840,22 +1998,40 @@ def preview_source_asset(run_id: str, db: Session = Depends(get_db)) -> Response
         from PIL import Image, ImageOps
 
         content = storage.read_bytes(run.source_path)
-        with Image.open(io.BytesIO(content)) as source:
-            image = ImageOps.exif_transpose(source)
-            image.seek(0)
-            image.thumbnail((1600, 1600))
-            if image.mode in {"RGBA", "LA"} or (
-                image.mode == "P" and "transparency" in image.info
+        if run.file_type == "image":
+            with Image.open(io.BytesIO(content)) as source:
+                image = ImageOps.exif_transpose(source)
+                image.seek(0)
+                image.thumbnail((1600, 1600))
+                if image.mode in {"RGBA", "LA"} or (
+                    image.mode == "P" and "transparency" in image.info
+                ):
+                    converted = image.convert("RGBA")
+                    background = Image.new("RGB", converted.size, "white")
+                    background.paste(converted, mask=converted.getchannel("A"))
+                    preview = background
+                else:
+                    preview = image.convert("RGB")
+                output = io.BytesIO()
+                preview.save(output, format="JPEG", quality=88, optimize=True)
+        elif run.file_type == "video":
+            asset = db.scalar(
+                select(DataAsset)
+                .where(DataAsset.run_id == run.id)
+                .order_by(DataAsset.created_at.desc())
+                .limit(1)
+            )
+            if asset is not None and asset.thumbnail_path and storage.exists(
+                asset.thumbnail_path
             ):
-                converted = image.convert("RGBA")
-                background = Image.new("RGB", converted.size, "white")
-                background.paste(converted, mask=converted.getchannel("A"))
-                preview = background
+                output = io.BytesIO(storage.read_bytes(asset.thumbnail_path))
             else:
-                preview = image.convert("RGB")
-            output = io.BytesIO()
-            preview.save(output, format="JPEG", quality=88, optimize=True)
+                from .media_inspection import video_cover_frame
+
+                output = io.BytesIO(video_cover_frame(content))
     except Exception as error:
+        if isinstance(error, HTTPException):
+            raise
         raise HTTPException(status_code=422, detail="图片预览生成失败") from error
     return Response(
         content=output.getvalue(),

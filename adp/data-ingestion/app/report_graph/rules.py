@@ -1,0 +1,282 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from hashlib import sha256
+from typing import Any
+
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session
+
+from .models import ExtractionRuleProfile
+
+
+DEFAULT_RULE_VERSION = "report-graph-default-rules-v2"
+MAX_RULE_CONTENT_CHARS = 120_000
+
+DEFAULT_EXTRACTION_RULES = """# 海空情报文默认抽取方案
+
+## 1. 执行顺序
+
+1. 用户上传并启用的规则文件优先执行。
+2. 用户规则没有明确覆盖的事项，使用本默认方案。
+3. 模型不可用时，回退到平台内置规则抽取；必须标记 fallback，不能声称已执行用户自然语言规则。
+4. 所有结论必须绑定原文证据、页码/段落或字符范围。
+
+## 2. 时间
+
+- 分别保留发生时间、观察时间、报道时间和处理时间；缺失时不得混用。
+- 支持绝对时间、日期范围、相对时间、军用日期简写、时区和模糊时间。
+- 保留原始时间表达，再规范化 start/end 和粒度。
+- AIS 航迹按时间戳排序；乱序点需要重新排序，重复时间点保留来源但不得重复计数。
+
+## 3. 实体
+
+- Country：国家、地区政治实体。
+- Organization：海军、舰队、司令部、政府机构、武装组织。
+- Equipment：军舰、潜艇、航母、飞机、无人机、导弹、雷达及其他装备平台。
+- Facility：基地、军港、机场、阵地、码头、发射场、雷达站。
+- Location：国家、海域、岛礁、港口、城市、坐标区域。
+- Event：移动、航渡、巡逻、演习、部署、抵离港、侦察、跟踪、拦截、交火等。
+- Person：只抽取有明确姓名或明确职务身份的人物。
+
+## 4. 舰船与装备口径
+
+- 舰船名称优先；同时保留舷号、船型、舰级、国家/所属力量、MMSI、IMO、呼号等标识。
+- 同一艘舰的舰名、舷号、MMSI、IMO、呼号视为强力消歧依据，但不能把不同国家的同名舰合并。
+- 国家、军种、舰级、别名冲突时降低置信度并进入人工复核。
+- 装备阵地需要保留名称、类型、所属国家/力量、所在位置和原文证据。
+- 经纬度优先保留原始格式和 WGS84 规范化值；不得编造缺失坐标。
+
+## 5. 关系
+
+- 必须区分方向，例如“A 驶往 B”与“B 接收 A”不是同一关系方向。
+- 动作关系优先覆盖：隶属、隶属国家、驻泊、位于、从…出发、驶往、驶离、经过、穿越、巡逻、侦察、跟踪、接近、拦截、支援、伴随、部署、演习、发射、起降。
+- “据称、可能、计划、否认”分别映射 reported/possible/planned/denied，不得当作确定事实。
+- 事件关系必须使用原文中的明确动作和时间；仅凭共现不得推断因果关系。
+
+## 6. AIS 航迹
+
+- 船名/MMSI 是航迹主体；每个时间点的经纬度、SOG、COG、航向和航行状态作为航迹证据。
+- 连续 AIS 点聚合为一个“航行/航渡/巡逻轨迹”事件，并按时间形成有序轨迹，而不是把每个坐标点创建为独立实体。
+- 轨迹起点、终点、途经海域、速度突变、停留、掉头、关闭 AIS 等变化作为事件描述或轨迹属性。
+- 同一 MMSI 跨报文保持同一装备主体；MMSI 与舰名冲突时进入人工复核。
+
+## 7. 实体统一与关系消歧
+
+1. 类型必须一致；Equipment 不能与 Organization 或 Location 自动合并。
+2. 先做规范化名称精确匹配，再做批准别名匹配。
+3. 舰船 MMSI、IMO、舷号匹配优先于名称相似度。
+4. 国家/所属力量冲突时禁止自动合并。
+5. 综合分数达到 0.92 可自动合并；0.72 至 0.92 进入人工复核；低于 0.72 保留候选。
+6. 关系出现反向表达时按词典逆关系转换；主体/客体类型不满足约束时进入复核。
+
+## 8. 证据和输出
+
+- 每条实体、关系、事件、时间和 AIS 轨迹都必须有证据。
+- 不输出 Markdown 解释，严格返回 JSON Schema 规定的 mentions、relations、events。
+- 无法确认的信息保留为空或候选状态，不得猜测国家、舰名、坐标、时间或关系方向。
+"""
+
+
+@dataclass(frozen=True)
+class RuleSelection:
+    source: str
+    rule_profile_id: str
+    version: str
+    checksum: str
+    name: str
+    content: str
+    priority: int
+
+
+def rule_profile_payload(profile: ExtractionRuleProfile) -> dict[str, Any]:
+    return {
+        "id": profile.id,
+        "name": profile.name,
+        "file_name": profile.file_name,
+        "media_type": profile.media_type,
+        "checksum": profile.checksum,
+        "version": f"user-rule-{profile.id}-v{profile.version}",
+        "active": profile.active,
+        "priority": profile.priority,
+        "created_by": profile.created_by,
+        "created_at": profile.created_at.isoformat(),
+        "updated_at": profile.updated_at.isoformat(),
+        "content": profile.content,
+    }
+
+
+def default_rule_selection() -> RuleSelection:
+    checksum = sha256(DEFAULT_EXTRACTION_RULES.encode("utf-8")).hexdigest()
+    return RuleSelection(
+        source="default",
+        rule_profile_id="",
+        version=DEFAULT_RULE_VERSION,
+        checksum=checksum,
+        name="平台默认抽取方案",
+        content=DEFAULT_EXTRACTION_RULES,
+        priority=0,
+    )
+
+
+def create_rule_profile(
+    db: Session,
+    *,
+    space_id: str,
+    name: str,
+    file_name: str,
+    media_type: str,
+    content: str,
+    created_by: str,
+    activate: bool = True,
+) -> ExtractionRuleProfile:
+    normalized = content.replace("\x00", "").strip()
+    if not normalized:
+        raise ValueError("规则文件没有可用正文")
+    if len(normalized) > MAX_RULE_CONTENT_CHARS:
+        raise ValueError(
+            f"规则文件最多 {MAX_RULE_CONTENT_CHARS} 个字符"
+        )
+    checksum = sha256(normalized.encode("utf-8")).hexdigest()
+    existing = db.scalar(
+        select(ExtractionRuleProfile).where(
+            ExtractionRuleProfile.space_id == space_id,
+            ExtractionRuleProfile.checksum == checksum,
+        ).limit(1)
+    )
+    if existing is not None:
+        if activate:
+            activate_rule_profile(db, space_id=space_id, profile_id=existing.id)
+        return existing
+    if activate:
+        db.execute(
+            update(ExtractionRuleProfile)
+            .where(ExtractionRuleProfile.space_id == space_id)
+            .values(active=False)
+        )
+    profile = ExtractionRuleProfile(
+        space_id=space_id,
+        name=name.strip() or file_name or "用户抽取规则",
+        file_name=file_name,
+        media_type=media_type,
+        checksum=checksum,
+        content=normalized,
+        version=1,
+        active=activate,
+        priority=100,
+        created_by=created_by,
+        metadata_json={},
+    )
+    db.add(profile)
+    db.flush()
+    return profile
+
+
+def activate_rule_profile(
+    db: Session,
+    *,
+    space_id: str,
+    profile_id: str,
+) -> ExtractionRuleProfile:
+    profile = db.get(ExtractionRuleProfile, profile_id)
+    if profile is None or profile.space_id != space_id:
+        raise LookupError("抽取规则方案不存在")
+    db.execute(
+        update(ExtractionRuleProfile)
+        .where(ExtractionRuleProfile.space_id == space_id)
+        .values(active=False)
+    )
+    profile.active = True
+    profile.priority = 100
+    profile.version += 1
+    db.flush()
+    return profile
+
+
+def delete_rule_profile(
+    db: Session,
+    *,
+    space_id: str,
+    profile_id: str,
+) -> None:
+    profile = db.get(ExtractionRuleProfile, profile_id)
+    if profile is None or profile.space_id != space_id:
+        raise LookupError("抽取规则方案不存在")
+    db.delete(profile)
+    db.flush()
+
+
+def resolve_rule_profile(
+    db: Session,
+    *,
+    space_id: str,
+    profile_id: str = "",
+) -> RuleSelection:
+    profile = None
+    requested = profile_id.strip()
+    if requested:
+        profile = db.get(ExtractionRuleProfile, requested)
+        if profile is None or profile.space_id != space_id:
+            raise LookupError("抽取规则方案不存在")
+    else:
+        profile = db.scalar(
+            select(ExtractionRuleProfile)
+            .where(
+                ExtractionRuleProfile.space_id == space_id,
+                ExtractionRuleProfile.active.is_(True),
+            )
+            .order_by(
+                ExtractionRuleProfile.priority.desc(),
+                ExtractionRuleProfile.updated_at.desc(),
+            )
+            .limit(1)
+        )
+    if profile is None:
+        return default_rule_selection()
+    return RuleSelection(
+        source="user",
+        rule_profile_id=profile.id,
+        version=f"user-rule-{profile.id}-v{profile.version}",
+        checksum=profile.checksum,
+        name=profile.name,
+        content=profile.content,
+        priority=profile.priority,
+    )
+
+
+def rule_catalog(
+    db: Session,
+    *,
+    space_id: str,
+) -> dict[str, Any]:
+    profiles = list(
+        db.scalars(
+            select(ExtractionRuleProfile)
+            .where(ExtractionRuleProfile.space_id == space_id)
+            .order_by(
+                ExtractionRuleProfile.active.desc(),
+                ExtractionRuleProfile.updated_at.desc(),
+            )
+        ).all()
+    )
+    default = default_rule_selection()
+    effective = resolve_rule_profile(db, space_id=space_id)
+    return {
+        "precedence": ["user", "default", "builtin_fallback"],
+        "effective": {
+            "source": effective.source,
+            "rule_profile_id": effective.rule_profile_id,
+            "version": effective.version,
+            "checksum": effective.checksum,
+            "name": effective.name,
+            "content": effective.content,
+        },
+        "default": {
+            "source": "default",
+            "version": default.version,
+            "checksum": default.checksum,
+            "name": default.name,
+            "content": default.content,
+        },
+        "user_profiles": [rule_profile_payload(item) for item in profiles],
+    }

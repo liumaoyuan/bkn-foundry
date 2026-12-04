@@ -1,0 +1,1442 @@
+from __future__ import annotations
+
+from datetime import datetime
+import mimetypes
+from pathlib import Path
+from typing import Annotated, Any
+from urllib.parse import quote
+
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    Response,
+)
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from ..config import MAX_UPLOAD_BYTES
+from ..database import current_space_id, get_db, session_for_space
+from ..models import utc_now
+from ..storage import storage
+from .cache import all_stats
+from .document import parse_report_file
+from .evaluation import (
+    DEFAULT_DATASET_VERSION,
+    run_evaluation,
+    seed_evaluation_samples,
+)
+from .graph_projection import (
+    activate_projection_version,
+    BKNRestGraphProjectionAdapter,
+    GraphProjectionAdapter,
+    process_outbox,
+    rebuild_projection,
+    replay_dead_letter,
+)
+from .lexicon import PREDICATE_ALIASES, predicate_surfaces
+from .model_adapter import (
+    OpenAICompatibleEntityReranker,
+    OpenAICompatibleStructuredRunner,
+    PlatformModelUnavailable,
+    resolve_platform_model,
+)
+from .models import (
+    Assertion,
+    Entity,
+    EvaluationRun,
+    ExtractionRun,
+    GraphProjectionVersion,
+    Predicate,
+    Report,
+    ReportEvent,
+    ReportVersion,
+)
+from .repository import (
+    create_term,
+    compare_extraction_runs,
+    assertion_detail,
+    create_hard_case,
+    decide_review,
+    entity_detail,
+    event_detail,
+    evidence_detail,
+    get_report,
+    list_assertions,
+    list_audit_logs,
+    list_dead_letters,
+    list_entities,
+    list_events,
+    list_hard_cases,
+    list_reports,
+    list_terms,
+    merge_entities,
+    reconcile_projection,
+    report_acls,
+    report_detail,
+    resolve_hard_case,
+    set_report_acl,
+    split_entity,
+    subgraph,
+    sync_overview,
+    timeline,
+    update_term,
+)
+from .schemas import (
+    ENTITY_TYPES,
+    EntityMergeRequest,
+    EntitySplitRequest,
+    EvaluationRunRequest,
+    LexiconEntryInput,
+    OutboxProcessRequest as OutboxRequest,
+    RebuildRequest,
+    ReportAclRequest,
+    ReviewRequest,
+    HardCaseRequest,
+    ReportIngestOptions,
+)
+from .security import audit, viewer_from_request
+from .rules import (
+    activate_rule_profile,
+    create_rule_profile,
+    delete_rule_profile,
+    resolve_rule_profile,
+    rule_catalog,
+    rule_profile_payload,
+)
+from .service import (
+    REPORT_PIPE_CODE,
+    create_report_run,
+    process_extraction_run,
+    retry_extraction_run,
+)
+from .template import PIPELINE_VERSION, REPORT_GRAPH_PIPELINE_TEMPLATE
+
+
+router = APIRouter(prefix="/api/report-graph", tags=["report-graph"])
+
+
+def _adapter() -> GraphProjectionAdapter:
+    return BKNRestGraphProjectionAdapter()
+
+
+def _request_access_token(request: Request) -> str:
+    caller = getattr(request.state, "caller", None)
+    return str(getattr(caller, "access_token", "") or "")
+
+
+async def _resolve_model_or_error(
+    request: Request,
+    *,
+    model_id: str = "",
+    model_name: str = "",
+):
+    try:
+        return await resolve_platform_model(
+            _request_access_token(request),
+            model_id=model_id,
+            model_name=model_name,
+        )
+    except PlatformModelUnavailable as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+def _parse_datetime(value: str, field: str) -> datetime | None:
+    if not value.strip():
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{field} 必须是 ISO 8601 时间",
+        ) from error
+
+
+async def _read_upload(file: UploadFile) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while chunk := await file.read(1024 * 1024):
+        total += len(chunk)
+        if total > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="文件超过上传大小限制")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _lookup_error(error: Exception) -> HTTPException:
+    if isinstance(error, LookupError):
+        return HTTPException(status_code=404, detail=str(error))
+    if isinstance(error, PermissionError):
+        return HTTPException(status_code=403, detail=str(error))
+    if isinstance(error, ValueError):
+        return HTTPException(status_code=400, detail=str(error))
+    return HTTPException(
+        status_code=500,
+        detail=f"{type(error).__name__}: {error}",
+    )
+
+
+def _run_background(
+    *,
+    space_id: str,
+    run_id: str,
+    model_runner=None,
+    reranker=None,
+    timezone: str,
+) -> None:
+    db = session_for_space(space_id)
+    try:
+        process_extraction_run(
+            db,
+            run_id=run_id,
+            space_id=space_id,
+            model_runner=model_runner,
+            reranker=reranker,
+            timezone=timezone,
+        )
+    finally:
+        db.close()
+
+
+@router.get("/status")
+def status(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    space_id = current_space_id(request)
+    return {
+        "pipeline_code": REPORT_PIPE_CODE,
+        "pipeline_version": PIPELINE_VERSION,
+        "entity_types": ENTITY_TYPES,
+        "predicates": sorted(PREDICATE_ALIASES),
+        "cache": all_stats(),
+        "report_count": db.query(Report).filter(Report.space_id == space_id).count(),
+        "entity_count": db.query(Entity).filter(Entity.space_id == space_id).count(),
+        "assertion_count": db.query(Assertion)
+        .filter(Assertion.space_id == space_id)
+        .count(),
+        "event_count": db.query(ReportEvent)
+        .filter(ReportEvent.space_id == space_id)
+        .count(),
+        "time": utc_now().isoformat(),
+    }
+
+
+@router.get("/capabilities")
+def capabilities(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    space_id = current_space_id(request)
+    predicates = list(
+        db.scalars(
+            select(Predicate)
+            .where(Predicate.space_id == space_id)
+            .order_by(Predicate.canonical_name.asc())
+        ).all()
+    )
+    return {
+        "pipeline": REPORT_GRAPH_PIPELINE_TEMPLATE,
+        "entity_types": ENTITY_TYPES,
+        "predicates": [
+            {
+                "id": item.id,
+                "name": item.canonical_name,
+                "inverse_predicate_id": item.inverse_predicate_id,
+                "source_types": item.source_type_constraint or [],
+                "target_types": item.target_type_constraint or [],
+                "review_status": item.review_status,
+            }
+            for item in predicates
+        ],
+        "predicate_surfaces": predicate_surfaces(),
+        "excluded": {
+            "graph_rag": True,
+            "opensearch": True,
+            "community_detection": True,
+            "global_summary": True,
+        },
+        "rule_priority": ["user", "default", "builtin_fallback"],
+    }
+
+
+@router.get("/rules")
+def rules(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return rule_catalog(db, space_id=current_space_id(request))
+
+
+@router.post("/rules", status_code=201)
+async def upload_rule(
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    name: Annotated[str, Form()] = "",
+    activate: Annotated[bool, Form()] = True,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    filename = Path(file.filename or "rules.md").name
+    if Path(filename).suffix.lower() not in {".txt", ".md", ".docx", ".pdf"}:
+        raise HTTPException(
+            status_code=400,
+            detail="抽取规则只接受 TXT、MD、DOCX 或 PDF",
+        )
+    content = await _read_upload(file)
+    try:
+        parsed = parse_report_file(filename, content)
+        profile = create_rule_profile(
+            db,
+            space_id=current_space_id(request),
+            name=name,
+            file_name=filename,
+            media_type=(
+                parsed.media_type
+                or mimetypes.guess_type(filename)[0]
+                or "application/octet-stream"
+            ),
+            content=parsed.text,
+            created_by=viewer_from_request(request).subject,
+            activate=activate,
+        )
+        audit(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            action="report.rules.upload",
+            target_type="rule_profile",
+            target_id=profile.id,
+            detail={
+                "name": profile.name,
+                "checksum": profile.checksum,
+                "active": profile.active,
+            },
+        )
+        db.commit()
+        db.refresh(profile)
+        return rule_profile_payload(profile)
+    except Exception as error:
+        db.rollback()
+        raise _lookup_error(error) from error
+
+
+@router.post("/rules/{profile_id}/activate")
+def activate_rule(
+    profile_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        profile = activate_rule_profile(
+            db,
+            space_id=current_space_id(request),
+            profile_id=profile_id,
+        )
+        audit(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            action="report.rules.activate",
+            target_type="rule_profile",
+            target_id=profile.id,
+            detail={"version": profile.version},
+        )
+        db.commit()
+        db.refresh(profile)
+        return rule_profile_payload(profile)
+    except Exception as error:
+        db.rollback()
+        raise _lookup_error(error) from error
+
+
+@router.delete("/rules/{profile_id}", status_code=204)
+def remove_rule(
+    profile_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> Response:
+    try:
+        delete_rule_profile(
+            db,
+            space_id=current_space_id(request),
+            profile_id=profile_id,
+        )
+        audit(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            action="report.rules.delete",
+            target_type="rule_profile",
+            target_id=profile_id,
+            detail={},
+        )
+        db.commit()
+        return Response(status_code=204)
+    except Exception as error:
+        db.rollback()
+        raise _lookup_error(error) from error
+
+
+@router.post("/reports", status_code=202)
+async def ingest_report(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    file: Annotated[UploadFile, File()],
+    title: Annotated[str, Form()] = "",
+    report_type: Annotated[str, Form()] = "report",
+    issuer: Annotated[str, Form()] = "",
+    receiver: Annotated[str, Form()] = "",
+    issued_at: Annotated[str, Form()] = "",
+    received_at: Annotated[str, Form()] = "",
+    classification: Annotated[str, Form()] = "internal",
+    security_scope: Annotated[str, Form()] = "default",
+    timezone: Annotated[str, Form()] = "Asia/Shanghai",
+    extraction_mode: Annotated[str, Form()] = "auto",
+    model_id: Annotated[str, Form()] = "",
+    model_name: Annotated[str, Form()] = "",
+    rule_profile_id: Annotated[str, Form()] = "",
+    model_version: Annotated[str, Form()] = "rules-report-extractor-v2",
+    prompt_version: Annotated[str, Form()] = "report-graph-prompt-v1",
+    lexicon_version: Annotated[str, Form()] = "report-graph-lexicon-v1",
+    ontology_version: Annotated[str, Form()] = "report-graph-ontology-v1",
+    wait: Annotated[bool, Form()] = False,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    filename = Path(file.filename or "unnamed").name
+    content = await _read_upload(file)
+    viewer = viewer_from_request(request)
+    try:
+        rule_selection = resolve_rule_profile(
+            db,
+            space_id=current_space_id(request),
+            profile_id=rule_profile_id,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+    options = ReportIngestOptions(
+        title=title,
+        report_type=report_type,
+        issuer=issuer,
+        receiver=receiver,
+        issued_at=_parse_datetime(issued_at, "issued_at"),
+        received_at=_parse_datetime(received_at, "received_at"),
+        classification=classification,
+        security_scope=security_scope,
+        timezone=timezone,
+        extraction_mode=extraction_mode,
+        model_id=model_id,
+        model_name=model_name,
+        rule_profile_id=rule_selection.rule_profile_id,
+        rule_source=rule_selection.source,
+        rule_version=rule_selection.version,
+        rule_checksum=rule_selection.checksum,
+        model_version=model_version,
+        prompt_version=prompt_version,
+        lexicon_version=lexicon_version,
+        ontology_version=ontology_version,
+    )
+    runner = None
+    reranker = None
+    resolved_model = None
+    if options.extraction_mode in {"auto", "model"}:
+        try:
+            resolved_model = await _resolve_model_or_error(
+                request,
+                model_id=options.model_id,
+                model_name=options.model_name,
+            )
+        except HTTPException:
+            if options.extraction_mode == "model":
+                raise
+            options.extraction_mode = "rules"
+            options.model_resolution = "rules"
+            options.rule_fallback_reason = (
+                "平台默认模型不可用，本次已回退到内置规则抽取；"
+                "用户自然语言规则未交给模型执行。"
+            )
+    if resolved_model is not None:
+        options.model_id = resolved_model.model_id
+        options.model_name = resolved_model.model_name
+        options.model_resolution = resolved_model.resolution
+        runner = OpenAICompatibleStructuredRunner(
+            access_token=_request_access_token(request),
+            model_id=resolved_model.model_id,
+            model_name=resolved_model.model_name,
+            rules=rule_selection.content,
+        )
+        reranker = OpenAICompatibleEntityReranker(
+            access_token=_request_access_token(request),
+            model_id=resolved_model.model_id,
+            model_name=resolved_model.model_name,
+            rules=rule_selection.content,
+        )
+    try:
+        created = create_report_run(
+            db,
+            space_id=current_space_id(request),
+            filename=filename,
+            content=content,
+            options=options,
+            viewer=viewer,
+            model_runner=runner,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+    model_info = (
+        {
+            "model_id": resolved_model.model_id,
+            "model_name": resolved_model.model_name,
+            "resolution": resolved_model.resolution,
+        }
+        if resolved_model is not None
+        else None
+    )
+    if created.reused:
+        return {
+            "report_id": created.report.id,
+            "run_id": created.run.id,
+            "status": created.run.status,
+            "reused": True,
+            "counts": created.run.counts or {},
+            "model": model_info,
+            "rules": {
+                "source": rule_selection.source,
+                "profile_id": rule_selection.rule_profile_id,
+                "version": rule_selection.version,
+            },
+        }
+    if wait:
+        result = process_extraction_run(
+            db,
+            run_id=created.run.id,
+            space_id=current_space_id(request),
+            model_runner=runner,
+            reranker=reranker,
+            timezone=options.timezone,
+        )
+        return {
+            "report_id": result.report.id,
+            "run_id": result.run.id,
+            "status": result.run.status,
+            "reused": False,
+            "counts": result.counts,
+            "error": result.run.error_message,
+            "model": model_info,
+            "rules": {
+                "source": rule_selection.source,
+                "profile_id": rule_selection.rule_profile_id,
+                "version": rule_selection.version,
+            },
+        }
+    background_tasks.add_task(
+        _run_background,
+        space_id=current_space_id(request),
+        run_id=created.run.id,
+        model_runner=runner,
+        reranker=reranker,
+        timezone=options.timezone,
+    )
+    return {
+        "report_id": created.report.id,
+        "run_id": created.run.id,
+        "status": created.run.status,
+        "reused": False,
+        "counts": {},
+        "model": model_info,
+        "rules": {
+            "source": rule_selection.source,
+            "profile_id": rule_selection.rule_profile_id,
+            "version": rule_selection.version,
+        },
+    }
+
+
+@router.get("/reports")
+def reports(
+    request: Request,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    q: str = "",
+    status: str = "",
+    report_type: str = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return list_reports(
+        db,
+        space_id=current_space_id(request),
+        viewer=viewer_from_request(request),
+        page=page,
+        page_size=page_size,
+        q=q,
+        status=status,
+        report_type=report_type,
+    )
+
+
+@router.post("/runs/{run_id}/retry")
+async def retry_run(
+    run_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    run = db.get(ExtractionRun, run_id)
+    if run is None or run.space_id != current_space_id(request):
+        raise HTTPException(status_code=404, detail="抽取运行不存在")
+    runner = None
+    reranker = None
+    selection = None
+    rule_metadata = (run.stage_status or {}).get("rule_profile") or {}
+    try:
+        rule_selection = resolve_rule_profile(
+            db,
+            space_id=current_space_id(request),
+            profile_id=str(rule_metadata.get("profile_id") or ""),
+        )
+    except LookupError:
+        rule_selection = resolve_rule_profile(
+            db,
+            space_id=current_space_id(request),
+        )
+    model_resolution = (run.stage_status or {}).get("model_resolution")
+    if isinstance(model_resolution, dict):
+        is_override = model_resolution.get("resolution") == "caller_override"
+        selection = await _resolve_model_or_error(
+            request,
+            model_id=(
+                str(model_resolution.get("model_id") or "")
+                if is_override
+                else ""
+            ),
+            model_name=(
+                str(model_resolution.get("model_name") or "")
+                if is_override
+                else ""
+            ),
+        )
+        runner = OpenAICompatibleStructuredRunner(
+            access_token=_request_access_token(request),
+            model_id=selection.model_id,
+            model_name=selection.model_name,
+            rules=rule_selection.content,
+        )
+        reranker = OpenAICompatibleEntityReranker(
+            access_token=_request_access_token(request),
+            model_id=selection.model_id,
+            model_name=selection.model_name,
+            rules=rule_selection.content,
+        )
+    elif run.model_version and not run.model_version.startswith("rules-"):
+        selection = await _resolve_model_or_error(
+            request,
+            model_id=run.model_version,
+        )
+        runner = OpenAICompatibleStructuredRunner(
+            access_token=_request_access_token(request),
+            model_id=selection.model_id,
+            model_name=selection.model_name,
+            rules=rule_selection.content,
+        )
+        reranker = OpenAICompatibleEntityReranker(
+            access_token=_request_access_token(request),
+            model_id=selection.model_id,
+            model_name=selection.model_name,
+            rules=rule_selection.content,
+        )
+    try:
+        result = retry_extraction_run(
+            db,
+            run_id=run_id,
+            space_id=current_space_id(request),
+            model_runner=runner,
+            reranker=reranker,
+        )
+        return {
+            "report_id": result.report.id,
+            "run_id": result.run.id,
+            "status": result.run.status,
+            "counts": result.counts,
+            "error": result.run.error_message,
+            "model": (
+                {
+                    "model_id": selection.model_id,
+                    "model_name": selection.model_name,
+                    "resolution": selection.resolution,
+                }
+                if selection is not None
+                else None
+            ),
+        }
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/reports/{report_id}")
+def report(
+    report_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return report_detail(
+            db,
+            space_id=current_space_id(request),
+            report_id=report_id,
+            viewer=viewer_from_request(request),
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/reports/{report_id}/timeline")
+def report_timeline(
+    report_id: str,
+    request: Request,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return timeline(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            report_id=report_id,
+            start_at=start_at,
+            end_at=end_at,
+            graph_adapter=_adapter(),
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/reports/{report_id}/source")
+def report_source(
+    report_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> Response:
+    try:
+        report = get_report(
+            db,
+            space_id=current_space_id(request),
+            report_id=report_id,
+            viewer=viewer_from_request(request),
+        )
+        version = db.get(ReportVersion, report.current_version_id)
+        if version is None or not version.source_uri:
+            raise LookupError("原始报文不存在")
+        content = storage.read_bytes(version.source_uri)
+        filename = version.original_name or "report"
+        return Response(
+            content=content,
+            media_type=report.media_type or "application/octet-stream",
+            headers={
+                "Content-Disposition": (
+                    "inline; filename*=UTF-8''"
+                    + quote(filename)
+                )
+            },
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/reports/{report_id}/runs/compare")
+def compare_runs(
+    report_id: str,
+    left_run_id: str,
+    right_run_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return compare_extraction_runs(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            report_id=report_id,
+            left_run_id=left_run_id,
+            right_run_id=right_run_id,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/reports/{report_id}/acl")
+def get_report_acl(
+    report_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        entries = report_acls(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            report_id=report_id,
+        )
+        return {"entries": entries, "total": len(entries), "next_cursor": None}
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.put("/reports/{report_id}/acl")
+def put_report_acl(
+    report_id: str,
+    payload: ReportAclRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return set_report_acl(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            report_id=report_id,
+            payload=payload,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/timeline")
+def global_timeline(
+    request: Request,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return timeline(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            start_at=start_at,
+            end_at=end_at,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/entities")
+def entities(
+    request: Request,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    q: str = "",
+    entity_type: str = "",
+    status: str = "",
+    report_id: str = "",
+    include_attributes: bool = False,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return list_entities(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            page=page,
+            page_size=page_size,
+            q=q,
+            entity_type=entity_type,
+            status=status,
+            report_id=report_id,
+            include_attributes=include_attributes,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/entities/{entity_id}")
+def entity(
+    entity_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return entity_detail(
+            db,
+            space_id=current_space_id(request),
+            entity_id=entity_id,
+            viewer=viewer_from_request(request),
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/entities/{entity_id}/subgraph")
+def entity_subgraph(
+    entity_id: str,
+    request: Request,
+    hops: Annotated[int, Query(ge=1, le=3)] = 1,
+    max_nodes: Annotated[int, Query(ge=1, le=250)] = 100,
+    include_unreviewed: bool = False,
+    mode: Annotated[str, Query(pattern=r"^(canonical|evidence)$")] = "canonical",
+    relation_types: Annotated[str, Query()] = "",
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return subgraph(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            entity_id=entity_id,
+            hops=hops,
+            max_nodes=max_nodes,
+            include_unreviewed=include_unreviewed,
+            mode=mode,
+            relation_types=[
+                item.strip()
+                for item in relation_types.split(",")
+                if item.strip()
+            ],
+            start_at=start_at,
+            end_at=end_at,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.post("/entities/merge")
+def merge(
+    payload: EntityMergeRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return merge_entities(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            payload=payload,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.post("/entities/split")
+def split(
+    payload: EntitySplitRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return split_entity(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            payload=payload,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/assertions")
+def assertions(
+    request: Request,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    predicate: str = "",
+    subject_entity_id: str = "",
+    object_entity_id: str = "",
+    status: str = "",
+    q: str = "",
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return list_assertions(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            page=page,
+            page_size=page_size,
+            predicate=predicate,
+            subject_entity_id=subject_entity_id,
+            object_entity_id=object_entity_id,
+            status=status,
+            q=q,
+            start_at=start_at,
+            end_at=end_at,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/assertions/{assertion_id}")
+def assertion(
+    assertion_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return assertion_detail(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            assertion_id=assertion_id,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/events")
+def events(
+    request: Request,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    q: str = "",
+    status: str = "",
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return list_events(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            page=page,
+            page_size=page_size,
+            q=q,
+            status=status,
+            start_at=start_at,
+            end_at=end_at,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/events/{event_id}")
+def event(
+    event_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return event_detail(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            event_id=event_id,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/evidence/{evidence_id}")
+def evidence(
+    evidence_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return evidence_detail(
+            db,
+            space_id=current_space_id(request),
+            evidence_id=evidence_id,
+            viewer=viewer_from_request(request),
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.post("/reviews")
+def review(
+    payload: ReviewRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return decide_review(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            payload=payload,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/hard-cases")
+def hard_cases(
+    request: Request,
+    status: str = "",
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return list_hard_cases(
+        db,
+        space_id=current_space_id(request),
+        viewer=viewer_from_request(request),
+        status=status,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post("/hard-cases", status_code=201)
+def add_hard_case(
+    payload: HardCaseRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return create_hard_case(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            payload=payload,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.post("/hard-cases/{hard_case_id}/resolve")
+def close_hard_case(
+    hard_case_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return resolve_hard_case(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            hard_case_id=hard_case_id,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/terms")
+def terms(
+    request: Request,
+    q: str = "",
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 50,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return list_terms(
+        db,
+        space_id=current_space_id(request),
+        q=q,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post("/terms", status_code=201)
+def create_term_entry(
+    payload: LexiconEntryInput,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return create_term(
+        db,
+        space_id=current_space_id(request),
+        viewer=viewer_from_request(request),
+        payload=payload,
+    )
+
+
+@router.put("/terms/{term_id}")
+def update_term_entry(
+    term_id: str,
+    payload: LexiconEntryInput,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return update_term(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            term_id=term_id,
+            payload=payload,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/sync")
+def sync(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return sync_overview(db, space_id=current_space_id(request))
+
+
+@router.get("/sync/dead-letters")
+def dead_letters(
+    request: Request,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return list_dead_letters(
+        db,
+        space_id=current_space_id(request),
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post("/sync/process")
+def process_sync(
+    payload: OutboxRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    viewer = viewer_from_request(request)
+    result = process_outbox(
+        db,
+        _adapter(),
+        space_id=current_space_id(request),
+        limit=payload.limit,
+        worker_id=payload.worker_id,
+        max_attempts=payload.max_attempts,
+    )
+    audit(
+        db,
+        space_id=current_space_id(request),
+        viewer=viewer,
+        action="report.sync.process",
+        target_type="outbox",
+        target_id="batch",
+        detail=result.__dict__,
+    )
+    db.commit()
+    return result.__dict__
+
+
+@router.post("/sync/dead-letters/{dead_letter_id}/replay")
+def replay(
+    dead_letter_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        event = replay_dead_letter(
+            db,
+            space_id=current_space_id(request),
+            dead_letter_id=dead_letter_id,
+        )
+        audit(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            action="report.sync.replay_dead_letter",
+            target_type="outbox",
+            target_id=event.id,
+            detail={"dead_letter_id": dead_letter_id},
+        )
+        db.commit()
+        return {
+            "outbox_id": event.id,
+            "status": event.status,
+            "retry_count": event.retry_count,
+        }
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.post("/sync/reconcile")
+def reconcile(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    result = reconcile_projection(db, space_id=current_space_id(request))
+    audit(
+        db,
+        space_id=current_space_id(request),
+        viewer=viewer_from_request(request),
+        action="report.sync.reconcile",
+        target_type="projection",
+        target_id="reconcile",
+        detail=result,
+    )
+    db.commit()
+    return result
+
+
+@router.post("/sync/rebuild")
+def rebuild(
+    payload: RebuildRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    space_id = current_space_id(request)
+    projection = rebuild_projection(
+        db,
+        space_id=space_id,
+        projection_version=payload.projection_version,
+    )
+    process_result = process_outbox(
+        db,
+        _adapter(),
+        space_id=space_id,
+        limit=100000,
+        worker_id=f"rebuild:{projection.id}",
+    )
+    if payload.activate:
+        projection.status = "active" if process_result.failed == 0 else "partial"
+        projection.activated_at = utc_now()
+        db.commit()
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer_from_request(request),
+        action="report.sync.rebuild",
+        target_type="projection",
+        target_id=projection.id,
+        detail={
+            "version": projection.version,
+            "sync": process_result.__dict__,
+        },
+    )
+    db.commit()
+    return {
+        "projection_version": {
+            "id": projection.id,
+            "version": projection.version,
+            "status": projection.status,
+            "summary": projection.summary or {},
+        },
+        "sync": process_result.__dict__,
+    }
+
+
+@router.post("/sync/projection-versions/{projection_id}/activate")
+def activate_projection(
+    projection_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        version = activate_projection_version(
+            db,
+            space_id=current_space_id(request),
+            projection_id=projection_id,
+        )
+        audit(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            action="report.sync.activate_projection",
+            target_type="projection",
+            target_id=version.id,
+            detail={"version": version.version},
+        )
+        db.commit()
+        return {
+            "id": version.id,
+            "version": version.version,
+            "status": version.status,
+            "activated_at": version.activated_at.isoformat()
+            if version.activated_at
+            else None,
+        }
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/evaluation")
+def evaluation_status(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    space_id = current_space_id(request)
+    seed_evaluation_samples(db, space_id=space_id)
+    runs = list(
+        db.scalars(
+            select(EvaluationRun)
+            .where(EvaluationRun.space_id == space_id)
+            .order_by(EvaluationRun.created_at.desc())
+            .limit(20)
+        ).all()
+    )
+    return {
+        "dataset_version": DEFAULT_DATASET_VERSION,
+        "runs": [
+            {
+                "id": item.id,
+                "status": item.status,
+                "metrics": item.metrics or {},
+                "gate_passed": item.gate_passed,
+                "model_version": item.model_version,
+                "prompt_version": item.prompt_version,
+                "lexicon_version": item.lexicon_version,
+                "ontology_version": item.ontology_version,
+                "created_at": item.created_at.isoformat(),
+            }
+            for item in runs
+        ],
+    }
+
+
+@router.post("/evaluation/run")
+async def run_quality_evaluation(
+    payload: EvaluationRunRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    runner = None
+    evaluation_model_version = payload.model_version
+    if payload.extraction_mode == "model":
+        selection = await _resolve_model_or_error(
+            request,
+            model_id=payload.model_id,
+            model_name=payload.model_name,
+        )
+        runner = OpenAICompatibleStructuredRunner(
+            access_token=_request_access_token(request),
+            model_id=selection.model_id,
+            model_name=selection.model_name,
+        )
+        evaluation_model_version = selection.model_id
+    run = run_evaluation(
+        db,
+        space_id=current_space_id(request),
+        dataset_version=payload.dataset_version,
+        thresholds=payload.thresholds,
+        model_runner=runner,
+        model_version=evaluation_model_version,
+        prompt_version=payload.prompt_version,
+        lexicon_version=payload.lexicon_version,
+        ontology_version=payload.ontology_version,
+    )
+    return {
+        "id": run.id,
+        "status": run.status,
+        "gate_passed": run.gate_passed,
+        "metrics": run.metrics or {},
+    }
+
+
+@router.get("/audit")
+def audit_logs(
+    request: Request,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    action: str = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return list_audit_logs(
+        db,
+        space_id=current_space_id(request),
+        page=page,
+        page_size=page_size,
+        action=action,
+    )

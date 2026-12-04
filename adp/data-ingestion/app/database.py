@@ -279,7 +279,12 @@ def init_database() -> None:
             from .data_source_service import (
                 migrate_plaintext_source_headers,
             )
-            from .models import PipelineExecution, utc_now
+            from .models import (
+                AgentBatchItem,
+                AgentBatchPlan,
+                PipelineExecution,
+                utc_now,
+            )
 
             space_db = session_factory_for_space(space.id)()
             try:
@@ -294,6 +299,33 @@ def init_database() -> None:
                     },
                     synchronize_session=False,
                 )
+                interrupted_plan_ids = list(
+                    space_db.query(AgentBatchPlan.id)
+                    .filter(AgentBatchPlan.status == "running")
+                    .all()
+                )
+                if interrupted_plan_ids:
+                    plan_ids = [item[0] for item in interrupted_plan_ids]
+                    space_db.query(AgentBatchItem).filter(
+                        AgentBatchItem.plan_id.in_(plan_ids),
+                        AgentBatchItem.status.in_(["queued", "running"]),
+                    ).update(
+                        {
+                            AgentBatchItem.status: "failed",
+                            AgentBatchItem.error: "服务重启导致批次执行中断",
+                            AgentBatchItem.updated_at: utc_now(),
+                        },
+                        synchronize_session=False,
+                    )
+                    space_db.query(AgentBatchPlan).filter(
+                        AgentBatchPlan.id.in_(plan_ids)
+                    ).update(
+                        {
+                            AgentBatchPlan.status: "failed",
+                            AgentBatchPlan.updated_at: utc_now(),
+                        },
+                        synchronize_session=False,
+                    )
                 space_db.commit()
             finally:
                 space_db.close()
@@ -380,9 +412,11 @@ def initialize_space_database(space: DataSpace) -> Engine:
         **_engine_options(database_url),
     )
     create_space_schema(configured_engine)
+    _ensure_report_graph_columns(configured_engine)
     _ensure_auto_scan_columns(configured_engine)
     _ensure_agent_session_columns(configured_engine)
     _ensure_agent_message_columns(configured_engine)
+    _ensure_agent_approval_columns(configured_engine)
     _ensure_dataset_storage_columns(configured_engine)
     _ensure_ingestion_columns(configured_engine)
     _ensure_instance_mount_columns(configured_engine)
@@ -607,13 +641,15 @@ def _ensure_auto_scan_columns(target_engine: Engine) -> None:
     inspector = inspect(target_engine)
     if "auto_scan_jobs" not in inspector.get_table_names():
         return
-    existing = {
-        column["name"]
+    columns = {
+        column["name"]: column
         for column in inspector.get_columns("auto_scan_jobs")
     }
+    existing = set(columns)
     dialect = target_engine.dialect.name
     json_type = "JSON" if dialect != "sqlite" else "TEXT"
     definitions = {
+        "routing_mode": "VARCHAR(24) NOT NULL DEFAULT 'single'",
         "schedule_type": "VARCHAR(24) NOT NULL DEFAULT 'interval'",
         "schedule_time": "VARCHAR(5) NOT NULL DEFAULT '02:00'",
         "weekdays": f"{json_type} NULL",
@@ -631,6 +667,7 @@ def _ensure_auto_scan_columns(target_engine: Engine) -> None:
         connection.execute(
             text(
                 "UPDATE auto_scan_jobs SET "
+                "routing_mode = COALESCE(routing_mode, 'single'), "
                 "schedule_type = COALESCE(schedule_type, 'interval'), "
                 "schedule_time = COALESCE(schedule_time, '02:00'), "
                 "weekdays = COALESCE(weekdays, '[]'), "
@@ -638,6 +675,58 @@ def _ensure_auto_scan_columns(target_engine: Engine) -> None:
                 "timezone = COALESCE(timezone, 'Asia/Shanghai')"
             )
         )
+        dataset_column = columns.get("dataset_id") or {}
+        if (
+            dataset_column.get("nullable") is False
+            and target_engine.dialect.name in {"mysql", "mariadb"}
+        ):
+            connection.execute(
+                text(
+                    "ALTER TABLE auto_scan_jobs "
+                    "MODIFY COLUMN dataset_id VARCHAR(32) NULL"
+                )
+            )
+        elif (
+            dataset_column.get("nullable") is False
+            and target_engine.dialect.name == "postgresql"
+        ):
+            connection.execute(
+                text(
+                    "ALTER TABLE auto_scan_jobs "
+                    "ALTER COLUMN dataset_id DROP NOT NULL"
+                )
+            )
+
+
+def _ensure_report_graph_columns(target_engine: Engine) -> None:
+    """Add report-graph columns introduced after the initial schema."""
+    inspector = inspect(target_engine)
+    additions = {
+        "report_graph_entity_mention": ("attributes_json", "JSON"),
+        "report_graph_event": ("attributes_json", "JSON"),
+    }
+    with target_engine.begin() as connection:
+        for table_name, (column_name, column_type) in additions.items():
+            if not inspector.has_table(table_name):
+                continue
+            columns = {
+                column["name"]
+                for column in inspector.get_columns(table_name)
+            }
+            if column_name in columns:
+                continue
+            connection.execute(
+                text(
+                    f"ALTER TABLE {table_name} "
+                    f"ADD COLUMN {column_name} {column_type} NULL"
+                )
+            )
+            connection.execute(
+                text(
+                    f"UPDATE {table_name} SET {column_name} = '{{}}' "
+                    f"WHERE {column_name} IS NULL"
+                )
+            )
 
 
 def _ensure_agent_session_columns(target_engine: Engine) -> None:
@@ -648,21 +737,44 @@ def _ensure_agent_session_columns(target_engine: Engine) -> None:
         column["name"]
         for column in inspector.get_columns("agent_sessions")
     }
-    if "owner_id" in existing:
-        return
+    definitions = {
+        "owner_id": "VARCHAR(128) NOT NULL DEFAULT ''",
+        "agent_key": (
+            "VARCHAR(80) NOT NULL DEFAULT 'marine-data-ingestion-agent'"
+        ),
+        "agent_type": "VARCHAR(80) NOT NULL DEFAULT 'ingestion'",
+        "tool_profile": "VARCHAR(80) NOT NULL DEFAULT 'data-ingestion'",
+        "approval_profile": (
+            "VARCHAR(80) NOT NULL DEFAULT 'data-ingestion-writes'"
+        ),
+    }
     with target_engine.begin() as connection:
-        connection.execute(
-            text(
-                "ALTER TABLE agent_sessions "
-                "ADD COLUMN owner_id VARCHAR(128) NOT NULL DEFAULT ''"
+        for column, definition in definitions.items():
+            if column not in existing:
+                connection.execute(
+                    text(
+                        f"ALTER TABLE agent_sessions "
+                        f"ADD COLUMN {column} {definition}"
+                    )
+                )
+        indexes = {
+            item["name"]
+            for item in inspect(target_engine).get_indexes("agent_sessions")
+        }
+        if "ix_agent_sessions_owner_id" not in indexes:
+            connection.execute(
+                text(
+                    "CREATE INDEX ix_agent_sessions_owner_id "
+                    "ON agent_sessions (owner_id)"
+                )
             )
-        )
-        connection.execute(
-            text(
-                "CREATE INDEX ix_agent_sessions_owner_id "
-                "ON agent_sessions (owner_id)"
+        if "ix_agent_sessions_agent_key" not in indexes:
+            connection.execute(
+                text(
+                    "CREATE INDEX ix_agent_sessions_agent_key "
+                    "ON agent_sessions (agent_key)"
+                )
             )
-        )
 
 
 def _ensure_agent_message_columns(target_engine: Engine) -> None:
@@ -685,6 +797,46 @@ def _ensure_agent_message_columns(target_engine: Engine) -> None:
         )
 
 
+def _ensure_agent_approval_columns(target_engine: Engine) -> None:
+    inspector = inspect(target_engine)
+    if "agent_approvals" not in inspector.get_table_names():
+        return
+    existing = {
+        column["name"]
+        for column in inspector.get_columns("agent_approvals")
+    }
+    if "arguments_encrypted" in existing:
+        return
+    with target_engine.begin() as connection:
+        if target_engine.dialect.name in {"mysql", "mariadb"}:
+            connection.execute(
+                text(
+                    "ALTER TABLE agent_approvals "
+                    "ADD COLUMN arguments_encrypted LONGTEXT NULL"
+                )
+            )
+            connection.execute(
+                text(
+                    "UPDATE agent_approvals "
+                    "SET arguments_encrypted = '' "
+                    "WHERE arguments_encrypted IS NULL"
+                )
+            )
+            connection.execute(
+                text(
+                    "ALTER TABLE agent_approvals "
+                    "MODIFY COLUMN arguments_encrypted LONGTEXT NOT NULL"
+                )
+            )
+        else:
+            connection.execute(
+                text(
+                    "ALTER TABLE agent_approvals "
+                    "ADD COLUMN arguments_encrypted TEXT NOT NULL DEFAULT ''"
+                )
+            )
+
+
 def _ensure_dataset_storage_columns(target_engine: Engine) -> None:
     inspector = inspect(target_engine)
     if "datasets" not in inspector.get_table_names():
@@ -694,6 +846,7 @@ def _ensure_dataset_storage_columns(target_engine: Engine) -> None:
         for column in inspector.get_columns("datasets")
     }
     additions = {
+        "name_normalized": "VARCHAR(160) NOT NULL DEFAULT ''",
         "storage_mode": "VARCHAR(24) NOT NULL DEFAULT 'auto'",
         "physical_table": "VARCHAR(80) NOT NULL DEFAULT ''",
         "partition_mode": "VARCHAR(24) NOT NULL DEFAULT ''",
@@ -712,6 +865,35 @@ def _ensure_dataset_storage_columns(target_engine: Engine) -> None:
                         f"ALTER TABLE datasets ADD COLUMN {column} {definition}"
                     )
                 )
+        from .dataset_naming import normalize_dataset_name
+
+        rows = connection.execute(
+            text(
+                "SELECT id, name FROM datasets "
+                "WHERE name_normalized IS NULL OR name_normalized = ''"
+            )
+        ).mappings().all()
+        for row in rows:
+            connection.execute(
+                text(
+                    "UPDATE datasets SET name_normalized = :normalized "
+                    "WHERE id = :dataset_id"
+                ),
+                {
+                    "normalized": normalize_dataset_name(row["name"]),
+                    "dataset_id": row["id"],
+                },
+            )
+        indexes = {
+            item["name"] for item in inspect(target_engine).get_indexes("datasets")
+        }
+        if "ix_datasets_name_normalized" not in indexes:
+            connection.execute(
+                text(
+                    "CREATE INDEX ix_datasets_name_normalized "
+                    "ON datasets (name_normalized)"
+                )
+            )
 
 
 def _ensure_ingestion_columns(target_engine: Engine) -> None:
@@ -725,12 +907,19 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
             "source_context": f"{json_type} NULL",
             "incremental_cursor_before": "VARCHAR(255) NOT NULL DEFAULT ''",
             "incremental_cursor_after": "VARCHAR(255) NOT NULL DEFAULT ''",
+            "extraction_status": "VARCHAR(24) NOT NULL DEFAULT ''",
+            "quality_metadata": f"{json_type} NULL",
         },
         "dataset_records": {
             "record_key": "VARCHAR(96) NOT NULL DEFAULT ''",
             "source_id": "VARCHAR(32) NULL",
             "source_object": "VARCHAR(255) NOT NULL DEFAULT ''",
             "source_locator": f"{json_type} NULL",
+        },
+        "data_assets": {
+            "thumbnail_path": "TEXT NULL",
+            "preview_path": "TEXT NULL",
+            "asset_metadata": f"{json_type} NULL",
         },
     }
     with target_engine.begin() as connection:

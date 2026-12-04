@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import mimetypes
 import os
 import time
@@ -22,14 +23,15 @@ from .config import (
     OAUTH_ISSUER_URL,
 )
 from .pipeline_runtime import PipelineRuntimeError, execute_pipeline_steps
+from .schemas import BatchGroupSpec, SourceRouteSpec
 
 
 SERVER_INSTRUCTIONS = """
-本服务把多源数据接入平台暴露为 MCP 工具。处理入库请求时，先调用
-inspect_local_file 检查文件与推荐管线，再调用 list_datasets 选择目标数据集；
-有疑问时优先使用 auto 管线。正式调用 ingest_local_file 后读取返回的
-run.id 和 stages，确认 inserted_count、duplicate_count 和每个阶段状态。
-工具成功返回代表任务已经完成。不要自行猜测文件路径、数据集 ID 或管线代码。
+本服务把多源数据接入平台暴露为 MCP 工具。处理入库请求时，先检查全部附件，
+按表格、文档和媒体分组，并为每组解析用户明确指定的目标数据集。多文件请求
+必须先生成批量计划并等待用户确认，再执行批次。Excel 必须按 Sheet 拆分。
+所有写入工具都需要人工批准。不要自行猜测文件路径、数据集 ID、数据源 ID
+或管线代码，也不要在无匹配路由时把混合文件写入同一数据集。
 """.strip()
 
 class OpenBKNTokenVerifier(TokenVerifier):
@@ -85,6 +87,9 @@ def _request(
             "DATA_INGESTION_SPACE_ID",
             "default",
         )
+        session_id = os.getenv("DATA_INGESTION_AGENT_SESSION_ID", "").strip()
+        if session_id:
+            headers["x-data-ingestion-agent-session-id"] = session_id
         response = client.request(method, path, headers=headers, **kwargs)
     if response.is_error:
         try:
@@ -145,6 +150,65 @@ def list_datasets(query: str = "") -> list[dict[str, Any]]:
 
 
 @mcp.tool()
+def find_dataset_by_name(dataset_ref: str) -> dict[str, Any]:
+    """按数据集 ID、精确名称或规范化名称查找，不会自动选择多个候选。"""
+    return _request(
+        "GET",
+        "/api/datasets/resolve",
+        params={"ref": dataset_ref},
+        timeout=15,
+    )
+
+
+@mcp.tool()
+def get_dataset(dataset_id: str) -> dict[str, Any]:
+    """按稳定数据集 ID 读取数据集详情。"""
+    return _request("GET", f"/api/datasets/{dataset_id}", timeout=15)
+
+
+@mcp.tool()
+def validate_dataset_name(
+    name: str,
+    dataset_id: str = "",
+) -> dict[str, Any]:
+    """在后端校验名称是否合法，以及同一数据空间内是否规范化重名。"""
+    return _request(
+        "GET",
+        "/api/datasets/validate-name",
+        params={"name": name, "dataset_id": dataset_id or None},
+        timeout=15,
+    )
+
+
+@mcp.tool()
+def create_dataset(
+    name: str,
+    data_type: str = "mixed",
+    description: str = "",
+    upsert_keys: list[str] | None = None,
+    source_metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """在用户确认后创建一个数据集，并返回稳定 ID。"""
+    return _request(
+        "POST",
+        "/api/datasets",
+        data={
+            "name": name,
+            "data_type": data_type,
+            "description": description,
+            "storage_mode": "dedicated",
+            "upsert_keys": ",".join(upsert_keys or []),
+            "source_metadata": (
+                json.dumps(source_metadata, ensure_ascii=False)
+                if source_metadata
+                else ""
+            ),
+        },
+        timeout=60,
+    )
+
+
+@mcp.tool()
 def get_dataset_schema(
     dataset_id: str,
     sample_size: int = 100,
@@ -193,6 +257,97 @@ def inspect_local_file(file_path: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+def inspect_attachments(attachment_ids: list[str]) -> dict[str, Any]:
+    """一次检查当前会话的多个附件，返回预览、Sheet、推荐管线和重复指纹。"""
+    return _request(
+        "POST",
+        "/api/agent/batches/inspect",
+        json={"attachment_ids": attachment_ids},
+        timeout=120,
+    )
+
+
+@mcp.tool()
+def plan_batch_ingestion(
+    data_space_id: str,
+    attachment_ids: list[str],
+    groups: list[BatchGroupSpec],
+) -> dict[str, Any]:
+    """
+    生成持久化批量入库计划，不写数据。groups 必须提供 data_type_group、
+    template_code、attachment_ids 和 dataset_ref；无匹配数据集时只能给出
+    dataset_action=create_dataset 及 dataset_create_spec。
+    """
+    return _request(
+        "POST",
+        "/api/agent/batches",
+        json={
+            "data_space_id": data_space_id,
+            "attachment_ids": attachment_ids,
+            "groups": [group.model_dump(mode="json") for group in groups],
+        },
+        timeout=120,
+    )
+
+
+@mcp.tool()
+def create_datasets_batch(plan_id: str) -> dict[str, Any]:
+    """按用户批准的批次计划创建缺失数据集；已有目标数据集不会被替换。"""
+    return _request(
+        "POST",
+        f"/api/agent/batches/{plan_id}/datasets",
+        json={},
+        timeout=180,
+    )
+
+
+@mcp.tool()
+def ingest_batch(plan_id: str) -> dict[str, Any]:
+    """执行已批准的批次计划；普通文件与 Excel Sheet 自动使用正确接口。"""
+    return _request(
+        "POST",
+        f"/api/agent/batches/{plan_id}/execute",
+        json={},
+        timeout=120,
+    )
+
+
+@mcp.tool()
+def get_batch_status(plan_id: str) -> dict[str, Any]:
+    """读取批次总体进度、逐文件状态、逐 Sheet 状态和关联 run ID。"""
+    return _request(
+        "GET",
+        f"/api/agent/batches/{plan_id}/status",
+        timeout=30,
+    )
+
+
+@mcp.tool()
+def retry_batch_items(
+    plan_id: str,
+    item_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """重试批次中的失败项；不传 item_ids 时重试全部失败项。"""
+    return _request(
+        "POST",
+        f"/api/agent/batches/{plan_id}/retry",
+        json={"item_ids": item_ids or []},
+        timeout=120,
+    )
+
+
+@mcp.tool()
+def cancel_batch(plan_id: str) -> dict[str, Any]:
+    """取消尚未执行的批次项，正在执行的项会按原有失败隔离规则结束。"""
+    return _request(
+        "POST",
+        f"/api/agent/batches/{plan_id}/cancel",
+        json={},
+        timeout=30,
+    )
+
+
+@mcp.tool()
 def ingest_local_file(
     file_path: str,
     dataset_id: str,
@@ -219,13 +374,34 @@ def ingest_local_file(
     }
     if source_id:
         data["source_id"] = source_id
+    endpoint = (
+        "/api/runs/excel-sheets"
+        if inspection["file_type"] == "excel"
+        else "/api/runs"
+    )
+    if inspection["file_type"] == "excel":
+        data["sheet_names"] = "[]"
     run = _request(
         "POST",
-        "/api/runs",
+        endpoint,
         files={"file": (path.name, content, media_type)},
         data=data,
         timeout=300,
     )
+    if inspection["file_type"] == "excel":
+        items = run.get("items") or []
+        if not wait:
+            return run
+        return {
+            "items": [
+                {
+                    **item,
+                    "run": _wait_for_run(item["run"]["id"]),
+                }
+                for item in items
+                if not item.get("duplicate")
+            ]
+        }
     if not wait:
         return run
     return _wait_for_run(run["id"])
@@ -300,6 +476,137 @@ def query_dataset_records(
 
 
 @mcp.tool()
+def list_sources() -> list[dict[str, Any]]:
+    """列出数据源；返回值自动脱敏，不包含明文密钥。"""
+    return _request("GET", "/api/sources", timeout=30)
+
+
+@mcp.tool()
+def get_source(source_id: str) -> dict[str, Any]:
+    """按稳定 ID 读取数据源详情。"""
+    return _request("GET", f"/api/sources/{source_id}", timeout=20)
+
+
+@mcp.tool()
+def test_source(source_id: str) -> dict[str, Any]:
+    """测试已保存数据源的连接并更新连接状态。"""
+    return _request(
+        "POST",
+        f"/api/sources/{source_id}/test",
+        json={},
+        timeout=120,
+    )
+
+
+@mcp.tool()
+def create_source(
+    name: str,
+    source_type: str,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    """在用户批准后创建数据源。密钥由后端加密保存，返回值自动脱敏。"""
+    return _request(
+        "POST",
+        "/api/sources",
+        json={
+            "name": name,
+            "source_type": source_type,
+            "config": config,
+        },
+        timeout=60,
+    )
+
+
+@mcp.tool()
+def update_source(
+    source_id: str,
+    name: str = "",
+    source_type: str = "",
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """在用户批准后更新数据源；未传字段保持不变。"""
+    body: dict[str, Any] = {}
+    if name:
+        body["name"] = name
+    if source_type:
+        body["source_type"] = source_type
+    if config is not None:
+        body["config"] = config
+    return _request(
+        "PUT",
+        f"/api/sources/{source_id}",
+        json=body,
+        timeout=60,
+    )
+
+
+@mcp.tool()
+def list_source_tables(source_id: str) -> dict[str, Any]:
+    """读取数据库表或本地目录文件；不会访问允许根目录之外的路径。"""
+    return _request(
+        "GET",
+        f"/api/sources/{source_id}/catalog",
+        timeout=120,
+    )
+
+
+@mcp.tool()
+def plan_source_ingestion(source_id: str) -> dict[str, Any]:
+    """根据已配置路由生成数据源扫描计划，不创建或执行扫描任务。"""
+    return _request(
+        "POST",
+        f"/api/sources/{source_id}/ingestion-plan",
+        json={},
+        timeout=60,
+    )
+
+
+@mcp.tool()
+def plan_source_routes(
+    source_id: str,
+    routes: list[SourceRouteSpec],
+) -> dict[str, Any]:
+    """校验并生成数据源到数据集的路由计划，不写入路由。"""
+    return _request(
+        "POST",
+        "/api/source-routes/plan",
+        json={
+            "source_id": source_id,
+            "routes": [route.model_dump(mode="json") for route in routes],
+        },
+        timeout=60,
+    )
+
+
+@mcp.tool()
+def create_source_routes(
+    source_id: str,
+    routes: list[SourceRouteSpec],
+) -> list[dict[str, Any]]:
+    """在用户确认后保存数据源文件类型或数据库表路由。"""
+    return _request(
+        "POST",
+        "/api/source-routes",
+        json={
+            "source_id": source_id,
+            "routes": [route.model_dump(mode="json") for route in routes],
+        },
+        timeout=60,
+    )
+
+
+@mcp.tool()
+def get_source_routes(source_id: str) -> list[dict[str, Any]]:
+    """读取数据源已经配置的路由。"""
+    return _request(
+        "GET",
+        "/api/source-routes",
+        params={"source_id": source_id},
+        timeout=30,
+    )
+
+
+@mcp.tool()
 def list_scan_jobs() -> list[dict[str, Any]]:
     """列出所有定时扫描任务、启用状态和下次执行时间。"""
     return _request("GET", "/api/auto-scan/jobs", timeout=20)
@@ -309,8 +616,9 @@ def list_scan_jobs() -> list[dict[str, Any]]:
 def create_scan_job(
     name: str,
     source_id: str,
-    dataset_id: str,
     scan_type: str,
+    dataset_id: str = "",
+    routing_mode: str = "single",
     schedule_type: str = "interval",
     interval_seconds: int = 300,
     schedule_time: str = "02:00",
@@ -329,7 +637,8 @@ def create_scan_job(
         json={
             "name": name,
             "source_id": source_id,
-            "dataset_id": dataset_id,
+            "dataset_id": dataset_id or None,
+            "routing_mode": routing_mode,
             "scan_type": scan_type,
             "schedule_type": schedule_type,
             "interval_seconds": interval_seconds,
@@ -549,6 +858,265 @@ def run_user_pipeline(
         "status": "success",
         "results": results,
     }
+
+
+@mcp.tool()
+def report_graph_capabilities() -> dict[str, Any]:
+    """读取报文图谱支持的格式、抽取阶段、审核与图投影能力。"""
+    return _request("GET", "/api/report-graph/capabilities", timeout=20)
+
+
+@mcp.tool()
+def report_graph_rules() -> dict[str, Any]:
+    """读取当前生效的报文抽取规则、平台默认方案和用户规则版本。"""
+    return _request("GET", "/api/report-graph/rules", timeout=20)
+
+
+@mcp.tool()
+def upload_report_rule_file(
+    file_path: str,
+    name: str = "",
+    activate: bool = True,
+) -> dict[str, Any]:
+    """保存用户指定规则文件；启用后新报文优先使用用户规则。"""
+    path = _allowed_path(file_path)
+    if path.suffix.lower() not in {".txt", ".md", ".docx", ".pdf"}:
+        raise ValueError("抽取规则只接受 TXT、MD、DOCX 或 PDF")
+    return _request(
+        "POST",
+        "/api/report-graph/rules",
+        files={
+            "file": (
+                path.name,
+                path.read_bytes(),
+                mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+            )
+        },
+        data={
+            "name": name,
+            "activate": str(activate).lower(),
+        },
+        timeout=120,
+    )
+
+
+@mcp.tool()
+def activate_report_rule(rule_profile_id: str) -> dict[str, Any]:
+    """启用一个用户规则方案，后续报文默认优先应用该规则。"""
+    return _request(
+        "POST",
+        f"/api/report-graph/rules/{rule_profile_id}/activate",
+        timeout=30,
+    )
+
+
+@mcp.tool()
+def list_report_graph_reports(
+    page: int = 1,
+    page_size: int = 20,
+    query: str = "",
+    status: str = "",
+    report_type: str = "",
+) -> dict[str, Any]:
+    """分页读取当前数据空间的报文抽取任务。"""
+    return _request(
+        "GET",
+        "/api/report-graph/reports",
+        params={
+            "page": max(1, page),
+            "page_size": max(1, min(200, page_size)),
+            "q": query or None,
+            "status": status or None,
+            "report_type": report_type or None,
+        },
+        timeout=30,
+    )
+
+
+@mcp.tool()
+def get_report_graph_report(report_id: str) -> dict[str, Any]:
+    """读取一份报文的抽取运行、分块、证据、实体和关系事实。"""
+    return _request(
+        "GET",
+        f"/api/report-graph/reports/{report_id}",
+        timeout=30,
+    )
+
+
+@mcp.tool()
+def ingest_report_file(
+    file_path: str,
+    title: str = "",
+    report_type: str = "report",
+    issuer: str = "",
+    receiver: str = "",
+    issued_at: str = "",
+    received_at: str = "",
+    classification: str = "internal",
+    security_scope: str = "default",
+    timezone: str = "Asia/Shanghai",
+    extraction_mode: str = "auto",
+    model_id: str = "",
+    model_name: str = "",
+    rule_profile_id: str = "",
+    wait: bool = False,
+) -> dict[str, Any]:
+    """
+    把允许目录中的 TXT、DOCX 或 PDF 报文提交到 report_graph_standard。
+    extraction_mode=auto 时优先使用当前用户规则和平台默认 LLM，
+    模型不可用或失败时回退到内置规则；extraction_mode=model 时强制使用模型。
+    """
+    path = _allowed_path(file_path)
+    if path.suffix.lower() not in {".txt", ".md", ".docx", ".pdf"}:
+        raise ValueError("报文图谱只接受 TXT、MD、DOCX 或 PDF")
+    return _request(
+        "POST",
+        "/api/report-graph/reports",
+        files={
+            "file": (
+                path.name,
+                path.read_bytes(),
+                mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+            )
+        },
+        data={
+            "title": title,
+            "report_type": report_type,
+            "issuer": issuer,
+            "receiver": receiver,
+            "issued_at": issued_at,
+            "received_at": received_at,
+            "classification": classification,
+            "security_scope": security_scope,
+            "timezone": timezone,
+            "extraction_mode": extraction_mode,
+            "model_id": model_id,
+            "model_name": model_name,
+            "rule_profile_id": rule_profile_id,
+            "wait": str(wait).lower(),
+        },
+        timeout=300,
+    )
+
+
+@mcp.tool()
+def retry_report_graph_run(run_id: str) -> dict[str, Any]:
+    """重试一次失败或需要重新执行的报文抽取运行。"""
+    return _request(
+        "POST",
+        f"/api/report-graph/runs/{run_id}/retry",
+        json={},
+        timeout=300,
+    )
+
+
+@mcp.tool()
+def list_report_graph_entities(
+    page: int = 1,
+    page_size: int = 20,
+    query: str = "",
+    entity_type: str = "",
+    status: str = "",
+) -> dict[str, Any]:
+    """分页读取规范实体及其对齐状态和置信度。"""
+    return _request(
+        "GET",
+        "/api/report-graph/entities",
+        params={
+            "page": max(1, page),
+            "page_size": max(1, min(200, page_size)),
+            "q": query or None,
+            "entity_type": entity_type or None,
+            "status": status or None,
+        },
+        timeout=30,
+    )
+
+
+@mcp.tool()
+def list_report_graph_assertions(
+    page: int = 1,
+    page_size: int = 20,
+    predicate: str = "",
+    status: str = "",
+) -> dict[str, Any]:
+    """分页读取关系事实、时间、立场、置信度和图同步状态。"""
+    return _request(
+        "GET",
+        "/api/report-graph/assertions",
+        params={
+            "page": max(1, page),
+            "page_size": max(1, min(200, page_size)),
+            "predicate": predicate or None,
+            "status": status or None,
+        },
+        timeout=30,
+    )
+
+
+@mcp.tool()
+def get_report_graph_timeline(
+    start_at: str = "",
+    end_at: str = "",
+    limit: int = 200,
+) -> dict[str, Any]:
+    """读取事件和关系事实规范化后的时间轴。"""
+    return _request(
+        "GET",
+        "/api/report-graph/timeline",
+        params={
+            "start_at": start_at or None,
+            "end_at": end_at or None,
+            "limit": max(1, min(500, limit)),
+        },
+        timeout=30,
+    )
+
+
+@mcp.tool()
+def get_report_graph_subgraph(
+    entity_id: str,
+    hops: int = 2,
+    include_unreviewed: bool = False,
+) -> dict[str, Any]:
+    """读取实体的 1 至 3 跳邻域图；默认可在投影不可用时降级读取关系事实。"""
+    return _request(
+        "GET",
+        f"/api/report-graph/entities/{entity_id}/subgraph",
+        params={
+            "hops": max(1, min(3, hops)),
+            "include_unreviewed": str(include_unreviewed).lower(),
+        },
+        timeout=30,
+    )
+
+
+@mcp.tool()
+def get_report_graph_sync() -> dict[str, Any]:
+    """读取 Outbox、投影版本、死信队列和同步延迟。"""
+    return _request("GET", "/api/report-graph/sync", timeout=30)
+
+
+@mcp.tool()
+def review_report_graph(
+    target_type: str,
+    target_id: str,
+    decision: str,
+    reason: str = "",
+) -> dict[str, Any]:
+    """在人工审批后批准、驳回、发布或撤回实体、关系事实和事件。"""
+    return _request(
+        "POST",
+        "/api/report-graph/reviews",
+        json={
+            "target_type": target_type,
+            "target_id": target_id,
+            "decision": decision,
+            "reason": reason,
+            "correction": {},
+        },
+        timeout=60,
+    )
 
 
 def _execute_user_pipeline(

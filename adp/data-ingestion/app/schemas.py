@@ -132,6 +132,7 @@ class SkillUpdate(BaseModel):
 class DatasetOut(ORMModel):
     id: str
     name: str
+    name_normalized: str
     slug: str
     description: str
     data_type: str
@@ -142,6 +143,7 @@ class DatasetOut(ORMModel):
     physical_table: str
     partition_mode: str
     record_count: int
+    publication_status: str = "not_published"
     last_ingested_at: datetime | None
     created_at: datetime
 
@@ -151,6 +153,109 @@ class DatasetUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=4000)
     data_type: str | None = None
     upsert_keys: list[str] | None = None
+
+
+class DatasetResolveOut(BaseModel):
+    status: str
+    match: str = ""
+    dataset: DatasetOut | None = None
+    candidates: list[DatasetOut] = Field(default_factory=list)
+
+
+class DatasetNameValidationOut(BaseModel):
+    name: str
+    normalized_name: str
+    valid: bool
+    available: bool
+    conflict_dataset_id: str | None = None
+    conflict_dataset_name: str = ""
+
+
+class SourceRouteMatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    file_type: str | None = None
+    source_kind: str | None = None
+    filename_pattern: str | None = None
+    table_name: str | None = None
+
+
+class SourceRouteSpec(BaseModel):
+    match: SourceRouteMatch
+    target_dataset_id: str = ""
+    target_dataset_ref: str = ""
+    template_code: str = "auto"
+    enabled: bool = True
+
+
+class SourceRoutePlanRequest(BaseModel):
+    source_id: str
+    routes: list[SourceRouteSpec] = Field(min_length=1, max_length=100)
+
+
+class SourceRoutePlanOut(BaseModel):
+    source_id: str
+    routes: list[dict[str, Any]]
+    warnings: list[str] = Field(default_factory=list)
+
+
+class SourceRouteBatchCreate(SourceRoutePlanRequest):
+    pass
+
+
+class DatasetCreateSpec(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    name: str = Field(default="", max_length=120)
+    description: str = Field(default="", max_length=4000)
+    data_type: str = Field(default="mixed", max_length=32)
+    upsert_keys: list[str] = Field(default_factory=list, max_length=100)
+    storage_mode: str = "dedicated"
+    allow_mixed_data_types: bool = True
+
+
+class BatchGroupSpec(BaseModel):
+    data_type_group: str = Field(
+        pattern=r"^(tabular_group|document_group|media_group)$"
+    )
+    template_code: str = Field(min_length=1, max_length=64)
+    attachment_ids: list[str] = Field(min_length=1, max_length=500)
+    dataset_ref: str = ""
+    target_dataset_id: str = ""
+    target_dataset_name: str = ""
+    dataset_action: str = Field(
+        default="use_existing",
+        pattern=r"^(use_existing|create_dataset|derive_excel_sheet_datasets|skip)$",
+    )
+    dataset_create_spec: DatasetCreateSpec = Field(
+        default_factory=DatasetCreateSpec
+    )
+
+
+class AgentBatchPlanCreate(BaseModel):
+    data_space_id: str = ""
+    attachment_ids: list[str] = Field(min_length=1, max_length=500)
+    groups: list[BatchGroupSpec] = Field(min_length=1, max_length=50)
+
+
+class BatchGroupPatch(BaseModel):
+    group_id: str
+    dataset_ref: str = ""
+    target_dataset_id: str = ""
+    target_dataset_name: str = ""
+    dataset_action: str | None = Field(
+        default=None,
+        pattern=r"^(use_existing|create_dataset|derive_excel_sheet_datasets|skip)$",
+    )
+    dataset_create_spec: DatasetCreateSpec | None = None
+
+
+class AgentBatchPlanUpdate(BaseModel):
+    groups: list[BatchGroupPatch] = Field(min_length=1, max_length=50)
+
+
+class AgentBatchRetryRequest(BaseModel):
+    item_ids: list[str] = Field(default_factory=list, max_length=500)
 
 
 class TemplateOut(ORMModel):
@@ -217,6 +322,20 @@ class StageOut(ORMModel):
     finished_at: datetime | None
 
 
+class DataAssetOut(ORMModel):
+    id: str
+    original_name: str
+    stored_path: str
+    media_type: str
+    size: int
+    sha256: str
+    kind: str
+    thumbnail_path: str
+    preview_path: str
+    asset_metadata: dict[str, Any] | None = None
+    created_at: datetime
+
+
 class RunOut(ORMModel):
     id: str
     dataset_id: str
@@ -235,6 +354,8 @@ class RunOut(ORMModel):
     updated_count: int
     duplicate_count: int
     error_count: int
+    extraction_status: str = ""
+    quality_metadata: dict[str, Any] | None = None
     incremental_cursor_before: str
     incremental_cursor_after: str
     error_message: str
@@ -242,6 +363,7 @@ class RunOut(ORMModel):
     finished_at: datetime | None
     created_at: datetime
     stages: list[StageOut]
+    assets: list[DataAssetOut]
 
 
 class RunListItem(ORMModel):
@@ -260,6 +382,8 @@ class RunListItem(ORMModel):
     updated_count: int
     duplicate_count: int
     error_count: int
+    extraction_status: str = ""
+    quality_metadata: dict[str, Any] | None = None
     incremental_cursor_before: str
     incremental_cursor_after: str
     error_message: str
@@ -476,6 +600,16 @@ class SheetPreview(BaseModel):
     rows: list[dict[str, Any]]
     metadata: dict[str, Any]
     warnings: list[str]
+    header_mode: str = "auto"
+    header_row: int | None = None
+    data_start_row: int | None = None
+    sheet_title: str = ""
+    preamble_text: list[str] = Field(default_factory=list)
+    header_candidates: list[dict[str, Any]] = Field(default_factory=list)
+    recommended_header_row: int | None = None
+    header_confidence: float = 0
+    requires_header_confirmation: bool = False
+    parse_plan: dict[str, Any] = Field(default_factory=dict)
 
 
 class InspectionOut(BaseModel):
@@ -490,10 +624,24 @@ class InspectionOut(BaseModel):
     metadata: dict[str, Any]
     warnings: list[str]
     sheets: list[SheetPreview] = Field(default_factory=list)
+    header_mode: str = "auto"
+    header_row: int | None = None
+    data_start_row: int | None = None
+    sheet_title: str = ""
+    preamble_text: list[str] = Field(default_factory=list)
+    header_candidates: list[dict[str, Any]] = Field(default_factory=list)
+    recommended_header_row: int | None = None
+    header_confidence: float = 0
+    requires_header_confirmation: bool = False
+    parse_plan: dict[str, Any] = Field(default_factory=dict)
 
 
 class AgentSessionCreate(BaseModel):
     title: str = "新会话"
+    agent_key: str = Field(
+        default="marine-data-ingestion-agent",
+        pattern=r"^(marine-data-ingestion-agent|marine-message-graph-agent)$",
+    )
 
 
 class AgentMessageOut(ORMModel):
@@ -531,6 +679,10 @@ class AgentMemoryOut(ORMModel):
 
 class AgentSessionOut(ORMModel):
     id: str
+    agent_key: str
+    agent_type: str
+    tool_profile: str
+    approval_profile: str
     title: str
     status: str
     created_at: datetime
@@ -559,7 +711,8 @@ class AgentMemoryCreate(BaseModel):
 class AutoScanJobCreate(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     source_id: str
-    dataset_id: str
+    dataset_id: str | None = None
+    routing_mode: str = Field(default="single", pattern=r"^(single|routes)$")
     template_code: str = "auto"
     scan_type: str
     path: str = ""
@@ -577,6 +730,10 @@ class AutoScanJobCreate(BaseModel):
 class AutoScanJobUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=160)
     dataset_id: str | None = None
+    routing_mode: str | None = Field(
+        default=None,
+        pattern=r"^(single|routes)$",
+    )
     template_code: str | None = None
     path: str | None = None
     recursive: bool | None = None
