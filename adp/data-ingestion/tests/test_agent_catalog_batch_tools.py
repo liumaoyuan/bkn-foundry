@@ -103,6 +103,15 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
         self.assertIn("ingest_report_file", report_tools)
         self.assertTrue(get_skill_content(agent_key=REPORT_AGENT_KEY)["loaded"])
 
+    def test_report_skill_stays_within_extraction_scope(self) -> None:
+        skill = get_skill_content(agent_key=REPORT_AGENT_KEY)["content"]
+        self.assertIn("报文", skill)
+        self.assertIn("实体", skill)
+        self.assertIn("关系", skill)
+        self.assertIn("证据", skill)
+        for unrelated in ("GraphRAG", "全文检索", "社区发现", "全局摘要"):
+            self.assertNotIn(unrelated, skill)
+
     def test_batch_writes_require_approval(self) -> None:
         self.assertTrue(
             {

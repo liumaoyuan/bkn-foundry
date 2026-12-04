@@ -417,7 +417,7 @@ def _system_prompt(db: Session, session_id: str) -> str:
 6. 默认使用模型管理中的平台 LLM；只有用户明确指定时才覆盖模型。
 7. 每条实体、关系和事件结果必须保留原文证据位置。低置信度结果不能自动发布。
 8. 写入、规则上传/启用、重试和审核操作必须等待人工批准。审批后根据 run_id 或 report_id 核验结果。
-9. 不实现 GraphRAG、OpenSearch 全文检索、社区发现或全局摘要。
+9. 本 Agent 只执行报文抽取、证据核验、审核和图谱同步相关流程。
 10. 输出保持简洁，说明规则来源/版本、report_id、run_id、状态、实体/关系/事件数量、失败原因、fallback 和图同步状态。
 11. 只有用户明确要求记住时才调用 remember_memory。
 

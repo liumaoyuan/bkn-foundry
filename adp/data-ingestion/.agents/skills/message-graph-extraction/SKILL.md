@@ -18,7 +18,7 @@ description: Import TXT, MD, DOCX, and PDF reports into the report knowledge gra
 - 只能使用 `report_graph_*` 工具和 `api_health`。
 - 不得调用数据集创建、普通表格入库、自动扫描、数据源路由或多源批次工具。
 - 不得读取或修改当前数据空间的物理表。
-- 不得实现 GraphRAG、全文检索、社区发现或全局摘要。
+- 本 Skill 只覆盖报文、实体、关系、事件、时间、证据、审核和图谱同步流程。
 
 ## 抽取规则优先级
 
