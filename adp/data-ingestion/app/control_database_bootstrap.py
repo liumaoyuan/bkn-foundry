@@ -195,9 +195,9 @@ def initialize_user_control_database(
 
     with _bootstrap_lock:
         status = control_database_status()
-        if status.source == "environment":
+        if status.configured and status.initialized:
             raise ControlDatabaseAlreadyInitialized(
-                "数据入库控制库由部署环境管理，不能在页面中更改"
+                "数据入库控制库初始化后不可修改"
             )
 
         app_value, _, _ = _database_details(database_url)

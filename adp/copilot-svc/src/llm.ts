@@ -511,10 +511,15 @@ export async function extractIrWithPlatform(
   text: string,
 ): Promise<{ raw: unknown } | { error: string }> {
   try {
-    const content = await chatViaPlatform(token, model, [
-      { role: "system", content: EXTRACT_SYSTEM_PROMPT },
-      { role: "user", content: text.slice(0, 60_000) },
-    ]);
+    const content = await chatViaPlatform(
+      token,
+      model,
+      [
+        { role: "system", content: EXTRACT_SYSTEM_PROMPT },
+        { role: "user", content: text.slice(0, 60_000) },
+      ],
+      { modelId },
+    );
     const parsed = extractJsonObject(content);
     if (!parsed) {
       return { error: "LLM 未返回 JSON" };
@@ -564,6 +569,7 @@ export async function chatWithDraftPlatformStream(
       ],
       {
         stream: true,
+        modelId,
         onDelta: (chunk) => {
           if (markerSeen) {
             opsBuffer += chunk;
@@ -610,6 +616,7 @@ export async function testPlatformConnection(
   const startedAt = Date.now();
   try {
     await chatViaPlatform(token, model, [{ role: "user", content: "ping" }], {
+      modelId,
       timeoutMs: 30_000,
     });
     return { ok: true, latencyMs: Date.now() - startedAt };

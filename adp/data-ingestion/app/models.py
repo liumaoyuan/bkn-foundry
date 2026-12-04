@@ -9,6 +9,7 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     String,
@@ -95,6 +96,7 @@ class Dataset(Base):
     target_table: Mapped[str] = mapped_column(String(120), default="")
     storage_mode: Mapped[str] = mapped_column(String(24), default="auto")
     upsert_keys: Mapped[list[str]] = mapped_column(JSON, default=list)
+    source_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     physical_table: Mapped[str] = mapped_column(String(80), default="")
     partition_mode: Mapped[str] = mapped_column(String(24), default="")
     record_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -420,6 +422,132 @@ class DatasetRecord(Base):
         ).hexdigest()[:32]
 
 
+class InstanceMount(Base):
+    """An independent link from a data record to an ontology object instance."""
+
+    __tablename__ = "instance_mounts"
+    __table_args__ = (
+        UniqueConstraint(
+            "content_fingerprint",
+            "target_kn_id",
+            "target_object_type_id",
+            "target_instance_uk",
+            name="uq_instance_mount_content_target",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    source_space_id: Mapped[str] = mapped_column(String(64), index=True)
+    source_space_name: Mapped[str] = mapped_column(String(120), default="")
+    dataset_id: Mapped[str] = mapped_column(String(32), index=True)
+    dataset_name: Mapped[str] = mapped_column(String(120), default="")
+    record_id: Mapped[str] = mapped_column(String(32), index=True)
+    stable_record_id: Mapped[str] = mapped_column(String(96), index=True)
+    content_fingerprint: Mapped[str] = mapped_column(String(96), default="", index=True)
+    run_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    source_kind: Mapped[str] = mapped_column(String(32), default="record")
+    source_title: Mapped[str] = mapped_column(String(255), default="")
+    source_object: Mapped[str] = mapped_column(String(255), default="")
+    asset_path: Mapped[str] = mapped_column(Text, default="")
+    media_type: Mapped[str] = mapped_column(String(120), default="")
+    file_size: Mapped[int] = mapped_column(BigInteger, default=0)
+    content_preview: Mapped[str] = mapped_column(Text, default="")
+
+    target_kn_id: Mapped[str] = mapped_column(String(64), index=True)
+    target_kn_name: Mapped[str] = mapped_column(String(120), default="")
+    target_object_type_id: Mapped[str] = mapped_column(String(64), index=True)
+    target_object_type_name: Mapped[str] = mapped_column(String(120), default="")
+    target_scope: Mapped[str] = mapped_column(String(24), default="instance")
+    target_instance_key: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    target_instance_uk: Mapped[str] = mapped_column(String(64), index=True)
+    target_instance_display: Mapped[str] = mapped_column(String(255), default="")
+
+    mount_kind: Mapped[str] = mapped_column(String(24), default="evidence")
+    origin: Mapped[str] = mapped_column(String(24), default="manual")
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    confidence: Mapped[float] = mapped_column(Float, default=1.0)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    media_instance_id: Mapped[str] = mapped_column(String(96), default="")
+    media_object_type_id: Mapped[str] = mapped_column(String(64), default="")
+    media_relation_type_id: Mapped[str] = mapped_column(String(64), default="")
+    media_sync_status: Mapped[str] = mapped_column(
+        String(24),
+        default="not_applicable",
+        index=True,
+    )
+    media_sync_error: Mapped[str] = mapped_column(Text, default="")
+    media_synced_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+    created_by: Mapped[str] = mapped_column(String(128), default="")
+    verified_by: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        index=True,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        onupdate=utc_now,
+    )
+    sources: Mapped[list["InstanceMountSource"]] = relationship(
+        back_populates="mount",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+        order_by="InstanceMountSource.created_at",
+    )
+
+    @property
+    def source_count(self) -> int:
+        return sum(1 for source in self.sources if source.status != "removed")
+
+
+class InstanceMountSource(Base):
+    """One ingestion source contributing content to a logical mount."""
+
+    __tablename__ = "instance_mount_sources"
+    __table_args__ = (
+        UniqueConstraint(
+            "mount_id",
+            "source_space_id",
+            "stable_record_id",
+            name="uq_instance_mount_source_record",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    mount_id: Mapped[str] = mapped_column(
+        ForeignKey("instance_mounts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    source_space_id: Mapped[str] = mapped_column(String(64), index=True)
+    source_space_name: Mapped[str] = mapped_column(String(120), default="")
+    dataset_id: Mapped[str] = mapped_column(String(32), index=True)
+    dataset_name: Mapped[str] = mapped_column(String(120), default="")
+    record_id: Mapped[str] = mapped_column(String(32), index=True)
+    stable_record_id: Mapped[str] = mapped_column(String(96), index=True)
+    content_fingerprint: Mapped[str] = mapped_column(String(96), default="", index=True)
+    run_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    source_kind: Mapped[str] = mapped_column(String(32), default="record")
+    source_title: Mapped[str] = mapped_column(String(255), default="")
+    source_object: Mapped[str] = mapped_column(String(255), default="")
+    asset_path: Mapped[str] = mapped_column(Text, default="")
+    media_type: Mapped[str] = mapped_column(String(120), default="")
+    file_size: Mapped[int] = mapped_column(BigInteger, default=0)
+    content_preview: Mapped[str] = mapped_column(Text, default="")
+    source_locator: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    last_seen_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    mount: Mapped[InstanceMount] = relationship(back_populates="sources")
+
+
 class DataAsset(Base):
     __tablename__ = "data_assets"
     __table_args__ = (
@@ -565,3 +693,26 @@ class AgentMemory(Base):
     )
 
     session: Mapped[AgentSession] = relationship(back_populates="memories")
+
+
+CONTROL_TABLE_NAMES = frozenset(
+    {
+        "data_spaces",
+        "instance_mount_sources",
+        "instance_mounts",
+        "mcp_tool_definitions",
+        "pipeline_templates",
+        "skill_definitions",
+    }
+)
+SPACE_TABLE_NAMES = frozenset(Base.metadata.tables) - CONTROL_TABLE_NAMES
+CONTROL_TABLES = tuple(
+    table
+    for table in Base.metadata.sorted_tables
+    if table.name in CONTROL_TABLE_NAMES
+)
+SPACE_TABLES = tuple(
+    table
+    for table in Base.metadata.sorted_tables
+    if table.name not in CONTROL_TABLE_NAMES
+)
