@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { zipSync } from "fflate";
 
 import { composeAnalyzeSource } from "../analyze-source.js";
+import { maskSchemaSamples, maskSensitiveText } from "../mask.js";
 import { inferIrBindings } from "../bind-datasource.js";
 import { buildBindingKit } from "../datasource-kit.js";
 import { buildAttachPlan, type AttachTarget } from "../vega-plan.js";
@@ -9,12 +10,22 @@ import { buildIndexPlan } from "../index-plan.js";
 import {
   createAlignmentViews,
   introspectSchema,
+  listIntrospectTables,
   normalizeIntrospectTarget,
   testIntrospectConnection,
 } from "../introspect.js";
 import { attachEvidence, type EvidenceSource } from "../evidence.js";
 import { dedupeRelations, dedupeWarning } from "../relations.js";
 import { checkAndRepairIr, summarizeIssues } from "../ir-check.js";
+import { findSynonymGroups, mergeSynonymGroups, type SynonymMerge } from "../synonyms.js";
+import { mergeIrMaterial } from "../merge-material.js";
+import {
+  applyExtractionConstraints,
+  previewExtractionConstraints,
+  buildConstraintHint,
+  readExtractionConstraints,
+} from "../extraction-constraints.js";
+import { auditIr } from "../audit.js";
 import { extractIrStagedWithPlatform } from "../llm-staged.js";
 import {
   applyNetworkEdit,
@@ -50,6 +61,7 @@ import {
   extractIrFromSchema,
   extractIrWithLlm,
   extractIrWithPlatform,
+  isCompatMode,
   isLlmConfigured,
   readModelSettings,
   testLlmConnection,
@@ -156,8 +168,10 @@ async function analyzeSchemaSource(
   bindingDetails: ReturnType<typeof inferIrBindings>["details"];
   evidence: ReturnType<typeof attachEvidence>["stats"];
   summary: { objectTypes: number; relations: number; conceptGroups: number };
+  masking: { columns: number; values: number };
 }> {
-  const brief = buildSchemaBrief(schema);
+  const masked = maskSchemaSamples(schema);
+  const brief = buildSchemaBrief(masked.schema);
   const openQuestions: string[] = [];
   let mode: "llm" | "heuristic" = "heuristic";
   let llmError: string | undefined;
@@ -236,6 +250,7 @@ async function analyzeSchemaSource(
       relations: grounded.ir.relations.length,
       conceptGroups: (grounded.ir.conceptGroups ?? []).length,
     },
+    masking: masked.stats,
   };
 }
 function splitForStreaming(text: string): string[] {
@@ -287,6 +302,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       settingsSource: source,
       modelMode: settings?.mode ?? "none",
       platformModel: settings?.platformModel ?? "",
+      compatMode: isCompatMode(),
     };
   });
 
@@ -992,7 +1008,13 @@ export async function copilotRoutes(app: FastifyInstance) {
       }
     };
     try {
-      send({ type: "step", id: "parse", status: "running", label: "解析上传文件" });
+      send({
+        type: "step",
+        id: "parse",
+        status: "running",
+        label: "解析上传文件",
+        labelKey: "copilotStepParse",
+      });
       const reportPieces: string[] = [];
       const dataPieces: string[] = [];
       const plainPieces: string[] = [];
@@ -1003,6 +1025,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       const fileErrors: string[] = [];
       let networkName = "";
       let pastedText = "";
+      let constraintsRaw: unknown;
 
       if (request.isMultipart()) {
         for await (const part of request.parts()) {
@@ -1033,26 +1056,51 @@ export async function copilotRoutes(app: FastifyInstance) {
             pastedText += String(part.value ?? "");
           } else if (part.fieldname === "networkName") {
             networkName = String(part.value ?? "");
+          } else if (part.fieldname === "constraints") {
+            try {
+              constraintsRaw = JSON.parse(String(part.value ?? "{}"));
+            } catch {
+              constraintsRaw = undefined;
+            }
           }
         }
       } else {
-        const body = (request.body ?? {}) as AnalyzeJsonBody;
+        const body = (request.body ?? {}) as AnalyzeJsonBody & { constraints?: unknown };
         pastedText = body.text ?? "";
         networkName = body.networkName ?? "";
+        constraintsRaw = body.constraints;
       }
 
       const mergedSchema = mergeSchemas(sqlSchemas);
       const schemaMode = mergedSchema.tables.length > 0;
-      const schemaBrief = schemaMode ? buildSchemaBrief(mergedSchema) : "";
-      const sourceText = schemaMode
+      const streamMasked = schemaMode ? maskSchemaSamples(mergedSchema) : null;
+      const schemaBrief = streamMasked ? buildSchemaBrief(streamMasked.schema) : "";
+      const streamSource = schemaMode
         ? [schemaBrief, ...(pastedText.trim() ? [`## 补充说明\n${pastedText}`] : [])].join("\n\n")
         : composeAnalyzeSource({ report: reportPieces, data: dataPieces, plain: plainPieces, pasted: pastedText });
+      const streamMask = maskSensitiveText(streamSource);
+      const constraints = readExtractionConstraints(constraintsRaw);
+      const constraintHint = buildConstraintHint(constraints);
+      const sourceText = constraintHint
+        ? `${streamMask.text}\n\n${constraintHint}`
+        : streamMask.text;
+      const streamMasking = {
+        columns: streamMasked?.stats.columns ?? 0,
+        values: (streamMasked?.stats.values ?? 0) + streamMask.values,
+      };
 
       send({
         type: "step",
         id: "parse",
         status: "done",
         label: "解析上传文件",
+        labelKey: "copilotStepParse",
+        labelParams: {
+          files: fileNames.length,
+          chars: sourceText.length,
+          tables: tables.length,
+          failed: fileErrors.length,
+        },
         detail: `${fileNames.length} 个文件 / 约 ${sourceText.length} 字${tables.length ? ` / ${tables.length} 张表` : ""}${fileErrors.length ? ` / ${fileErrors.length} 个失败` : ""}`,
       });
 
@@ -1081,6 +1129,12 @@ export async function copilotRoutes(app: FastifyInstance) {
                   : event.stage === "relations"
                     ? "抽取关系类型"
                     : "抽取行动与风险",
+              labelKey:
+                event.stage === "objects"
+                  ? "copilotStepObjects"
+                  : event.stage === "relations"
+                    ? "copilotStepRelations"
+                    : "copilotStepActions",
               detail: event.detail,
               ms: event.ms,
               error: event.error,
@@ -1094,7 +1148,13 @@ export async function copilotRoutes(app: FastifyInstance) {
           llmError = staged.error;
         }
         if (raw === null) {
-          send({ type: "step", id: "fallback", status: "running", label: "回退为单轮抽取" });
+          send({
+            type: "step",
+            id: "fallback",
+            status: "running",
+            label: "回退为单轮抽取",
+            labelKey: "copilotStepFallback",
+          });
           const result = await extractIrWithPlatform(token, modelName, settings.platformModel, sourceText);
           if ("raw" in result) {
             raw = result.raw;
@@ -1102,18 +1162,65 @@ export async function copilotRoutes(app: FastifyInstance) {
           } else {
             llmError = result.error;
           }
-          send({ type: "step", id: "fallback", status: "done", label: "回退为单轮抽取" });
+          send({
+            type: "step",
+            id: "fallback",
+            status: "done",
+            label: "回退为单轮抽取",
+            labelKey: "copilotStepFallback",
+          });
         }
       }
 
-      if (raw === null) {
-        send({ type: "step", id: "heuristic", status: "running", label: "规则模式生成草案" });
-        const schemaFallback = schemaMode ? schemaToIr(mergedSchema, networkName || fileNames[0] || "数据库知识网络") : null;
-        raw = schemaFallback ?? heuristicExtract(sourceText, networkName || fileNames[0]);
-        send({ type: "step", id: "heuristic", status: "done", label: "规则模式生成草案" });
+      if (raw === null && settings?.mode === "manual" && isLlmConfigured()) {
+        const label = schemaMode ? "调用大模型解析数据库结构" : "调用大模型抽取对象与关系";
+        const labelKey = schemaMode ? "copilotStepLlmSchema" : "copilotStepLlmExtract";
+        send({ type: "step", id: "llm", status: "running", label, labelKey });
+        const startedAt = Date.now();
+        const result = schemaMode ? await extractIrFromSchema(sourceText) : await extractIrWithLlm(sourceText);
+        if ("raw" in result) {
+          raw = result.raw;
+          mode = "llm";
+        } else {
+          llmError = result.error;
+        }
+        send({
+          type: "step",
+          id: "llm",
+          status: "done",
+          label,
+          labelKey,
+          ms: Date.now() - startedAt,
+          ...(llmError ? { error: llmError } : {}),
+        });
       }
 
-      send({ type: "step", id: "normalize", status: "running", label: "结构校验与修复" });
+      if (raw === null) {
+        send({
+          type: "step",
+          id: "heuristic",
+          status: "running",
+          label: "规则模式生成草案",
+          labelKey: "copilotStepHeuristic",
+        });
+        const schemaFallback = schemaMode ? schemaToIr(mergedSchema, networkName || fileNames[0] || "数据库知识网络") : null;
+        raw = schemaFallback ?? heuristicExtract(sourceText, networkName || fileNames[0]);
+        send({
+          type: "step",
+          id: "heuristic",
+          status: "done",
+          label: "规则模式生成草案",
+          labelKey: "copilotStepHeuristic",
+        });
+      }
+
+      send({
+        type: "step",
+        id: "normalize",
+        status: "running",
+        label: "结构校验与修复",
+        labelKey: "copilotStepNormalize",
+      });
       const normalized = normalizeIr(raw);
       if (!normalized.ok) {
         send({ type: "result", ok: false, errors: normalized.errors, mode });
@@ -1129,14 +1236,30 @@ export async function copilotRoutes(app: FastifyInstance) {
         id: "normalize",
         status: "done",
         label: "结构校验与修复",
+        labelKey: "copilotStepNormalize",
+        labelParams: {
+          issues: repaired.issues.length,
+          fixed: repaired.issues.filter((issue) => issue.fixed).length,
+        },
         detail: `${repaired.issues.length} 条提示 / 修复 ${repaired.issues.filter((issue) => issue.fixed).length} 处`,
       });
 
       const deduped = dedupeRelations(repaired.ir.relations);
-      const dedupedIr = { ...repaired.ir, relations: deduped.relations };
-      send({ type: "step", id: "bind", status: "running", label: "推断数据绑定与证据" });
+      const constrained = applyExtractionConstraints(
+        { ...repaired.ir, relations: deduped.relations },
+        constraints,
+      );
+      const constrainedIr = constrained.ir;
+      const audit = auditIr(constrainedIr);
+      send({
+        type: "step",
+        id: "bind",
+        status: "running",
+        label: "推断数据绑定与证据",
+        labelKey: "copilotStepBind",
+      });
       const binding = inferIrBindings(
-        dedupedIr,
+        constrainedIr,
         schemaMode ? [...tables, ...schemaToTables(mergedSchema)] : tables,
       );
       const grounded = attachEvidence(binding.ir, evidenceSources);
@@ -1145,6 +1268,13 @@ export async function copilotRoutes(app: FastifyInstance) {
         id: "bind",
         status: "done",
         label: "推断数据绑定与证据",
+        labelKey: "copilotStepBind",
+        labelParams: {
+          objects: binding.stats.boundObjects,
+          total: binding.stats.objects,
+          mapped: binding.stats.mappedProperties,
+          properties: binding.stats.properties,
+        },
         detail: `${binding.stats.boundObjects}/${binding.stats.objects} 个对象匹配来源表、${binding.stats.mappedProperties}/${binding.stats.properties} 个属性`,
       });
 
@@ -1156,6 +1286,19 @@ export async function copilotRoutes(app: FastifyInstance) {
         files: fileNames,
         warnings: [...normalized.warnings, ...repairWarnings, ...binding.warnings, ...fileErrors],
         ir: grounded.ir,
+        masking: streamMasking,
+        binding: binding.stats,
+        bindingDetails: binding.details,
+        evidence: grounded.stats,
+        schema: schemaMode ? schemaStats(mergedSchema) : undefined,
+        constraints,
+        constraintSummary: constrained.summary,
+        audit,
+        summary: {
+          objectTypes: grounded.ir.objectTypes.length,
+          relations: grounded.ir.relations.length,
+          conceptGroups: (grounded.ir.conceptGroups ?? []).length,
+        },
       });
       reply.raw.end();
     } catch (error) {
@@ -1176,6 +1319,7 @@ export async function copilotRoutes(app: FastifyInstance) {
     const fileErrors: string[] = [];
     let networkName = "";
     let pastedText = "";
+    let constraintsRaw: unknown;
 
     if (request.isMultipart()) {
       for await (const part of request.parts()) {
@@ -1224,20 +1368,28 @@ export async function copilotRoutes(app: FastifyInstance) {
           pastedText += String(part.value ?? "");
         } else if (part.fieldname === "networkName") {
           networkName = String(part.value ?? "");
+        } else if (part.fieldname === "constraints") {
+          try {
+            constraintsRaw = JSON.parse(String(part.value ?? "{}"));
+          } catch {
+            constraintsRaw = undefined;
+          }
         }
       }
     } else {
-      const body = (request.body ?? {}) as AnalyzeJsonBody;
+      const body = (request.body ?? {}) as AnalyzeJsonBody & { constraints?: unknown };
       pastedText = body.text ?? "";
       networkName = body.networkName ?? "";
+      constraintsRaw = body.constraints;
     }
 
     const mergedSchema = mergeSchemas(sqlSchemas);
     const schemaMode = mergedSchema.tables.length > 0;
-    const schemaBrief = schemaMode ? buildSchemaBrief(mergedSchema) : "";
+    const maskedSchema = schemaMode ? maskSchemaSamples(mergedSchema) : null;
+    const schemaBrief = maskedSchema ? buildSchemaBrief(maskedSchema.schema) : "";
     const openQuestions: string[] = [];
 
-    const sourceText = schemaMode
+    const composedSource = schemaMode
       ? [schemaBrief, ...(pastedText.trim() ? [`## 补充说明\n${pastedText}`] : [])].join("\n\n")
       : composeAnalyzeSource({
           report: reportPieces,
@@ -1245,6 +1397,14 @@ export async function copilotRoutes(app: FastifyInstance) {
           plain: plainPieces,
           pasted: pastedText,
         });
+    const maskedSource = maskSensitiveText(composedSource);
+    const constraints = readExtractionConstraints(constraintsRaw);
+    const constraintHint = buildConstraintHint(constraints);
+    const sourceText = constraintHint ? `${maskedSource.text}\n\n${constraintHint}` : maskedSource.text;
+    const masking = {
+      columns: maskedSchema?.stats.columns ?? 0,
+      values: (maskedSchema?.stats.values ?? 0) + maskedSource.values,
+    };
     if (!sourceText) {
       reply.code(400);
       return { ok: false, errors: fileErrors.length > 0 ? fileErrors : ["没有可分析的内容"] };
@@ -1345,14 +1505,19 @@ export async function copilotRoutes(app: FastifyInstance) {
       .map((issue) => (issue.fixed ? `已自动修复：${issue.message}` : issue.message));
 
     const deduped = dedupeRelations(repaired.ir.relations);
-    const dedupedIr = { ...repaired.ir, relations: deduped.relations };
+    const constrained = applyExtractionConstraints(
+      { ...repaired.ir, relations: deduped.relations },
+      constraints,
+    );
+    const constrainedIr = constrained.ir;
+    const audit = auditIr(constrainedIr);
 
     if (pastedText.trim()) {
       evidenceSources.push({ fileName: "粘贴文本", text: pastedText });
     }
 
     const binding = inferIrBindings(
-      dedupedIr,
+      constrainedIr,
       schemaMode ? [...tables, ...schemaToTables(mergedSchema)] : tables,
     );
     const grounded = attachEvidence(binding.ir, evidenceSources);
@@ -1383,7 +1548,11 @@ export async function copilotRoutes(app: FastifyInstance) {
       })),
       health,
       schema: schemaMode ? schemaStats(mergedSchema) : undefined,
+      masking,
       openQuestions,
+      constraints,
+      constraintSummary: constrained.summary,
+      audit,
       binding: binding.stats,
       bindingDetails: binding.details,
       evidence: grounded.stats,
@@ -1392,6 +1561,125 @@ export async function copilotRoutes(app: FastifyInstance) {
         relations: grounded.ir.relations.length,
         conceptGroups: (grounded.ir.conceptGroups ?? []).length,
       },
+    };
+  });
+
+  app.post("/ir/audit", async (request) => {
+    const body = (request.body ?? {}) as { ir?: unknown };
+    const normalized = normalizeIr(body.ir);
+    if (!normalized.ok) {
+      return { ok: false, errors: normalized.errors };
+    }
+    return { ok: true, audit: auditIr(normalized.ir) };
+  });
+
+  app.post("/ir/refine/preview", async (request) => {
+    const body = (request.body ?? {}) as { ir?: unknown; constraints?: unknown };
+    const normalized = normalizeIr(body.ir);
+    if (!normalized.ok) {
+      return { ok: false, errors: normalized.errors };
+    }
+    const constraints = readExtractionConstraints(body.constraints);
+    const preview = previewExtractionConstraints(normalized.ir, constraints);
+    return { ok: true, ...preview };
+  });
+
+  app.post("/ir/refine", async (request) => {
+    const body = (request.body ?? {}) as { ir?: unknown; constraints?: unknown };
+    const normalized = normalizeIr(body.ir);
+    if (!normalized.ok) {
+      return { ok: false, errors: normalized.errors };
+    }
+    const constraints = readExtractionConstraints(body.constraints);
+    const applied = applyExtractionConstraints(normalized.ir, constraints);
+    const final = normalizeIr(applied.ir);
+    if (!final.ok) {
+      return { ok: false, errors: final.errors };
+    }
+    return { ok: true, ir: final.ir, summary: applied.summary, audit: auditIr(final.ir) };
+  });
+
+  app.post("/ir/merge-material", async (request, reply) => {
+    const body = (request.body ?? {}) as { base?: unknown; incoming?: unknown };
+    if (!body.base || typeof body.base !== "object" || !body.incoming || typeof body.incoming !== "object") {
+      reply.code(400);
+      return { ok: false, error: "缺少 base 或 incoming" };
+    }
+    const base = normalizeIr(body.base);
+    if (!base.ok) {
+      reply.code(422);
+      return { ok: false, errors: base.errors };
+    }
+    const incoming = normalizeIr(body.incoming, { allowEmpty: true });
+    if (!incoming.ok) {
+      reply.code(422);
+      return { ok: false, errors: incoming.errors };
+    }
+    const merged = mergeIrMaterial(base.ir, incoming.ir);
+    const result = normalizeIr(merged.ir);
+    if (!result.ok) {
+      reply.code(422);
+      return { ok: false, errors: result.errors };
+    }
+    return { ok: true, ir: result.ir, summary: merged.summary, warnings: result.warnings };
+  });
+
+  app.post("/ir/synonyms", async (request, reply) => {
+    const body = (request.body ?? {}) as { ir?: unknown };
+    if (!body.ir || typeof body.ir !== "object") {
+      reply.code(400);
+      return { ok: false, error: "缺少 ir" };
+    }
+    const normalized = normalizeIr(body.ir, { allowEmpty: true });
+    if (!normalized.ok) {
+      reply.code(422);
+      return { ok: false, errors: normalized.errors };
+    }
+    const groups = findSynonymGroups(normalized.ir);
+    return { ok: true, groups, ir: normalized.ir, warnings: normalized.warnings };
+  });
+
+  app.post("/ir/merge-synonyms", async (request, reply) => {
+    const body = (request.body ?? {}) as { ir?: unknown; merges?: unknown };
+    if (!body.ir || typeof body.ir !== "object") {
+      reply.code(400);
+      return { ok: false, error: "缺少 ir" };
+    }
+    const rawMerges = Array.isArray(body.merges) ? body.merges : [];
+    const merges: SynonymMerge[] = [];
+    for (const entry of rawMerges) {
+      const record = (entry ?? {}) as { objectIds?: unknown; canonicalId?: unknown };
+      const objectIds = Array.isArray(record.objectIds)
+        ? record.objectIds.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        : [];
+      const canonicalId = typeof record.canonicalId === "string" ? record.canonicalId.trim() : "";
+      if (objectIds.length >= 2 && canonicalId && objectIds.includes(canonicalId)) {
+        merges.push({ objectIds, canonicalId });
+      }
+    }
+    if (merges.length === 0) {
+      reply.code(400);
+      return { ok: false, error: "没有可执行的合并项" };
+    }
+    const normalized = normalizeIr(body.ir);
+    if (!normalized.ok) {
+      reply.code(422);
+      return { ok: false, errors: normalized.errors };
+    }
+    const merged = mergeSynonymGroups(normalized.ir, merges);
+    const result = normalizeIr(merged);
+    if (!result.ok) {
+      reply.code(422);
+      return { ok: false, errors: result.errors };
+    }
+    const removed =
+      (normalized.ir.objectTypes?.length ?? 0) - (result.ir.objectTypes?.length ?? 0);
+    return {
+      ok: true,
+      ir: result.ir,
+      mergedCount: merges.length,
+      removedObjects: removed,
+      warnings: result.warnings,
     };
   });
 
@@ -1427,6 +1715,20 @@ export async function copilotRoutes(app: FastifyInstance) {
       return { ok: false, errors: [result.error] };
     }
     return { ok: true, serverVersion: result.serverVersion, tables: result.tables };
+  });
+
+  app.post("/introspect/tables", async (request, reply) => {
+    const normalized = normalizeIntrospectTarget(request.body);
+    if (!normalized.ok) {
+      reply.code(400);
+      return { ok: false, errors: normalized.errors };
+    }
+    const listed = await listIntrospectTables(normalized.target);
+    if (!listed.ok) {
+      reply.code(400);
+      return { ok: false, errors: [listed.error] };
+    }
+    return { ok: true, serverVersion: listed.serverVersion, tables: listed.tables };
   });
 
   app.post("/introspect", async (request, reply) => {
@@ -1465,12 +1767,155 @@ export async function copilotRoutes(app: FastifyInstance) {
         summary: analysis.summary,
         scannedTables: introspected.result.scannedTables,
         serverVersion: introspected.result.serverVersion,
+        sampling: introspected.result.sampling,
+        masking: analysis.masking,
       };
     } catch (error) {
       reply.code(422);
       return { ok: false, errors: [error instanceof Error ? error.message : String(error)] };
     }
   });
+  // ---- 流式直连内省（NDJSON：校验 → 连接 → 读结构 → 抽样 → 生成 → 绑定） ----
+  app.post("/introspect/stream", async (request, reply) => {
+    reply.raw.writeHead(200, {
+      "content-type": "application/x-ndjson; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      "x-accel-buffering": "no",
+    });
+    const send = (event: Record<string, unknown>) => {
+      if (!reply.raw.writableEnded && !reply.raw.destroyed) {
+        reply.raw.write(JSON.stringify(event) + "\n");
+      }
+    };
+    const step = (
+      id: string,
+      status: "running" | "done",
+      label: string,
+      extra: Record<string, unknown> = {},
+    ) => {
+      send({ type: "step", id, status, label, ...extra });
+    };
+    const fail = (error: string) => {
+      send({ type: "error", errors: [error] });
+      reply.raw.end();
+    };
+
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const normalized = normalizeIntrospectTarget(body);
+    if (!normalized.ok) {
+      send({ type: "error", errors: normalized.errors });
+      reply.raw.end();
+      return;
+    }
+
+    try {
+      step("target", "done", "校验连接参数", { labelKey: "copilotIntroStepTarget" });
+
+      const connectStarted = Date.now();
+      step("connect", "running", "连接数据库", { labelKey: "copilotIntroStepConnect" });
+      const tested = await testIntrospectConnection(normalized.target);
+      if (!tested.ok) {
+        step("connect", "done", "连接失败", { error: tested.error, labelKey: "copilotIntroStepConnectFail" });
+        fail(tested.error);
+        return;
+      }
+      step("connect", "done", `连接成功：${tested.serverVersion}`, {
+        detail: `${tested.tables} 张表`,
+        ms: Date.now() - connectStarted,
+        labelKey: "copilotIntroStepConnectOk",
+        labelParams: { version: tested.serverVersion, tables: tested.tables },
+      });
+
+      const schemaStarted = Date.now();
+      step("schema", "running", "读取表结构", { labelKey: "copilotIntroStepSchema" });
+      const listed = await listIntrospectTables({ ...normalized.target, skipSamples: true });
+      if (!listed.ok) {
+        step("schema", "done", "读取表结构失败", { error: listed.error, labelKey: "copilotIntroStepSchemaFail" });
+        fail(listed.error);
+        return;
+      }
+      step("schema", "done", `读取到 ${listed.tables.length} 张表`, {
+        ms: Date.now() - schemaStarted,
+        labelKey: "copilotIntroStepSchemaOk",
+        labelParams: { tables: listed.tables.length },
+      });
+
+      const sampleStarted = Date.now();
+      step("sample", "running", "读取字段并抽样", { labelKey: "copilotIntroStepSample" });
+      const introspected = await introspectSchema(normalized.target);
+      if (!introspected.ok) {
+        step("sample", "done", "读取结构失败", { error: introspected.error, labelKey: "copilotIntroStepSampleFail" });
+        fail(introspected.error);
+        return;
+      }
+      if (introspected.result.schema.tables.length === 0) {
+        step("sample", "done", "没有读到任何表", { labelKey: "copilotIntroStepEmpty" });
+        fail("连接成功，但没有读到任何表；请确认库名/schema 是否正确");
+        return;
+      }
+      const sampling = introspected.result.sampling;
+      step(
+        "sample",
+        "done",
+        sampling ? `抽样 ${sampling.rows} 行（${sampling.mode}）` : "读取结构完成",
+        {
+          ms: Date.now() - sampleStarted,
+          ...(sampling
+            ? {
+                labelKey: "copilotIntroStepSampleOk",
+                labelParams: { rows: sampling.rows, mode: sampling.mode },
+              }
+            : {}),
+        },
+      );
+
+      const generateStarted = Date.now();
+      step("generate", "running", "调用大模型生成对象与关系", { labelKey: "copilotIntroStepGenerate" });
+      const analysis = await analyzeSchemaSource(introspected.result.schema, {
+        fallbackName:
+          readNetworkName(body.networkName) ||
+          `${normalized.target.database ?? normalized.target.schema ?? "数据库"} 知识网络`,
+      });
+      step(
+        "generate",
+        "done",
+        `生成 ${analysis.ir.objectTypes.length} 个对象类 / ${analysis.ir.relations.length} 条关系`,
+        {
+          detail: analysis.mode === "llm" ? "大模型" : "规则兜底",
+          ms: Date.now() - generateStarted,
+          labelKey: "copilotIntroStepGenerateOk",
+          labelParams: {
+            objects: analysis.ir.objectTypes.length,
+            relations: analysis.ir.relations.length,
+          },
+        },
+      );
+      step("bind", "done", "推断数据绑定与证据", { labelKey: "copilotIntroStepBind" });
+
+      send({
+        type: "result",
+        ok: true,
+        mode: analysis.mode,
+        llmError: analysis.llmError,
+        ir: analysis.ir,
+        warnings: analysis.warnings,
+        schema: analysis.schemaStats,
+        openQuestions: analysis.openQuestions,
+        binding: analysis.binding,
+        bindingDetails: analysis.bindingDetails,
+        evidence: analysis.evidence,
+        summary: analysis.summary,
+        masking: analysis.masking,
+        scannedTables: introspected.result.scannedTables,
+        serverVersion: introspected.result.serverVersion,
+        sampling: introspected.result.sampling,
+      });
+      reply.raw.end();
+    } catch (error) {
+      fail(error instanceof Error ? error.message : String(error));
+    }
+  });
+
   app.post("/introspect/views", async (request, reply) => {
     const body = (request.body ?? {}) as Record<string, unknown>;
     const normalized = normalizeIntrospectTarget(body);
@@ -1765,7 +2210,16 @@ export async function copilotRoutes(app: FastifyInstance) {
         return;
       }
       const result = await applyNetworkEdit(token, networkId, ops, (event) => {
-        send({ type: "step", id: `op-${event.index}`, status: "running", index: event.index, total: event.total });
+        send({
+          type: "step",
+          id: `op-${event.index}`,
+          status: "running",
+          label: `应用第 ${event.index}/${event.total} 项变更`,
+          labelKey: "copilotStepApplyOp",
+          labelParams: { index: event.index, total: event.total },
+          index: event.index,
+          total: event.total,
+        });
       });
       send({ type: "result", ok: true, result });
       reply.raw.end();
