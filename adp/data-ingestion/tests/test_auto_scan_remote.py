@@ -47,6 +47,26 @@ class FakeDb:
 
 
 class RemoteAutoScanTest(unittest.TestCase):
+    def test_startup_reset_skips_unavailable_data_spaces(self) -> None:
+        scheduler = AutoScanScheduler()
+        spaces = [
+            SimpleNamespace(id="broken-space"),
+            SimpleNamespace(id="healthy-space"),
+        ]
+        db = FakeDb()
+        query = db.query = lambda *_args: SimpleNamespace(
+            filter=lambda *_args: SimpleNamespace(update=lambda *_args, **_kwargs: 0)
+        )
+        with (
+            patch("app.auto_scan.list_data_spaces", return_value=spaces),
+            patch(
+                "app.auto_scan.session_for_space",
+                side_effect=[RuntimeError("database unavailable"), db],
+            ),
+        ):
+            scheduler._reset_interrupted_jobs()
+        self.assertTrue(callable(query))
+
     def test_sftp_skips_seen_files_without_hiding_later_files(self) -> None:
         scheduler = AutoScanScheduler()
         source = DataSource(

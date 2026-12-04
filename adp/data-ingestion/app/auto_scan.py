@@ -27,11 +27,11 @@ from .config import (
     MCP_ALLOWED_ROOTS,
 )
 from .database import (
-    DEFAULT_SPACE_ID,
     list_data_spaces,
     session_for_space,
 )
 from .data_source_service import resolved_source_config
+from .dataset_service import prepare_excel_sheet_runs
 from .file_inspector import inspect_file
 from .ingestion_service import (
     content_fingerprint,
@@ -143,8 +143,9 @@ class AutoScanScheduler:
     @staticmethod
     def _reset_interrupted_jobs() -> None:
         for space in list_data_spaces():
-            db = session_for_space(space.id)
+            db = None
             try:
+                db = session_for_space(space.id)
                 db.query(AutoScanJob).filter(
                     AutoScanJob.status == "running"
                 ).update(
@@ -156,8 +157,14 @@ class AutoScanScheduler:
                     synchronize_session=False,
                 )
                 db.commit()
+            except Exception:
+                logger.exception(
+                    "Unable to reset interrupted scan jobs for data space %s",
+                    space.id,
+                )
             finally:
-                db.close()
+                if db is not None:
+                    db.close()
 
     async def stop(self) -> None:
         if not self.task:
@@ -224,7 +231,7 @@ class AutoScanScheduler:
     async def run_job_now(
         self,
         job_id: str,
-        space_id: str = DEFAULT_SPACE_ID,
+        space_id: str,
         *,
         drain: bool = False,
     ) -> None:
@@ -290,7 +297,7 @@ class AutoScanScheduler:
     def _scan_job_sync(
         self,
         job_id: str,
-        space_id: str = DEFAULT_SPACE_ID,
+        space_id: str,
     ) -> None:
         cancel_event = threading.Event()
         done_event = threading.Event()
@@ -385,7 +392,7 @@ class AutoScanScheduler:
             active_source_objects.add(source_object)
             if self._already_seen(job, item_key, digest):
                 continue
-            result = self._ingest(
+            succeeded = self._ingest_file(
                 db,
                 job,
                 filename=path.name,
@@ -394,7 +401,7 @@ class AutoScanScheduler:
                 source_object=source_object,
                 source_context={"kind": "file", "path": str(path.resolve())},
             )
-            if result.status == "success":
+            if succeeded:
                 self._mark_seen(job, item_key, digest)
                 db.commit()
                 processed += 1
@@ -464,7 +471,7 @@ class AutoScanScheduler:
                     active_source_objects.add(full_path)
                     if self._already_seen(job, item_key, digest):
                         continue
-                    result = self._ingest(
+                    succeeded = self._ingest_file(
                         db,
                         job,
                         filename=filename,
@@ -473,7 +480,7 @@ class AutoScanScheduler:
                         source_object=full_path,
                         source_context={"kind": "sftp", "path": full_path},
                     )
-                    if result.status == "success":
+                    if succeeded:
                         self._mark_seen(job, item_key, digest)
                         db.commit()
                         processed += 1
@@ -539,7 +546,7 @@ class AutoScanScheduler:
                     active_source_objects.add(full_path)
                     if self._already_seen(job, item_key, digest):
                         continue
-                    result = self._ingest(
+                    succeeded = self._ingest_file(
                         db,
                         job,
                         filename=filename,
@@ -548,7 +555,7 @@ class AutoScanScheduler:
                         source_object=full_path,
                         source_context={"kind": "ftp", "path": full_path},
                     )
-                    if result.status == "success":
+                    if succeeded:
                         self._mark_seen(job, item_key, digest)
                         db.commit()
                         processed += 1
@@ -766,7 +773,7 @@ class AutoScanScheduler:
             self._mark_seen(job, item_key, digest)
             db.commit()
             return
-        result = self._ingest(
+        succeeded = self._ingest_file(
             db,
             job,
             filename=filename,
@@ -775,7 +782,7 @@ class AutoScanScheduler:
             source_object=source_object,
             source_context={"kind": "api", "url": str(config.get("url") or "")},
         )
-        if result.status == "success":
+        if succeeded:
             self._mark_seen(job, item_key, digest)
             db.commit()
 
@@ -793,8 +800,8 @@ class AutoScanScheduler:
         dedupe_existing_file: bool = True,
     ) -> IngestionRun:
         template_code = job.template_code
+        inspection = inspect_file(filename, content)
         if template_code == "auto":
-            inspection = inspect_file(filename, content)
             template_code = inspection["recommended_pipeline"]
         duplicate = (
             find_duplicate_ingestion_run(
@@ -823,6 +830,7 @@ class AutoScanScheduler:
             space_id=space_id,
             source_object=source_object,
             source_context=source_context,
+            inspection_override=inspection,
         )
         snapshot_fingerprints = run_pipeline(run.id, space_id)
         db.refresh(run)
@@ -840,6 +848,86 @@ class AutoScanScheduler:
             job.last_error = job.last_error or run.error_message
         db.commit()
         return run
+
+    def _ingest_file(
+        self,
+        db,
+        job: AutoScanJob,
+        *,
+        filename: str,
+        content: bytes,
+        space_id: str,
+        source_object: str = "",
+        source_context: dict[str, Any] | None = None,
+        replace_source_object: bool = True,
+        dedupe_existing_file: bool = True,
+    ) -> bool:
+        inspection = inspect_file(filename, content)
+        if inspection["file_type"] != "excel":
+            run = self._ingest(
+                db,
+                job,
+                filename=filename,
+                content=content,
+                space_id=space_id,
+                source_object=source_object,
+                source_context=source_context,
+                replace_source_object=replace_source_object,
+                dedupe_existing_file=dedupe_existing_file,
+            )
+            return run.status == "success"
+
+        base_dataset = db.get(Dataset, job.dataset_id)
+        if base_dataset is None:
+            raise LookupError("Excel Sheet 命名基准数据集不存在")
+        template_code = job.template_code
+        if template_code == "auto":
+            template_code = inspection["recommended_pipeline"]
+        plans = prepare_excel_sheet_runs(
+            db,
+            base_dataset=base_dataset,
+            filename=filename,
+            content=content,
+            template_code=template_code,
+            source_id=job.source_id,
+            space_id=space_id,
+            source_object=source_object,
+            source_context=source_context,
+            inspection=inspection,
+        )
+        all_succeeded = True
+        for plan in plans:
+            run = plan.run
+            if not plan.duplicate:
+                snapshot_fingerprints = run_pipeline(run.id, space_id)
+                db.refresh(run)
+                if run.status == "success" and replace_source_object and snapshot_fingerprints is not None:
+                    self._replace_source_object_records(
+                        db,
+                        job,
+                        dataset_id=plan.dataset.id,
+                        source_object=run.source_object,
+                        fingerprints=snapshot_fingerprints,
+                    )
+            job.last_run_id = run.id
+            if run.status == "success":
+                job.processed_count += 1
+            else:
+                all_succeeded = False
+                if run.error_message:
+                    job.last_error = job.last_error or run.error_message
+        state = dict(job.scan_state or {})
+        sheet_dataset_ids = list(state.get("sheet_dataset_ids") or [])
+        for plan in plans:
+            if plan.dataset.id not in sheet_dataset_ids:
+                sheet_dataset_ids.append(plan.dataset.id)
+        job.scan_state = {
+            **state,
+            "unchanged": False,
+            "sheet_dataset_ids": sheet_dataset_ids,
+        }
+        db.commit()
+        return all_succeeded
 
     @staticmethod
     def _refresh_dataset_record_count(db, dataset: Dataset) -> None:
@@ -863,10 +951,11 @@ class AutoScanScheduler:
         db,
         job: AutoScanJob,
         *,
+        dataset_id: str = "",
         source_object: str,
         fingerprints: set[str],
     ) -> None:
-        dataset = db.get(Dataset, job.dataset_id)
+        dataset = db.get(Dataset, dataset_id or job.dataset_id)
         if dataset is None:
             return
         if dataset.physical_table:
@@ -932,27 +1021,32 @@ class AutoScanScheduler:
         source_id: str,
         active_source_objects: set[str],
     ) -> None:
-        dataset = db.get(Dataset, job.dataset_id)
-        if dataset is None:
-            return
-        if dataset.physical_table:
-            prune_dedicated_source_records(
-                db.get_bind(),
-                dataset.physical_table,
-                source_id=source_id,
-                active_source_objects=active_source_objects,
-            )
-        else:
-            query = db.query(DatasetRecord).filter(
-                DatasetRecord.dataset_id == job.dataset_id,
-                DatasetRecord.source_id == source_id,
-            )
-            if active_source_objects:
-                query = query.filter(
-                    DatasetRecord.source_object.notin_(active_source_objects)
+        dataset_ids = [job.dataset_id]
+        for dataset_id in (job.scan_state or {}).get("sheet_dataset_ids", []):
+            if isinstance(dataset_id, str) and dataset_id not in dataset_ids:
+                dataset_ids.append(dataset_id)
+        for dataset_id in dataset_ids:
+            dataset = db.get(Dataset, dataset_id)
+            if dataset is None:
+                continue
+            if dataset.physical_table:
+                prune_dedicated_source_records(
+                    db.get_bind(),
+                    dataset.physical_table,
+                    source_id=source_id,
+                    active_source_objects=active_source_objects,
                 )
-            query.delete(synchronize_session=False)
-        self._refresh_dataset_record_count(db, dataset)
+            else:
+                query = db.query(DatasetRecord).filter(
+                    DatasetRecord.dataset_id == dataset_id,
+                    DatasetRecord.source_id == source_id,
+                )
+                if active_source_objects:
+                    query = query.filter(
+                        DatasetRecord.source_object.notin_(active_source_objects)
+                    )
+                query.delete(synchronize_session=False)
+            self._refresh_dataset_record_count(db, dataset)
 
     @staticmethod
     def _allowed_filename(filename: str, pattern: str) -> bool:

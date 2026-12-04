@@ -33,6 +33,10 @@ class DataIngestionAuthTest(unittest.TestCase):
         self.assertEqual(required_operation(request("GET", "/api/datasets")), "view")
         self.assertEqual(required_operation(request("POST", "/api/runs")), "create")
         self.assertEqual(
+            required_operation(request("POST", "/api/runs/excel-sheets")),
+            "create",
+        )
+        self.assertEqual(
             required_operation(request("POST", "/api/agent/sessions")),
             "agent_use",
         )
@@ -51,6 +55,23 @@ class DataIngestionAuthTest(unittest.TestCase):
         self.assertEqual(
             required_operation(request("POST", "/api/spaces")),
             "task_manage",
+        )
+        self.assertEqual(
+            required_operation(request("POST", "/api/instance-mounts")),
+            "modify",
+        )
+        self.assertEqual(
+            required_operation(request("POST", "/api/instance-mounts/batch")),
+            "modify",
+        )
+        self.assertEqual(
+            required_operation(
+                request(
+                    "GET",
+                    "/api/instance-mounts/by-instance",
+                )
+            ),
+            "view",
         )
         self.assertEqual(
             required_operation(request("GET", "/api/bootstrap/status")),

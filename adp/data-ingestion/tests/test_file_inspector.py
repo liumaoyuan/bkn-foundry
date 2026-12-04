@@ -22,6 +22,19 @@ class FileInspectorTest(unittest.TestCase):
         self.assertTrue(inspection["columns"])
         self.assertTrue(inspection["rows"])
 
+    def test_csv_cleaning_deduplicates_headers_and_drops_blank_rows(self) -> None:
+        inspection = inspect_file(
+            "cleaning.csv",
+            b" name ,,name\n  Alice  ,   ,A\n, ,   \nBob,27,B\n",
+        )
+
+        self.assertEqual(inspection["columns"], ["name", "column_2", "name_2"])
+        self.assertEqual(inspection["metadata"]["row_count"], 2)
+        self.assertEqual(len(inspection["rows"]), 2)
+        self.assertEqual(inspection["rows"][0]["name"], "Alice")
+        self.assertEqual(inspection["rows"][0]["name_2"], "A")
+        self.assertEqual(inspection["rows"][1]["name"], "Bob")
+
     def test_inspects_all_excel_sheets(self) -> None:
         path = PROJECT_ROOT / "taiwan_marine_multi_sheet.xlsx"
         inspection = inspect_file(path.name, path.read_bytes())

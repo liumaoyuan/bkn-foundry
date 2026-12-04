@@ -7,8 +7,9 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .database import load_pipeline_template
 from .file_inspector import inspect_file
-from .models import Dataset, IngestionRun, PipelineTemplate, StageRun
+from .models import Dataset, IngestionRun, StageRun
 from .storage import storage
 
 
@@ -53,26 +54,26 @@ def create_ingestion_run(
     space_id: str = "default",
     source_object: str = "",
     source_context: dict[str, Any] | None = None,
+    inspection_override: dict[str, Any] | None = None,
+    source_path_override: str = "",
 ) -> IngestionRun:
     dataset = db.get(Dataset, dataset_id)
     if dataset is None:
         raise IngestionValidationError(404, "目标数据集不存在")
     if not content:
         raise IngestionValidationError(400, "上传文件为空")
-    try:
-        inspection = inspect_file(filename, content)
-    except Exception as error:
-        raise IngestionValidationError(
-            422,
-            f"文件无法识别：{type(error).__name__}: {error}",
-        ) from error
+    if inspection_override is not None:
+        inspection = inspection_override
+    else:
+        try:
+            inspection = inspect_file(filename, content)
+        except Exception as error:
+            raise IngestionValidationError(
+                422,
+                f"文件无法识别：{type(error).__name__}: {error}",
+            ) from error
 
-    template = db.scalar(
-        select(PipelineTemplate).where(
-            PipelineTemplate.code == template_code,
-            PipelineTemplate.enabled.is_(True),
-        )
-    )
+    template = load_pipeline_template(template_code, enabled_only=True)
     if template is None:
         raise IngestionValidationError(404, "入库管线不存在或已停用")
     if inspection["file_type"] not in template.supported_types:
@@ -107,12 +108,16 @@ def create_ingestion_run(
     )
     db.add(run)
     db.flush()
-    run.source_path = storage.save_bytes(
-        "raw",
-        run.id,
-        safe_filename,
-        content,
-        space_id=space_id,
+    run.source_path = (
+        source_path_override
+        if source_path_override
+        else storage.save_bytes(
+            "raw",
+            run.id,
+            safe_filename,
+            content,
+            space_id=space_id,
+        )
     )
     for sequence, step in enumerate(template.steps, start=1):
         db.add(

@@ -67,7 +67,7 @@ class IngestionServiceTest(unittest.TestCase):
                 dataset_id=dataset.id,
                 template_code="tabular_standard",
             )
-            run_pipeline(first.id)
+            run_pipeline(first.id, "default")
             db.expire_all()
             first = db.get(IngestionRun, first.id)
             self.assertIsNotNone(first)
@@ -87,7 +87,7 @@ class IngestionServiceTest(unittest.TestCase):
                 dataset_id=dataset.id,
                 template_code="tabular_standard",
             )
-            run_pipeline(second.id)
+            run_pipeline(second.id, "default")
             db.expire_all()
             second = db.get(IngestionRun, second.id)
             self.assertIsNotNone(second)
@@ -154,7 +154,7 @@ class IngestionServiceTest(unittest.TestCase):
                     db=db,
                 )
             )
-            run_pipeline(first["id"])
+            run_pipeline(first["id"], "default")
             duplicate = asyncio.run(
                 create_run(
                     background_tasks=BackgroundTasks(),
@@ -262,7 +262,7 @@ class IngestionServiceTest(unittest.TestCase):
                 return [result]
 
             with patch("app.mcp_server._execute_user_pipeline", side_effect=execute):
-                run_pipeline(run.id)
+                run_pipeline(run.id, "default")
             db.expire_all()
             stored_run = db.get(IngestionRun, run.id)
             self.assertIsNotNone(stored_run)
@@ -321,7 +321,7 @@ class IngestionServiceTest(unittest.TestCase):
                 dataset_id=dataset.id,
                 template_code="tabular_standard",
             )
-            run_pipeline(first.id)
+            run_pipeline(first.id, "default")
             second = create_ingestion_run(
                 db,
                 filename="second.csv",
@@ -329,7 +329,7 @@ class IngestionServiceTest(unittest.TestCase):
                 dataset_id=dataset.id,
                 template_code="tabular_standard",
             )
-            run_pipeline(second.id)
+            run_pipeline(second.id, "default")
             db.expire_all()
             second = db.get(IngestionRun, second.id)
             self.assertIsNotNone(second)
@@ -366,7 +366,7 @@ class IngestionServiceTest(unittest.TestCase):
                 dataset_id=dataset.id,
                 template_code="tabular_standard",
             )
-            run_pipeline(run.id)
+            run_pipeline(run.id, "default")
             db.expire_all()
             run = db.get(IngestionRun, run.id)
             self.assertIsNotNone(run)
@@ -399,7 +399,7 @@ class IngestionServiceTest(unittest.TestCase):
                 dataset_id=dataset.id,
                 template_code="tabular_standard",
             )
-            run_pipeline(first.id)
+            run_pipeline(first.id, "default")
             second = create_ingestion_run(
                 db,
                 filename="second.csv",
@@ -407,7 +407,7 @@ class IngestionServiceTest(unittest.TestCase):
                 dataset_id=dataset.id,
                 template_code="tabular_standard",
             )
-            run_pipeline(second.id)
+            run_pipeline(second.id, "default")
             db.expire_all()
             second = db.get(IngestionRun, second.id)
             self.assertIsNotNone(second)

@@ -138,6 +138,7 @@ class DatasetOut(ORMModel):
     target_table: str
     storage_mode: str
     upsert_keys: list[str]
+    source_metadata: dict[str, Any] | None = None
     physical_table: str
     partition_mode: str
     record_count: int
@@ -252,6 +253,7 @@ class RunListItem(ORMModel):
     original_name: str
     file_type: str
     source_object: str
+    source_context: dict[str, Any] | None
     file_size: int
     fetched_count: int
     inserted_count: int
@@ -304,6 +306,165 @@ class DatasetRecordChangesOut(BaseModel):
     items: list[DatasetRecordOut]
     next_cursor: str | None
     has_more: bool
+
+
+class InstanceMountCreate(BaseModel):
+    source_space_id: str = Field(min_length=1, max_length=64)
+    source_space_name: str = Field(default="", max_length=120)
+    dataset_id: str = Field(min_length=1, max_length=32)
+    dataset_name: str = Field(default="", max_length=120)
+    record_id: str = Field(min_length=1, max_length=32)
+    stable_record_id: str = Field(min_length=1, max_length=96)
+    content_fingerprint: str = Field(default="", max_length=96)
+    run_id: str = Field(default="", max_length=32)
+    source_kind: str = Field(default="record", max_length=32)
+    source_title: str = Field(default="", max_length=255)
+    source_object: str = Field(default="", max_length=255)
+    asset_path: str = ""
+    media_type: str = Field(default="", max_length=120)
+    file_size: int = Field(default=0, ge=0)
+    content_preview: str = ""
+    source_locator: dict[str, Any] = Field(default_factory=dict)
+
+    target_kn_id: str = Field(min_length=1, max_length=64)
+    target_kn_name: str = Field(default="", max_length=120)
+    target_object_type_id: str = Field(min_length=1, max_length=64)
+    target_object_type_name: str = Field(default="", max_length=120)
+    target_scope: str = Field(default="instance", pattern=r"^(object_type|instance)$")
+    target_instance_key: dict[str, Any] = Field(default_factory=dict)
+    target_instance_display: str = Field(default="", max_length=255)
+
+    mount_kind: str = Field(
+        default="evidence",
+        pattern=r"^(evidence|supporting_data|source_attachment|reference)$",
+    )
+    origin: str = Field(default="manual", pattern=r"^(manual|auto|ai)$")
+    confidence: float = Field(default=1.0, ge=0, le=1)
+    reason: str = ""
+
+
+class InstanceMountSourceOut(ORMModel):
+    id: str
+    source_space_id: str
+    source_space_name: str
+    dataset_id: str
+    dataset_name: str
+    record_id: str
+    stable_record_id: str
+    content_fingerprint: str
+    run_id: str
+    source_kind: str
+    source_title: str
+    source_object: str
+    asset_path: str
+    media_type: str
+    file_size: int
+    content_preview: str
+    source_locator: dict[str, Any]
+    status: str
+    created_at: datetime
+    last_seen_at: datetime
+
+
+class InstanceMountOut(ORMModel):
+    id: str
+    source_space_id: str
+    source_space_name: str
+    dataset_id: str
+    dataset_name: str
+    record_id: str
+    stable_record_id: str
+    content_fingerprint: str
+    run_id: str
+    source_kind: str
+    source_title: str
+    source_object: str
+    asset_path: str
+    media_type: str
+    file_size: int
+    content_preview: str
+    target_kn_id: str
+    target_kn_name: str
+    target_object_type_id: str
+    target_object_type_name: str
+    target_scope: str
+    target_instance_key: dict[str, Any]
+    target_instance_uk: str
+    target_instance_display: str
+    mount_kind: str
+    origin: str
+    status: str
+    confidence: float
+    reason: str
+    media_instance_id: str
+    media_object_type_id: str
+    media_relation_type_id: str
+    media_sync_status: str
+    media_sync_error: str
+    media_synced_at: datetime | None
+    created_by: str
+    verified_by: str
+    created_at: datetime
+    updated_at: datetime
+    source_count: int
+    sources: list[InstanceMountSourceOut]
+
+
+class InstanceMountPageOut(BaseModel):
+    items: list[InstanceMountOut]
+    total: int
+    page: int
+    page_size: int
+
+
+class InstanceMountBatchCreate(BaseModel):
+    mounts: list[InstanceMountCreate] = Field(min_length=1, max_length=200)
+
+
+class InstanceMountBatchItemOut(BaseModel):
+    index: int
+    mount: InstanceMountOut | None = None
+    error: str = ""
+
+
+class InstanceMountBatchOut(BaseModel):
+    items: list[InstanceMountBatchItemOut]
+    succeeded: int
+    failed: int
+
+
+class InstanceMountReconcileRequest(BaseModel):
+    mount_ids: list[str] = Field(min_length=1, max_length=500)
+
+
+class InstanceMountReconcileIssue(BaseModel):
+    mount_id: str
+    status: str
+    message: str
+
+
+class InstanceMountReconcileOut(BaseModel):
+    checked: int
+    active: int
+    stale: int
+    orphaned: int
+    missing_asset: int
+    skipped: int
+    issues: list[InstanceMountReconcileIssue] = Field(default_factory=list)
+
+
+class InstanceDeleteRequest(BaseModel):
+    target_kn_id: str = Field(min_length=1, max_length=64)
+    target_object_type_id: str = Field(min_length=1, max_length=64)
+    resource_id: str = Field(min_length=1, max_length=96)
+    instance_ids: list[str] = Field(min_length=1, max_length=200)
+    target_instance_keys: list[dict[str, Any]] = Field(min_length=1, max_length=200)
+
+
+class InstanceDeleteOut(BaseModel):
+    deleted: int
+    mounts_removed: int
+    media_cleanup_errors: list[str] = Field(default_factory=list)
 
 
 class SheetPreview(BaseModel):
