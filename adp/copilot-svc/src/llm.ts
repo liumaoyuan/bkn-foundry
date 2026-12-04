@@ -5,6 +5,7 @@
  * 配置来源见 settings.ts（本地文件 > 环境变量）。
  */
 import { resolveSettings, type ModelSettings } from "./settings.js";
+import { parseChangesText, parseFirstJson, parseOpsPayload } from "./llm-parse.js";
 import { chatViaPlatform } from "./platform-model.js";
 
 export type LlmConfig = {
@@ -38,6 +39,25 @@ export function readPlatformModelId(): string | null {
 
 export function isLlmConfigured(): boolean {
   return readModelSettings() !== null;
+}
+
+/** 兼容模式：内网模型（Qwen 等）上下文与格式遵从度有限时开启（COPILOT_LLM_COMPAT=1）。 */
+export function isCompatMode(): boolean {
+  const value = (process.env.COPILOT_LLM_COMPAT ?? "").trim().toLowerCase();
+  return value === "1" || value === "true" || value === "yes";
+}
+
+/** 兼容模式下把输入压到 3 万字符，留出输出空间。 */
+function clipInput(text: string, limit: number): string {
+  const effective = isCompatMode() ? Math.min(limit, 30_000) : limit;
+  return text.slice(0, effective);
+}
+
+/** 兼容模式下在系统提示词末尾追加更严格的格式要求。 */
+function compatNote(): string {
+  return isCompatMode()
+    ? "\n\n（兼容模式）只输出要求的 JSON；不要 Markdown 代码块、不要任何解释文字、不要前后缀。"
+    : "";
 }
 
 const EXTRACT_SYSTEM_PROMPT = `你是本体建模助手。根据用户提供的业务文档，抽取知识网络本体。
@@ -110,20 +130,14 @@ type ChatCompletionPayload = {
 };
 
 function extractJsonObject(content: string): unknown | null {
-  const stripped = content
-    .replace(/^```(?:json)?/m, "")
-    .replace(/```\s*$/m, "")
-    .trim();
-  const start = stripped.indexOf("{");
-  const end = stripped.lastIndexOf("}");
-  if (start < 0 || end <= start) {
-    return null;
-  }
-  try {
-    return JSON.parse(stripped.slice(start, end + 1)) as unknown;
-  } catch {
-    return null;
-  }
+  return parseFirstJson(content);
+}
+
+/** 从模型文本里读出回复与操作（容忍分隔符缺失、围栏、全角标点）。 */
+function readOps(text: string): { reply: string; ops?: unknown[]; ir?: unknown } {
+  const parsed = parseChangesText(text);
+  const payload = parseOpsPayload(parsed.payload);
+  return { reply: parsed.reply, ops: payload.ops, ir: payload.ir };
 }
 
 async function postChatCompletion(
@@ -230,6 +244,55 @@ async function postChatCompletionStream(
 
 const OPS_MARKER = "@@CHANGES@@";
 
+/** 模型没输出操作时，追加一条纠正消息再试一次（只重试一次）。 */
+function buildOpsRetryMessage(firstReply: string): { role: string; content: string } {
+  return {
+    role: "user",
+    content: [
+      "你上一次的回复缺少可执行的操作，无法修改草稿。请严格按格式重试一次：",
+      "1) 先用一句话说明你将做什么；",
+      `2) 另起一行输出 ${OPS_MARKER}；`,
+      '3) 紧接着只输出 JSON 数组，每项形如 {"op":"update_object","objectId":"device","patch":{...}}。',
+      "不要输出代码块、不要输出多余解释。",
+      "",
+      "上一次回复（仅供参考）：",
+      firstReply.slice(0, 800),
+    ].join("\n"),
+  };
+}
+
+function hasOps(parsed: { ops?: unknown; ir?: unknown }): boolean {
+  return (Array.isArray(parsed.ops) && parsed.ops.length > 0) || parsed.ir !== undefined;
+}
+
+/** 重试一次：用纠错消息补问。 */
+async function retryOpsOnce(
+  config: LlmConfig,
+  systemPrompt: string,
+  history: { role: string; content: string }[],
+  firstReply: string,
+): Promise<{ ops?: unknown; ir?: unknown } | null> {
+  const result = await postChatCompletion(
+    config,
+    {
+      temperature: 0.1,
+      messages: [
+        { role: "system", content: systemPrompt },
+        ...history,
+        { role: "assistant", content: firstReply.slice(0, 2_000) },
+        buildOpsRetryMessage(firstReply),
+      ],
+    },
+    120_000,
+  );
+  if (!result.ok) {
+    return null;
+  }
+  const parsed = readOps(result.content);
+  return hasOps(parsed) ? { ops: parsed.ops, ir: parsed.ir } : null;
+}
+
+
 /**
  * 流式对话式修改草案。
  * 模型先正常说话（边生成边推给前端），说到 @@CHANGES@@ 后转到操作 JSON；
@@ -251,7 +314,7 @@ export async function chatWithDraftStream(
       role: item.role === "assistant" ? "assistant" : "user",
       content: String(item.content ?? "").slice(0, 4_000),
     }));
-  const draftText = draft ? JSON.stringify(draft).slice(0, 60_000) : "（暂无草案）";
+  const draftText = draft ? clipInput(JSON.stringify(draft), 60_000) : "（暂无草案）";
 
   let pending = "";
   let replyText = "";
@@ -270,7 +333,7 @@ export async function chatWithDraftStream(
     {
       temperature: 0.3,
       messages: [
-        { role: "system", content: `${CHAT_SYSTEM_PROMPT}\n\n当前草案：\n${draftText}` },
+        { role: "system", content: `${CHAT_SYSTEM_PROMPT}${compatNote()}\n\n当前草案：\n${draftText}` },
         ...history,
       ],
     },
@@ -302,20 +365,40 @@ export async function chatWithDraftStream(
 
   if (!markerSeen) {
     emit(pending);
-    // 模型没按格式输出：尝试把整段当 JSON 解析出 ops。
-    const parsed = extractJsonObject(replyText) as ChatParseResult | null;
-    if (parsed && Array.isArray(parsed.ops)) {
-      return { ok: true, reply: "", ops: parsed.ops, ir: parsed.ir };
+    // 模型没按格式输出：尝试从整段文本里兜底解析操作。
+    const fallback = readOps(replyText);
+    if (hasOps(fallback)) {
+      return { ok: true, reply: fallback.reply, ops: fallback.ops, ir: fallback.ir };
+    }
+    const retried = await retryOpsOnce(
+      config,
+      `${CHAT_SYSTEM_PROMPT}${compatNote()}\n\n当前草案：\n${draftText}`,
+      history,
+      replyText,
+    );
+    if (retried) {
+      return { ok: true, reply: replyText.trim() || "已按要求更新草案。", ops: retried.ops, ir: retried.ir };
     }
     return { ok: true, reply: replyText.trim() };
   }
 
-  const parsed = extractJsonObject(opsBuffer) as { ops?: unknown; ir?: unknown } | null;
+  const parsed = readOps(opsBuffer);
+  if (!hasOps(parsed)) {
+    const retried = await retryOpsOnce(
+      config,
+      `${CHAT_SYSTEM_PROMPT}${compatNote()}\n\n当前草案：\n${draftText}`,
+      history,
+      replyText,
+    );
+    if (retried) {
+      return { ok: true, reply: replyText.trim() || "已按要求更新草案。", ops: retried.ops, ir: retried.ir };
+    }
+  }
   return {
     ok: true,
     reply: replyText.trim(),
-    ops: parsed?.ops,
-    ir: parsed?.ir,
+    ops: parsed.ops,
+    ir: parsed.ir,
   };
 }
 
@@ -376,8 +459,8 @@ export async function extractIrFromSchema(
     {
       temperature: 0.2,
       messages: [
-        { role: "system", content: SCHEMA_SYSTEM_PROMPT },
-        { role: "user", content: brief.slice(0, 120_000) },
+        { role: "system", content: `${SCHEMA_SYSTEM_PROMPT}${compatNote()}` },
+        { role: "user", content: clipInput(brief, 120_000) },
       ],
     },
     180_000,
@@ -408,8 +491,8 @@ export async function extractIrWithLlm(
     {
       temperature: 0.2,
       messages: [
-        { role: "system", content: EXTRACT_SYSTEM_PROMPT },
-        { role: "user", content: text.slice(0, 60_000) },
+        { role: "system", content: `${EXTRACT_SYSTEM_PROMPT}${compatNote()}` },
+        { role: "user", content: clipInput(text, 60_000) },
       ],
     },
     120_000,
@@ -449,7 +532,7 @@ export async function chatWithDraft(
     {
       temperature: 0.3,
       messages: [
-        { role: "system", content: `${CHAT_SYSTEM_PROMPT}\n\n当前草案：\n${draftText}` },
+        { role: "system", content: `${CHAT_SYSTEM_PROMPT}${compatNote()}\n\n当前草案：\n${draftText}` },
         ...history,
       ],
     },
@@ -460,16 +543,15 @@ export async function chatWithDraft(
     return { ok: false, error: result.error };
   }
 
-  const parsed = extractJsonObject(result.content) as ChatParseResult | null;
-  if (!parsed) {
-    return { ok: true, reply: result.content.trim().slice(0, 2_000) };
+  const parsed = readOps(result.content);
+  if (!hasOps(parsed)) {
+    const retried = await retryOpsOnce(config, `${CHAT_SYSTEM_PROMPT}${compatNote()}\n\n当前草案：\n${draftText}`, history, result.content);
+    if (retried) {
+      return { ok: true, reply: parsed.reply.trim() || "已按要求更新草案。", ops: retried.ops, ir: retried.ir };
+    }
   }
-
-  const fallbackReply =
-    Array.isArray(parsed.ops) && parsed.ops.length > 0
-      ? "已按要求更新草案。"
-      : "没有识别到需要修改的内容。";
-  const reply = typeof parsed.reply === "string" && parsed.reply.trim() ? parsed.reply.trim() : fallbackReply;
+  const fallbackReply = hasOps(parsed) ? "已按要求更新草案。" : "没有识别到需要修改的内容。";
+  const reply = parsed.reply.trim() ? parsed.reply.trim() : fallbackReply;
   return { ok: true, reply, ops: parsed.ops, ir: parsed.ir };
 }
 
@@ -596,15 +678,15 @@ export async function chatWithDraftPlatformStream(
 
   if (!markerSeen) {
     emit(pending);
-    const parsed = extractJsonObject(replyText) as ChatParseResult | null;
-    if (parsed && Array.isArray(parsed.ops)) {
-      return { ok: true, reply: "", ops: parsed.ops, ir: parsed.ir };
+    const fallback = readOps(replyText);
+    if (fallback.ops && fallback.ops.length > 0) {
+      return { ok: true, reply: fallback.reply, ops: fallback.ops, ir: fallback.ir };
     }
     return { ok: true, reply: replyText.trim() };
   }
 
-  const parsed = extractJsonObject(opsBuffer) as { ops?: unknown; ir?: unknown } | null;
-  return { ok: true, reply: replyText.trim(), ops: parsed?.ops, ir: parsed?.ir };
+  const parsed = readOps(opsBuffer);
+  return { ok: true, reply: replyText.trim(), ops: parsed.ops, ir: parsed.ir };
 }
 
 /** 平台模式：测试连通性（发一条最小请求）。 */

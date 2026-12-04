@@ -36,12 +36,16 @@ export type IrObjectType = {
   evidence?: IrEvidence[];
 };
 
+export type IrRelationCardinality = "1:1" | "1:N" | "N:1" | "N:N";
+
 export type IrRelation = {
   id: string;
   name: string;
   source: string;
   target: string;
   description?: string;
+  /** 关系基数（人工设定或模型推断）；仅用于草案展示与导出注释。 */
+  cardinality?: IrRelationCardinality;
   /**
    * 数据表键映射（由数据表外键推断）。
    * 例如：设备包含部件 → 部件表.equipment_id = 设备表.equipment_id。
@@ -100,6 +104,8 @@ export type NormalizeResult =
   | { ok: false; errors: string[] };
 
 const PROPERTY_TYPES: IrPropertyType[] = ["string", "integer", "number", "boolean", "datetime"];
+
+const RELATION_CARDINALITIES: IrRelationCardinality[] = ["1:1", "1:N", "N:1", "N:N"];
 
 const IDENTIFIER = /^[a-z][a-z0-9_]*$/;
 
@@ -160,7 +166,12 @@ const readEvidence = (value: unknown): IrEvidence[] | undefined => {
  * 把 LLM 或启发式抽取的松散 JSON 规范化为可编译的 IR。
  * 只做结构纠正，不做业务推断。
  */
-export function normalizeIr(input: unknown): NormalizeResult {
+export type NormalizeOptions = {
+  /** 允许零对象类型的 IR（同义词对齐、空材料合并等场景）。 */
+  allowEmpty?: boolean;
+};
+
+export function normalizeIr(input: unknown, options: NormalizeOptions = {}): NormalizeResult {
   const errors: string[] = [];
   const warnings: string[] = [];
   const root = asRecord(input);
@@ -227,7 +238,11 @@ export function normalizeIr(input: unknown): NormalizeResult {
   });
 
   if (objectTypes.length === 0) {
-    errors.push("没有解析出任何对象类型");
+    if (options.allowEmpty) {
+      warnings.push("当前草案没有对象类型");
+    } else {
+      errors.push("没有解析出任何对象类型");
+    }
   }
 
   const objectIds = new Set(objectTypes.map((object) => object.id));
@@ -242,6 +257,11 @@ export function normalizeIr(input: unknown): NormalizeResult {
       return;
     }
     const name = asString(raw.name) || `${source}->${target}`;
+    const cardinalityRaw = asString(raw.cardinality ?? raw.cardinality_type)
+      .toUpperCase()
+      .replace(/\s+/g, "")
+      .replace("：", ":");
+    const cardinality = RELATION_CARDINALITIES.find((item) => item === cardinalityRaw);
     // 数据表外键推断出的键映射（sourceProperty -> targetProperty），无则不带。
     const mapping = asArray(raw.mapping)
       .map((item) => {
@@ -257,6 +277,7 @@ export function normalizeIr(input: unknown): NormalizeResult {
       source,
       target,
       description: asString(raw.description) || undefined,
+      ...(cardinality ? { cardinality } : {}),
       ...(mapping.length > 0 ? { mapping } : {}),
       evidence: readEvidence(raw.evidence),
     });
