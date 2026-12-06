@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sqlalchemy import create_engine, func, inspect, select, text
+from sqlalchemy.exc import IntegrityError
 
 from app.control_database_bootstrap import (
     ControlDatabaseAlreadyInitialized,
@@ -20,6 +21,7 @@ from app.control_database_bootstrap import (
 from app.database import (
     SessionLocal,
     _ensure_agent_approval_columns,
+    _ensure_dataset_storage_columns,
     _ensure_report_graph_columns,
     configure_control_database,
     control_database_status,
@@ -82,6 +84,78 @@ class ControlDatabaseBootstrapTest(unittest.TestCase):
             "MODIFY COLUMN arguments_encrypted LONGTEXT NOT NULL", statements[2]
         )
         self.assertFalse(any("TEXT NOT NULL DEFAULT" in item for item in statements))
+
+    def test_legacy_dataset_names_are_backfilled_and_made_unique(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            engine = create_engine(
+                f"sqlite+pysqlite:///{(Path(temporary) / 'legacy.db').as_posix()}"
+            )
+            try:
+                with engine.begin() as connection:
+                    connection.execute(
+                        text(
+                            "CREATE TABLE datasets ("
+                            "id VARCHAR(32) PRIMARY KEY, "
+                            "name VARCHAR(120) NOT NULL, "
+                            "slug VARCHAR(120) NOT NULL UNIQUE, "
+                            "description TEXT NOT NULL DEFAULT '', "
+                            "data_type VARCHAR(32) NOT NULL DEFAULT 'mixed', "
+                            "target_table VARCHAR(120) NOT NULL DEFAULT '', "
+                            "record_count INTEGER NOT NULL DEFAULT 0, "
+                            "created_at DATETIME NOT NULL)"
+                        )
+                    )
+                    connection.execute(
+                        text(
+                            "INSERT INTO datasets "
+                            "(id, name, slug, created_at) VALUES "
+                            "('legacy-1', 'Navy', 'legacy-navy-1', CURRENT_TIMESTAMP),"
+                            "('legacy-2', ' navy ', 'legacy-navy-2', CURRENT_TIMESTAMP)"
+                        )
+                    )
+
+                _ensure_dataset_storage_columns(engine)
+
+                columns = {
+                    item["name"]
+                    for item in inspect(engine).get_columns("datasets")
+                }
+                self.assertIn("name_normalized", columns)
+                indexes = {
+                    item["name"]
+                    for item in inspect(engine).get_indexes("datasets")
+                }
+                unique_constraints = {
+                    item["name"]
+                    for item in inspect(engine).get_unique_constraints("datasets")
+                }
+                self.assertTrue(
+                    "ux_datasets_name_normalized" in indexes
+                    or "ux_datasets_name_normalized" in unique_constraints
+                )
+                with engine.begin() as connection:
+                    normalized_values = connection.execute(
+                        text(
+                            "SELECT name_normalized FROM datasets "
+                            "ORDER BY id"
+                        )
+                    ).scalars().all()
+                    self.assertEqual(len(normalized_values), 2)
+                    self.assertEqual(len(set(normalized_values)), 2)
+                    connection.execute(
+                        text(
+                            "INSERT INTO datasets "
+                            "(id, name, slug, data_type, name_normalized, "
+                            "created_at) VALUES "
+                            "('legacy-3', 'NAVY', 'legacy-navy-3', 'tabular', "
+                            "'navy', CURRENT_TIMESTAMP)"
+                        )
+                    )
+                self.fail("normalized duplicate insert should be rejected")
+            except IntegrityError:
+                pass
+            finally:
+                engine.dispose()
 
     def setUp(self) -> None:
         original = control_database_status()

@@ -74,6 +74,22 @@ def _ascii_table_fragment(value: str, fallback: str, limit: int) -> str:
     return token[:limit].strip("_") or fallback
 
 
+def dataset_storage_values(name: str) -> dict[str, str]:
+    """Return deterministic logical and physical identifiers for a dataset."""
+    normalized = normalize_dataset_name(name)
+    slug = dataset_slug(name)
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:10]
+    fragment = _ascii_table_fragment(normalized, "dataset", 36)
+    physical_table = (
+        f"di_records_{fragment}_{digest}"
+    )[:MAX_PHYSICAL_TABLE_LENGTH].rstrip("_")
+    return {
+        "slug": slug,
+        "target_table": slug.replace("-", "_")[:MAX_DATASET_SLUG_LENGTH],
+        "physical_table": physical_table,
+    }
+
+
 def excel_sheet_dataset_values(
     *,
     base_dataset_id: str,

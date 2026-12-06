@@ -277,11 +277,12 @@ def init_database() -> None:
                 migrate_plaintext_source_headers,
             )
             from .models import (
-                AgentBatchItem,
-                AgentBatchPlan,
                 AgentSession,
                 PipelineExecution,
                 utc_now,
+            )
+            from .agent_batch_service import (
+                recover_interrupted_batch_plans,
             )
 
             space_db = session_factory_for_space(space.id)()
@@ -297,33 +298,7 @@ def init_database() -> None:
                     },
                     synchronize_session=False,
                 )
-                interrupted_plan_ids = list(
-                    space_db.query(AgentBatchPlan.id)
-                    .filter(AgentBatchPlan.status == "running")
-                    .all()
-                )
-                if interrupted_plan_ids:
-                    plan_ids = [item[0] for item in interrupted_plan_ids]
-                    space_db.query(AgentBatchItem).filter(
-                        AgentBatchItem.plan_id.in_(plan_ids),
-                        AgentBatchItem.status.in_(["queued", "running"]),
-                    ).update(
-                        {
-                            AgentBatchItem.status: "failed",
-                            AgentBatchItem.error: "服务重启导致批次执行中断",
-                            AgentBatchItem.updated_at: utc_now(),
-                        },
-                        synchronize_session=False,
-                    )
-                    space_db.query(AgentBatchPlan).filter(
-                        AgentBatchPlan.id.in_(plan_ids)
-                    ).update(
-                        {
-                            AgentBatchPlan.status: "failed",
-                            AgentBatchPlan.updated_at: utc_now(),
-                        },
-                        synchronize_session=False,
-                    )
+                recover_interrupted_batch_plans(space_db)
                 space_db.query(AgentSession).filter(
                     AgentSession.status == "running"
                 ).update(

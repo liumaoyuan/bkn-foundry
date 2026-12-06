@@ -11,9 +11,11 @@ from sqlalchemy.orm import Session, selectinload
 from .config import AGENT_BATCH_CONCURRENCY
 from .data_source_service import public_source_config
 from .dataset_naming import (
+    dataset_storage_values,
     data_type_for_group,
     data_type_group_for_dataset,
     data_type_group_for_file,
+    normalize_dataset_name,
 )
 from .dataset_service import (
     create_dataset_record,
@@ -22,7 +24,6 @@ from .dataset_service import (
 )
 from .file_inspector import inspect_file
 from .ingestion_service import (
-    IngestionValidationError,
     content_fingerprint,
     create_ingestion_run,
     find_duplicate_ingestion_run,
@@ -100,8 +101,9 @@ def _normalize_dataset_create_spec(
         raise ValueError(
             f"{data_type_group} 不能创建类型为 {requested_type} 的数据集"
         )
-    spec["allow_mixed_data_types"] = bool(
-        spec.get("allow_mixed_data_types", True)
+    spec["allow_mixed_data_types"] = (
+        requested_type == "mixed"
+        and bool(spec.get("allow_mixed_data_types", True))
     )
     if requested_type == "mixed" and not spec["allow_mixed_data_types"]:
         raise ValueError("当前数据集不允许混合数据类型")
@@ -109,7 +111,86 @@ def _normalize_dataset_create_spec(
     spec["storage_mode"] = "dedicated"
     if not isinstance(spec.get("upsert_keys"), list):
         spec["upsert_keys"] = []
+    name = str(spec.get("name") or "").strip()
+    if name:
+        storage = dataset_storage_values(name)
+        spec.setdefault(
+            "planned_physical_table",
+            storage["physical_table"],
+        )
+        spec.setdefault("planned_target_table", storage["target_table"])
     return spec
+
+
+def _dataset_confirmation(dataset: Dataset) -> dict[str, Any]:
+    metadata = dict(dataset.source_metadata or {})
+    return {
+        "name": dataset.name,
+        "data_type": dataset.data_type,
+        "storage_mode": dataset.storage_mode or "dedicated",
+        "allow_mixed_data_types": bool(
+            metadata.get(
+                "allow_mixed_data_types",
+                dataset.data_type == "mixed",
+            )
+        ),
+        "physical_table": dataset.physical_table,
+        "target_table": dataset.target_table,
+    }
+
+
+def _dataset_accepts_group(
+    *,
+    data_type_group: str,
+    data_type: str,
+    allow_mixed_data_types: bool,
+) -> bool:
+    dataset_group = data_type_group_for_dataset(data_type)
+    if dataset_group in {"mixed_group", data_type_group}:
+        return (
+            dataset_group == "mixed_group"
+            and allow_mixed_data_types
+        ) or dataset_group == data_type_group
+    return False
+
+
+def _validate_mixed_target_group(
+    db: Session,
+    *,
+    target: dict[str, Any],
+    data_type_group: str,
+    previous_group: str,
+) -> None:
+    if not previous_group or previous_group == data_type_group:
+        return
+    dataset_id = str(target.get("target_dataset_id") or "")
+    spec = dict(target.get("dataset_create_spec") or {})
+    dataset = db.get(Dataset, dataset_id) if dataset_id else None
+    if dataset is not None:
+        confirmation = _dataset_confirmation(dataset)
+    else:
+        data_type = str(
+            spec.get("data_type")
+            or data_type_for_group(data_type_group)
+        )
+        allow_mixed = bool(spec.get("allow_mixed_data_types", True))
+        confirmation = {
+            "data_type": data_type,
+            "allow_mixed_data_types": allow_mixed,
+            "name": str(spec.get("name") or ""),
+        }
+    if not _dataset_accepts_group(
+        data_type_group=data_type_group,
+        data_type=str(confirmation["data_type"]),
+        allow_mixed_data_types=bool(
+            confirmation["allow_mixed_data_types"]
+        ),
+    ):
+        raise ValueError(
+            f"{previous_group} 与 {data_type_group} 指向同一数据集"
+            f"{confirmation['name']}，但该数据集的数据类型为 "
+            f"{confirmation['data_type']}，且未允许混合数据类型"
+        )
 
 
 def inspect_attachments(
@@ -246,7 +327,7 @@ def _resolve_target(
                     if dataset_action == "derive_excel_sheet_datasets"
                     else "use_existing"
                 ),
-                "dataset_create_spec": {},
+                "dataset_create_spec": _dataset_confirmation(dataset),
                 "target_source": "existing",
             }
         if resolved["status"] == "ambiguous":
@@ -262,6 +343,10 @@ def _resolve_target(
                 spec["name"] = create_name
             if not spec["name"]:
                 raise ValueError("目标数据集不存在，且未提供创建建议名称")
+            spec = _normalize_dataset_create_spec(
+                data_type_group,
+                spec,
+            )
             return {
                 "target_dataset_id": "",
                 "target_dataset_name": str(spec["name"]),
@@ -278,6 +363,10 @@ def _resolve_target(
             spec["name"] = target_dataset_name.strip() or reference
         if not spec["name"]:
             raise ValueError("新建数据集必须明确提供名称")
+        spec = _normalize_dataset_create_spec(
+            data_type_group,
+            spec,
+        )
         return {
             "target_dataset_id": "",
             "target_dataset_name": str(spec["name"]),
@@ -430,13 +519,22 @@ def create_batch_plan(
         if target["dataset_action"] != "skip":
             target_key = (
                 target["target_dataset_id"]
-                or f"create:{str(target['dataset_create_spec'].get('name') or '')}"
+                or "create:"
+                + normalize_dataset_name(
+                    str(target["dataset_create_spec"].get("name") or "")
+                )
             )
             previous_group = target_groups.get(target_key)
             if previous_group and previous_group != group.data_type_group:
+                _validate_mixed_target_group(
+                    db,
+                    target=target,
+                    data_type_group=group.data_type_group,
+                    previous_group=previous_group,
+                )
                 warnings.append(
                     f"{previous_group} 与 {group.data_type_group} 指向同一数据集，"
-                    "请确认混合数据类型是否符合预期。"
+                    "该数据集已允许混合数据类型，请确认是否符合预期。"
                 )
             target_groups[target_key] = group.data_type_group
         group_payloads.append(
@@ -529,6 +627,42 @@ def load_batch_plan(db: Session, plan_id: str) -> AgentBatchPlan:
     return plan
 
 
+def recover_interrupted_batch_plans(db: Session) -> int:
+    """Fail interrupted batches and persist a summary that can be retried."""
+    plan_ids = list(
+        db.scalars(
+            select(AgentBatchPlan.id).where(
+                AgentBatchPlan.status == "running"
+            )
+        ).all()
+    )
+    if not plan_ids:
+        return 0
+    db.execute(
+        update(AgentBatchItem)
+        .where(
+            AgentBatchItem.plan_id.in_(plan_ids),
+            AgentBatchItem.status.in_(["queued", "running"]),
+        )
+        .values(
+            status="failed",
+            error="服务重启导致批次执行中断",
+            updated_at=utc_now(),
+        )
+    )
+    db.execute(
+        update(AgentBatchPlan)
+        .where(AgentBatchPlan.id.in_(plan_ids))
+        .values(status="failed", updated_at=utc_now())
+    )
+    db.commit()
+    for plan_id in plan_ids:
+        plan = load_batch_plan(db, plan_id)
+        _refresh_plan_summary(plan)
+        db.commit()
+    return len(plan_ids)
+
+
 def update_batch_plan(
     db: Session,
     *,
@@ -565,6 +699,37 @@ def update_batch_plan(
                 *(plan.warnings or []),
                 compatibility_warning,
             ]
+        if target["dataset_action"] != "skip":
+            target_key = (
+                target["target_dataset_id"]
+                or "create:"
+                + normalize_dataset_name(
+                    str(target["dataset_create_spec"].get("name") or "")
+                )
+            )
+            for previous in plan.groups:
+                if previous.id == group.id:
+                    continue
+                previous_target_key = (
+                    previous.target_dataset_id
+                    or "create:"
+                    + normalize_dataset_name(
+                        str(
+                            (previous.dataset_create_spec or {}).get("name")
+                            or ""
+                        )
+                    )
+                )
+                if (
+                    target_key == previous_target_key
+                    and previous.data_type_group != group.data_type_group
+                ):
+                    _validate_mixed_target_group(
+                        db,
+                        target=target,
+                        data_type_group=group.data_type_group,
+                        previous_group=previous.data_type_group,
+                    )
         group.target_dataset_id = target["target_dataset_id"] or None
         group.target_dataset_name = target["target_dataset_name"]
         group.dataset_action = target["dataset_action"]
@@ -613,13 +778,17 @@ def _ensure_plan_datasets(db: Session, plan: AgentBatchPlan) -> None:
             }:
                 spec = dict(group.dataset_create_spec or {})
                 name = str(spec.get("name") or group.target_dataset_name).strip()
-                cache_key = name.casefold()
+                cache_key = normalize_dataset_name(name)
                 dataset = dataset_cache.get(cache_key)
                 if dataset is None:
                     resolved = resolve_dataset_reference(db, name)
                     if resolved["status"] == "resolved":
                         dataset = resolved["dataset"]
                     else:
+                        spec = _normalize_dataset_create_spec(
+                            group.data_type_group,
+                            spec,
+                        )
                         dataset = create_dataset_record(
                             db,
                             name=name,
@@ -637,7 +806,16 @@ def _ensure_plan_datasets(db: Session, plan: AgentBatchPlan) -> None:
                                 **dict(spec.get("source_metadata") or {}),
                                 "batch_plan_id": plan.id,
                                 "data_type_group": group.data_type_group,
+                                "allow_mixed_data_types": bool(
+                                    spec.get(
+                                        "allow_mixed_data_types",
+                                        True,
+                                    )
+                                ),
                             },
+                            physical_table=str(
+                                spec.get("planned_physical_table") or ""
+                            ),
                         )
                     dataset_cache[cache_key] = dataset
                 verified = db.get(Dataset, dataset.id) if dataset else None
@@ -650,9 +828,27 @@ def _ensure_plan_datasets(db: Session, plan: AgentBatchPlan) -> None:
                 raise ValueError(
                     f"分组 {group.data_type_group} 没有可用目标数据集"
                 )
+            confirmation = _dataset_confirmation(dataset)
+            if not _dataset_accepts_group(
+                data_type_group=group.data_type_group,
+                data_type=str(confirmation["data_type"]),
+                allow_mixed_data_types=bool(
+                    confirmation["allow_mixed_data_types"]
+                ),
+            ):
+                raise ValueError(
+                    f"目标数据集 {dataset.name} 的类型为 "
+                    f"{dataset.data_type}，不能接收 "
+                    f"{group.data_type_group}：未允许混合数据类型"
+                )
+            group.dataset_create_spec = {
+                **dict(group.dataset_create_spec or {}),
+                **confirmation,
+            }
             for item in group.items:
                 item.target_dataset_id = dataset.id
                 item.target_dataset_name = dataset.name
+                item.dataset_create_spec = group.dataset_create_spec
         except Exception as error:
             message = (
                 f"{group.data_type_group} 数据集准备失败："
@@ -905,7 +1101,9 @@ def _refresh_plan_summary(plan: AgentBatchPlan) -> None:
     planned_dataset_creations = len(
         {
             group.target_dataset_id
-            or str(group.dataset_create_spec.get("name") or "")
+            or normalize_dataset_name(
+                str(group.dataset_create_spec.get("name") or "")
+            )
             for group in plan.groups
             if group.dataset_action
             in {
@@ -1013,18 +1211,31 @@ def execute_batch_plan(db: Session, plan: AgentBatchPlan) -> AgentBatchPlan:
     def worker() -> None:
         from .database import session_for_space
 
-        with ThreadPoolExecutor(
-            max_workers=max(1, min(AGENT_BATCH_CONCURRENCY, 16))
-        ) as executor:
-            futures = [
-                executor.submit(_execute_item, item_id, space_id)
-                for item_id in item_ids
-            ]
-            for future in as_completed(futures):
-                future.result()
+        executor_failed = False
+        try:
+            with ThreadPoolExecutor(
+                max_workers=max(1, min(AGENT_BATCH_CONCURRENCY, 16))
+            ) as executor:
+                futures = [
+                    executor.submit(_execute_item, item_id, space_id)
+                    for item_id in item_ids
+                ]
+                for future in as_completed(futures):
+                    future.result()
+        except Exception:
+            # Always finalize the plan. Individual item helpers already
+            # isolate file failures; this guard covers the executor itself.
+            executor_failed = True
         final_db = session_for_space(space_id)
         try:
             final_plan = load_batch_plan(final_db, plan.id)
+            if executor_failed:
+                for item in final_plan.items:
+                    if item.status in ACTIVE_ITEM_STATUSES:
+                        item.status = "failed"
+                        item.error = (
+                            "批次执行器中断；请使用重试失败项继续"
+                        )
             _refresh_plan_summary(final_plan)
             if final_plan.status != "cancelled":
                 final_plan.status = (
@@ -1116,6 +1327,39 @@ def serialize_batch_plan(plan: AgentBatchPlan) -> dict[str, Any]:
                 "target_dataset_name": group.target_dataset_name,
                 "dataset_action": group.dataset_action,
                 "dataset_create_spec": group.dataset_create_spec or {},
+                "dataset_confirmation": {
+                    "name": group.target_dataset_name,
+                    "data_type": str(
+                        (group.dataset_create_spec or {}).get(
+                            "data_type",
+                            "",
+                        )
+                    ),
+                    "storage_mode": str(
+                        (group.dataset_create_spec or {}).get(
+                            "storage_mode",
+                            "dedicated",
+                        )
+                    ),
+                    "allow_mixed_data_types": bool(
+                        (group.dataset_create_spec or {}).get(
+                            "allow_mixed_data_types",
+                            False,
+                        )
+                    ),
+                    "physical_table": str(
+                        (group.dataset_create_spec or {}).get(
+                            "planned_physical_table",
+                            "",
+                        )
+                    ),
+                    "target_table": str(
+                        (group.dataset_create_spec or {}).get(
+                            "planned_target_table",
+                            "",
+                        )
+                    ),
+                },
                 "status": group.status,
             }
             for group in plan.groups
@@ -1161,13 +1405,33 @@ def serialize_batch_plan(plan: AgentBatchPlan) -> dict[str, Any]:
 
 
 def serialize_source_route(route: Any) -> dict[str, Any]:
+    from .source_routing import route_template_details
+
+    details = route_template_details(
+        route.template_code,
+        file_type=str((route.match or {}).get("file_type") or ""),
+        dataset=route.dataset,
+    )
     return {
         "id": route.id,
         "source_id": route.source_id,
         "match": route.match or {},
         "target_dataset_id": route.target_dataset_id,
         "target_dataset_name": route.dataset.name if route.dataset else "",
-        "template_code": route.template_code,
+        "template_code": details["template_code"],
+        "template_name": details["template_name"],
+        "supported_types": details["supported_types"],
+        "compatibility_status": details["compatibility_status"],
+        "compatibility_message": details["compatibility_message"],
+        "target_dataset_type": (
+            route.dataset.data_type if route.dataset else ""
+        ),
+        "dataset_compatibility_status": details[
+            "dataset_compatibility_status"
+        ],
+        "dataset_compatibility_message": details[
+            "dataset_compatibility_message"
+        ],
         "enabled": route.enabled,
         "created_at": _iso(route.created_at),
         "updated_at": _iso(route.updated_at),

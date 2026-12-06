@@ -6,14 +6,18 @@ from __future__ import annotations
 
 import tempfile
 import sqlite3
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from sqlalchemy import create_engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.agent_batch_service import serialize_source_route
 from app.data_source_service import prepare_source_config
 from app.dataset_naming import normalize_dataset_name
 from app.dataset_service import (
@@ -29,6 +33,7 @@ from app.source_routing import (
     inspect_source_catalog,
     plan_source_routes,
     resolve_route,
+    route_template_details,
 )
 
 
@@ -113,6 +118,76 @@ class DatasetNamingTest(unittest.TestCase):
                 data_type="tabular",
             )
 
+    def test_database_constraint_rejects_normalized_duplicate_name(self) -> None:
+        normalized = normalize_dataset_name("Fleet Data")
+        self.db.add(
+            Dataset(
+                id="constraint-1",
+                name="Fleet Data",
+                name_normalized=normalized,
+                slug="fleet-constraint-1",
+                data_type="tabular",
+            )
+        )
+        self.db.commit()
+        self.db.add(
+            Dataset(
+                id="constraint-2",
+                name="fleet  data",
+                name_normalized=normalized,
+                slug="fleet-constraint-2",
+                data_type="tabular",
+            )
+        )
+        with self.assertRaises(IntegrityError):
+            self.db.commit()
+        self.db.rollback()
+
+    def test_concurrent_same_name_creates_exactly_one_dataset(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            database_path = Path(temporary) / "concurrent-datasets.db"
+            engine = create_engine(
+                f"sqlite+pysqlite:///{database_path.as_posix()}",
+                connect_args={"timeout": 30, "check_same_thread": False},
+            )
+            Base.metadata.create_all(engine)
+            barrier = threading.Barrier(2)
+
+            def create() -> tuple[str, str]:
+                db = Session(engine)
+                try:
+                    barrier.wait(timeout=10)
+                    dataset = create_dataset_record(
+                        db,
+                        name=" Concurrent Navy ",
+                        data_type="tabular",
+                    )
+                    return "created", dataset.id
+                except ValueError as error:
+                    return "conflict", str(error)
+                finally:
+                    db.close()
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                results = list(executor.map(lambda _: create(), range(2)))
+            verify = Session(engine)
+            try:
+                datasets = verify.query(Dataset).filter(
+                    Dataset.name_normalized
+                    == normalize_dataset_name("Concurrent Navy")
+                ).all()
+                self.assertEqual(len(datasets), 1)
+            finally:
+                verify.close()
+                engine.dispose()
+        self.assertEqual(
+            sorted(result[0] for result in results),
+            ["conflict", "created"],
+        )
+        self.assertTrue(
+            any("规范化名称" in result[1] for result in results)
+        )
+
 
 class SourceRoutingTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -163,6 +238,10 @@ class SourceRoutingTest(unittest.TestCase):
         self.assertEqual(len(plan["routes"]), 2)
         created = create_source_routes(self.db, source=self.source, routes=routes)
         self.assertEqual(len(created), 2)
+        serialized = serialize_source_route(created[0])
+        self.assertEqual(serialized["template_name"], "结构化表格入库")
+        self.assertEqual(serialized["compatibility_status"], "compatible")
+        self.assertEqual(serialized["dataset_compatibility_status"], "compatible")
 
         csv_route, _ = resolve_route(
             self.db,
@@ -178,6 +257,51 @@ class SourceRoutingTest(unittest.TestCase):
         )
         self.assertEqual(csv_route.target_dataset_id, self.dataset.id)
         self.assertEqual(pdf_route.target_dataset_id, self.document_dataset.id)
+
+    def test_route_plan_rejects_incompatible_file_type_and_pipeline(self) -> None:
+        route = SourceRouteSpec(
+            match={"file_type": "pdf"},
+            target_dataset_id=self.document_dataset.id,
+            template_code="tabular_standard",
+        )
+        with self.assertRaisesRegex(ValueError, "不能使用"):
+            plan_source_routes(
+                self.db,
+                source=self.source,
+                routes=[route],
+            )
+
+    def test_route_plan_rejects_missing_or_disabled_pipeline(self) -> None:
+        route = SourceRouteSpec(
+            match={"file_type": "csv"},
+            target_dataset_id=self.dataset.id,
+            template_code="user-missing-pipeline",
+        )
+        with patch(
+            "app.source_routing.load_pipeline_template",
+            return_value=None,
+        ):
+            with self.assertRaisesRegex(ValueError, "不存在"):
+                plan_source_routes(
+                    self.db,
+                    source=self.source,
+                    routes=[route],
+                )
+        with patch(
+            "app.source_routing.load_pipeline_template",
+            return_value=SimpleNamespace(
+                name="Disabled pipeline",
+                enabled=False,
+                supported_types=["csv"],
+            ),
+        ):
+            details = route_template_details(
+                "user-disabled-pipeline",
+                file_type="csv",
+                dataset=self.dataset,
+            )
+        self.assertEqual(details["compatibility_status"], "disabled")
+        self.assertIn("已停用", details["compatibility_message"])
 
     def test_local_catalog_stays_inside_allowed_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
