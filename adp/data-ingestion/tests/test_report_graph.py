@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 import sqlite3
 from zoneinfo import ZoneInfo
 
@@ -214,6 +214,87 @@ class ReportGraphTest(unittest.TestCase):
                 200,
                 f"{url}: {response.text}",
             )
+
+    def test_retry_after_rule_fallback_uses_current_platform_model(self) -> None:
+        result = self.ingest()
+        result.run.stage_status = {
+            "rule_profile": {
+                "source": "default",
+                "version": "report-graph-default-rules-v2",
+                "fallback_reason": "平台默认模型不可用，本次已回退到内置规则抽取",
+            }
+        }
+        result.run.model_version = "rules-report-extractor-v3"
+        self.db.commit()
+
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=False,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        resolver = AsyncMock(
+            return_value=SimpleNamespace(
+                model_id="current-default-model",
+                model_name="deepseek",
+                resolution="platform_default",
+            )
+        )
+        retry_result = SimpleNamespace(
+            report=result.report,
+            run=result.run,
+            counts={},
+        )
+        sync_result = SimpleNamespace(
+            processed=1,
+            succeeded=1,
+            skipped=0,
+            failed=0,
+            dead_lettered=0,
+        )
+        with (
+            patch("app.report_graph.router._resolve_model_or_error", resolver),
+            patch(
+                "app.report_graph.router.OpenAICompatibleStructuredRunner",
+                return_value=object(),
+            ) as runner_constructor,
+            patch(
+                "app.report_graph.router.OpenAICompatibleEntityReranker",
+                return_value=object(),
+            ) as reranker_constructor,
+            patch(
+                "app.report_graph.router.retry_extraction_run",
+                return_value=retry_result,
+            ),
+            patch(
+                "app.report_graph.router._sync_projection_now",
+                return_value=sync_result,
+            ),
+        ):
+            response = TestClient(app).post(
+                f"/api/report-graph/runs/{result.run.id}/retry"
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        resolver.assert_awaited_once()
+        resolver_call = resolver.await_args
+        self.assertIsNotNone(resolver_call)
+        assert resolver_call is not None
+        self.assertEqual(
+            resolver_call.kwargs,
+            {"model_id": "", "model_name": ""},
+        )
+        runner_constructor.assert_called_once()
+        reranker_constructor.assert_called_once()
+        self.assertEqual(response.json()["model"]["model_name"], "deepseek")
 
     def test_temporal_absolute_relative_and_duration(self) -> None:
         absolute = parse_temporal_expression(

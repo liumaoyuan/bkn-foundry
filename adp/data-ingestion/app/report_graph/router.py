@@ -679,8 +679,13 @@ async def retry_run(
             space_id=current_space_id(request),
         )
     model_resolution = (run.stage_status or {}).get("model_resolution")
-    if isinstance(model_resolution, dict):
-        is_override = model_resolution.get("resolution") == "caller_override"
+    fallback_reason = str(rule_metadata.get("fallback_reason") or "")
+    retry_with_default_model = bool(fallback_reason) and "模型" in fallback_reason
+    if isinstance(model_resolution, dict) or retry_with_default_model:
+        is_override = (
+            isinstance(model_resolution, dict)
+            and model_resolution.get("resolution") == "caller_override"
+        )
         selection = await _resolve_model_or_error(
             request,
             model_id=(
