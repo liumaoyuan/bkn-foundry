@@ -102,6 +102,7 @@ from .schemas import (
     OutboxProcessRequest as OutboxRequest,
     RebuildRequest,
     ReportAclRequest,
+    ReviewBatchRequest,
     ReviewRequest,
     HardCaseRequest,
     ReportIngestOptions,
@@ -1158,6 +1159,47 @@ def review(
         )
         return {
             **result,
+            "sync": sync_result.__dict__,
+        }
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.post("/reviews/batch")
+def batch_review(
+    payload: ReviewBatchRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        results: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for item in payload.items:
+            key = (item.target_type, item.target_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append(
+                decide_review(
+                    db,
+                    space_id=current_space_id(request),
+                    viewer=viewer_from_request(request),
+                    payload=ReviewRequest(
+                        target_type=item.target_type,
+                        target_id=item.target_id,
+                        decision=payload.decision,
+                        reason=payload.reason,
+                    ),
+                )
+            )
+        sync_result = _sync_projection_now(
+            db,
+            space_id=current_space_id(request),
+            access_token=_request_access_token(request),
+        )
+        return {
+            "processed": len(results),
+            "results": results,
             "sync": sync_result.__dict__,
         }
     except Exception as error:

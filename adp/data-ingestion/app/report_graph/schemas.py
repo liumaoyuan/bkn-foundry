@@ -146,7 +146,10 @@ class ExtractionEnvelope(BaseModel):
             ):
                 raise ValueError("self relation requires an explicit role")
         for event in self.events:
-            if event.location_mention_id and event.location_mention_id not in mention_ids:
+            if (
+                event.location_mention_id
+                and event.location_mention_id not in mention_ids
+            ):
                 raise ValueError("event location mention does not exist")
             if any(item not in mention_ids for item in event.participant_mention_ids):
                 raise ValueError("event participant mention does not exist")
@@ -208,6 +211,21 @@ class ReviewRequest(BaseModel):
     ]
     reason: str = Field(default="", max_length=4000)
     correction: dict[str, Any] = Field(default_factory=dict)
+
+
+class ReviewBatchItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_type: Literal["entity", "assertion", "event"]
+    target_id: str = Field(min_length=1, max_length=32)
+
+
+class ReviewBatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[ReviewBatchItem] = Field(min_length=1, max_length=200)
+    decision: Literal["approve", "reject", "publish"]
+    reason: str = Field(default="", max_length=4000)
 
 
 class EntityMergeRequest(BaseModel):

@@ -748,6 +748,55 @@ class ReportGraphTest(unittest.TestCase):
         self.assertGreater(assertion.version, previous_version)
         self.assertEqual(assertion.status, "published")
 
+    def test_batch_review_publishes_all_selected_assertions(self) -> None:
+        self.ingest()
+        assertions = list(self.db.scalars(select(Assertion).limit(2)).all())
+        self.assertGreaterEqual(len(assertions), 2)
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=False,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        with patch(
+            "app.report_graph.router._sync_projection_now",
+            return_value=SimpleNamespace(
+                processed=2,
+                succeeded=2,
+                skipped=0,
+                failed=0,
+                dead_lettered=0,
+            ),
+        ):
+            response = TestClient(app).post(
+                "/api/report-graph/reviews/batch",
+                json={
+                    "items": [
+                        {
+                            "target_type": "assertion",
+                            "target_id": assertion.id,
+                        }
+                        for assertion in assertions
+                    ],
+                    "decision": "publish",
+                    "reason": "批量确认",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["processed"], 2)
+        self.db.expire_all()
+        for assertion in assertions:
+            self.assertEqual(self.db.get(Assertion, assertion.id).status, "published")
+
     def test_quality_evaluation_meets_built_in_gate(self) -> None:
         run = run_evaluation(self.db, space_id=SPACE_ID)
         self.assertTrue(run.gate_passed, run.metrics)
@@ -760,6 +809,7 @@ class ReportGraphTest(unittest.TestCase):
         self.assertIn("/api/report-graph/entities/{entity_id}/subgraph", paths)
         self.assertIn("/api/report-graph/sync/rebuild", paths)
         self.assertIn("/api/report-graph/reviews", paths)
+        self.assertIn("/api/report-graph/reviews/batch", paths)
         sql_path = (
             Path(__file__).resolve().parents[1]
             / "migrations"
