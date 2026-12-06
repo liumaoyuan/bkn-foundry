@@ -14,6 +14,7 @@ from app.database import SessionLocal, init_database
 from app.models import AgentSession
 from app.agent_catalog import REPORT_AGENT_KEY
 from app.agent_runtime import (
+    _mcp_environment,
     _claim_agent_session,
     _system_prompt,
     resume_after_approval,
@@ -252,3 +253,19 @@ class AgentScopeTest(unittest.TestCase):
             )
         finally:
             db.close()
+
+    def test_mcp_environment_carries_space_session_and_owner(self) -> None:
+        environment = _mcp_environment(
+            "space-1",
+            "session-1",
+            "alice",
+        )
+        self.assertEqual(environment["DATA_INGESTION_SPACE_ID"], "space-1")
+        self.assertEqual(
+            environment["DATA_INGESTION_AGENT_SESSION_ID"],
+            "session-1",
+        )
+        self.assertEqual(
+            environment["DATA_INGESTION_ACTOR_SUBJECT"],
+            "alice",
+        )

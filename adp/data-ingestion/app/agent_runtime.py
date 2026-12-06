@@ -119,9 +119,12 @@ LOCAL_TOOL_DEFINITIONS = [
 ]
 
 
-@asynccontextmanager
-async def _mcp_session(space_id: str = "default", session_id: str = ""):
-    environment = {
+def _mcp_environment(
+    space_id: str = "default",
+    session_id: str = "",
+    actor_subject: str = "",
+) -> dict[str, str]:
+    return {
         **os.environ,
         "MCP_API_URL": AGENT_SELF_API_URL,
         "MCP_ALLOWED_ROOTS": os.pathsep.join(MCP_ALLOWED_ROOTS),
@@ -129,7 +132,21 @@ async def _mcp_session(space_id: str = "default", session_id: str = ""):
         "PYTHONUTF8": "1",
         "DATA_INGESTION_SPACE_ID": space_id,
         "DATA_INGESTION_AGENT_SESSION_ID": session_id,
+        "DATA_INGESTION_ACTOR_SUBJECT": actor_subject,
     }
+
+
+@asynccontextmanager
+async def _mcp_session(
+    space_id: str = "default",
+    session_id: str = "",
+    actor_subject: str = "",
+):
+    environment = _mcp_environment(
+        space_id,
+        session_id,
+        actor_subject,
+    )
     parameters = StdioServerParameters(
         command=sys.executable,
         args=["-m", "app.mcp_server"],
@@ -734,7 +751,11 @@ async def _run_model_loop(
             }
         )
     try:
-        async with _mcp_session(space_id, session.id) as mcp:
+        async with _mcp_session(
+            space_id,
+            session.id,
+            session.owner_id,
+        ) as mcp:
             tools = await _model_tools(mcp, session.tool_profile)
             for _round in range(AGENT_MAX_TOOL_ROUNDS):
                 payload = {
@@ -940,7 +961,11 @@ async def _stream_model_loop(
             }
         )
     try:
-        async with _mcp_session(space_id, session.id) as mcp:
+        async with _mcp_session(
+            space_id,
+            session.id,
+            session.owner_id,
+        ) as mcp:
             tools = await _model_tools(mcp, session.tool_profile)
             for round_index in range(AGENT_MAX_TOOL_ROUNDS):
                 payload = {
@@ -1337,7 +1362,11 @@ async def stream_approval_decision(
                 "arguments": _redact_tool_arguments(approval.arguments),
             }
             try:
-                async with _mcp_session(space_id, session_id) as mcp:
+                async with _mcp_session(
+                    space_id,
+                    session_id,
+                    session.owner_id,
+                ) as mcp:
                     result = await _execute_tool(
                         db,
                         session_id,

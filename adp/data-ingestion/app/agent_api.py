@@ -593,7 +593,11 @@ async def approve_agent_tool(
         raise HTTPException(status_code=409, detail=str(error)) from error
 
     try:
-        async with _mcp_session(space_id, session_id) as mcp:
+        async with _mcp_session(
+            space_id,
+            session_id,
+            session.owner_id,
+        ) as mcp:
             result = await _execute_tool(
                 db,
                 session_id,

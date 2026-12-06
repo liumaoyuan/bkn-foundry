@@ -5,12 +5,17 @@
 import unittest
 from unittest.mock import patch
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from starlette.testclient import TestClient
 from starlette.requests import Request
 
 from app.agent_api import current_access_token
 from app.agent_runtime import _authorize_tool_call
-from app.auth import error_response, required_operation
+from app.auth import (
+    PlatformAuthMiddleware,
+    error_response,
+    required_operation,
+)
 from app.auth import CallerIdentity
 
 
@@ -46,15 +51,11 @@ class DataIngestionAuthTest(unittest.TestCase):
             "agent_use",
         )
         self.assertEqual(
-            required_operation(
-                request("POST", "/api/agent/batches/plan-1/execute")
-            ),
+            required_operation(request("POST", "/api/agent/batches/plan-1/execute")),
             "create",
         )
         self.assertEqual(
-            required_operation(
-                request("POST", "/api/agent/batches/plan-1/retry")
-            ),
+            required_operation(request("POST", "/api/agent/batches/plan-1/retry")),
             "task_manage",
         )
         self.assertEqual(
@@ -70,9 +71,7 @@ class DataIngestionAuthTest(unittest.TestCase):
             "modify",
         )
         self.assertEqual(
-            required_operation(
-                request("POST", "/api/source-routes/plan")
-            ),
+            required_operation(request("POST", "/api/source-routes/plan")),
             "view",
         )
         self.assertEqual(
@@ -109,9 +108,7 @@ class DataIngestionAuthTest(unittest.TestCase):
             "task_manage",
         )
         self.assertEqual(
-            required_operation(
-                request("POST", "/api/bootstrap/control-database")
-            ),
+            required_operation(request("POST", "/api/bootstrap/control-database")),
             "task_manage",
         )
 
@@ -141,6 +138,33 @@ class DataIngestionAuthTest(unittest.TestCase):
 
         self.assertEqual(raised.exception.status_code, 401)
 
+    def test_internal_agent_request_carries_the_session_owner(self) -> None:
+        with patch("app.auth.INTERNAL_SERVICE_TOKEN", "internal-secret"):
+            app = FastAPI()
+
+            @app.get("/actor")
+            def actor(request: Request) -> dict[str, str]:
+                caller = request.state.caller
+                return {
+                    "subject": caller.subject,
+                    "account_type": caller.account_type,
+                }
+
+            app.add_middleware(PlatformAuthMiddleware)
+            response = TestClient(app).get(
+                "/actor",
+                headers={
+                    "x-data-ingestion-internal-token": "internal-secret",
+                    "x-data-ingestion-actor-subject": "alice",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"subject": "alice", "account_type": "user"},
+        )
+
 
 class AgentToolPermissionTest(unittest.IsolatedAsyncioTestCase):
     async def test_tool_permission_denial_is_enforced(self) -> None:
@@ -166,4 +190,3 @@ class AgentToolPermissionTest(unittest.IsolatedAsyncioTestCase):
         ):
             await _authorize_tool_call("", "remember_memory")
         introspect.assert_not_called()
-

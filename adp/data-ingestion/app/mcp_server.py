@@ -84,6 +84,12 @@ def _request(
         headers = dict(kwargs.pop("headers", {}))
         if INTERNAL_SERVICE_TOKEN:
             headers["x-data-ingestion-internal-token"] = INTERNAL_SERVICE_TOKEN
+        actor_subject = os.getenv(
+            "DATA_INGESTION_ACTOR_SUBJECT",
+            "",
+        ).strip()
+        if actor_subject:
+            headers["x-data-ingestion-actor-subject"] = actor_subject
         headers["x-data-ingestion-space"] = os.getenv(
             "DATA_INGESTION_SPACE_ID",
             "default",

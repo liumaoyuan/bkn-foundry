@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
+import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from app import mcp_server
 from app.agent_catalog import (
@@ -22,6 +23,36 @@ from app.schemas import BatchGroupSpec, SourceRouteSpec
 
 
 class AgentCatalogBatchToolsTest(unittest.TestCase):
+    def test_mcp_request_forwards_session_owner_subject(self) -> None:
+        response = MagicMock()
+        response.is_error = False
+        response.json.return_value = {"ok": True}
+        client = MagicMock()
+        client.__enter__.return_value.request.return_value = response
+        with (
+            patch.object(mcp_server, "INTERNAL_SERVICE_TOKEN", "internal"),
+            patch.dict(
+                os.environ,
+                {
+                    "DATA_INGESTION_SPACE_ID": "space-1",
+                    "DATA_INGESTION_AGENT_SESSION_ID": "session-1",
+                    "DATA_INGESTION_ACTOR_SUBJECT": "alice",
+                },
+            ),
+            patch.object(mcp_server.httpx, "Client", return_value=client),
+        ):
+            result = mcp_server._request("GET", "/api/report-graph/status")
+
+        self.assertEqual(result, {"ok": True})
+        request = client.__enter__.return_value.request
+        headers = request.call_args.kwargs["headers"]
+        self.assertEqual(headers["x-data-ingestion-actor-subject"], "alice")
+        self.assertEqual(headers["x-data-ingestion-space"], "space-1")
+        self.assertEqual(
+            headers["x-data-ingestion-agent-session-id"],
+            "session-1",
+        )
+
     def test_batch_and_source_tools_are_documented(self) -> None:
         expected = {
             "report_graph_capabilities",
@@ -84,9 +115,7 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
         tool_names = {tool["name"] for tool in MCP_TOOLS}
         self.assertTrue(report_tools.issubset(tool_names))
         for name in report_tools - {"api_health"}:
-            self.assertTrue(
-                tool_allowed_for_profile(name, "message-graph-extraction")
-            )
+            self.assertTrue(tool_allowed_for_profile(name, "message-graph-extraction"))
             self.assertFalse(tool_allowed_for_profile(name, "data-ingestion"))
 
     def test_agent_manifests_and_skills_are_independent(self) -> None:
@@ -226,10 +255,7 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
 
 class RegisteredMcpSchemaTest(unittest.IsolatedAsyncioTestCase):
     async def test_new_tools_are_registered_with_object_input_schemas(self) -> None:
-        tools = {
-            tool.name: tool
-            for tool in await mcp.list_tools()
-        }
+        tools = {tool.name: tool for tool in await mcp.list_tools()}
         self.assertEqual(
             set(tools),
             {tool["name"] for tool in MCP_TOOLS},

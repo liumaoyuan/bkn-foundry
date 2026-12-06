@@ -90,7 +90,11 @@ def required_operation(request: Request) -> str:
             return "agent_use"
         if path.endswith("/datasets") or path.endswith("/execute"):
             return "create"
-        if path.endswith("/approve") or path.endswith("/retry") or path.endswith("/cancel"):
+        if (
+            path.endswith("/approve")
+            or path.endswith("/retry")
+            or path.endswith("/cancel")
+        ):
             return "task_manage"
         return "agent_use"
     if path.startswith("/api/agent"):
@@ -147,7 +151,9 @@ async def introspect_token(token: str) -> tuple[str, str]:
             data={"token": token},
         )
     if response.status_code != 200:
-        raise RuntimeError(f"Hydra introspection failed with HTTP {response.status_code}")
+        raise RuntimeError(
+            f"Hydra introspection failed with HTTP {response.status_code}"
+        )
     data = response.json()
     if not isinstance(data, dict) or data.get("active") is not True:
         raise PermissionError("access token is inactive")
@@ -177,7 +183,9 @@ async def check_permission(subject: str, operation: str) -> bool:
             json=payload,
         )
     if response.status_code != 200:
-        raise RuntimeError(f"bkn-safe authorization check failed with HTTP {response.status_code}")
+        raise RuntimeError(
+            f"bkn-safe authorization check failed with HTTP {response.status_code}"
+        )
     data = response.json()
     if not isinstance(data, dict) or not isinstance(data.get("allowed"), bool):
         raise RuntimeError("bkn-safe returned an invalid authorization response")
@@ -209,14 +217,21 @@ class PlatformAuthMiddleware(BaseHTTPMiddleware):
             return response
 
         internal_token = request.headers.get("x-data-ingestion-internal-token", "")
-        if self._allowed_internal_token and internal_token and compare_digest(
-            internal_token,
-            self._allowed_internal_token,
+        if (
+            self._allowed_internal_token
+            and internal_token
+            and compare_digest(
+                internal_token,
+                self._allowed_internal_token,
+            )
         ):
+            actor_subject = request.headers.get(
+                "x-data-ingestion-actor-subject", ""
+            ).strip()[:128]
             request.state.caller = CallerIdentity(
-                subject="internal:data-ingestion",
+                subject=actor_subject or "internal:data-ingestion",
                 client_id="data-ingestion",
-                account_type="app",
+                account_type="user" if actor_subject else "app",
                 trace_id=trace_id,
             )
             response = await call_next(request)
