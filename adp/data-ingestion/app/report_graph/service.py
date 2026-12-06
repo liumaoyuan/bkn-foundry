@@ -1611,8 +1611,14 @@ def _persist_extraction(
             "抽取未识别到任何实体或事件，已终止本次运行。"
         )
     if counts["events"] <= 0 and counts["relations"] <= 0:
-        raise ValueError(
-            "抽取仅得到实体提及，但没有形成可审核关系或事件，已终止本次运行。"
+        extraction_warnings.append(
+            {
+                "code": "entities_without_facts",
+                "message": (
+                    "本次仅识别到实体及证据，未形成可审核关系或事件；"
+                    "实体已保留，建议补充更清晰的报文内容后重试。"
+                ),
+            }
         )
     _set_stage(run, "persist", "success", counts=counts)
     _set_stage(

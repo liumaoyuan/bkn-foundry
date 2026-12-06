@@ -1699,6 +1699,68 @@ class ReportGraphTest(unittest.TestCase):
         self.assertIn("服务重启", created.run.error_message)
         self.assertEqual(created.report.parse_status, "failed")
 
+    def test_entity_only_extraction_is_persisted_with_warning(self) -> None:
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://{len(self.storage_values) + 1}"
+            self.storage_values[uri] = content
+            return uri
+
+        text = "海锋一号"
+        payload = {
+            "mentions": [
+                {
+                    "mention_id": "m1",
+                    "surface": text,
+                    "candidate_type": "Equipment",
+                    "candidate_types": ["Equipment"],
+                    "attributes": {},
+                    "evidence": {
+                        "quote": text,
+                        "char_start": 0,
+                        "char_end": len(text),
+                    },
+                    "confidence": 0.9,
+                }
+            ],
+            "relations": [],
+            "events": [],
+        }
+        runner = lambda _text, _schema: payload
+        with (
+            patch.object(storage, "save_bytes", side_effect=save_bytes),
+            patch.object(
+                storage,
+                "read_bytes",
+                side_effect=lambda uri: self.storage_values[uri],
+            ),
+        ):
+            created = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="entities.txt",
+                content=text.encode("utf-8"),
+                options=ReportIngestOptions(
+                    title="实体清单",
+                    issued_at=ANCHOR,
+                ),
+                viewer=VIEWER,
+            )
+            result = process_extraction_run(
+                self.db,
+                run_id=created.run.id,
+                space_id=SPACE_ID,
+                model_runner=runner,
+            )
+        self.assertEqual(result.run.status, "success_with_warnings")
+        self.assertGreater(result.counts["entity_mentions"], 0)
+        self.assertEqual(result.counts["relations"], 0)
+        self.assertTrue(
+            any(
+                warning.get("code") == "entities_without_facts"
+                for warning in result.run.warnings
+            )
+        )
+
     def test_different_security_context_does_not_reuse_extraction(self) -> None:
         first = self.ingest()
         with patch.object(
