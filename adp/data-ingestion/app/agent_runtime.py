@@ -18,6 +18,8 @@ from .agent_catalog import REPORT_AGENT_KEY, get_skill_content, tool_allowed_for
 from .auth import check_permission, introspect_token
 from .config import (
     AGENT_HISTORY_LIMIT,
+    AGENT_MAX_OUTPUT_CONTINUATIONS,
+    AGENT_MAX_OUTPUT_TOKENS,
     AGENT_MAX_TOOL_ROUNDS,
     AGENT_SELF_API_URL,
     AUTH_ENABLED,
@@ -807,9 +809,15 @@ async def _run_model_loop(
                     "tools": tools,
                     "tool_choice": "auto",
                     "temperature": 0.2,
+                    "max_tokens": AGENT_MAX_OUTPUT_TOKENS,
                 }
                 response = await post_chat_completion(access_token, payload)
                 choice = (response.get("choices") or [{}])[0]
+                if choice.get("finish_reason") == "length":
+                    raise RuntimeError(
+                        "模型回复达到输出上限，未能完整生成；"
+                        "请使用流式接口或让 Agent 分步骤回答后重试。"
+                    )
                 assistant = choice.get("message") or {}
                 content = assistant.get("content") or ""
                 raw_tool_calls = _normalize_tool_calls(
@@ -1038,29 +1046,72 @@ async def _stream_model_loop(
                     "tools": tools,
                     "tool_choice": "auto",
                     "temperature": 0.2,
+                    "max_tokens": AGENT_MAX_OUTPUT_TOKENS,
                 }
                 yield {"type": "assistant_start", "round": round_index}
-                completed_response: dict[str, Any] | None = None
-                async for model_event in stream_chat_completion(access_token, payload):
-                    if model_event.get("type") in {
-                        "content_delta",
-                        "reasoning_delta",
-                    }:
-                        yield {**model_event, "round": round_index}
-                    elif model_event.get("type") == "completed":
-                        response = model_event.get("response")
-                        if isinstance(response, dict):
-                            completed_response = response
-                if completed_response is None:
-                    raise RuntimeError("模型流没有返回完整响应")
+                content_parts: list[str] = []
+                conversation_messages = list(messages)
+                raw_tool_calls: list[dict[str, Any]] = []
+                tool_calls: list[dict[str, Any]] = []
+                for continuation_index in range(
+                    AGENT_MAX_OUTPUT_CONTINUATIONS + 1
+                ):
+                    completed_response: dict[str, Any] | None = None
+                    request_payload = {
+                        **payload,
+                        "messages": conversation_messages,
+                    }
+                    async for model_event in stream_chat_completion(
+                        access_token,
+                        request_payload,
+                    ):
+                        if model_event.get("type") in {
+                            "content_delta",
+                            "reasoning_delta",
+                        }:
+                            yield {**model_event, "round": round_index}
+                        elif model_event.get("type") == "completed":
+                            response = model_event.get("response")
+                            if isinstance(response, dict):
+                                completed_response = response
+                    if completed_response is None:
+                        raise RuntimeError("模型流没有返回完整响应")
 
-                choice = (completed_response.get("choices") or [{}])[0]
-                assistant = choice.get("message") or {}
-                content = str(assistant.get("content") or "")
-                raw_tool_calls = _normalize_tool_calls(
-                    assistant.get("tool_calls") or []
-                )
-                tool_calls = _sanitized_tool_calls(raw_tool_calls)
+                    choice = (completed_response.get("choices") or [{}])[0]
+                    assistant = choice.get("message") or {}
+                    content_parts.append(str(assistant.get("content") or ""))
+                    raw_tool_calls = _normalize_tool_calls(
+                        assistant.get("tool_calls") or []
+                    )
+                    tool_calls = _sanitized_tool_calls(raw_tool_calls)
+                    finish_reason = str(choice.get("finish_reason") or "")
+                    if finish_reason != "length":
+                        break
+                    if tool_calls:
+                        raise RuntimeError(
+                            "模型工具调用参数超过输出上限，本轮已中止；"
+                            "请让 Agent 拆分任务后重试。"
+                        )
+                    if continuation_index >= AGENT_MAX_OUTPUT_CONTINUATIONS:
+                        raise RuntimeError(
+                            "模型回复达到输出上限，未能完整生成；"
+                            "请让 Agent 分步骤回答后重试。"
+                        )
+                    conversation_messages = [
+                        *conversation_messages,
+                        {
+                            "role": "assistant",
+                            "content": "".join(content_parts),
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                "上一条回复因长度上限被截断。请紧接断点继续输出，"
+                                "不要重复已输出内容，也不要重新开头总结。"
+                            ),
+                        },
+                    ]
+                content = "".join(content_parts)
                 if not content.strip() and not tool_calls:
                     if not empty_response_retried:
                         empty_response_retried = True
