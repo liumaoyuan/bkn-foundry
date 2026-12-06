@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
+import io
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -12,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import HTTPException
+from fastapi import BackgroundTasks, FastAPI
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -43,6 +46,7 @@ from app.report_graph.repository import (
     list_hard_cases,
     list_entities,
     list_reports,
+    report_detail,
     report_acls,
     resolve_hard_case,
     set_report_acl,
@@ -70,8 +74,15 @@ from app.report_graph.service import (
     process_extraction_run,
     retry_extraction_run,
 )
+from app.report_graph.template import REPORT_GRAPH_PIPELINE_TEMPLATE
 from app.pipeline import _run_report_graph_pipeline
+from app.main import create_run
+from app.report_graph.router import router as report_graph_router
 from app.storage import storage
+from app.database import get_db
+from starlette.datastructures import UploadFile
+from starlette.requests import Request
+from starlette.testclient import TestClient
 
 
 SPACE_ID = "default"
@@ -98,7 +109,7 @@ class ReportGraphGovernanceTest(unittest.TestCase):
         self.engine.dispose()
 
     def _storage_context(self):
-        def save_bytes(_kind, _run_id, _filename, content):
+        def save_bytes(_kind, _run_id, _filename, content, *_args, **_kwargs):
             uri = f"memory://{len(self.storage_values) + 1}"
             self.storage_values[uri] = content
             return uri
@@ -201,6 +212,87 @@ class ReportGraphGovernanceTest(unittest.TestCase):
         first_report = self.db.get(Report, first.report.id)
         self.assertEqual(first_report.owner_subject, OWNER.subject)
         self.assertEqual(first_report.classification, "internal")
+
+    def test_auto_mode_does_not_block_on_quality_gate_failure(self) -> None:
+        save_patch, read_patch = self._storage_context()
+        with (
+            save_patch,
+            read_patch,
+            patch(
+                "app.report_graph.service.ensure_quality_gate",
+                side_effect=ValueError("规则抽取基线未通过评测门槛。"),
+            ),
+        ):
+            created = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="auto-report.txt",
+                content=CONTENT,
+                options=ReportIngestOptions(
+                    title="auto 质量门槛不阻断",
+                    extraction_mode="auto",
+                ),
+                viewer=OWNER,
+            )
+        self.assertEqual(created.run.status, "queued")
+        quality_gate = created.run.stage_status["quality_gate"]
+        self.assertEqual(quality_gate["status"], "warning")
+        self.assertIn("继续执行", quality_gate["message"])
+
+    def test_rules_run_without_facts_is_failed_not_success(self) -> None:
+        save_patch, read_patch = self._storage_context()
+        with save_patch, read_patch:
+            created = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="empty-facts.txt",
+                content="这是一段不含实体、关系或事件的说明文字。".encode("utf-8"),
+                options=ReportIngestOptions(
+                    title="无事实报文",
+                    extraction_mode="rules",
+                ),
+                viewer=OWNER,
+            )
+            result = process_extraction_run(
+                self.db,
+                run_id=created.run.id,
+                space_id=SPACE_ID,
+            )
+        self.assertEqual(result.run.status, "failed")
+        self.assertIn("抽取未识别到任何实体或事件", result.run.error_message)
+
+    def test_report_counts_and_pending_detail_match_relational_rows(self) -> None:
+        created, result = self._ingest(
+            (
+                "2026年12月1日，台湾海军“成功舰”从高雄港出发，"
+                "向西南海域航行。"
+            ).encode("utf-8"),
+            filename="counts.txt",
+        )
+        self.assertGreater(result.counts["entities"], 0)
+        listing = list_reports(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=OWNER,
+            page=1,
+            page_size=20,
+        )
+        entry = listing["entries"][0]
+        self.assertEqual(entry["id"], created.report.id)
+        self.assertGreater(entry["entity_count"], 0)
+        self.assertEqual(entry["entity_count"], result.counts["entities"])
+        self.assertEqual(entry["relation_count"], result.counts["assertions"])
+        self.assertEqual(entry["event_count"], result.counts["events"])
+        detail = report_detail(
+            self.db,
+            space_id=SPACE_ID,
+            report_id=created.report.id,
+            viewer=OWNER,
+        )
+        self.assertEqual(
+            detail["section_totals"]["review_items"],
+            detail["pending_review_count"],
+        )
 
     def test_missing_stored_source_maps_to_not_found(self) -> None:
         error = _lookup_error(FileNotFoundError("missing"))
@@ -551,9 +643,10 @@ class ReportGraphGovernanceTest(unittest.TestCase):
                 viewer=OWNER,
             )
 
-    def test_quality_gate_uses_actual_model_id_not_rules_version(self) -> None:
-        with self.assertRaisesRegex(ValueError, "评测门槛"):
-            create_report_run(
+    def test_auto_quality_gate_records_actual_model_without_blocking(self) -> None:
+        save_patch, read_patch = self._storage_context()
+        with save_patch, read_patch:
+            created = create_report_run(
                 self.db,
                 space_id=SPACE_ID,
                 filename="report.txt",
@@ -567,6 +660,8 @@ class ReportGraphGovernanceTest(unittest.TestCase):
                 ),
                 viewer=OWNER,
             )
+        self.assertEqual(created.report.extraction_model, "deepseek-chat")
+        self.assertIn("quality_gate", created.run.stage_status)
 
     def test_new_entity_status_uses_alignment_score(self) -> None:
         existing = Entity(
@@ -839,6 +934,115 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             self.db.scalar(select(Report).where(Report.title == "通用管线报文"))
         )
         self.assertTrue(all(stage.status == "success" for stage in stages.values()))
+
+    def test_runs_pipeline_preserves_request_owner_and_api_visibility(self) -> None:
+        dataset = Dataset(
+            name="报文 owner 可见性",
+            slug="report-owner-visibility",
+            data_type="document",
+            target_table="report_owner_visibility",
+        )
+        self.db.add(dataset)
+        self.db.commit()
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/runs",
+                "headers": [],
+            }
+        )
+        request.state.data_space_id = SPACE_ID
+        request.state.caller = SimpleNamespace(
+            subject="alice",
+            is_admin=False,
+            roles=[],
+            permissions=[],
+            access_token="alice-token",
+        )
+        background = BackgroundTasks()
+        upload = UploadFile(
+            filename="taiwan-01.txt",
+            file=io.BytesIO(
+                (
+                    "2026年12月1日，台湾海军“成功舰”从高雄港出发，"
+                    "向西南海域航行。"
+                ).encode("utf-8")
+            ),
+        )
+        save_patch, read_patch = self._storage_context()
+        with (
+            save_patch,
+            read_patch,
+            patch(
+                "app.ingestion_service.load_pipeline_template",
+                return_value=SimpleNamespace(
+                    name="报文图谱",
+                    steps=REPORT_GRAPH_PIPELINE_TEMPLATE["steps"],
+                    supported_types=["txt", "pdf", "document"],
+                ),
+            ),
+        ):
+            response = asyncio.run(
+                create_run(
+                    background,
+                    request,
+                    upload,
+                    dataset.id,
+                    "report_graph_standard",
+                    None,
+                    "",
+                    self.db,
+                )
+            )
+        run = self.db.get(IngestionRun, response["id"])
+        self.assertIsNotNone(run)
+        self.assertEqual(run.source_context["owner_subject"], "alice")
+        self.assertFalse(run.source_context["owner_is_admin"])
+
+        stages = {stage.stage_key: stage for stage in run.stages}
+        verify_save_patch, verify_read_patch = self._storage_context()
+        with verify_save_patch, verify_read_patch:
+            _run_report_graph_pipeline(
+                self.db,
+                run,
+                self.storage_values[run.source_path],
+                stages,
+                space_id=SPACE_ID,
+            )
+        report = self.db.scalar(select(Report))
+        self.assertIsNotNone(report)
+        self.assertEqual(report.owner_subject, "alice")
+
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=request.headers.get("x-test-subject", ""),
+                is_admin=False,
+                roles=[],
+                permissions=[],
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(report_graph_router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        client = TestClient(app)
+        owner_response = client.get(
+            "/api/report-graph/reports",
+            headers={"x-test-subject": "alice"},
+        )
+        other_response = client.get(
+            "/api/report-graph/reports",
+            headers={"x-test-subject": "bob"},
+        )
+        self.assertEqual(owner_response.status_code, 200, owner_response.text)
+        self.assertEqual(owner_response.json()["total"], 1)
+        self.assertEqual(other_response.status_code, 200, other_response.text)
+        self.assertEqual(other_response.json()["total"], 0)
 
     def test_entity_merge_and_split_preserve_history_and_sync(self) -> None:
         self._ingest()

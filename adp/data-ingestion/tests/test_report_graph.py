@@ -974,12 +974,28 @@ class ReportGraphTest(unittest.TestCase):
         )
         self.assertGreater(rebuilt_result.processed, 0)
         self.assertTrue(rebuilt_adapter.documents)
+        self.db.add(
+            GraphOutbox(
+                space_id=SPACE_ID,
+                graph_id="default",
+                projection_version=rebuilt.storage_version,
+                aggregate_type="entity",
+                aggregate_id="historical-only",
+                operation="upsert",
+                version=1,
+                payload={"historical": True},
+                payload_hash="historical-only",
+                status="synced",
+            )
+        )
+        self.db.commit()
         report = reconcile(
             self.db,
             space_id=SPACE_ID,
             projection_version=rebuilt.storage_version,
         )
         self.assertTrue(report["consistent"])
+        self.assertEqual(report["historical_outbox_ignored"], 1)
         state = self.db.scalar(
             select(GraphSyncState).where(
                 GraphSyncState.projection_version == rebuilt.storage_version
@@ -995,6 +1011,7 @@ class ReportGraphTest(unittest.TestCase):
             projection_version=rebuilt.storage_version,
         )
         self.assertFalse(drifted["consistent"])
+        self.assertGreater(drifted["drift_count"], 0)
         self.assertIn(state_type, drifted["count_drift"])
 
     def test_projection_versions_use_independent_resources_and_query_routing(

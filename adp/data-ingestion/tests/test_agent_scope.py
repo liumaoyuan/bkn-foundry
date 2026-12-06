@@ -5,24 +5,30 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from types import SimpleNamespace
 
+from fastapi import HTTPException
 from starlette.requests import Request
 
-from app.agent_api import create_agent_session, list_agent_sessions
+from app.agent_api import (
+    approve_agent_tools_batch,
+    create_agent_session,
+    list_agent_sessions,
+)
 from app.database import SessionLocal, init_database
-from app.models import AgentMessage, AgentSession
+from app.models import AgentApproval, AgentMessage, AgentSession
 from app.agent_catalog import REPORT_AGENT_KEY
 from app.agent_runtime import (
     _mcp_environment,
     _claim_agent_session,
     _history_messages,
     _system_prompt,
+    business_error_message,
     resume_after_approval,
     run_agent_turn,
 )
-from app.schemas import AgentSessionCreate
+from app.schemas import AgentApprovalBatchRequest, AgentSessionCreate
 
 
 class AgentScopeTest(unittest.TestCase):
@@ -420,3 +426,95 @@ class AgentScopeTest(unittest.TestCase):
             environment["DATA_INGESTION_ACTOR_ACCESS_TOKEN"],
             "user-token",
         )
+
+    def test_exception_group_exposes_leaf_business_error(self) -> None:
+        group = ExceptionGroup(
+            "unhandled errors in a TaskGroup",
+            [RuntimeError("入库 API 返回 400：规则抽取基线未通过评测门槛。")],
+        )
+        self.assertEqual(
+            business_error_message(group),
+            "入库 API 返回 400：规则抽取基线未通过评测门槛。",
+        )
+
+    def test_batch_approval_reports_each_item_in_request_order(self) -> None:
+        db = SessionLocal()
+        try:
+            session = AgentSession(
+                owner_id="alice",
+                title="Batch approval",
+                status="awaiting_approval",
+            )
+            db.add(session)
+            db.flush()
+            approvals = [
+                AgentApproval(
+                    session_id=session.id,
+                    message_id="message-1",
+                    tool_call_id=f"call-{index}",
+                    tool_name="ingest_report_file",
+                    arguments={"file_path": f"/tmp/{index}.txt"},
+                    status="pending",
+                )
+                for index in range(1, 3)
+            ]
+            db.add_all(approvals)
+            db.commit()
+            request = Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": (
+                        f"/api/agent/sessions/{session.id}/approvals/"
+                        "approve-batch"
+                    ),
+                    "headers": [],
+                }
+            )
+            request.state.data_space_id = "default"
+            request.state.caller = SimpleNamespace(
+                subject="alice",
+                access_token="token",
+            )
+            order: list[str] = []
+
+            async def fake_approve(_db, *, approval, **_kwargs):
+                order.append(approval.id)
+                if approval.id == approvals[1].id:
+                    raise HTTPException(status_code=409, detail="执行失败")
+                return {
+                    "approval_id": approval.id,
+                    "status": "approved",
+                    "success": True,
+                    "result": {"ok": True},
+                    "error": "",
+                }
+
+            with (
+                patch(
+                    "app.agent_api._approve_one",
+                    side_effect=fake_approve,
+                ),
+                patch(
+                    "app.agent_api.resume_after_approval",
+                    AsyncMock(return_value={"id": session.id}),
+                ),
+            ):
+                result = asyncio.run(
+                    approve_agent_tools_batch(
+                        session.id,
+                        AgentApprovalBatchRequest(
+                            approval_ids=[item.id for item in approvals]
+                        ),
+                        request,
+                        db,
+                    )
+                )
+            self.assertEqual(order, [item.id for item in approvals])
+            self.assertEqual(result["succeeded"], 1)
+            self.assertEqual(result["failed"], 1)
+            self.assertTrue(result["items"][0]["success"])
+            self.assertFalse(result["items"][1]["success"])
+            self.assertEqual(result["items"][1]["error"], "执行失败")
+        finally:
+            db.close()

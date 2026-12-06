@@ -39,6 +39,19 @@ from .models import (
 )
 
 
+def business_error_message(error: BaseException) -> str:
+    """Return the actionable leaf error instead of an ExceptionGroup wrapper."""
+
+    nested_errors = getattr(error, "exceptions", None)
+    if nested_errors:
+        for nested in nested_errors:
+            message = business_error_message(nested)
+            if message:
+                return message
+    message = str(error).strip()
+    return message or type(error).__name__
+
+
 WRITE_TOOLS = {
     "ingest_local_file",
     "ingest_text",
@@ -356,7 +369,12 @@ async def _execute_tool(
         else:
             payload = texts
     if result.isError:
-        raise RuntimeError(f"工具 {name} 执行失败：{payload}")
+        message = (
+            str(payload.get("error") or payload.get("message") or "")
+            if isinstance(payload, dict)
+            else str(payload)
+        )
+        raise RuntimeError(message or f"工具 {name} 执行失败")
     return _bounded_tool_result(name, payload)
 
 
@@ -881,7 +899,7 @@ async def _run_model_loop(
                         await _authorize_tool_call(access_token, name)
                     except Exception as error:
                         content_text = json.dumps(
-                            {"error": (f"{type(error).__name__}: {error}")},
+                            {"error": business_error_message(error)},
                             ensure_ascii=False,
                         )
                         db.add(
@@ -963,7 +981,7 @@ async def _run_model_loop(
                         )
                     except Exception as error:
                         content_text = json.dumps(
-                            {"error": f"{type(error).__name__}: {error}"},
+                            {"error": business_error_message(error)},
                             ensure_ascii=False,
                         )
                     tool_message = AgentMessage(
@@ -998,7 +1016,7 @@ async def _run_model_loop(
             AgentMessage(
                 session_id=session.id,
                 role="assistant",
-                content=f"执行失败：{type(error).__name__}: {error}",
+                content=f"执行失败：{business_error_message(error)}",
             )
         )
         db.commit()
@@ -1184,7 +1202,7 @@ async def _stream_model_loop(
                         await _authorize_tool_call(access_token, name)
                     except Exception as error:
                         content_text = json.dumps(
-                            {"error": (f"{type(error).__name__}: {error}")},
+                            {"error": business_error_message(error)},
                             ensure_ascii=False,
                         )
                         db.add(
@@ -1288,7 +1306,7 @@ async def _stream_model_loop(
                         }
                     except Exception as error:
                         content_text = json.dumps(
-                            {"error": f"{type(error).__name__}: {error}"},
+                            {"error": business_error_message(error)},
                             ensure_ascii=False,
                         )
                         yield {
@@ -1341,7 +1359,7 @@ async def _stream_model_loop(
         session = db.get(AgentSession, session.id)
         if session:
             session.status = "failed"
-        error_text = f"执行失败：{type(error).__name__}: {error}"
+        error_text = f"执行失败：{business_error_message(error)}"
         db.add(
             AgentMessage(
                 session_id=session.id,
@@ -1433,7 +1451,7 @@ async def stream_agent_turn(
                 AgentMessage(
                     session_id=session.id,
                     role="assistant",
-                    content=f"执行失败：{type(error).__name__}: {error}",
+                    content=f"执行失败：{business_error_message(error)}",
                 )
             )
             db.commit()
@@ -1517,7 +1535,7 @@ async def stream_approval_decision(
                 }
             except Exception as error:
                 content = json.dumps(
-                    {"error": f"{type(error).__name__}: {error}"},
+                    {"error": business_error_message(error)},
                     ensure_ascii=False,
                 )
                 approval.result = {"error": content}
@@ -1591,7 +1609,7 @@ async def stream_approval_decision(
                 AgentMessage(
                     session_id=session.id,
                     role="assistant",
-                    content=f"审批恢复失败：{type(error).__name__}: {error}",
+                    content=f"审批恢复失败：{business_error_message(error)}",
                 )
             )
             db.commit()

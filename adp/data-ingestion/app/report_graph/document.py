@@ -30,6 +30,49 @@ class ReportParseError(ValueError):
         self.code = code
 
 
+_OCR_LINE_NORMALIZATIONS = (
+    (re.compile(r"(?m)^\s*BGT\s*[：:]\s*"), "参与方："),
+    (re.compile(r"發人布單位"), "发布单位"),
+    (re.compile(r"報文編號"), "报文编号"),
+    (re.compile(r"報文標題"), "报文标题"),
+    (re.compile(r"發布單位"), "发布单位"),
+    (re.compile(r"接收單位"), "接收单位"),
+    (re.compile(r"地點"), "地点"),
+    (re.compile(r"時間"), "时间"),
+)
+
+
+def normalize_ocr_text(text: str) -> tuple[str, list[str]]:
+    """Normalize recurring OCR label errors while retaining OCR warnings."""
+
+    normalized = text
+    changes: list[str] = []
+    for pattern, replacement in _OCR_LINE_NORMALIZATIONS:
+        updated, count = pattern.subn(replacement, normalized)
+        if count:
+            changes.append(f"{pattern.pattern} -> {replacement}")
+            normalized = updated
+    return normalized, changes
+
+
+def _table_is_redundant(page_text: str, rows: list[list[str]]) -> bool:
+    """Detect a false table that is just the page text split into columns."""
+
+    page = re.sub(r"[\W_]+", "", page_text, flags=re.UNICODE).casefold()
+    if len(page) < 80:
+        return False
+    cells = [
+        re.sub(r"[\W_]+", "", cell, flags=re.UNICODE).casefold()
+        for row in rows
+        for cell in row
+        if len(re.sub(r"[\W_]+", "", cell, flags=re.UNICODE)) >= 4
+    ]
+    if len(cells) < 4:
+        return False
+    contained = sum(1 for cell in cells if cell in page)
+    return contained / len(cells) >= 0.8
+
+
 @dataclass(frozen=True)
 class TextBlock:
     start: int
@@ -225,6 +268,8 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
     ocr_pending_pages: list[int] = []
     ocr_metadata: dict[str, Any] = {}
     tables_by_page: dict[int, list[dict[str, Any]]] = {}
+    appended_table_count = 0
+    skipped_redundant_tables = 0
     table_warning = ""
     warnings: list[dict[str, Any]] = []
     processing_deadline = time.monotonic() + max(
@@ -269,6 +314,9 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
                 paragraph=paragraph,
             )
         for table in tables_by_page.get(page_number, []):
+            if _table_is_redundant(page_text, table["rows"]):
+                skipped_redundant_tables += 1
+                continue
             paragraph += 1
             _append_block(
                 parts,
@@ -278,6 +326,7 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
                 paragraph=paragraph,
                 kind="table",
             )
+            appended_table_count += 1
     if ocr_pending_pages:
         try:
             ocr_result = ocr_pdf_pages(
@@ -288,12 +337,21 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
             ocr_metadata = ocr_result.metadata
             ocr_warnings = list(ocr_result.warnings)
             for page_number, ocr_text in sorted(ocr_result.text_by_page.items()):
+                normalized_ocr_text, normalization_changes = normalize_ocr_text(
+                    ocr_text
+                )
+                if normalization_changes:
+                    normalizations = list(
+                        ocr_metadata.get("normalizations") or []
+                    )
+                    normalizations.extend(normalization_changes)
+                    ocr_metadata["normalizations"] = normalizations
                 pages_with_text += 1
                 paragraph += 1
                 _append_block(
                     parts,
                     blocks,
-                    ocr_text,
+                    normalized_ocr_text,
                     page=page_number,
                     paragraph=paragraph,
                     kind="ocr",
@@ -328,6 +386,16 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
         )
     if table_warning:
         warnings.append({"code": "pdf_table_warning", "message": table_warning})
+    if skipped_redundant_tables:
+        warnings.append(
+            {
+                "code": "pdf_table_redundant",
+                "message": (
+                    "PDF 表格识别疑似把整页正文拆成表格，"
+                    f"已跳过 {skipped_redundant_tables} 个重复表格表示。"
+                ),
+            }
+        )
     if len(pages) > page_limit:
         warnings.append(
             {
@@ -352,7 +420,8 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
             "page_count": len(pages),
             "processed_page_count": page_limit,
             "pages_with_text": pages_with_text,
-            "table_count": sum(len(items) for items in tables_by_page.values()),
+            "table_count": appended_table_count,
+            "skipped_redundant_tables": skipped_redundant_tables,
             "character_count": len(text),
             "ocr_required": pages_with_text == 0,
             "ocr_used": bool(ocr_metadata.get("recognized_pages")),

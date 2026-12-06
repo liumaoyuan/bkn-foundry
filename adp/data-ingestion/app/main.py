@@ -119,6 +119,7 @@ from .bootstrap_api import router as bootstrap_router
 from .capability_api import router as capability_router
 from .instance_mount_api import router as instance_mount_router
 from .report_graph.router import router as report_graph_router
+from .report_graph.security import viewer_from_request
 from .space_api import router as space_router
 from .source_route_api import router as source_route_router
 from .auth import PlatformAuthMiddleware
@@ -1722,6 +1723,7 @@ async def create_run(
     parse_plan: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    viewer = viewer_from_request(request)
     filename = Path(file.filename or "unnamed").name
     content = await read_upload_bytes(file)
     source = db.get(DataSource, source_id) if source_id else None
@@ -1777,6 +1779,8 @@ async def create_run(
             source_context={
                 "kind": "file",
                 "filename": filename,
+                "owner_subject": viewer.subject,
+                "owner_is_admin": viewer.is_admin,
                 **resolved_plan.as_dict(),
                 "parse_plan": resolved_plan.as_dict(),
                 "sheet_title": inspection.get("sheet_title", ""),

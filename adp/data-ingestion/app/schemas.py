@@ -704,6 +704,11 @@ class AgentApprovalRequest(BaseModel):
     reason: str = ""
 
 
+class AgentApprovalBatchRequest(BaseModel):
+    approval_ids: list[str] = Field(min_length=1, max_length=50)
+    reason: str = ""
+
+
 class AgentMemoryCreate(BaseModel):
     key: str = Field(min_length=1, max_length=160)
     value: str = Field(min_length=1, max_length=10000)

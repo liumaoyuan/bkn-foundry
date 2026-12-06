@@ -513,6 +513,58 @@ def list_reports(
             )
             or 0
         )
+        entity_count = (
+            db.scalar(
+                select(func.count(func.distinct(Entity.id)))
+                .select_from(Entity)
+                .join(EntityMention, EntityMention.entity_id == Entity.id)
+                .where(
+                    Entity.space_id == space_id,
+                    Entity.graph_id == report.graph_id,
+                    Entity.deleted_at.is_(None),
+                    EntityMention.report_id == report.id,
+                )
+            )
+            or 0
+        )
+        relation_count = (
+            db.scalar(
+                select(func.count(Assertion.id)).where(
+                    Assertion.space_id == space_id,
+                    Assertion.graph_id == report.graph_id,
+                    Assertion.deleted_at.is_(None),
+                    Assertion.report_version_id == report.current_version_id,
+                )
+            )
+            or 0
+        )
+        event_count = (
+            db.scalar(
+                select(func.count(func.distinct(ReportEvent.id)))
+                .select_from(ReportEvent)
+                .join(Assertion, Assertion.event_id == ReportEvent.id)
+                .where(
+                    Assertion.space_id == space_id,
+                    Assertion.graph_id == report.graph_id,
+                    Assertion.deleted_at.is_(None),
+                    Assertion.report_version_id == report.current_version_id,
+                    ReportEvent.deleted_at.is_(None),
+                )
+            )
+            or 0
+        )
+        time_count = (
+            db.scalar(
+                select(func.count(func.distinct(Assertion.occurred_at))).where(
+                    Assertion.space_id == space_id,
+                    Assertion.graph_id == report.graph_id,
+                    Assertion.deleted_at.is_(None),
+                    Assertion.report_version_id == report.current_version_id,
+                    Assertion.occurred_at.is_not(None),
+                )
+            )
+            or 0
+        )
         entries.append(
             {
                 "id": report.id,
@@ -531,10 +583,10 @@ def list_reports(
                 "page_count": report.page_count,
                 "current_version_id": report.current_version_id,
                 "latest_run": _serialize_run(run),
-                "entity_count": run.counts.get("entities", 0) if run else 0,
-                "relation_count": run.counts.get("assertions", 0) if run else 0,
-                "event_count": run.counts.get("events", 0) if run else 0,
-                "time_count": run.counts.get("relations", 0) if run else 0,
+                "entity_count": int(entity_count),
+                "relation_count": int(relation_count),
+                "event_count": int(event_count),
+                "time_count": int(time_count),
                 "pending_review_count": int(
                     pending_entities + pending_assertions + pending_events
                 ),
@@ -739,6 +791,11 @@ def report_detail(
             )
         )
         or 0
+    )
+    section_totals["review_items"] = int(
+        pending_entity_count
+        + pending_assertion_count
+        + pending_event_count
     )
     return {
         "id": report.id,
