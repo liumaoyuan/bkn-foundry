@@ -6,12 +6,16 @@ from __future__ import annotations
 import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from fastapi import HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, UploadFile
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+from starlette.testclient import TestClient
 
 from app.agent_attachments import (
     cleanup_agent_attachments,
@@ -19,6 +23,7 @@ from app.agent_attachments import (
     store_agent_attachments,
 )
 from app.agent_api import (
+    router,
     stream_agent_turn_with_attachment_lifecycle,
     validate_agent_attachments,
 )
@@ -31,6 +36,7 @@ from app.agent_runtime import (
     _sanitized_tool_calls,
     _user_names_dataset,
 )
+from app.database import get_db
 from app.models import AgentApproval, AgentMessage, AgentSession, Base, Dataset
 
 
@@ -201,6 +207,107 @@ class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
                 ]
                 self.assertTrue(Path(persisted_attachment["file_path"]).exists())
                 cleanup_agent_attachments([persisted_attachment])
+
+    async def test_report_stream_route_accepts_the_seven_supported_samples(
+        self,
+    ) -> None:
+        engine = create_engine(
+            "sqlite+pysqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(engine)
+        factory = sessionmaker(bind=engine, expire_on_commit=False)
+        db = factory()
+        session = AgentSession(
+            owner_id="alice",
+            agent_key="marine-message-graph-agent",
+            title="Attachment route regression",
+        )
+        db.add(session)
+        db.commit()
+        db.refresh(session)
+        attachments = [
+            {
+                "id": f"attachment-{index}",
+                "filename": filename,
+                "file_type": file_type,
+                "file_path": f"/tmp/{filename}",
+            }
+            for index, (filename, file_type) in enumerate(
+                (
+                    ("01.txt", "txt"),
+                    ("02.md", "txt"),
+                    ("03.docx", "document"),
+                    ("04.pdf", "pdf"),
+                    ("05.pdf", "pdf"),
+                    ("README.md", "txt"),
+                    ("expected.md", "txt"),
+                )
+            )
+        ]
+
+        async def fake_store_attachments(
+            *,
+            owner_id,
+            session_id,
+            uploads,
+        ):
+            self.assertEqual(owner_id, "alice")
+            self.assertEqual(session_id, session.id)
+            self.assertEqual(len(uploads), 7)
+            return attachments, []
+
+        async def fake_stream(*args, **kwargs):
+            yield {
+                "type": "user_message",
+                "message_id": "message-1",
+            }
+            yield {"type": "done"}
+
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.caller = SimpleNamespace(
+                subject="alice",
+                access_token="test-token",
+            )
+            request.state.data_space_id = "default"
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: db
+        with (
+            patch(
+                "app.agent_api.store_agent_attachments",
+                side_effect=fake_store_attachments,
+            ),
+            patch(
+                "app.agent_api.stream_agent_turn",
+                side_effect=fake_stream,
+            ),
+        ):
+            response = TestClient(app).post(
+                f"/api/agent/sessions/{session.id}/messages/attachments/stream",
+                data={"content": "验证混合附件"},
+                files=[
+                    (
+                        "files",
+                        (
+                            item["filename"],
+                            b"x",
+                            "application/octet-stream",
+                        ),
+                    )
+                    for item in attachments
+                ],
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn('"type": "user_message"', response.text)
+        db.close()
+        engine.dispose()
 
 
 class AgentHistoryTest(unittest.TestCase):
