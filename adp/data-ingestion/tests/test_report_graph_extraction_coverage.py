@@ -4,16 +4,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 import io
 import unittest
+from datetime import datetime
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from pypdf import PdfWriter
 
-from app.report_graph.document import ReportChunkData
-from app.report_graph.document import parse_report_file
+from app.pdf_ocr import PdfOcrResult
+from app.report_graph.document import ReportChunkData, parse_report_file
 from app.report_graph.extractor import (
     ExtractionBundle,
     ExtractionEvidence,
@@ -25,7 +25,6 @@ from app.report_graph.extractor import (
 from app.report_graph.lexicon import DEFAULT_TERMS
 from app.report_graph.temporal import parse_temporal_expression
 from app.report_graph.validation import validate_bundle
-
 
 ANCHOR = datetime(
     2026,
@@ -273,9 +272,18 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
             ],
         }
 
-        with patch(
-            "app.report_graph.document._pdf_tables",
-            return_value=([table], [], []),
+        with (
+            patch(
+                "app.report_graph.document._pdf_tables",
+                return_value=([table], [], []),
+            ),
+            patch(
+                "app.report_graph.document.ocr_pdf_pages",
+                return_value=PdfOcrResult(
+                    text_by_page={},
+                    metadata={"recognized_pages": []},
+                ),
+            ),
         ):
             parsed = parse_report_file("table.pdf", buffer.getvalue())
 
@@ -283,6 +291,41 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
         self.assertIn("2026-12-04 05:30", parsed.text)
         self.assertFalse(
             any(item["code"] == "pdf_table_warning" for item in parsed.warnings)
+        )
+
+    def test_scanned_report_pdf_uses_ocr_text(self) -> None:
+        buffer = io.BytesIO()
+        writer = PdfWriter()
+        writer.add_blank_page(width=595, height=842)
+        writer.write(buffer)
+
+        with (
+            patch(
+                "app.report_graph.document._pdf_tables",
+                return_value=([], [], []),
+            ),
+            patch(
+                "app.report_graph.document.ocr_pdf_pages",
+                return_value=PdfOcrResult(
+                    text_by_page={
+                        1: "2026年12月4日，海锋一号在台湾南部海域巡逻。"
+                    },
+                    metadata={
+                        "engine": "tesseract",
+                        "recognized_pages": [1],
+                    },
+                ),
+            ),
+        ):
+            parsed = parse_report_file("scanned.pdf", buffer.getvalue())
+
+        self.assertIn("海锋一号", parsed.text)
+        self.assertEqual(parsed.metadata["pages_with_text"], 1)
+        self.assertTrue(parsed.metadata["ocr_used"])
+        self.assertFalse(parsed.metadata["ocr_required"])
+        self.assertIn(
+            "OCR",
+            " ".join(item["message"] for item in parsed.warnings),
         )
 
 

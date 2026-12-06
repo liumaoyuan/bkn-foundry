@@ -1673,20 +1673,6 @@ async def create_run(
     filename = Path(file.filename or "unnamed").name
     content = await read_upload_bytes(file)
     source = db.get(DataSource, source_id) if source_id else None
-    fingerprint = content_fingerprint(content)
-    if lock_dataset_for_write(db, dataset_id) is None:
-        raise HTTPException(status_code=404, detail="目标数据集不存在")
-    duplicate = find_duplicate_ingestion_run(
-        db,
-        dataset_id=dataset_id,
-        fingerprint=fingerprint,
-    )
-    if duplicate is not None:
-        return {
-            **serialize_run(duplicate),
-            "duplicate": True,
-        }
-
     try:
         parsed_plan = (
             json.loads(parse_plan) if parse_plan.strip() else None
@@ -1697,6 +1683,33 @@ async def create_run(
             parsed_plan,
             sheet_name=str((parsed_plan or {}).get("sheet_name") or ""),
         )
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    dedupe_fingerprint = content_fingerprint(
+        content
+        + b"\0"
+        + json.dumps(
+            resolved_plan.as_dict(),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    if lock_dataset_for_write(db, dataset_id) is None:
+        raise HTTPException(status_code=404, detail="目标数据集不存在")
+    duplicate = find_duplicate_ingestion_run(
+        db,
+        dataset_id=dataset_id,
+        fingerprint="",
+        dedupe_fingerprint=dedupe_fingerprint,
+    )
+    if duplicate is not None:
+        return {
+            **serialize_run(duplicate),
+            "duplicate": True,
+        }
+
+    try:
         inspection = inspect_file(
             filename,
             content,
@@ -1724,6 +1737,7 @@ async def create_run(
                 "preamble_text": inspection.get("preamble_text", []),
             },
             inspection_override=inspection,
+            dedupe_fingerprint=dedupe_fingerprint,
         )
     except IngestionValidationError as error:
         raise HTTPException(
@@ -1869,6 +1883,8 @@ def retry_run(
         media_type=previous.media_type,
         file_size=previous.file_size,
         fingerprint=content_fingerprint(content),
+        dedupe_fingerprint=previous.dedupe_fingerprint
+        or content_fingerprint(content),
         incremental_cursor_before=previous.incremental_cursor_before,
         incremental_cursor_after="",
     )

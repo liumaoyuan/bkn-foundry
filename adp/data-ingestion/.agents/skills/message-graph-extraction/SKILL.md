@@ -4,7 +4,7 @@
 
 ---
 name: message-graph-extraction
-description: Import TXT, MD, DOCX, and PDF reports into the report knowledge graph, verify evidence, review extracted facts, and inspect graph synchronization.
+description: Import TXT, MD, DOCX, and PDF reports, including OCR for scanned PDF pages, into the report knowledge graph; verify evidence, review extracted facts, and inspect graph synchronization.
 ---
 
 # 报文知识与事件图谱抽取
@@ -35,6 +35,7 @@ description: Import TXT, MD, DOCX, and PDF reports into the report knowledge gra
 - 舰名、舷号、舰级、国家/所属力量、MMSI、IMO、呼号。
 - 连续 AIS 点按时间聚合为航行或巡逻轨迹，保留经纬度、SOG、COG、航向和航行状态证据。
 - 实体按规范化名称、别名、MMSI/IMO/舷号、类型、国家和综合分数消歧。
+- 扫描 PDF 页自动执行简繁中文和英文 OCR；证据保留 OCR 页码、字符区间和识别文本。
 
 ## 标准流程
 

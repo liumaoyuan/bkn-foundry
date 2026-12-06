@@ -132,7 +132,7 @@ class SkillUpdate(BaseModel):
 class DatasetOut(ORMModel):
     id: str
     name: str
-    name_normalized: str
+    name_normalized: str | None = None
     slug: str
     description: str
     data_type: str

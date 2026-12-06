@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 import threading
+import tempfile
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -17,7 +18,6 @@ from zoneinfo import ZoneInfo
 from fastapi import FastAPI
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 from starlette.testclient import TestClient
 
 from app.database import get_db
@@ -78,10 +78,11 @@ SAMPLE_TEXT = (
 
 class ReportGraphTest(unittest.TestCase):
     def setUp(self) -> None:
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        database_path = Path(self.temporary_directory.name) / "report-graph.db"
         self.engine = create_engine(
-            "sqlite+pysqlite:///:memory:",
+            f"sqlite+pysqlite:///{database_path.as_posix()}",
             connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
         )
         Base.metadata.create_all(self.engine)
         self.factory = sessionmaker(
@@ -94,6 +95,7 @@ class ReportGraphTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.db.close()
         self.engine.dispose()
+        self.temporary_directory.cleanup()
 
     def ingest(
         self,
@@ -324,6 +326,32 @@ class ReportGraphTest(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200, response.text)
         self.assertGreater(response.json()["total"], 0)
+
+    def test_report_source_text_route_reconstructs_full_parsed_text(self) -> None:
+        result = self.ingest()
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=False,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        response = TestClient(app).get(
+            f"/api/report-graph/reports/{result.report.id}/text"
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual(payload["report_id"], result.report.id)
+        self.assertIn("东海舰队", payload["text"])
+        self.assertEqual(payload["page_count"], 1)
+        self.assertFalse(payload["ocr_used"])
 
     def test_delete_report_route_cascades_and_queues_projection_deletes(self) -> None:
         result = self.ingest()

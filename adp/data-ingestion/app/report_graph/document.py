@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from hashlib import sha256
 import io
-from pathlib import Path
 import re
 import time
+from dataclasses import dataclass, field
+from hashlib import sha256
+from pathlib import Path
 from typing import Any
 
 from ..config import (
@@ -14,9 +14,9 @@ from ..config import (
 )
 from ..document_extraction import _pdf_tables, table_to_markdown
 from ..file_inspector import decode_text
+from ..pdf_ocr import ocr_pdf_pages
 
-
-REPORT_PARSER_VERSION = "report-parser-v2"
+REPORT_PARSER_VERSION = "report-parser-v3"
 SUPPORTED_SUFFIXES = {".txt", ".md", ".docx", ".pdf"}
 MAX_PARAGRAPH_TITLE_CHARS = 120
 
@@ -219,17 +219,20 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
     blocks: list[TextBlock] = []
     paragraph = 0
     pages_with_text = 0
+    ocr_pending_pages: list[int] = []
+    ocr_metadata: dict[str, Any] = {}
     tables_by_page: dict[int, list[dict[str, Any]]] = {}
     table_warning = ""
+    warnings: list[dict[str, Any]] = []
+    processing_deadline = time.monotonic() + max(
+        1.0,
+        MAX_DOCUMENT_PROCESSING_SECONDS,
+    )
     try:
-        table_deadline = time.monotonic() + max(
-            1.0,
-            MAX_DOCUMENT_PROCESSING_SECONDS,
-        )
         extracted_tables, _failed_pages, table_warnings = _pdf_tables(
             content,
             page_limit=min(len(pages), max(1, MAX_DOCUMENT_PAGES)),
-            deadline=table_deadline,
+            deadline=processing_deadline,
         )
         for table in extracted_tables:
             tables_by_page.setdefault(int(table["page"]), []).append(table)
@@ -247,6 +250,8 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
             page_text = ""
         if page_text.strip():
             pages_with_text += 1
+        else:
+            ocr_pending_pages.append(page_number)
         for raw in re.split(
             r"\n\s*\n|\n(?=\s*(?:第[一二三四五六七八九十0-9]+[章节部分]))", page_text
         ):
@@ -268,13 +273,52 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
                 paragraph=paragraph,
                 kind="table",
             )
+    if ocr_pending_pages:
+        try:
+            ocr_result = ocr_pdf_pages(
+                content,
+                ocr_pending_pages,
+                deadline=processing_deadline,
+            )
+            ocr_metadata = ocr_result.metadata
+            ocr_warnings = list(ocr_result.warnings)
+            for page_number, ocr_text in sorted(ocr_result.text_by_page.items()):
+                pages_with_text += 1
+                paragraph += 1
+                _append_block(
+                    parts,
+                    blocks,
+                    ocr_text,
+                    page=page_number,
+                    paragraph=paragraph,
+                    kind="ocr",
+                )
+            if ocr_metadata.get("recognized_pages"):
+                ocr_warnings.append(
+                    "PDF 无文本层页面已通过 OCR 识别："
+                    + "、".join(
+                        str(page)
+                        for page in ocr_metadata["recognized_pages"]
+                    )
+                    + "。"
+                )
+            elif not ocr_warnings:
+                ocr_warnings.append("PDF OCR 未识别出可用文本。")
+        # OCR failures are reported as warnings and do not hide table/text data.
+        except Exception as error:  # noqa: BLE001
+            ocr_warnings = [
+                (
+                    "PDF 无文本层页面 OCR 失败："
+                    f"{type(error).__name__}: {error}"
+                )
+            ]
+        warnings.extend({"code": "pdf_ocr", "message": item} for item in ocr_warnings)
     text = "".join(parts)
-    warnings: list[dict[str, Any]] = []
     if pages_with_text == 0:
         warnings.append(
             {
                 "code": "ocr_required",
-                "message": "PDF 无可用文本层，已标记为需要 OCR；首期不自动执行 OCR。",
+                "message": "PDF 无可用文本层，OCR 也未返回可用文字。",
             }
         )
     if table_warning:
@@ -285,12 +329,18 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
         page_count=len(pages),
         blocks=blocks,
         metadata={
-            "parser": "pypdf",
+            "parser": (
+                "pypdf+tesseract-ocr"
+                if ocr_metadata.get("recognized_pages")
+                else "pypdf"
+            ),
             "page_count": len(pages),
             "pages_with_text": pages_with_text,
             "table_count": sum(len(items) for items in tables_by_page.values()),
             "character_count": len(text),
             "ocr_required": pages_with_text == 0,
+            "ocr_used": bool(ocr_metadata.get("recognized_pages")),
+            "ocr": ocr_metadata,
         },
         warnings=warnings,
     )

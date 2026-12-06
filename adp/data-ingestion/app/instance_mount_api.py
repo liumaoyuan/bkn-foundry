@@ -225,6 +225,21 @@ def mount_instance(
                 status_code=400,
                 detail="数据记录不存在、已失效或不属于该数据集",
             )
+        source_metadata = (
+            source.payload.get("metadata")
+            if isinstance(source.payload.get("metadata"), dict)
+            else {}
+        )
+        validation_status = str(
+            source_metadata.get("validation_status")
+            or source.payload.get("validation_status")
+            or ""
+        ).strip().lower()
+        if source.data_type in {"image", "video"} and validation_status == "failed":
+            raise HTTPException(
+                status_code=409,
+                detail="媒体文件未通过真实格式或解码校验，禁止作为证据挂载",
+            )
         try:
             target_instance_key = (
                 canonical_instance_key(payload.target_instance_key)

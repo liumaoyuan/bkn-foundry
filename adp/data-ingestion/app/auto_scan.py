@@ -27,6 +27,7 @@ from .config import (
     AUTO_SCAN_ENABLED,
     AUTO_SCAN_MAX_FILES_PER_RUN,
     AUTO_SCAN_TICK_SECONDS,
+    MAX_UPLOAD_BYTES,
     MCP_ALLOWED_ROOTS,
 )
 from .database import (
@@ -633,6 +634,24 @@ class AutoScanScheduler:
                     message="文件仍在写入，本轮跳过。",
                 )
                 continue
+            if stat_before.st_size > MAX_UPLOAD_BYTES:
+                attempted += 1
+                job.last_error = self._oversized_file_error(
+                    resolved_path.name,
+                    stat_before.st_size,
+                )
+                self._record_event(
+                    db,
+                    scan_run,
+                    item_type="file",
+                    item_name=resolved_path.name,
+                    source_identity=source_object,
+                    change_type="failed",
+                    status="failed",
+                    message=job.last_error,
+                )
+                db.commit()
+                continue
             try:
                 content = resolved_path.read_bytes()
             except OSError as error:
@@ -809,6 +828,21 @@ class AutoScanScheduler:
                     item_key = f"sftp:{host}:{full_path}"
                     active_source_objects.add(full_path)
                     visited += 1
+                    if size is not None and size > MAX_UPLOAD_BYTES:
+                        attempted += 1
+                        job.last_error = self._oversized_file_error(filename, size)
+                        self._record_event(
+                            db,
+                            scan_run,
+                            item_type="file",
+                            item_name=filename,
+                            source_identity=full_path,
+                            change_type="failed",
+                            status="failed",
+                            message=job.last_error,
+                        )
+                        db.commit()
+                        continue
                     if (
                         size is not None
                         and modified is not None
@@ -989,6 +1023,21 @@ class AutoScanScheduler:
                     item_key = f"ftp:{host}:{full_path}"
                     active_source_objects.add(full_path)
                     visited += 1
+                    if size is not None and size > MAX_UPLOAD_BYTES:
+                        attempted += 1
+                        job.last_error = self._oversized_file_error(filename, size)
+                        self._record_event(
+                            db,
+                            scan_run,
+                            item_type="file",
+                            item_name=filename,
+                            source_identity=full_path,
+                            change_type="failed",
+                            status="failed",
+                            message=job.last_error,
+                        )
+                        db.commit()
+                        continue
                     if (
                         size is not None
                         and modified is not None
@@ -1856,12 +1905,22 @@ class AutoScanScheduler:
         replace_source_object: bool = True,
         dedupe_existing_file: bool = True,
     ) -> bool:
+        if len(content) > MAX_UPLOAD_BYTES:
+            job.last_error = self._oversized_file_error(filename, len(content))
+            return False
         source_context = dict(source_context or {})
         source_context.setdefault(
             "dedupe_scope",
             source_object or filename,
         )
         inspection = inspect_file(filename, content)
+        if inspection.get("requires_header_confirmation"):
+            job.last_error = (
+                f"{filename}: 表头识别不可靠，自动扫描已暂停该文件。"
+                "请先人工确认表头解析方案后再入库。"
+            )
+            db.commit()
+            return False
         dataset_id, template_code = route_scan_file(
             db,
             job=job,
@@ -1943,6 +2002,13 @@ class AutoScanScheduler:
         }
         db.commit()
         return all_succeeded
+
+    @staticmethod
+    def _oversized_file_error(filename: str, size: int) -> str:
+        return (
+            f"{filename}: 文件大小 {size} 字节超过上限 "
+            f"{MAX_UPLOAD_BYTES} 字节，已拒绝读取和入库。"
+        )
 
     @staticmethod
     def _refresh_dataset_record_count(db, dataset: Dataset) -> None:

@@ -8,7 +8,7 @@
 ## 支持范围
 
 - CSV、XLSX/XLSM，Excel 全部工作表
-- PDF、DOCX
+- PDF（优先读取文本层，扫描页自动执行简繁中文和英文 OCR）、DOCX
 - 图片与视频资产
 - 本地上传/目录、FTP/SFTP、MySQL/PostgreSQL、HTTP API 数据源配置
 
@@ -23,6 +23,9 @@
   `data_ingestion:op` 权限。
 - 入库 Agent 直接复用 **模型管理** 的默认大模型，并沿用现有模型权限与配额。
 - MCP 服务只供平台内部使用；stdio MCP 供内置 Agent 调用。
+- 扫描 PDF 的 OCR 支持 `MAX_DOCUMENT_OCR_PAGES`、`PDF_OCR_DPI` 和
+  `PDF_OCR_LANGUAGE` 配置；默认 300 DPI、最多 50 个扫描页，
+  使用 `chi_sim+chi_tra+eng`。
 
 下游本体抽取、实体识别和知识构建功能的接入方式见
 [`docs/downstream-integration.md`](docs/downstream-integration.md)。

@@ -44,6 +44,7 @@ def dataset_name_conflict(
     query = select(Dataset).where(
         or_(
             Dataset.name_normalized == normalized,
+            Dataset.name_normalized.is_(None),
             Dataset.name_normalized == "",
         )
     )
@@ -85,6 +86,7 @@ def resolve_dataset_reference(
             .where(
                 or_(
                     Dataset.name_normalized == normalized,
+                    Dataset.name_normalized.is_(None),
                     Dataset.name_normalized == "",
                 )
             )
@@ -152,6 +154,14 @@ def create_dataset_record(
         db.commit()
         db.refresh(dataset)
         return dataset
+    except IntegrityError as error:
+        db.rollback()
+        if table_created:
+            try:
+                drop_dedicated_table(db.get_bind(), dataset.physical_table)
+            except Exception:
+                pass
+        raise ValueError("同一数据空间内已存在规范化名称相同的数据集") from error
     except Exception:
         db.rollback()
         if table_created:

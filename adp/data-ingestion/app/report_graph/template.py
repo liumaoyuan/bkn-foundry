@@ -62,7 +62,7 @@ REPORT_GRAPH_PIPELINE_TEMPLATE = {
             "validate",
             "格式与安全校验",
             "validation",
-            "校验 TXT、MD、DOCX、PDF；加密或损坏文件返回明确错误，扫描版 PDF 标记 OCR。",
+            "校验 TXT、MD、DOCX、PDF；加密或损坏文件返回明确错误，扫描版 PDF 自动执行中英文 OCR。",
             "原始报文",
             "解析输入",
             "report_graph.document.parse_report_file",

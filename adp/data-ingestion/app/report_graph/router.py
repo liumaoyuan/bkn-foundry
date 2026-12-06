@@ -64,6 +64,7 @@ from .models import (
     GraphProjectionVersion,
     Predicate,
     Report,
+    ReportChunk,
     ReportEvent,
     ReportVersion,
 )
@@ -991,6 +992,62 @@ def report_source(
                 "Content-Disposition": ("inline; filename*=UTF-8''" + quote(filename))
             },
         )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/reports/{report_id}/text")
+def report_source_text(
+    report_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        report = get_report(
+            db,
+            space_id=current_space_id(request),
+            report_id=report_id,
+            viewer=viewer_from_request(request),
+        )
+        version = db.get(ReportVersion, report.current_version_id)
+        chunks = list(
+            db.scalars(
+                select(ReportChunk)
+                .where(ReportChunk.report_id == report.id)
+                .order_by(ReportChunk.chunk_index.asc())
+            ).all()
+        )
+        text_parts: list[str] = []
+        emitted_chars = 0
+        for chunk in chunks:
+            skip = max(0, emitted_chars - int(chunk.char_start))
+            content = chunk.text[skip:]
+            if not content:
+                continue
+            if text_parts:
+                text_parts.append("\n\n")
+            text_parts.append(content)
+            emitted_chars = max(emitted_chars, int(chunk.char_end))
+        parse_metadata = version.parse_metadata if version else {}
+        ocr = (
+            parse_metadata.get("ocr")
+            if isinstance(parse_metadata, dict)
+            else {}
+        )
+        return {
+            "report_id": report.id,
+            "title": report.title,
+            "source_uri": version.source_uri if version else "",
+            "media_type": report.media_type,
+            "original_name": version.original_name if version else "",
+            "text": "".join(text_parts),
+            "page_count": report.page_count,
+            "ocr_used": bool(
+                isinstance(parse_metadata, dict)
+                and parse_metadata.get("ocr_used")
+            ),
+            "ocr": ocr if isinstance(ocr, dict) else {},
+        }
     except Exception as error:
         raise _lookup_error(error) from error
 

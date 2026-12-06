@@ -1072,9 +1072,12 @@ def _ensure_dataset_storage_columns(target_engine: Engine) -> None:
     inspector = inspect(target_engine)
     if "datasets" not in inspector.get_table_names():
         return
-    existing = {column["name"] for column in inspector.get_columns("datasets")}
+    existing_columns = {
+        column["name"]: column for column in inspector.get_columns("datasets")
+    }
+    existing = set(existing_columns)
     additions = {
-        "name_normalized": "VARCHAR(160) NOT NULL DEFAULT ''",
+        "name_normalized": "VARCHAR(160) NULL",
         "storage_mode": "VARCHAR(24) NOT NULL DEFAULT 'auto'",
         "physical_table": "VARCHAR(80) NOT NULL DEFAULT ''",
         "partition_mode": "VARCHAR(24) NOT NULL DEFAULT ''",
@@ -1089,36 +1092,101 @@ def _ensure_dataset_storage_columns(target_engine: Engine) -> None:
                 connection.execute(
                     text(f"ALTER TABLE datasets ADD COLUMN {column} {definition}")
                 )
+        if (
+            "name_normalized" in existing_columns
+            and not existing_columns["name_normalized"].get("nullable", True)
+        ):
+            if target_engine.dialect.name in {"mysql", "mariadb"}:
+                connection.execute(
+                    text(
+                        "ALTER TABLE datasets MODIFY COLUMN "
+                        "name_normalized VARCHAR(160) NULL"
+                    )
+                )
+            elif target_engine.dialect.name == "postgresql":
+                connection.execute(
+                    text(
+                        "ALTER TABLE datasets ALTER COLUMN "
+                        "name_normalized DROP NOT NULL"
+                    )
+                )
         from .dataset_naming import normalize_dataset_name
 
         rows = (
             connection.execute(
                 text(
                     "SELECT id, name FROM datasets "
-                    "WHERE name_normalized IS NULL OR name_normalized = ''"
+                "WHERE name_normalized IS NULL OR name_normalized = ''"
                 )
             )
             .mappings()
             .all()
         )
         for row in rows:
+            normalized = normalize_dataset_name(row["name"])
             connection.execute(
                 text(
                     "UPDATE datasets SET name_normalized = :normalized "
                     "WHERE id = :dataset_id"
                 ),
                 {
-                    "normalized": normalize_dataset_name(row["name"]),
+                    "normalized": normalized or f"legacy::{row['id']}",
                     "dataset_id": row["id"],
                 },
             )
-        indexes = {
-            item["name"] for item in inspect(target_engine).get_indexes("datasets")
-        }
-        if "ix_datasets_name_normalized" not in indexes:
+        dataset_names = (
             connection.execute(
                 text(
-                    "CREATE INDEX ix_datasets_name_normalized "
+                    "SELECT id, name_normalized FROM datasets "
+                    "WHERE name_normalized <> '' "
+                    "ORDER BY name_normalized, created_at, id"
+                )
+            )
+            .mappings()
+            .all()
+        )
+        seen_names: set[str] = set()
+        for dataset_name in dataset_names:
+            normalized_name = str(dataset_name["name_normalized"])
+            if normalized_name not in seen_names:
+                seen_names.add(normalized_name)
+                continue
+            # Preserve legacy duplicate rows without blocking startup. The
+            # internal normalized value becomes unique while the dataset ID,
+            # display name and slug remain unchanged.
+            replacement = (
+                f"{normalized_name}::{dataset_name['id']}"
+            )[:160]
+            connection.execute(
+                text(
+                    "UPDATE datasets SET name_normalized = :normalized "
+                    "WHERE id = :dataset_id"
+                ),
+                {
+                    "normalized": replacement,
+                    "dataset_id": dataset_name["id"],
+                },
+            )
+            seen_names.add(replacement)
+        index_names = {
+            item["name"] for item in inspect(target_engine).get_indexes("datasets")
+        }
+        unique_names = {
+            item["name"]
+            for item in inspect(target_engine).get_unique_constraints("datasets")
+        }
+        if "ux_datasets_name_normalized" not in unique_names and (
+            "ux_datasets_name_normalized" not in index_names
+        ):
+            if "ix_datasets_name_normalized" in index_names:
+                connection.execute(
+                    text("DROP INDEX ix_datasets_name_normalized ON datasets")
+                    if target_engine.dialect.name in {"mysql", "mariadb"}
+                    else text("DROP INDEX ix_datasets_name_normalized")
+                )
+            connection.execute(
+                text(
+                    "CREATE UNIQUE INDEX ux_datasets_name_normalized "
                     "ON datasets (name_normalized)"
                 )
             )
@@ -1137,6 +1205,7 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
             "incremental_cursor_after": "VARCHAR(255) NOT NULL DEFAULT ''",
             "extraction_status": "VARCHAR(24) NOT NULL DEFAULT ''",
             "quality_metadata": f"{json_type} NULL",
+            "dedupe_fingerprint": "VARCHAR(64) NOT NULL DEFAULT ''",
         },
         "dataset_records": {
             "record_key": "VARCHAR(96) NOT NULL DEFAULT ''",
@@ -1162,6 +1231,24 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
                             f"ALTER TABLE {table_name} ADD COLUMN {column} {definition}"
                         )
                     )
+        if "ingestion_runs" in tables:
+            connection.execute(
+                text(
+                    "UPDATE ingestion_runs SET dedupe_fingerprint = fingerprint "
+                    "WHERE dedupe_fingerprint IS NULL OR dedupe_fingerprint = ''"
+                )
+            )
+            index_names = {
+                item["name"]
+                for item in inspect(target_engine).get_indexes("ingestion_runs")
+            }
+            if "ix_ingestion_runs_dedupe_fingerprint" not in index_names:
+                connection.execute(
+                    text(
+                        "CREATE INDEX ix_ingestion_runs_dedupe_fingerprint "
+                        "ON ingestion_runs (dedupe_fingerprint)"
+                    )
+                )
 
 
 def _ensure_instance_mount_columns(target_engine: Engine) -> None:

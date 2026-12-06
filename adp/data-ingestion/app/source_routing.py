@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from .config import MCP_ALLOWED_ROOTS
 from .data_source_service import resolved_source_config
+from .database import load_pipeline_template
 from .dataset_naming import data_type_group_for_dataset, data_type_group_for_file
 from .dataset_service import resolve_dataset_reference
 from .models import DataSource, DataSourceRoute, Dataset
@@ -29,6 +30,27 @@ FILE_TYPES = {
     "tabular_group",
     "document_group",
     "media_group",
+}
+FILE_TYPE_LABELS = {
+    "csv": "CSV",
+    "excel": "Excel",
+    "pdf": "PDF",
+    "document": "DOCX",
+    "image": "图片",
+    "video": "视频",
+}
+AUTO_TEMPLATE_BY_FILE_TYPE = {
+    "csv": "tabular_standard",
+    "excel": "tabular_standard",
+    "pdf": "document_standard",
+    "document": "document_standard",
+    "image": "media_standard",
+    "video": "media_standard",
+}
+STANDARD_TEMPLATE_SUPPORT = {
+    "tabular_standard": {"csv", "excel"},
+    "document_standard": {"pdf", "document"},
+    "media_standard": {"image", "video"},
 }
 
 
@@ -57,6 +79,57 @@ def validate_route_match(match: dict[str, Any]) -> dict[str, Any]:
     if file_type:
         normalized["file_type"] = file_type
     return normalized
+
+
+def _resolve_route_template(
+    template_code: str,
+    *,
+    file_type: str = "",
+) -> str:
+    requested = template_code.strip() or "auto"
+    if requested == "auto":
+        requested = AUTO_TEMPLATE_BY_FILE_TYPE.get(file_type, "auto")
+    if requested == "auto":
+        return requested
+    standard_types = STANDARD_TEMPLATE_SUPPORT.get(requested)
+    if standard_types is None:
+        template = load_pipeline_template(requested, enabled_only=True)
+        if template is None:
+            raise ValueError(f"路由使用的入库管线不存在或已停用：{requested}")
+        template_name = template.name
+        template_types = set(template.supported_types)
+    else:
+        template_name = requested
+        template_types = standard_types
+    if file_type:
+        allowed = (
+            {
+                "csv",
+                "excel",
+            }
+            if file_type == "tabular_group"
+            else {
+                "pdf",
+                "document",
+            }
+            if file_type == "document_group"
+            else {
+                "image",
+                "video",
+            }
+            if file_type == "media_group"
+            else {file_type}
+        )
+        if not allowed.intersection(template_types):
+            supported = "、".join(
+                FILE_TYPE_LABELS.get(item, item)
+                for item in template_types
+            )
+            raise ValueError(
+                f"路由文件类型 {file_type} 不能使用 {template_name}，"
+                f"该管线支持 {supported}"
+            )
+    return requested
 
 
 def plan_source_routes(
@@ -108,7 +181,10 @@ def plan_source_routes(
                 "signature": signature,
                 "target_dataset_id": dataset.id,
                 "target_dataset_name": dataset.name,
-                "template_code": route.template_code.strip() or "auto",
+                "template_code": _resolve_route_template(
+                    route.template_code,
+                    file_type=str(match.get("file_type") or ""),
+                ),
                 "enabled": bool(route.enabled),
             }
         )
@@ -245,7 +321,10 @@ def route_scan_file(
         )
     if warnings:
         job.last_error = "；".join(warnings)
-    return route.target_dataset_id, route.template_code
+    return (
+        route.target_dataset_id,
+        _resolve_route_template(route.template_code, file_type=file_type),
+    )
 
 
 def inspect_source_catalog(source: DataSource) -> dict[str, Any]:

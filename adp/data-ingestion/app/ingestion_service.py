@@ -4,7 +4,7 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from .database import load_pipeline_template
@@ -24,12 +24,23 @@ def find_duplicate_ingestion_run(
     fingerprint: str,
     source_id: str | None = None,
     source_object: str | None = None,
+    dedupe_fingerprint: str | None = None,
 ) -> IngestionRun | None:
-    if not fingerprint:
+    effective_fingerprint = (dedupe_fingerprint or fingerprint).strip()
+    if not effective_fingerprint:
         return None
+    fingerprint_match = IngestionRun.dedupe_fingerprint == effective_fingerprint
+    if not dedupe_fingerprint:
+        # A content-hash lookup intentionally ignores the parse plan. This
+        # keeps callers that only know the raw file hash working across both
+        # legacy runs and new header-aware runs.
+        fingerprint_match = or_(
+            fingerprint_match,
+            IngestionRun.fingerprint == effective_fingerprint,
+        )
     statement = select(IngestionRun).where(
         IngestionRun.dataset_id == dataset_id,
-        IngestionRun.fingerprint == fingerprint,
+        fingerprint_match,
         IngestionRun.status.in_(["queued", "running", "success"]),
     )
     if source_id is not None:
@@ -64,6 +75,7 @@ def create_ingestion_run(
     source_context: dict[str, Any] | None = None,
     inspection_override: dict[str, Any] | None = None,
     source_path_override: str = "",
+    dedupe_fingerprint: str = "",
 ) -> IngestionRun:
     dataset = db.get(Dataset, dataset_id)
     if dataset is None:
@@ -101,13 +113,15 @@ def create_ingestion_run(
         )
 
     safe_filename = Path(filename).name
+    fingerprint = content_fingerprint(content)
     run = IngestionRun(
         dataset_id=dataset_id,
         source_id=source_id,
         template_code=template_code,
         status="queued",
         original_name=safe_filename,
-        fingerprint=content_fingerprint(content),
+        fingerprint=fingerprint,
+        dedupe_fingerprint=dedupe_fingerprint or fingerprint,
         source_object=source_object or safe_filename,
         source_context=source_context or {},
         file_type=inspection["file_type"],

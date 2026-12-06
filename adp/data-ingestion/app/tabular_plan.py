@@ -332,7 +332,13 @@ def parse_tabular_rows(
     warnings: list[str] = []
     if mode == "none":
         warnings.append("已按无表头模式解析，第一行数据会作为业务记录；列名由系统生成，可在字段映射中修正。")
-    elif head_mode_requires_confirmation(mode, recommended, reliable):
+    requires_confirmation = head_mode_requires_confirmation(
+        mode,
+        recommended,
+        reliable,
+        column_count=len(columns),
+    )
+    if requires_confirmation:
         warnings.append("未能可靠识别表头，请确认推荐表头行或手动指定。")
     return {
         "columns": columns,
@@ -346,7 +352,7 @@ def parse_tabular_rows(
         "header_candidates": candidates[:8],
         "recommended_header_row": recommended["row_number"] if recommended else None,
         "header_confidence": round(float(recommended["score"]) / 10.0, 4) if recommended else 0.0,
-        "requires_header_confirmation": reliable is False and mode == "auto",
+        "requires_header_confirmation": requires_confirmation,
         "parse_plan": resolved.as_dict(),
         "warnings": warnings,
     }
@@ -356,5 +362,10 @@ def head_mode_requires_confirmation(
     mode: HeaderMode,
     recommended: dict[str, Any] | None,
     reliable: bool,
+    *,
+    column_count: int,
 ) -> bool:
-    return mode == "auto" and not reliable
+    # A single-column file has no header ambiguity worth blocking on. Keep it
+    # in the normal ingestion path so downstream primary-key validation still
+    # reports the actionable error to the user.
+    return mode == "auto" and not reliable and column_count > 1

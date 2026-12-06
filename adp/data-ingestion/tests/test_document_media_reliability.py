@@ -18,6 +18,7 @@ from app.media_inspection import (
     video_cover_frame,
     video_metadata,
 )
+from app.pdf_ocr import PdfOcrResult
 
 
 class FakePdfPage:
@@ -70,7 +71,7 @@ class DocumentReliabilityTest(unittest.TestCase):
         self.assertEqual(extracted.status, "failed")
         self.assertTrue(extracted.metadata["encrypted"])
 
-    def test_scanned_pdf_without_text_requires_ocr(self) -> None:
+    def test_scanned_pdf_without_text_uses_ocr(self) -> None:
         with (
             patch(
                 "pypdf.PdfReader",
@@ -79,6 +80,38 @@ class DocumentReliabilityTest(unittest.TestCase):
             patch(
                 "app.document_extraction._pdf_tables",
                 return_value=([], [], []),
+            ),
+            patch(
+                "app.document_extraction.ocr_pdf_pages",
+                return_value=PdfOcrResult(
+                    text_by_page={1: "扫描件正文 OCR 识别结果"},
+                    metadata={"recognized_pages": [1]},
+                ),
+            ),
+        ):
+            extracted = extract_document_content("pdf", b"%PDF")
+
+        self.assertEqual(extracted.status, "warning")
+        self.assertIn("扫描件正文", extracted.text)
+        self.assertTrue(extracted.metadata["ocr_used"])
+        self.assertIn("OCR", " ".join(extracted.warnings))
+
+    def test_scanned_pdf_requires_ocr_when_no_text_is_recognized(self) -> None:
+        with (
+            patch(
+                "pypdf.PdfReader",
+                return_value=FakePdfReader([FakePdfPage("")]),
+            ),
+            patch(
+                "app.document_extraction._pdf_tables",
+                return_value=([], [], []),
+            ),
+            patch(
+                "app.document_extraction.ocr_pdf_pages",
+                return_value=PdfOcrResult(
+                    text_by_page={},
+                    metadata={"recognized_pages": []},
+                ),
             ),
         ):
             extracted = extract_document_content("pdf", b"%PDF")

@@ -90,11 +90,11 @@ class Dataset(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
-    name_normalized: Mapped[str] = mapped_column(
+    name_normalized: Mapped[str | None] = mapped_column(
         String(160),
-        nullable=False,
-        default="",
-        index=True,
+        nullable=True,
+        default=None,
+        unique=True,
     )
     slug: Mapped[str] = mapped_column(String(120), nullable=False, unique=True)
     description: Mapped[str] = mapped_column(Text, default="")
@@ -369,6 +369,7 @@ class IngestionRun(Base):
     source_context: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     file_size: Mapped[int] = mapped_column(BigInteger, default=0)
     fingerprint: Mapped[str] = mapped_column(String(64), default="", index=True)
+    dedupe_fingerprint: Mapped[str] = mapped_column(String(64), default="", index=True)
     source_path: Mapped[str] = mapped_column(Text, default="")
     artifact_path: Mapped[str] = mapped_column(Text, default="")
     fetched_count: Mapped[int] = mapped_column(Integer, default=0)

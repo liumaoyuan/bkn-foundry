@@ -100,7 +100,13 @@ def _normalize_dataset_create_spec(
         raise ValueError(
             f"{data_type_group} 不能创建类型为 {requested_type} 的数据集"
         )
+    spec["allow_mixed_data_types"] = bool(
+        spec.get("allow_mixed_data_types", True)
+    )
+    if requested_type == "mixed" and not spec["allow_mixed_data_types"]:
+        raise ValueError("当前数据集不允许混合数据类型")
     spec["data_type"] = requested_type
+    spec["storage_mode"] = "dedicated"
     if not isinstance(spec.get("upsert_keys"), list):
         spec["upsert_keys"] = []
     return spec
@@ -1086,6 +1092,7 @@ def batch_status(plan: AgentBatchPlan) -> dict[str, Any]:
 
 
 def serialize_batch_plan(plan: AgentBatchPlan) -> dict[str, Any]:
+    _refresh_plan_summary(plan)
     summary = plan.summary or {}
     return {
         "id": plan.id,

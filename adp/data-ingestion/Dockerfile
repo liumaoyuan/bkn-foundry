@@ -12,7 +12,12 @@ ARG PIP_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple
 RUN sed -i "s/deb.debian.org/${APT_MIRROR}/g" \
         /etc/apt/sources.list.d/debian.sources \
     && apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        tesseract-ocr \
+        tesseract-ocr-chi-sim \
+        tesseract-ocr-chi-tra \
+        tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

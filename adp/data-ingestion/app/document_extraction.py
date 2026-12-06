@@ -4,18 +4,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import io
 import logging
 import time
-from typing import Any, Iterable
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
 
 from .config import (
     MAX_DOCUMENT_FAILED_PAGES,
     MAX_DOCUMENT_PAGES,
     MAX_DOCUMENT_PROCESSING_SECONDS,
 )
-
+from .pdf_ocr import ocr_pdf_pages
 
 logger = logging.getLogger(__name__)
 
@@ -364,9 +365,11 @@ def _extract_pdf(content: bytes) -> ExtractedDocument:
     tables_by_page: dict[int, list[dict[str, Any]]] = {}
     for table in tables:
         tables_by_page.setdefault(int(table["page"]), []).append(table)
-    page_blocks: list[str] = []
+    page_sections: dict[int, list[str]] = {}
     locations: list[dict[str, Any]] = []
     text_pages = 0
+    ocr_pending_pages: list[int] = []
+    ocr_metadata: dict[str, Any] = {}
     for page_number, page in enumerate(reader.pages[:selected_pages], start=1):
         if time.monotonic() >= deadline:
             warnings.append("PDF 正文处理达到时间上限，剩余页未处理。")
@@ -388,10 +391,63 @@ def _extract_pdf(content: bytes) -> ExtractedDocument:
                     "character_count": len(page_text),
                 }
             )
+        else:
+            ocr_pending_pages.append(page_number)
         page_tables = tables_by_page.get(page_number, [])
         if page_text:
-            page_blocks.append(f"## 第 {page_number} 页\n\n{page_text}")
-        page_blocks.extend(_table_block(table) for table in page_tables)
+            page_sections.setdefault(page_number, []).append(
+                f"## 第 {page_number} 页\n\n{page_text}"
+            )
+        page_sections.setdefault(page_number, []).extend(
+            _table_block(table) for table in page_tables
+        )
+    if ocr_pending_pages:
+        try:
+            ocr_result = ocr_pdf_pages(
+                content,
+                ocr_pending_pages,
+                deadline=deadline,
+            )
+            ocr_metadata = ocr_result.metadata
+            warnings.extend(ocr_result.warnings)
+            for page_number, ocr_text in sorted(ocr_result.text_by_page.items()):
+                text_pages += 1
+                failed_pages = [
+                    page for page in failed_pages if page != page_number
+                ]
+                page_sections.setdefault(page_number, []).insert(
+                    0,
+                    f"## 第 {page_number} 页（OCR）\n\n{ocr_text}",
+                )
+                locations.append(
+                    {
+                        "kind": "ocr_page",
+                        "page": page_number,
+                        "character_count": len(ocr_text),
+                    }
+                )
+            if ocr_metadata.get("recognized_pages"):
+                warnings.append(
+                    "PDF 无文本层页面已通过 OCR 识别："
+                    + "、".join(
+                        str(page)
+                        for page in ocr_metadata["recognized_pages"]
+                    )
+                    + "。"
+                )
+            elif not ocr_result.warnings:
+                warnings.append("PDF OCR 未识别出可用文本。")
+        except Exception as error:
+            logger.exception("PDF OCR fallback failed")
+            warnings.append(
+                "PDF 无文本层页面 OCR 失败："
+                f"{type(error).__name__}: {error}"
+            )
+    page_blocks = [
+        block
+        for page_number in range(1, selected_pages + 1)
+        for block in page_sections.get(page_number, [])
+    ]
     text = "\n\n".join(page_blocks).strip()
     if page_count > selected_pages:
         warnings.append(
@@ -407,7 +463,9 @@ def _extract_pdf(content: bytes) -> ExtractedDocument:
         )
     elif not text:
         status = "ocr_required"
-        warnings.append("PDF 没有可提取的文本层，可能是扫描版，需要 OCR。")
+        warnings.append(
+            "PDF 没有可提取的文本层，OCR 也未返回可用文字。"
+        )
     elif warnings:
         status = "warning"
     else:
@@ -422,6 +480,8 @@ def _extract_pdf(content: bytes) -> ExtractedDocument:
         "failed_pages": unique_failed_pages,
         "locations": locations,
         "warnings": warnings,
+        "ocr_used": bool(ocr_metadata.get("recognized_pages")),
+        "ocr": ocr_metadata,
         "processing_ms": int((time.monotonic() - started) * 1000),
         "timed_out": time.monotonic() >= deadline,
         **_table_metadata(tables),

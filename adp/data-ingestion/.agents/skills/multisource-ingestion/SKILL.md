@@ -1,6 +1,6 @@
 ---
 name: multisource-ingestion
-description: 通过 MCP 批量检查并导入 CSV、Excel、PDF、DOCX、图片或视频；按数据类型复用管线，生成和审批持久化批次，解析或创建目标数据集，配置数据源路由并核验结果。
+description: 通过 MCP 批量检查并导入 CSV、Excel、PDF、DOCX、图片或视频；扫描 PDF 自动 OCR；按数据类型复用管线，生成和审批持久化批次，解析或创建目标数据集，配置数据源路由并核验结果。
 ---
 
 # 多源数据入库
@@ -46,6 +46,8 @@ description: 通过 MCP 批量检查并导入 CSV、Excel、PDF、DOCX、图片�
 - 不同类别指向同一数据集时必须提示混合数据类型风险。
 - 未知文件类型必须警告，不得执行。
 - 用户指定的管线与文件类型不兼容时必须停止并说明正确管线。
+- PDF 优先读取文本层；没有文本层的扫描页由 `document_standard` 自动执行简繁中文和英文
+  OCR。向用户汇报 OCR 页数、语言和警告，不要把 OCR 警告说成入库失败。
 
 ## 数据集规则
 

@@ -67,9 +67,15 @@ MAX_DOCUMENT_TEXT_CHARS = int(
     os.getenv("MAX_DOCUMENT_TEXT_CHARS", "1000000")
 )
 MAX_DOCUMENT_PAGES = int(os.getenv("MAX_DOCUMENT_PAGES", "500"))
+MAX_DOCUMENT_OCR_PAGES = int(os.getenv("MAX_DOCUMENT_OCR_PAGES", "50"))
 MAX_DOCUMENT_PROCESSING_SECONDS = float(
     os.getenv("MAX_DOCUMENT_PROCESSING_SECONDS", "300")
 )
+PDF_OCR_DPI = int(os.getenv("PDF_OCR_DPI", "300"))
+PDF_OCR_LANGUAGE = os.getenv(
+    "PDF_OCR_LANGUAGE",
+    "chi_sim+chi_tra+eng",
+).strip()
 MAX_DOCUMENT_FAILED_PAGES = int(
     os.getenv("MAX_DOCUMENT_FAILED_PAGES", "20")
 )

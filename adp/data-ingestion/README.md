@@ -9,7 +9,8 @@ OpenBKN Studio.
 ## Supported inputs
 
 - CSV and XLSX/XLSM
-- PDF and DOCX
+- PDF (text-layer first, with automatic simplified Chinese, traditional Chinese, and English
+  OCR for scanned pages) and DOCX
 - Images and video assets
 - Local directory, FTP/SFTP, MySQL/PostgreSQL, and HTTP API source configuration
 
@@ -23,6 +24,8 @@ OpenBKN Studio.
 - Scheduled scans: one replica because the first release uses an in-process scheduler
 - Built-in Agent: the platform default large model from OpenBKN Model Management
 - MCP: stdio for the built-in Agent and optional streamable HTTP for external clients
+- Scanned-PDF OCR is configurable through `MAX_DOCUMENT_OCR_PAGES`, `PDF_OCR_DPI`, and
+  `PDF_OCR_LANGUAGE`; defaults are 300 DPI, 50 OCR pages, and `chi_sim+chi_tra+eng`.
 
 Downstream ontology extraction and other consumers should use the
 [downstream integration contract](docs/downstream-integration.md). They must not read the
