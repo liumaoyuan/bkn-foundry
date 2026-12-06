@@ -74,6 +74,7 @@ from .repository import (
     event_detail,
     evidence_detail,
     get_report,
+    graph_overview,
     list_assertions,
     list_audit_logs,
     list_dead_letters,
@@ -1048,6 +1049,37 @@ def entity_subgraph(
                 current_space_id(request),
                 _request_access_token(request),
             ),
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/graph-overview")
+def graph_overview_route(
+    request: Request,
+    max_nodes: Annotated[int, Query(ge=1, le=500)] = 200,
+    include_unreviewed: bool = True,
+    mode: Annotated[str, Query(pattern=r"^(canonical|evidence)$")] = "canonical",
+    relation_types: Annotated[str, Query()] = "",
+    graph_id: str = "",
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return graph_overview(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            graph_id=graph_id or current_graph_id(request),
+            max_nodes=max_nodes,
+            include_unreviewed=include_unreviewed,
+            mode=mode,
+            relation_types=[
+                item.strip() for item in relation_types.split(",") if item.strip()
+            ],
+            start_at=start_at,
+            end_at=end_at,
         )
     except Exception as error:
         raise _lookup_error(error) from error

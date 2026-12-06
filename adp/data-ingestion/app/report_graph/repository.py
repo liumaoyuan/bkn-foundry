@@ -449,6 +449,57 @@ def list_reports(
             .order_by(GraphOutbox.created_at.desc())
             .limit(1)
         )
+        pending_entities = (
+            db.scalar(
+                select(func.count(func.distinct(Entity.id)))
+                .select_from(Entity)
+                .join(EntityMention, EntityMention.entity_id == Entity.id)
+                .where(
+                    Entity.space_id == space_id,
+                    Entity.deleted_at.is_(None),
+                    Entity.review_status == "pending",
+                    EntityMention.report_id == report.id,
+                )
+            )
+            or 0
+        )
+        pending_assertions = (
+            db.scalar(
+                select(func.count(Assertion.id))
+                .join(
+                    ReportVersion,
+                    ReportVersion.id == Assertion.report_version_id,
+                )
+                .where(
+                    Assertion.space_id == space_id,
+                    Assertion.deleted_at.is_(None),
+                    Assertion.status == "review",
+                    ReportVersion.report_id == report.id,
+                )
+            )
+            or 0
+        )
+        pending_events = (
+            db.scalar(
+                select(func.count(ReportEvent.id)).where(
+                    ReportEvent.space_id == space_id,
+                    ReportEvent.deleted_at.is_(None),
+                    ReportEvent.review_status == "pending",
+                    ReportEvent.id.in_(
+                        select(Assertion.event_id).where(
+                            Assertion.space_id == space_id,
+                            Assertion.deleted_at.is_(None),
+                            Assertion.report_version_id.in_(
+                                select(ReportVersion.id).where(
+                                    ReportVersion.report_id == report.id
+                                )
+                            ),
+                        )
+                    ),
+                )
+            )
+            or 0
+        )
         entries.append(
             {
                 "id": report.id,
@@ -471,6 +522,9 @@ def list_reports(
                 "relation_count": run.counts.get("assertions", 0) if run else 0,
                 "event_count": run.counts.get("events", 0) if run else 0,
                 "time_count": run.counts.get("relations", 0) if run else 0,
+                "pending_review_count": int(
+                    pending_entities + pending_assertions + pending_events
+                ),
                 "graph_sync_status": (
                     report_sync.status if report_sync is not None else "not_started"
                 ),
@@ -573,6 +627,20 @@ def report_detail(
             .limit(100)
         ).all()
     )
+    pending_entity_count = (
+        db.scalar(
+            select(func.count(func.distinct(Entity.id)))
+            .select_from(Entity)
+            .join(EntityMention, EntityMention.entity_id == Entity.id)
+            .where(
+                Entity.space_id == space_id,
+                Entity.deleted_at.is_(None),
+                Entity.review_status == "pending",
+                EntityMention.report_id == report.id,
+            )
+        )
+        or 0
+    )
     return {
         "id": report.id,
         "graph_id": report.graph_id,
@@ -588,6 +656,11 @@ def report_detail(
         "file_fingerprint": report.file_fingerprint,
         "media_type": report.media_type,
         "page_count": report.page_count,
+        "pending_review_count": int(
+            pending_entity_count
+            + sum(1 for item in assertions if item.status == "review")
+            + sum(1 for item in events if item.review_status == "pending")
+        ),
         "issued_at": _dt(report.issued_at),
         "received_at": _dt(report.received_at),
         "created_at": _dt(report.created_at),
@@ -1810,6 +1883,348 @@ def subgraph(
         "nodes": nodes,
         "edges": graph_edges,
         "truncated": len(node_ids) >= max_nodes,
+        "mode": mode,
+        "projection": {
+            "lag_seconds": sync.lag_seconds,
+            "failed": sync.failed + sync.dead_letter,
+            "degraded": sync.failed + sync.dead_letter > 0,
+        },
+    }
+
+
+def graph_overview(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    graph_id: str,
+    max_nodes: int = 200,
+    include_unreviewed: bool = True,
+    mode: str = "canonical",
+    relation_types: Iterable[str] = (),
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+) -> dict[str, Any]:
+    report_ids = _graph_report_ids(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        graph_id=graph_id,
+    )
+    sync = sync_status(
+        db,
+        space_id=space_id,
+        projection_version=current_projection_version(
+            db,
+            space_id=space_id,
+        ),
+    )
+    if not report_ids:
+        return {
+            "root_entity_id": "",
+            "nodes": [],
+            "edges": [],
+            "truncated": False,
+            "mode": mode,
+            "projection": {
+                "lag_seconds": sync.lag_seconds,
+                "failed": sync.failed + sync.dead_letter,
+                "degraded": sync.failed + sync.dead_letter > 0,
+            },
+        }
+
+    allowed_statuses = (
+        {"published", "review", "candidate"} if include_unreviewed else {"published"}
+    )
+    allowed_entity_statuses = (
+        {"active", "candidate"} if include_unreviewed else {"active"}
+    )
+    entity_mentions = select(EntityMention.entity_id).where(
+        EntityMention.report_id.in_(report_ids),
+        EntityMention.entity_id.is_not(None),
+    )
+    entity_statement = (
+        select(Entity)
+        .where(
+            Entity.space_id == space_id,
+            Entity.deleted_at.is_(None),
+            Entity.status.in_(allowed_entity_statuses),
+            Entity.id.in_(entity_mentions),
+        )
+        .order_by(Entity.confidence.desc(), Entity.updated_at.desc())
+        .limit(max_nodes)
+    )
+    entities = list(db.scalars(entity_statement).all())
+
+    assertion_filters = [
+        Assertion.space_id == space_id,
+        Assertion.deleted_at.is_(None),
+        Assertion.status.in_(allowed_statuses),
+        Assertion.report_version_id.in_(
+            select(ReportVersion.id).where(ReportVersion.report_id.in_(report_ids))
+        ),
+    ]
+    if mode != "evidence":
+        assertion_filters.append(Assertion.confidence >= 0.72)
+    relation_type_set = set(relation_types)
+    if relation_type_set:
+        assertion_filters.append(
+            Assertion.predicate_id.in_(
+                select(Predicate.id).where(
+                    Predicate.space_id == space_id,
+                    Predicate.canonical_name.in_(relation_type_set),
+                )
+            )
+        )
+    if start_at:
+        assertion_filters.append(Assertion.valid_to >= start_at)
+    if end_at:
+        assertion_filters.append(Assertion.valid_from <= end_at)
+    assertions = list(
+        db.scalars(
+            select(Assertion)
+            .where(*assertion_filters)
+            .order_by(Assertion.confidence.desc(), Assertion.created_at.desc())
+            .limit(max_nodes * 4)
+        ).all()
+    )
+
+    nodes_by_id: dict[str, dict[str, Any]] = {
+        entity.id: {
+            "id": entity.id,
+            "kind": "entity",
+            "label": entity.canonical_name,
+            "entity_type": entity.entity_type,
+            "status": entity.status,
+            "confidence": entity.confidence,
+        }
+        for entity in entities
+    }
+    event_ids = {
+        assertion.event_id
+        for assertion in assertions
+        if assertion.event_id and assertion.event_id not in nodes_by_id
+    }
+    for event_id in event_ids:
+        event = db.get(ReportEvent, event_id)
+        if event is None or event.deleted_at is not None:
+            continue
+        nodes_by_id[event.id] = {
+            "id": event.id,
+            "kind": "event",
+            "label": event.title,
+            "entity_type": "Event",
+            "status": event.review_status,
+            "confidence": event.confidence,
+        }
+
+    edges: list[dict[str, Any]] = []
+    selected_assertions: list[Assertion] = []
+    for assertion in assertions:
+        target = assertion.object_entity_id or assertion.event_id
+        if assertion.subject_entity_id not in nodes_by_id or (
+            target and target not in nodes_by_id
+        ):
+            continue
+        predicate = db.get(Predicate, assertion.predicate_id)
+        selected_assertions.append(assertion)
+        edges.append(
+            {
+                "id": assertion.id,
+                "source": assertion.subject_entity_id,
+                "target": target,
+                "label": predicate.canonical_name if predicate else "",
+                "predicate_id": assertion.predicate_id,
+                "assertion_id": assertion.id,
+                "event_id": assertion.event_id,
+                "kind": (
+                    "event"
+                    if assertion.event_id
+                    else "inferred"
+                    if assertion.confidence < 0.85
+                    else "direct"
+                ),
+                "occurred_at": _dt(assertion.occurred_at),
+                "valid_from": _dt(assertion.valid_from),
+                "valid_to": _dt(assertion.valid_to),
+                "modality": assertion.modality,
+                "confidence": assertion.confidence,
+                "status": assertion.status,
+            }
+        )
+
+    if mode == "evidence":
+        evidence_ids = {
+            association.evidence_id
+            for assertion in selected_assertions
+            for association in db.scalars(
+                select(AssertionEvidence).where(
+                    AssertionEvidence.assertion_id == assertion.id
+                )
+            ).all()
+        }
+        report_cache: dict[str, Report] = {}
+        for evidence_id in evidence_ids:
+            evidence = db.get(Evidence, evidence_id)
+            if evidence is None:
+                continue
+            chunk = db.get(ReportChunk, evidence.chunk_id)
+            report = report_cache.get(evidence.report_id) or db.get(
+                Report,
+                evidence.report_id,
+            )
+            if report is not None:
+                report_cache[report.id] = report
+            nodes_by_id[evidence.id] = {
+                "id": evidence.id,
+                "kind": "evidence",
+                "label": evidence.quote[:80],
+                "entity_type": "Evidence",
+                "status": "source",
+                "confidence": 1.0,
+            }
+            if chunk is not None:
+                nodes_by_id[chunk.id] = {
+                    "id": chunk.id,
+                    "kind": "report_chunk",
+                    "label": f"Chunk {chunk.chunk_index}",
+                    "entity_type": "ReportChunk",
+                    "status": "source",
+                    "confidence": 1.0,
+                }
+                edges.append(
+                    {
+                        "id": f"{chunk.id}:evidence:{evidence.id}",
+                        "source": chunk.id,
+                        "target": evidence.id,
+                        "label": "EVIDENCE_FOR",
+                        "predicate_id": "",
+                        "assertion_id": "",
+                        "event_id": None,
+                        "kind": "direct",
+                        "occurred_at": None,
+                        "valid_from": None,
+                        "valid_to": None,
+                        "modality": "actual",
+                        "confidence": 1.0,
+                        "status": "source",
+                    }
+                )
+            if report is not None and chunk is not None:
+                nodes_by_id[report.id] = {
+                    "id": report.id,
+                    "kind": "report",
+                    "label": report.title,
+                    "entity_type": "Report",
+                    "status": report.parse_status,
+                    "confidence": 1.0,
+                }
+                edges.append(
+                    {
+                        "id": f"{report.id}:contains:{chunk.id}",
+                        "source": report.id,
+                        "target": chunk.id,
+                        "label": "CONTAINS",
+                        "predicate_id": "",
+                        "assertion_id": "",
+                        "event_id": None,
+                        "kind": "direct",
+                        "occurred_at": None,
+                        "valid_from": None,
+                        "valid_to": None,
+                        "modality": "actual",
+                        "confidence": 1.0,
+                        "status": "source",
+                    }
+                )
+        for assertion in selected_assertions:
+            nodes_by_id[assertion.id] = {
+                "id": assertion.id,
+                "kind": "assertion",
+                "label": _assertion_title(db, assertion),
+                "entity_type": "Assertion",
+                "status": assertion.status,
+                "confidence": assertion.confidence,
+            }
+            edges.extend(
+                [
+                    {
+                        "id": f"{assertion.subject_entity_id}:subject:{assertion.id}",
+                        "source": assertion.subject_entity_id,
+                        "target": assertion.id,
+                        "label": "SUBJECT",
+                        "predicate_id": assertion.predicate_id,
+                        "assertion_id": assertion.id,
+                        "event_id": assertion.event_id,
+                        "kind": "direct",
+                        "occurred_at": None,
+                        "valid_from": None,
+                        "valid_to": None,
+                        "modality": assertion.modality,
+                        "confidence": assertion.confidence,
+                        "status": assertion.status,
+                    },
+                    {
+                        "id": f"{assertion.id}:object:{assertion.object_entity_id or assertion.event_id}",
+                        "source": assertion.id,
+                        "target": assertion.object_entity_id or assertion.event_id,
+                        "label": (
+                            "OBJECT"
+                            if assertion.object_entity_id
+                            else "REFERS_TO_EVENT"
+                        ),
+                        "predicate_id": assertion.predicate_id,
+                        "assertion_id": assertion.id,
+                        "event_id": assertion.event_id,
+                        "kind": "event" if assertion.event_id else "direct",
+                        "occurred_at": _dt(assertion.occurred_at),
+                        "valid_from": _dt(assertion.valid_from),
+                        "valid_to": _dt(assertion.valid_to),
+                        "modality": assertion.modality,
+                        "confidence": assertion.confidence,
+                        "status": assertion.status,
+                    },
+                ]
+            )
+            for association in db.scalars(
+                select(AssertionEvidence).where(
+                    AssertionEvidence.assertion_id == assertion.id
+                )
+            ).all():
+                edges.append(
+                    {
+                        "id": f"{assertion.id}:evidence:{association.evidence_id}",
+                        "source": assertion.id,
+                        "target": association.evidence_id,
+                        "label": "SUPPORTED_BY",
+                        "predicate_id": "",
+                        "assertion_id": assertion.id,
+                        "event_id": None,
+                        "kind": "direct",
+                        "occurred_at": None,
+                        "valid_from": None,
+                        "valid_to": None,
+                        "modality": "actual",
+                        "confidence": 1.0,
+                        "status": "source",
+                    }
+                )
+
+    nodes = list(nodes_by_id.values())
+    if len(nodes) > max_nodes:
+        nodes = nodes[:max_nodes]
+        allowed_ids = {node["id"] for node in nodes}
+        edges = [
+            edge
+            for edge in edges
+            if edge["source"] in allowed_ids
+            and (not edge["target"] or edge["target"] in allowed_ids)
+        ]
+    return {
+        "root_entity_id": "",
+        "nodes": nodes,
+        "edges": edges,
+        "truncated": len(nodes) >= max_nodes,
         "mode": mode,
         "projection": {
             "lag_seconds": sync.lag_seconds,

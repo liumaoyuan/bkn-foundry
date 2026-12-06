@@ -49,7 +49,7 @@ from app.report_graph.models import (
     ReportChunk,
     ReportEvent,
 )
-from app.report_graph.repository import decide_review
+from app.report_graph.repository import decide_review, graph_overview
 from app.report_graph.router import _adapter, router
 from app.report_graph.schemas import ReportIngestOptions, ReviewRequest
 from app.report_graph.security import Viewer
@@ -157,6 +157,31 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertGreater(response.json()["total"], 0)
 
+    def test_graph_overview_returns_all_facts_in_the_selected_library(self) -> None:
+        self.ingest()
+        overview = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            mode="canonical",
+            include_unreviewed=True,
+        )
+        self.assertGreater(len(overview["nodes"]), 1)
+        self.assertGreater(len(overview["edges"]), 0)
+        self.assertEqual(overview["root_entity_id"], "")
+
+        empty = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="another-library",
+            mode="canonical",
+            include_unreviewed=True,
+        )
+        self.assertEqual(empty["nodes"], [])
+        self.assertEqual(empty["edges"], [])
+
     def test_report_graph_read_routes_smoke(self) -> None:
         result = self.ingest()
         entity = self.db.scalar(select(Entity).limit(1))
@@ -196,6 +221,7 @@ class ReportGraphTest(unittest.TestCase):
             "/api/report-graph/entities",
             f"/api/report-graph/entities/{entity.id}",
             f"/api/report-graph/entities/{entity.id}/subgraph",
+            "/api/report-graph/graph-overview",
             "/api/report-graph/assertions",
             f"/api/report-graph/assertions/{assertion.id}",
             "/api/report-graph/events",
