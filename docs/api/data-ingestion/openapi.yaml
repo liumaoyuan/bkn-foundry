@@ -3046,6 +3046,40 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+    delete:
+      tags:
+      - report-graph
+      summary: Delete report and extraction results
+      description: >-
+        Deletes the report, source file, extraction runs, chunks, evidence,
+        report-owned facts, review records, and graph projection documents.
+        Facts and entities still referenced by another report are retained.
+      operationId: remove_report_api_report_graph_reports__report_id__delete
+      parameters:
+      - name: report_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Report Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Deletion summary
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Report deletion summary
+        '404':
+          description: Report not found
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/data-ingestion/report-graph/reports/{report_id}/timeline:
     get:
       tags:

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -75,9 +76,7 @@ SPACE_ID = "default"
 OWNER = Viewer(subject="analyst-owner", is_admin=False, trace_id="trace-owner")
 ADMIN = Viewer(subject="admin", is_admin=True, trace_id="trace-admin")
 ANCHOR = datetime(2026, 12, 4, 9, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
-CONTENT = (
-    "昨日凌晨，东海舰队下辖第3驱逐舰支队，张三调往东海舰队。"
-).encode("utf-8")
+CONTENT = ("昨日凌晨，东海舰队下辖第3驱逐舰支队，张三调往东海舰队。").encode("utf-8")
 
 
 class ReportGraphGovernanceTest(unittest.TestCase):
@@ -232,9 +231,7 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             filename="restricted.txt",
         )
         public, _ = self._ingest(
-            (
-                "今日上午，东海舰队所属舰艇在东海海域执行巡逻任务。"
-            ).encode("utf-8"),
+            ("今日上午，东海舰队所属舰艇在东海海域执行巡逻任务。").encode("utf-8"),
             filename="public.txt",
         )
         reader = Viewer(subject="reader")
@@ -288,10 +285,7 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             filename="visible.txt",
         )
         hidden_report, _ = self._ingest(
-            (
-                "昨日凌晨，东海舰队下辖第3驱逐舰支队，"
-                "李四调往东海舰队。"
-            ).encode("utf-8"),
+            ("昨日凌晨，东海舰队下辖第3驱逐舰支队，李四调往东海舰队。").encode("utf-8"),
             filename="hidden.txt",
         )
         set_report_acl(
@@ -313,9 +307,7 @@ class ReportGraphGovernanceTest(unittest.TestCase):
         visible_version_ids = set(
             self.db.scalars(
                 select(ReportVersion.id).where(
-                    ReportVersion.report_id.in_(
-                        {visible_report.report.id}
-                    )
+                    ReportVersion.report_id.in_({visible_report.report.id})
                 )
             ).all()
         )
@@ -512,6 +504,37 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             self.assertTrue(retried.run.status.startswith("success"))
             self.assertEqual(retried.run.retry_count, 1)
 
+    def test_retry_warning_result_creates_new_model_run(self) -> None:
+        _, original = self._ingest()
+        original.run.status = "success_with_warnings"
+        original.run.model_version = "rules-report-extractor-v3"
+        self.db.commit()
+        runner = SimpleNamespace(model_name="deepseek")
+        replacement = SimpleNamespace(
+            report=original.report,
+            run=original.run,
+            counts={},
+        )
+
+        with patch(
+            "app.report_graph.service.process_extraction_run",
+            return_value=replacement,
+        ) as process:
+            result = retry_extraction_run(
+                self.db,
+                run_id=original.run.id,
+                space_id=SPACE_ID,
+                model_runner=runner,
+            )
+
+        self.assertIs(result, replacement)
+        retried_run_id = process.call_args.kwargs["run_id"]
+        self.assertNotEqual(retried_run_id, original.run.id)
+        retried_run = self.db.get(ExtractionRun, retried_run_id)
+        self.assertIsNotNone(retried_run)
+        self.assertEqual(retried_run.model_version, "deepseek")
+        self.assertEqual(retried_run.status, "queued")
+
     def test_unpassed_model_version_is_blocked_by_quality_gate(self) -> None:
         with self.assertRaisesRegex(ValueError, "评测门槛"):
             create_report_run(
@@ -628,9 +651,7 @@ class ReportGraphGovernanceTest(unittest.TestCase):
         client.close()
 
     def test_lexicon_abbreviation_aligns_to_canonical_entity(self) -> None:
-        content = (
-            "辽宁舰支援山东舰。16号舰随后支援山东舰。"
-        ).encode("utf-8")
+        content = ("辽宁舰支援山东舰。16号舰随后支援山东舰。").encode("utf-8")
         _, result = self._ingest(content=content)
         self.assertGreaterEqual(result.counts["assertions"], 2)
         assertions = list(self.db.scalars(select(Assertion)).all())
@@ -718,9 +739,7 @@ class ReportGraphGovernanceTest(unittest.TestCase):
         self.assertEqual(run.status, "success")
         self.assertGreaterEqual(run.inserted_count, 1)
         self.assertIsNotNone(
-            self.db.scalar(
-                select(Report).where(Report.title == "通用管线报文")
-            )
+            self.db.scalar(select(Report).where(Report.title == "通用管线报文"))
         )
         self.assertTrue(all(stage.status == "success" for stage in stages.values()))
 
@@ -792,9 +811,7 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             filename="source.txt",
         )
         second, _ = self._ingest(
-            (
-                "今日上午，海军航空兵某部在东海机场执行侦察任务。"
-            ).encode("utf-8"),
+            ("今日上午，海军航空兵某部在东海机场执行侦察任务。").encode("utf-8"),
             filename="hidden-target.txt",
         )
         hidden_acl = self.db.scalar(
@@ -844,15 +861,11 @@ class ReportGraphGovernanceTest(unittest.TestCase):
 
     def test_event_alignment_links_same_event_across_reports(self) -> None:
         self._ingest(
-            content=(
-                "2026年12月3日凌晨，东海舰队参与联合演训。"
-            ).encode("utf-8"),
+            content=("2026年12月3日凌晨，东海舰队参与联合演训。").encode("utf-8"),
             filename="event-a.txt",
         )
         self._ingest(
-            content=(
-                "2026年12月3日凌晨，东海舰队参加联合演训。"
-            ).encode("utf-8"),
+            content=("2026年12月3日凌晨，东海舰队参加联合演训。").encode("utf-8"),
             filename="event-b.txt",
         )
         alignment = self.db.scalar(select(EventAlignment))

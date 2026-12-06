@@ -1162,6 +1162,119 @@ def _find_time_text(sentence: str) -> str:
     return ""
 
 
+def _repair_model_payload(
+    payload: dict[str, Any],
+    text: str,
+) -> dict[str, Any]:
+    """Drop only invalid references and facts before strict validation."""
+
+    def repair_evidence(
+        item: dict[str, Any],
+        anchor: str,
+    ) -> bool:
+        evidence = item.get("evidence")
+        if not isinstance(evidence, dict):
+            return False
+        quote = str(evidence.get("quote") or "").strip()
+        try:
+            expected_start = int(evidence.get("char_start") or 0)
+        except (TypeError, ValueError):
+            expected_start = 0
+        if quote:
+            occurrences = [
+                match.start() for match in re.finditer(re.escape(quote), text)
+            ]
+            if occurrences:
+                start = min(occurrences, key=lambda value: abs(value - expected_start))
+                evidence["char_start"] = start
+                evidence["char_end"] = start + len(quote)
+                return True
+        anchor = anchor.strip()
+        if not anchor:
+            return False
+        occurrences = [match.start() for match in re.finditer(re.escape(anchor), text)]
+        if not occurrences:
+            return False
+        anchor_start = min(
+            occurrences,
+            key=lambda value: abs(value - expected_start),
+        )
+        start, end = _sentence_span(
+            text,
+            anchor_start,
+            anchor_start + len(anchor),
+        )
+        evidence["quote"] = text[start:end]
+        evidence["char_start"] = start
+        evidence["char_end"] = end
+        return True
+
+    mentions: list[dict[str, Any]] = []
+    mention_ids: set[str] = set()
+    for item in payload.get("mentions") or []:
+        if not isinstance(item, dict):
+            continue
+        mention_id = str(item.get("mention_id") or "").strip()
+        if (
+            not mention_id
+            or mention_id in mention_ids
+            or not repair_evidence(item, str(item.get("surface") or ""))
+        ):
+            continue
+        mention_ids.add(mention_id)
+        mentions.append(item)
+
+    relations: list[dict[str, Any]] = []
+    relation_ids: set[str] = set()
+    for item in payload.get("relations") or []:
+        if not isinstance(item, dict):
+            continue
+        relation_id = str(item.get("relation_id") or "").strip()
+        subject_id = str(item.get("subject_mention_id") or "").strip()
+        object_id = str(item.get("object_mention_id") or "").strip()
+        roles = item.get("roles") if isinstance(item.get("roles"), dict) else {}
+        if (
+            not relation_id
+            or relation_id in relation_ids
+            or subject_id not in mention_ids
+            or object_id not in mention_ids
+            or not repair_evidence(item, str(item.get("predicate_raw") or ""))
+            or (
+                subject_id == object_id
+                and str(roles.get("self_relation") or "").lower() != "true"
+            )
+        ):
+            continue
+        relation_ids.add(relation_id)
+        relations.append(item)
+
+    events: list[dict[str, Any]] = []
+    for item in payload.get("events") or []:
+        if not isinstance(item, dict):
+            continue
+        event = dict(item)
+        location_id = str(event.get("location_mention_id") or "").strip()
+        if location_id and location_id not in mention_ids:
+            event["location_mention_id"] = None
+        event["participant_mention_ids"] = [
+            str(value)
+            for value in event.get("participant_mention_ids") or []
+            if str(value) in mention_ids
+        ]
+        event["relation_ids"] = [
+            str(value)
+            for value in event.get("relation_ids") or []
+            if str(value) in relation_ids
+        ]
+        events.append(event)
+    return {
+        **payload,
+        "mentions": mentions,
+        "relations": relations,
+        "events": events,
+    }
+
+
 class StructuredModelExtractor:
     """Schema-constrained model adapter with deterministic validation and repair."""
 
@@ -1182,6 +1295,8 @@ class StructuredModelExtractor:
                 payload = json.loads(payload)
             except json.JSONDecodeError as error:
                 raise ExtractionContractError("模型输出不是合法 JSON") from error
+        if isinstance(payload, dict):
+            payload = _repair_model_payload(payload, chunk.text)
         try:
             envelope = ExtractionEnvelope.model_validate(payload)
         except ValidationError as error:
@@ -1257,7 +1372,7 @@ class StructuredModelExtractor:
                 relation_ids=tuple(item.relation_ids),
                 attributes=item.attributes,
                 evidence=evidence_by_relation.get(
-                    item.relation_ids[0],
+                    item.relation_ids[0] if item.relation_ids else "",
                     ExtractionEvidence(
                         quote=text[: min(4000, len(text))],
                         char_start=0,

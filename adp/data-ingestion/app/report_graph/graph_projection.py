@@ -1216,6 +1216,7 @@ def rebuild_projection(
                 version=event.version,
                 payload={
                     "space_id": space_id,
+                    "graph_id": event.graph_id,
                     "id": event.id,
                     "event_type": event.event_type,
                     "title": event.title,
@@ -1283,18 +1284,23 @@ def rebuild_projection(
                 payload=alias_projection_payload(alias),
             ),
         )
-    time_points: dict[str, tuple[datetime, str]] = {}
+    time_points: dict[str, tuple[datetime, str, str]] = {}
     for assertion in assertions:
         value = assertion.occurred_at or assertion.valid_from
         if value is None:
             continue
         time_id = hashlib.sha256(
-            (f"{space_id}:{value.isoformat()}:{assertion.time_granularity}").encode(
-                "utf-8"
-            )
+            (
+                f"{space_id}:{assertion.graph_id}:{value.isoformat()}:"
+                f"{assertion.time_granularity}"
+            ).encode("utf-8")
         ).hexdigest()[:16]
-        time_points[time_id] = (value, assertion.time_granularity)
-    for time_id, (value, granularity) in time_points.items():
+        time_points[time_id] = (
+            value,
+            assertion.time_granularity,
+            assertion.graph_id,
+        )
+    for time_id, (value, granularity, graph_id) in time_points.items():
         _stage_rebuild_event(
             db,
             outbox_event(
@@ -1306,6 +1312,7 @@ def rebuild_projection(
                 version=1,
                 payload=time_point_projection_payload(
                     space_id=space_id,
+                    graph_id=graph_id,
                     time_id=time_id,
                     value=value,
                     granularity=granularity,
@@ -1469,6 +1476,7 @@ def _stage_rebuild_event(db: Session, candidate: GraphOutbox) -> None:
 def entity_projection_payload(entity: Entity) -> dict[str, Any]:
     return {
         "space_id": entity.space_id,
+        "graph_id": entity.graph_id,
         "id": entity.id,
         "kind": "entity",
         "entity_type": entity.entity_type,
@@ -1486,6 +1494,7 @@ def report_projection_payload(
 ) -> dict[str, Any]:
     return {
         "space_id": report.space_id,
+        "graph_id": report.graph_id,
         "id": report.id,
         "kind": "report",
         "title": report.title,
@@ -1531,6 +1540,7 @@ def evidence_projection_payload(evidence: Evidence) -> dict[str, Any]:
 def alias_projection_payload(alias: EntityAlias) -> dict[str, Any]:
     return {
         "space_id": alias.space_id,
+        "graph_id": alias.graph_id,
         "id": alias.id,
         "kind": "alias",
         "entity_id": alias.entity_id,
@@ -1544,12 +1554,14 @@ def alias_projection_payload(alias: EntityAlias) -> dict[str, Any]:
 def time_point_projection_payload(
     *,
     space_id: str,
+    graph_id: str,
     time_id: str,
     value: datetime,
     granularity: str,
 ) -> dict[str, Any]:
     return {
         "space_id": space_id,
+        "graph_id": graph_id,
         "id": time_id,
         "kind": "time_point",
         "time": value,
@@ -1566,7 +1578,7 @@ def assertion_projection_payload(
     time_id = (
         hashlib.sha256(
             (
-                f"{assertion.space_id}:{time_value.isoformat()}:"
+                f"{assertion.space_id}:{assertion.graph_id}:{time_value.isoformat()}:"
                 f"{assertion.time_granularity}"
             ).encode("utf-8")
         ).hexdigest()[:16]
@@ -1575,6 +1587,7 @@ def assertion_projection_payload(
     )
     return {
         "space_id": assertion.space_id,
+        "graph_id": assertion.graph_id,
         "id": assertion.id,
         "kind": "assertion",
         "subject_entity_id": assertion.subject_entity_id,

@@ -62,6 +62,7 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
 
     def test_batch_and_source_tools_are_documented(self) -> None:
         expected = {
+            "get_report_graph_storage_target",
             "report_graph_capabilities",
             "report_graph_rules",
             "upload_report_rule_file",
@@ -102,8 +103,48 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
         self.assertTrue(expected.issubset(tool_names))
         self.assertTrue(expected.issubset(TOOL_INPUT_DETAILS))
 
+    def test_report_storage_target_identifies_database_and_graph_library(self) -> None:
+        def request(_method, path, **_kwargs):
+            if path == "/api/spaces":
+                return [
+                    {
+                        "id": "space-1",
+                        "name": "测试空间",
+                        "database_label": "mysql://db.example:3306/bkn",
+                    }
+                ]
+            if path == "/api/report-graph/graph-collections":
+                return [
+                    {
+                        "id": "graph-1",
+                        "name": "台湾周边海上态势",
+                        "report_count": 3,
+                    }
+                ]
+            raise AssertionError(path)
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "DATA_INGESTION_SPACE_ID": "space-1",
+                    "DATA_INGESTION_GRAPH_ID": "graph-1",
+                },
+            ),
+            patch.object(mcp_server, "_request", side_effect=request),
+        ):
+            result = mcp_server.get_report_graph_storage_target()
+
+        self.assertEqual(
+            result["space"]["database_label"], "mysql://db.example:3306/bkn"
+        )
+        self.assertEqual(result["graph_library"]["name"], "台湾周边海上态势")
+        self.assertTrue(result["confirmation_required"])
+        self.assertIn("独立存储", result["storage"]["isolation"])
+
     def test_report_graph_tools_are_documented_and_isolated(self) -> None:
         report_tools = {
+            "get_report_graph_storage_target",
             "report_graph_capabilities",
             "report_graph_rules",
             "upload_report_rule_file",

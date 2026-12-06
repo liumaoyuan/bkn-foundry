@@ -704,54 +704,117 @@ def _ensure_auto_scan_columns(target_engine: Engine) -> None:
 def _ensure_report_graph_columns(target_engine: Engine) -> None:
     """Add report-graph columns introduced after the initial schema."""
     inspector = inspect(target_engine)
-    additions = {
-        "report_graph_collection": (
+    additions = (
+        (
+            "report_graph_collection",
             "is_default",
             "BOOLEAN NOT NULL DEFAULT FALSE",
             "FALSE",
         ),
-        "report_graph_report": (
+        (
+            "report_graph_report",
             "graph_id",
             "VARCHAR(32) NOT NULL DEFAULT 'default'",
             "'default'",
         ),
-        "report_graph_entity_mention": (
+        (
+            "report_graph_entity",
+            "graph_id",
+            "VARCHAR(32) NOT NULL DEFAULT 'default'",
+            "'default'",
+        ),
+        (
+            "report_graph_entity_alias",
+            "graph_id",
+            "VARCHAR(32) NOT NULL DEFAULT 'default'",
+            "'default'",
+        ),
+        (
+            "report_graph_event",
+            "graph_id",
+            "VARCHAR(32) NOT NULL DEFAULT 'default'",
+            "'default'",
+        ),
+        (
+            "report_graph_assertion",
+            "graph_id",
+            "VARCHAR(32) NOT NULL DEFAULT 'default'",
+            "'default'",
+        ),
+        (
+            "report_graph_event_alignment",
+            "graph_id",
+            "VARCHAR(32) NOT NULL DEFAULT 'default'",
+            "'default'",
+        ),
+        (
+            "report_graph_entity_resolution_candidate",
+            "graph_id",
+            "VARCHAR(32) NOT NULL DEFAULT 'default'",
+            "'default'",
+        ),
+        (
+            "report_graph_entity_resolution_decision",
+            "graph_id",
+            "VARCHAR(32) NOT NULL DEFAULT 'default'",
+            "'default'",
+        ),
+        (
+            "report_graph_entity_merge_history",
+            "graph_id",
+            "VARCHAR(32) NOT NULL DEFAULT 'default'",
+            "'default'",
+        ),
+        (
+            "report_graph_entity_split_history",
+            "graph_id",
+            "VARCHAR(32) NOT NULL DEFAULT 'default'",
+            "'default'",
+        ),
+        (
+            "report_graph_entity_mention",
             "attributes_json",
             "JSON NULL",
             "'{}'",
         ),
-        "report_graph_event": (
+        (
+            "report_graph_event",
             "attributes_json",
             "JSON NULL",
             "'{}'",
         ),
-        "report_graph_outbox": (
+        (
+            "report_graph_outbox",
             "projection_version",
             "VARCHAR(64) NOT NULL DEFAULT 'live'",
             "'live'",
         ),
-        "report_graph_sync_state": (
+        (
+            "report_graph_sync_state",
             "projection_version",
             "VARCHAR(64) NOT NULL DEFAULT 'live'",
             "'live'",
         ),
-        "report_graph_dead_letter": (
+        (
+            "report_graph_dead_letter",
             "projection_version",
             "VARCHAR(64) NOT NULL DEFAULT 'live'",
             "'live'",
         ),
-        "report_graph_projection_version": (
+        (
+            "report_graph_projection_version",
             "resource_id",
             "VARCHAR(160) NOT NULL DEFAULT ''",
             "''",
         ),
-    }
+    )
     with target_engine.begin() as connection:
-        for table_name, (
+        for (
+            table_name,
             column_name,
             column_type,
             default_sql,
-        ) in additions.items():
+        ) in additions:
             if not inspector.has_table(table_name):
                 continue
             columns = {column["name"] for column in inspector.get_columns(table_name)}
@@ -806,6 +869,25 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
                     ),
                     {"space_id": space_id},
                 )
+        _ensure_versioned_unique_index(
+            connection,
+            target_engine,
+            table_name="report_graph_entity",
+            constraint_name="uq_report_graph_entity_canonical",
+            columns=(
+                "space_id",
+                "graph_id",
+                "entity_type",
+                "canonical_key",
+            ),
+        )
+        _ensure_versioned_unique_index(
+            connection,
+            target_engine,
+            table_name="report_graph_assertion",
+            constraint_name="uq_report_graph_assertion_key",
+            columns=("space_id", "graph_id", "assertion_key"),
+        )
         _ensure_versioned_unique_index(
             connection,
             target_engine,

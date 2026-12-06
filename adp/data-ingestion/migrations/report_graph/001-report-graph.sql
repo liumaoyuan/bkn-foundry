@@ -191,6 +191,7 @@ CREATE TABLE IF NOT EXISTS report_graph_chunk (
 CREATE TABLE IF NOT EXISTS report_graph_entity (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
   entity_type VARCHAR(32) NOT NULL,
   canonical_name VARCHAR(500) NOT NULL,
   canonical_key VARCHAR(128) NOT NULL,
@@ -206,12 +207,13 @@ CREATE TABLE IF NOT EXISTS report_graph_entity (
   updated_at DATETIME NOT NULL,
   PRIMARY KEY (id),
   CONSTRAINT uq_report_graph_entity_canonical
-    UNIQUE (space_id, entity_type, canonical_key)
+    UNIQUE (space_id, graph_id, entity_type, canonical_key)
 );
 
 CREATE TABLE IF NOT EXISTS report_graph_entity_alias (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
   entity_id VARCHAR(32) NOT NULL,
   alias VARCHAR(500) NOT NULL,
   alias_type VARCHAR(32) NOT NULL,
@@ -331,6 +333,7 @@ CREATE TABLE IF NOT EXISTS report_graph_relation_mention (
 CREATE TABLE IF NOT EXISTS report_graph_event (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
   event_type VARCHAR(64) NOT NULL,
   title VARCHAR(500) NOT NULL,
   time_start DATETIME NULL,
@@ -377,6 +380,7 @@ CREATE TABLE IF NOT EXISTS report_graph_evidence (
 CREATE TABLE IF NOT EXISTS report_graph_assertion (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
   subject_entity_id VARCHAR(32) NOT NULL,
   predicate_id VARCHAR(32) NOT NULL,
   object_entity_id VARCHAR(32) NULL,
@@ -414,7 +418,8 @@ CREATE TABLE IF NOT EXISTS report_graph_assertion (
   created_at DATETIME NOT NULL,
   updated_at DATETIME NOT NULL,
   PRIMARY KEY (id),
-  CONSTRAINT uq_report_graph_assertion_key UNIQUE (space_id, assertion_key),
+  CONSTRAINT uq_report_graph_assertion_key
+    UNIQUE (space_id, graph_id, assertion_key),
   CONSTRAINT fk_report_graph_assertion_subject
     FOREIGN KEY (subject_entity_id) REFERENCES report_graph_entity (id),
   CONSTRAINT fk_report_graph_assertion_predicate
@@ -486,6 +491,7 @@ CREATE TABLE IF NOT EXISTS report_graph_assertion_relation_mention (
 CREATE TABLE IF NOT EXISTS report_graph_event_alignment (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
   source_event_id VARCHAR(32) NOT NULL,
   target_event_id VARCHAR(32) NOT NULL,
   same_event BOOL NOT NULL,
@@ -517,6 +523,7 @@ CREATE TABLE IF NOT EXISTS report_graph_event_alignment_evidence (
 CREATE TABLE IF NOT EXISTS report_graph_entity_resolution_candidate (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
   source_entity_id VARCHAR(32) NOT NULL,
   candidate_entity_id VARCHAR(32) NOT NULL,
   `rank` INTEGER NOT NULL,
@@ -539,6 +546,7 @@ CREATE TABLE IF NOT EXISTS report_graph_entity_resolution_candidate (
 CREATE TABLE IF NOT EXISTS report_graph_entity_resolution_decision (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
   source_entity_id VARCHAR(32) NOT NULL,
   selected_entity_id VARCHAR(32) NULL,
   decision VARCHAR(32) NOT NULL,
@@ -562,6 +570,7 @@ CREATE TABLE IF NOT EXISTS report_graph_entity_resolution_decision (
 CREATE TABLE IF NOT EXISTS report_graph_entity_merge_history (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
   source_entity_id VARCHAR(32) NOT NULL,
   target_entity_id VARCHAR(32) NOT NULL,
   reason TEXT NOT NULL,
@@ -576,6 +585,7 @@ CREATE TABLE IF NOT EXISTS report_graph_entity_merge_history (
 CREATE TABLE IF NOT EXISTS report_graph_entity_split_history (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
   source_entity_id VARCHAR(32) NOT NULL,
   new_entity_id VARCHAR(32) NOT NULL,
   mention_ids JSON NOT NULL,

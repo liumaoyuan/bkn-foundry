@@ -1,13 +1,17 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
+import logging
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
-from ..model_access import MODEL_API_URL, auth_headers, default_model_status
-
+from ..model_access import (
+    STRUCTURED_MODEL_API_URL,
+    auth_headers,
+    default_model_status,
+)
 
 SYSTEM_PROMPT = """你是报文知识与事件图谱抽取器。
 严格返回一个 JSON 对象，字段只能是 mentions、relations、events。
@@ -15,6 +19,8 @@ SYSTEM_PROMPT = """你是报文知识与事件图谱抽取器。
 每个实体提及必须带 evidence.quote、char_start、char_end，且 quote 必须与输入文本对应区间完全一致。
 关系必须引用 mentions 中的 mention_id，不得创建正式实体 ID。
 保留否定、计划、可能性、转述和来源立场。不得输出 Markdown 或解释文字。"""
+
+logger = logging.getLogger(__name__)
 
 
 class PlatformModelUnavailable(RuntimeError):
@@ -81,14 +87,12 @@ class OpenAICompatibleStructuredRunner:
     ) -> dict[str, Any]:
         owns_client = self._client is None
         client = self._client or httpx.Client(timeout=httpx.Timeout(180, connect=10))
-        headers = auth_headers(self.access_token)
         system_content = SYSTEM_PROMPT
         if self.rules:
             system_content += (
                 "\n\n以下规则为用户指定或平台默认的当前有效抽取方案。"
                 "用户规则优先，未覆盖处再使用默认口径。规则与基础 JSON 契约冲突时，"
-                "以基础 JSON 契约和证据一致性要求为准：\n\n"
-                + self.rules[:120_000]
+                "以基础 JSON 契约和证据一致性要求为准：\n\n" + self.rules[:120_000]
             )
         payload: dict[str, Any] = {
             "messages": [
@@ -116,31 +120,108 @@ class OpenAICompatibleStructuredRunner:
                 "schema": schema,
             },
         }
-        try:
-            response = client.post(MODEL_API_URL, headers=headers, json=payload)
+
+        def call_model(
+            *,
+            thinking_mode: str,
+            max_tokens: int,
+        ) -> tuple[dict[str, Any], dict[str, Any], str]:
+            request_payload = {
+                **payload,
+                "max_tokens": max_tokens,
+            }
+            headers = auth_headers(self.access_token)
+            headers["x-bkn-model-thinking-mode"] = thinking_mode
+            response = client.post(
+                STRUCTURED_MODEL_API_URL,
+                headers=headers,
+                json=request_payload,
+            )
             if response.status_code == 400 and "response_format" in response.text:
-                payload.pop("response_format", None)
-                response = client.post(MODEL_API_URL, headers=headers, json=payload)
+                request_payload.pop("response_format", None)
+                response = client.post(
+                    STRUCTURED_MODEL_API_URL,
+                    headers=headers,
+                    json=request_payload,
+                )
             if response.is_error:
                 raise RuntimeError(
                     f"模型抽取 HTTP {response.status_code}: {response.text[:500]}"
                 )
             data = response.json()
-            content = (
-                data.get("choices", [{}])[0]
-                .get("message", {})
-                .get("content", "")
-            )
+            choice = (data.get("choices") or [{}])[0]
+            content = (choice.get("message") or {}).get("content") or ""
             if isinstance(content, list):
                 content = "".join(
-                    str(item.get("text", ""))
-                    if isinstance(item, dict)
-                    else str(item)
+                    str(item.get("text", "")) if isinstance(item, dict) else str(item)
                     for item in content
                 )
-            parsed = json.loads(content)
-            if not isinstance(parsed, dict):
-                raise RuntimeError("模型输出根节点必须是 JSON 对象")
+            return data, choice, str(content).strip()
+
+        def parse_content(content: str) -> dict[str, Any] | None:
+            if content.startswith("```"):
+                lines = content.splitlines()
+                if len(lines) >= 3 and lines[-1].strip() == "```":
+                    content = "\n".join(lines[1:-1]).strip()
+            if not content:
+                return None
+            try:
+                parsed = json.loads(content)
+            except json.JSONDecodeError:
+                return None
+            return parsed if isinstance(parsed, dict) else None
+
+        try:
+            try:
+                data, choice, content = call_model(
+                    thinking_mode="enabled",
+                    max_tokens=16384,
+                )
+                parsed = parse_content(content)
+            # Any provider error must fall through to the non-thinking retry.
+            except Exception as thinking_error:  # noqa: BLE001
+                thinking_error_message = str(thinking_error)
+                data = {}
+                choice = {}
+                parsed = None
+            else:
+                thinking_error_message = ""
+
+            if parsed is None:
+                logger.warning(
+                    "Structured extraction is retrying with thinking disabled: %s",
+                    (
+                        thinking_error_message
+                        or "thinking-mode response did not contain valid JSON"
+                    )[:500],
+                )
+                try:
+                    data, choice, content = call_model(
+                        thinking_mode="disabled",
+                        max_tokens=8192,
+                    )
+                    parsed = parse_content(content)
+                except Exception as fallback_error:
+                    detail = (
+                        f"；思考模式失败：{thinking_error_message}"
+                        if thinking_error_message
+                        else ""
+                    )
+                    raise RuntimeError(
+                        f"模型抽取在关闭思考后仍失败：{fallback_error}{detail}"
+                    ) from fallback_error
+
+            if parsed is None:
+                detail = (
+                    f"；思考模式失败：{thinking_error_message}"
+                    if thinking_error_message
+                    else ""
+                )
+                raise RuntimeError(
+                    "模型未返回有效 JSON "
+                    f"(finish_reason={choice.get('finish_reason', '')}, "
+                    f"usage={data.get('usage', {})}){detail}"
+                )
             return parsed
         finally:
             if owns_client:
@@ -172,6 +253,7 @@ class OpenAICompatibleEntityReranker:
         owns_client = self._client is None
         client = self._client or httpx.Client(timeout=httpx.Timeout(90, connect=10))
         headers = auth_headers(self.access_token)
+        headers["x-bkn-model-thinking-mode"] = "disabled"
         rerank_prompt = (
             "你是实体对齐重排器。仅输出 JSON："
             '{"scores":{"entity_id":0到1的分数},"reason":"简短理由"}。'
@@ -206,27 +288,26 @@ class OpenAICompatibleEntityReranker:
             "model_id": self.model_id or self.model_name,
         }
         try:
-            response = client.post(MODEL_API_URL, headers=headers, json=payload)
+            response = client.post(
+                STRUCTURED_MODEL_API_URL,
+                headers=headers,
+                json=payload,
+            )
             if response.is_error:
                 raise RuntimeError(
                     f"实体重排 HTTP {response.status_code}: {response.text[:500]}"
                 )
             data = response.json()
-            content = (
-                data.get("choices", [{}])[0]
-                .get("message", {})
-                .get("content", "")
-            )
+            content = (data.get("choices", [{}])[0].get("message") or {}).get(
+                "content"
+            ) or ""
             parsed = json.loads(content)
             if not isinstance(parsed, dict) or not isinstance(
                 parsed.get("scores"),
                 dict,
             ):
-                raise RuntimeError("实体重排输出缺少 scores")
-            allowed = {
-                str(item.get("entity_id"))
-                for item in candidates
-            }
+                raise TypeError("实体重排输出缺少 scores")
+            allowed = {str(item.get("entity_id")) for item in candidates}
             return {
                 "scores": {
                     key: value

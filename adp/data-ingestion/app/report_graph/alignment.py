@@ -169,6 +169,7 @@ def _bm25_scores(
 def _entity_aliases(
     db: Session,
     space_id: str,
+    graph_id: str,
     entity_ids: Iterable[str],
 ) -> dict[str, list[str]]:
     ids = list(entity_ids)
@@ -178,6 +179,7 @@ def _entity_aliases(
     for alias in db.scalars(
         select(EntityAlias).where(
             EntityAlias.space_id == space_id,
+            EntityAlias.graph_id == graph_id,
             EntityAlias.entity_id.in_(ids),
             EntityAlias.review_status == "approved",
         )
@@ -190,6 +192,7 @@ def align_entity(
     db: Session,
     *,
     space_id: str,
+    graph_id: str = "default",
     surface: str,
     entity_type: str,
     extraction_confidence: float,
@@ -201,6 +204,7 @@ def align_entity(
         db.scalars(
             select(Entity).where(
                 Entity.space_id == space_id,
+                Entity.graph_id == graph_id,
                 Entity.entity_type == entity_type,
                 Entity.deleted_at.is_(None),
             )
@@ -210,7 +214,12 @@ def align_entity(
         (item for item in entities if item.canonical_key == canonical_key),
         None,
     )
-    aliases = _entity_aliases(db, space_id, (item.id for item in entities))
+    aliases = _entity_aliases(
+        db,
+        space_id,
+        graph_id,
+        (item.id for item in entities),
+    )
     alias_exact = next(
         (
             item
@@ -230,6 +239,7 @@ def align_entity(
         db.add(
             EntityResolutionCandidate(
                 space_id=space_id,
+                graph_id=graph_id,
                 source_entity_id=entity.id,
                 candidate_entity_id=entity.id,
                 rank=1,
@@ -250,6 +260,7 @@ def align_entity(
         db.add(
             EntityResolutionDecision(
                 space_id=space_id,
+                graph_id=graph_id,
                 source_entity_id=entity.id,
                 selected_entity_id=entity.id,
                 decision="auto_merge",
@@ -351,6 +362,7 @@ def align_entity(
             db.add(
                 EntityResolutionCandidate(
                     space_id=space_id,
+                    graph_id=graph_id,
                     source_entity_id=entity.id,
                     candidate_entity_id=candidate["entity"].id,
                     rank=rank,
@@ -371,6 +383,7 @@ def align_entity(
         db.add(
             EntityResolutionDecision(
                 space_id=space_id,
+                graph_id=graph_id,
                 source_entity_id=entity.id,
                 selected_entity_id=entity.id,
                 decision="auto_merge",
@@ -391,6 +404,7 @@ def align_entity(
     review_status = "approved" if status == "active" else "pending"
     entity = Entity(
         space_id=space_id,
+        graph_id=graph_id,
         entity_type=entity_type,
         canonical_name=surface,
         canonical_key=canonical_key,
@@ -405,6 +419,7 @@ def align_entity(
         db.add(
             EntityResolutionCandidate(
                 space_id=space_id,
+                graph_id=graph_id,
                 source_entity_id=entity.id,
                 candidate_entity_id=candidate["entity"].id,
                 rank=rank,
@@ -433,6 +448,7 @@ def align_entity(
     db.add(
         EntityResolutionDecision(
             space_id=space_id,
+            graph_id=graph_id,
             source_entity_id=entity.id,
             selected_entity_id=best["entity"].id if best else None,
             decision=decision,
@@ -459,6 +475,7 @@ def ensure_alias(
     db: Session,
     *,
     space_id: str,
+    graph_id: str = "default",
     entity: Entity,
     surface: str,
     confidence: float,
@@ -471,6 +488,7 @@ def ensure_alias(
         select(EntityAlias.id)
         .where(
             EntityAlias.space_id == space_id,
+            EntityAlias.graph_id == graph_id,
             EntityAlias.entity_id == entity.id,
             EntityAlias.alias == surface,
         )
@@ -484,6 +502,7 @@ def ensure_alias(
     db.add(
         EntityAlias(
             space_id=space_id,
+            graph_id=graph_id,
             entity_id=entity.id,
             alias=surface,
             alias_type=alias_type,
@@ -563,6 +582,7 @@ def align_event(
     db: Session,
     *,
     space_id: str,
+    graph_id: str = "default",
     event_type: str,
     title: str,
     time_start: datetime | None,
@@ -575,6 +595,7 @@ def align_event(
 ) -> EventAlignmentResult:
     proposed = ReportEvent(
         space_id=space_id,
+        graph_id=graph_id,
         event_type=event_type,
         title=title,
         time_start=time_start,
@@ -594,6 +615,7 @@ def align_event(
             select(ReportEvent)
             .where(
                 ReportEvent.space_id == space_id,
+                ReportEvent.graph_id == graph_id,
                 ReportEvent.event_type == event_type,
                 ReportEvent.id != proposed.id,
                 ReportEvent.deleted_at.is_(None),
@@ -659,6 +681,7 @@ def align_event(
     }
     alignment = EventAlignment(
         space_id=space_id,
+        graph_id=graph_id,
         source_event_id=proposed.id,
         target_event_id=event.id,
         same_event=True,

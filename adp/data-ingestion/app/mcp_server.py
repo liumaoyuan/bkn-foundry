@@ -32,6 +32,8 @@ SERVER_INSTRUCTIONS = """
 必须先生成批量计划并等待用户确认，再执行批次。Excel 必须按 Sheet 拆分。
 所有写入工具都需要人工批准。不要自行猜测文件路径、数据集 ID、数据源 ID
 或管线代码，也不要在无匹配路由时把混合文件写入同一数据集。
+报文图谱只向用户展示数据空间、物理数据库和图谱库名称，不展示或索要内部 graph_id。
+存储位置由 Agent 页面选择并确认；写工具调用后由系统审批卡完成人工批准。
 """.strip()
 
 
@@ -872,6 +874,43 @@ def run_user_pipeline(
 
 
 @mcp.tool()
+def get_report_graph_storage_target() -> dict[str, Any]:
+    """读取本次 Agent 会话将写入的数据空间、物理数据库和图谱库。"""
+    space_id = os.getenv("DATA_INGESTION_SPACE_ID", "default").strip() or "default"
+    graph_id = os.getenv("DATA_INGESTION_GRAPH_ID", "default").strip() or "default"
+    spaces = _request("GET", "/api/spaces", timeout=20)
+    collections = _request("GET", "/api/report-graph/graph-collections", timeout=20)
+    space = next(
+        (item for item in spaces if str(item.get("id") or "") == space_id),
+        None,
+    )
+    graph = next(
+        (item for item in collections if str(item.get("id") or "") == graph_id),
+        None,
+    )
+    if space is None:
+        raise LookupError("当前数据空间不存在")
+    if graph is None:
+        raise LookupError("当前图谱库不存在")
+    return {
+        "space": {
+            "name": str(space.get("name") or ""),
+            "database_label": str(space.get("database_label") or ""),
+        },
+        "graph_library": {
+            "name": str(graph.get("name") or ""),
+            "report_count": int(graph.get("report_count") or 0),
+        },
+        "storage": {
+            "metadata_table": "report_graph_collection",
+            "report_tables": "report_graph_report 及关联的 report_graph_* 表",
+            "isolation": "不同图谱库中的实体、关系事实和事件独立存储并分别消歧",
+        },
+        "confirmation_required": True,
+    }
+
+
+@mcp.tool()
 def report_graph_capabilities() -> dict[str, Any]:
     """读取报文图谱支持的格式、抽取阶段、审核与图投影能力。"""
     return _request("GET", "/api/report-graph/capabilities", timeout=20)
@@ -974,6 +1013,7 @@ def ingest_report_file(
 ) -> dict[str, Any]:
     """
     把允许目录中的 TXT、MD、DOCX 或 PDF 报文提交到 report_graph_standard。
+    目标图谱库由用户在页面确认，并通过当前 Agent 会话内部传递。
     extraction_mode=auto 时优先使用当前用户规则和平台默认 LLM，
     模型不可用或失败时回退到内置规则；extraction_mode=model 时强制使用模型。
     """

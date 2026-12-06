@@ -13,6 +13,12 @@ import httpx
 from .config import MODEL_API_URL, MODEL_MANAGER_URL
 
 
+STRUCTURED_MODEL_API_URL = MODEL_API_URL.replace(
+    "/api/mf-model-api/",
+    "/api/private/mf-model-api/",
+)
+
+
 def auth_headers(access_token: str) -> dict[str, str]:
     headers = {
         "Accept-Language": "zh-CN",
@@ -26,9 +32,7 @@ def auth_headers(access_token: str) -> dict[str, str]:
 async def default_model_status(access_token: str) -> dict[str, Any]:
     headers = auth_headers(access_token)
     try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(5, connect=3)
-        ) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(5, connect=3)) as client:
             response = await client.get(
                 f"{MODEL_MANAGER_URL}/api/mf-model-manager/v1/llm/list",
                 params={
@@ -43,9 +47,7 @@ async def default_model_status(access_token: str) -> dict[str, Any]:
                 headers=headers,
             )
         if response.status_code != 200:
-            raise RuntimeError(
-                f"model manager returned HTTP {response.status_code}"
-            )
+            raise RuntimeError(f"model manager returned HTTP {response.status_code}")
         payload = response.json()
         models = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(models, list):
@@ -63,7 +65,9 @@ async def default_model_status(access_token: str) -> dict[str, Any]:
             "configured": default is not None,
             "managed_by": "model-resources",
             "default_model_id": str(default.get("model_id") or "") if default else "",
-            "default_model_name": str(default.get("model_name") or "") if default else "",
+            "default_model_name": str(default.get("model_name") or "")
+            if default
+            else "",
         }
     except Exception as error:
         return {
@@ -90,9 +94,7 @@ async def post_chat_completion(
             detail: Any = response.json()
         except ValueError:
             detail = response.text
-        raise RuntimeError(
-            f"model API returned HTTP {response.status_code}: {detail}"
-        )
+        raise RuntimeError(f"model API returned HTTP {response.status_code}: {detail}")
     data = response.json()
     if not isinstance(data, dict):
         raise RuntimeError("model API returned an invalid response")

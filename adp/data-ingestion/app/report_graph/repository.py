@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import hashlib
 from typing import Any, Iterable
 
 import httpx
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..models import utc_now
@@ -29,18 +30,24 @@ from .models import (
     Entity,
     EntityAlias,
     EntityMention,
+    EntityMentionEvidence,
     EntityMergeHistory,
+    EntityResolutionCandidate,
     EntityResolutionDecision,
     EntitySplitHistory,
     Evidence,
     ExtractionRun,
+    EventAlignment,
+    EventAlignmentEvidence,
     GraphDeadLetter,
     GraphOutbox,
     GraphProjectionVersion,
+    GraphSyncState,
     HardCase,
     Predicate,
     RelationLexicon,
     RelationMention,
+    RelationMentionEvidence,
     Report,
     ReportAcl,
     ReportChunk,
@@ -456,6 +463,7 @@ def list_reports(
                 .join(EntityMention, EntityMention.entity_id == Entity.id)
                 .where(
                     Entity.space_id == space_id,
+                    Entity.graph_id == report.graph_id,
                     Entity.deleted_at.is_(None),
                     Entity.review_status == "pending",
                     EntityMention.report_id == report.id,
@@ -472,6 +480,7 @@ def list_reports(
                 )
                 .where(
                     Assertion.space_id == space_id,
+                    Assertion.graph_id == report.graph_id,
                     Assertion.deleted_at.is_(None),
                     Assertion.status == "review",
                     ReportVersion.report_id == report.id,
@@ -483,11 +492,13 @@ def list_reports(
             db.scalar(
                 select(func.count(ReportEvent.id)).where(
                     ReportEvent.space_id == space_id,
+                    ReportEvent.graph_id == report.graph_id,
                     ReportEvent.deleted_at.is_(None),
                     ReportEvent.review_status == "pending",
                     ReportEvent.id.in_(
                         select(Assertion.event_id).where(
                             Assertion.space_id == space_id,
+                            Assertion.graph_id == report.graph_id,
                             Assertion.deleted_at.is_(None),
                             Assertion.report_version_id.in_(
                                 select(ReportVersion.id).where(
@@ -589,7 +600,10 @@ def report_detail(
                 ReportVersion,
                 ReportVersion.id == Assertion.report_version_id,
             )
-            .where(ReportVersion.report_id == report.id)
+            .where(
+                ReportVersion.report_id == report.id,
+                Assertion.graph_id == report.graph_id,
+            )
             .order_by(Assertion.occurred_at.desc(), Assertion.created_at.desc())
             .limit(500)
         ).all()
@@ -604,6 +618,7 @@ def report_detail(
             )
             .where(
                 ReportVersion.report_id == report.id,
+                Assertion.graph_id == report.graph_id,
                 ReportEvent.deleted_at.is_(None),
             )
             .distinct()
@@ -634,6 +649,7 @@ def report_detail(
             .join(EntityMention, EntityMention.entity_id == Entity.id)
             .where(
                 Entity.space_id == space_id,
+                Entity.graph_id == report.graph_id,
                 Entity.deleted_at.is_(None),
                 Entity.review_status == "pending",
                 EntityMention.report_id == report.id,
@@ -717,6 +733,806 @@ def report_detail(
     }
 
 
+def delete_report(
+    db: Session,
+    *,
+    space_id: str,
+    report_id: str,
+    viewer: Viewer,
+) -> dict[str, Any]:
+    report = get_report(
+        db,
+        space_id=space_id,
+        report_id=report_id,
+        viewer=viewer,
+    )
+    if not viewer.is_admin and report.owner_subject != viewer.subject:
+        raise PermissionError("只能删除自己拥有的报文")
+
+    versions = list(
+        db.scalars(
+            select(ReportVersion).where(ReportVersion.report_id == report.id)
+        ).all()
+    )
+    version_ids = {item.id for item in versions}
+    report_document_version = (
+        max(
+            (item.version_number for item in versions),
+            default=1,
+        )
+        + 1
+    )
+    runs = list(
+        db.scalars(
+            select(ExtractionRun).where(ExtractionRun.report_id == report.id)
+        ).all()
+    )
+    run_ids = {item.id for item in runs}
+    chunks = list(
+        db.scalars(select(ReportChunk).where(ReportChunk.report_id == report.id)).all()
+    )
+    chunk_ids = {item.id for item in chunks}
+    evidence = list(
+        db.scalars(select(Evidence).where(Evidence.report_id == report.id)).all()
+    )
+    evidence_ids = {item.id for item in evidence}
+    mentions = list(
+        db.scalars(
+            select(EntityMention).where(EntityMention.report_id == report.id)
+        ).all()
+    )
+    mention_ids = {item.id for item in mentions}
+    relation_mentions = list(
+        db.scalars(
+            select(RelationMention).where(RelationMention.report_id == report.id)
+        ).all()
+    )
+    relation_mention_ids = {item.id for item in relation_mentions}
+    assertions = list(
+        db.scalars(
+            select(Assertion)
+            .join(
+                ReportVersion,
+                ReportVersion.id == Assertion.report_version_id,
+            )
+            .where(ReportVersion.report_id == report.id)
+        ).all()
+    )
+    assertion_versions = {item.id: item.version for item in assertions}
+    event_ids = {item.event_id for item in assertions if item.event_id}
+    events = list(
+        db.scalars(select(ReportEvent).where(ReportEvent.id.in_(event_ids))).all()
+        if event_ids
+        else []
+    )
+    event_versions = {item.id: item.version for item in events}
+    alignments = list(
+        db.scalars(
+            select(EventAlignment).where(
+                or_(
+                    EventAlignment.source_event_id.in_(event_ids),
+                    EventAlignment.target_event_id.in_(event_ids),
+                )
+            )
+        ).all()
+        if event_ids
+        else []
+    )
+    alignment_ids = {item.id for item in alignments}
+
+    owned_target_ids = {
+        report.id,
+        *version_ids,
+        *run_ids,
+        *chunk_ids,
+        *evidence_ids,
+        *mention_ids,
+        *relation_mention_ids,
+    }
+    if owned_target_ids:
+        db.execute(
+            delete(ReviewDecision).where(ReviewDecision.target_id.in_(owned_target_ids))
+        )
+        db.execute(
+            delete(HardCase).where(
+                or_(
+                    HardCase.report_id == report.id,
+                    HardCase.target_id.in_(owned_target_ids),
+                )
+            )
+        )
+    if alignment_ids or evidence_ids:
+        db.execute(
+            delete(EventAlignmentEvidence).where(
+                or_(
+                    EventAlignmentEvidence.alignment_id.in_(alignment_ids),
+                    EventAlignmentEvidence.evidence_id.in_(evidence_ids),
+                )
+            )
+        )
+    if alignment_ids:
+        db.execute(delete(EventAlignment).where(EventAlignment.id.in_(alignment_ids)))
+    if relation_mention_ids:
+        db.execute(
+            delete(AssertionRelationMention).where(
+                AssertionRelationMention.relation_mention_id.in_(relation_mention_ids)
+            )
+        )
+    if evidence_ids:
+        db.execute(
+            delete(AssertionEvidence).where(
+                AssertionEvidence.evidence_id.in_(evidence_ids)
+            )
+        )
+    if relation_mention_ids or evidence_ids:
+        db.execute(
+            delete(RelationMentionEvidence).where(
+                or_(
+                    RelationMentionEvidence.relation_mention_id.in_(
+                        relation_mention_ids
+                    ),
+                    RelationMentionEvidence.evidence_id.in_(evidence_ids),
+                )
+            )
+        )
+    if relation_mention_ids:
+        db.execute(
+            delete(RelationMention).where(RelationMention.id.in_(relation_mention_ids))
+        )
+    if mention_ids or evidence_ids:
+        db.execute(
+            delete(EntityMentionEvidence).where(
+                or_(
+                    EntityMentionEvidence.mention_id.in_(mention_ids),
+                    EntityMentionEvidence.evidence_id.in_(evidence_ids),
+                )
+            )
+        )
+    if mention_ids:
+        db.execute(delete(EntityMention).where(EntityMention.id.in_(mention_ids)))
+    if evidence_ids:
+        db.execute(delete(Evidence).where(Evidence.id.in_(evidence_ids)))
+    db.flush()
+
+    orphan_assertion_ids: set[str] = set()
+    retained_assertion_ids: set[str] = set()
+    for assertion in assertions:
+        remaining_evidence_ids = list(
+            db.scalars(
+                select(AssertionEvidence.evidence_id).where(
+                    AssertionEvidence.assertion_id == assertion.id
+                )
+            ).all()
+        )
+        if not remaining_evidence_ids:
+            orphan_assertion_ids.add(assertion.id)
+            continue
+        retained_assertion_ids.add(assertion.id)
+        remaining_evidence = db.get(Evidence, remaining_evidence_ids[0])
+        remaining_chunk = (
+            db.get(ReportChunk, remaining_evidence.chunk_id)
+            if remaining_evidence is not None
+            else None
+        )
+        if remaining_chunk is not None:
+            assertion.report_version_id = remaining_chunk.report_version_id
+            assertion.extraction_run_id = remaining_chunk.extraction_run_id
+        remaining_mentions = list(
+            db.scalars(
+                select(RelationMention)
+                .join(
+                    AssertionRelationMention,
+                    AssertionRelationMention.relation_mention_id == RelationMention.id,
+                )
+                .where(AssertionRelationMention.assertion_id == assertion.id)
+            ).all()
+        )
+        assertion.evidence_count = len(remaining_evidence_ids)
+        assertion.support_count = sum(
+            1 for item in remaining_mentions if item.modality != "denied"
+        )
+        assertion.contradict_count = sum(
+            1 for item in remaining_mentions if item.modality == "denied"
+        )
+    if orphan_assertion_ids:
+        db.execute(
+            delete(ReviewDecision).where(
+                ReviewDecision.target_id.in_(orphan_assertion_ids)
+            )
+        )
+        db.execute(delete(HardCase).where(HardCase.target_id.in_(orphan_assertion_ids)))
+        db.execute(
+            delete(AssertionRole).where(
+                AssertionRole.assertion_id.in_(orphan_assertion_ids)
+            )
+        )
+        db.execute(
+            delete(AssertionEvidence).where(
+                AssertionEvidence.assertion_id.in_(orphan_assertion_ids)
+            )
+        )
+        db.execute(
+            delete(AssertionRelationMention).where(
+                AssertionRelationMention.assertion_id.in_(orphan_assertion_ids)
+            )
+        )
+        db.execute(delete(Assertion).where(Assertion.id.in_(orphan_assertion_ids)))
+    if chunk_ids:
+        db.execute(delete(ReportChunk).where(ReportChunk.id.in_(chunk_ids)))
+    if run_ids:
+        db.execute(delete(ExtractionRun).where(ExtractionRun.id.in_(run_ids)))
+    if version_ids:
+        db.execute(delete(ReportVersion).where(ReportVersion.id.in_(version_ids)))
+    db.execute(delete(ReportAcl).where(ReportAcl.report_id == report.id))
+    db.flush()
+
+    candidate_events = list(
+        db.scalars(
+            select(ReportEvent).where(
+                ReportEvent.space_id == space_id,
+                ReportEvent.graph_id == report.graph_id,
+                ReportEvent.deleted_at.is_(None),
+            )
+        ).all()
+    )
+    event_versions.update({item.id: item.version for item in candidate_events})
+    orphan_events: set[str] = set()
+    for event in candidate_events:
+        event_id = event.id
+        still_used = db.scalar(
+            select(func.count(Assertion.id)).where(Assertion.event_id == event_id)
+        )
+        if not still_used:
+            orphan_events.add(event_id)
+    if orphan_events:
+        remaining_alignment_ids = set(
+            db.scalars(
+                select(EventAlignment.id).where(
+                    or_(
+                        EventAlignment.source_event_id.in_(orphan_events),
+                        EventAlignment.target_event_id.in_(orphan_events),
+                    )
+                )
+            ).all()
+        )
+        if remaining_alignment_ids:
+            db.execute(
+                delete(EventAlignmentEvidence).where(
+                    EventAlignmentEvidence.alignment_id.in_(remaining_alignment_ids)
+                )
+            )
+            db.execute(
+                delete(EventAlignment).where(
+                    EventAlignment.id.in_(remaining_alignment_ids)
+                )
+            )
+        db.execute(
+            delete(ReviewDecision).where(ReviewDecision.target_id.in_(orphan_events))
+        )
+        db.execute(delete(HardCase).where(HardCase.target_id.in_(orphan_events)))
+        db.execute(delete(ReportEvent).where(ReportEvent.id.in_(orphan_events)))
+
+    remaining_events = list(
+        item for item in candidate_events if item.id not in orphan_events
+    )
+    participant_entity_ids = {
+        entity_id
+        for event in remaining_events
+        for entity_id in (event.participant_entity_ids or [])
+    }
+    candidate_entities = list(
+        db.scalars(
+            select(Entity).where(
+                Entity.space_id == space_id,
+                Entity.graph_id == report.graph_id,
+                Entity.deleted_at.is_(None),
+            )
+        ).all()
+    )
+    orphan_entities: set[str] = set()
+    for entity in candidate_entities:
+        entity_id = entity.id
+        still_mentioned = db.scalar(
+            select(func.count(EntityMention.id)).where(
+                EntityMention.entity_id == entity_id
+            )
+        )
+        still_related = db.scalar(
+            select(func.count(Assertion.id)).where(
+                or_(
+                    Assertion.subject_entity_id == entity_id,
+                    Assertion.object_entity_id == entity_id,
+                    Assertion.speaker_entity_id == entity_id,
+                )
+            )
+        )
+        still_in_role = db.scalar(
+            select(func.count(AssertionRole.id)).where(
+                AssertionRole.entity_id == entity_id
+            )
+        )
+        still_located = db.scalar(
+            select(func.count(ReportEvent.id)).where(
+                ReportEvent.location_entity_id == entity_id
+            )
+        )
+        still_redirect_target = db.scalar(
+            select(func.count(Entity.id)).where(Entity.redirect_to_id == entity_id)
+        )
+        if (
+            not still_mentioned
+            and not still_related
+            and not still_in_role
+            and not still_located
+            and not still_redirect_target
+            and entity_id not in participant_entity_ids
+        ):
+            orphan_entities.add(entity_id)
+    aliases = list(
+        db.scalars(
+            select(EntityAlias).where(EntityAlias.entity_id.in_(orphan_entities))
+        ).all()
+        if orphan_entities
+        else []
+    )
+    alias_ids = {item.id for item in aliases}
+    orphan_entity_rows = list(
+        db.scalars(select(Entity).where(Entity.id.in_(orphan_entities))).all()
+        if orphan_entities
+        else []
+    )
+    orphan_entity_versions = {item.id: item.version + 1 for item in orphan_entity_rows}
+    if orphan_entities:
+        db.execute(
+            delete(ReviewDecision).where(ReviewDecision.target_id.in_(orphan_entities))
+        )
+        db.execute(delete(HardCase).where(HardCase.target_id.in_(orphan_entities)))
+        db.execute(
+            delete(EntityAlias).where(EntityAlias.entity_id.in_(orphan_entities))
+        )
+        db.execute(
+            delete(EntityResolutionCandidate).where(
+                or_(
+                    EntityResolutionCandidate.source_entity_id.in_(orphan_entities),
+                    EntityResolutionCandidate.candidate_entity_id.in_(orphan_entities),
+                )
+            )
+        )
+        db.execute(
+            delete(EntityResolutionDecision).where(
+                or_(
+                    EntityResolutionDecision.source_entity_id.in_(orphan_entities),
+                    EntityResolutionDecision.selected_entity_id.in_(orphan_entities),
+                )
+            )
+        )
+        db.execute(
+            delete(EntityMergeHistory).where(
+                or_(
+                    EntityMergeHistory.source_entity_id.in_(orphan_entities),
+                    EntityMergeHistory.target_entity_id.in_(orphan_entities),
+                )
+            )
+        )
+        db.execute(
+            delete(EntitySplitHistory).where(
+                or_(
+                    EntitySplitHistory.source_entity_id.in_(orphan_entities),
+                    EntitySplitHistory.new_entity_id.in_(orphan_entities),
+                )
+            )
+        )
+        db.execute(delete(Entity).where(Entity.id.in_(orphan_entities)))
+
+    time_point_ids: set[str] = set()
+    for assertion in assertions:
+        value = assertion.occurred_at or assertion.valid_from
+        if value is not None:
+            time_point_ids.add(
+                hashlib.sha256(
+                    (
+                        f"{space_id}:{assertion.graph_id}:{value.isoformat()}:"
+                        f"{assertion.time_granularity}"
+                    ).encode("utf-8")
+                ).hexdigest()[:16]
+            )
+    time_point_ids.update(
+        db.scalars(
+            select(GraphSyncState.aggregate_id).where(
+                GraphSyncState.space_id == space_id,
+                GraphSyncState.aggregate_type == "time_point",
+            )
+        ).all()
+    )
+    time_point_ids.update(
+        db.scalars(
+            select(GraphOutbox.aggregate_id).where(
+                GraphOutbox.space_id == space_id,
+                GraphOutbox.aggregate_type == "time_point",
+            )
+        ).all()
+    )
+    remaining_time_point_ids: set[str] = set()
+    for assertion in db.scalars(
+        select(Assertion).where(
+            Assertion.space_id == space_id,
+            Assertion.deleted_at.is_(None),
+        )
+    ).all():
+        value = assertion.occurred_at or assertion.valid_from
+        if value is None:
+            continue
+        remaining_time_point_ids.add(
+            hashlib.sha256(
+                (
+                    f"{space_id}:{assertion.graph_id}:{value.isoformat()}:"
+                    f"{assertion.time_granularity}"
+                ).encode("utf-8")
+            ).hexdigest()[:16]
+        )
+    orphan_time_point_ids = set(time_point_ids) - remaining_time_point_ids
+
+    sync_target_ids = {
+        *owned_target_ids,
+        *orphan_assertion_ids,
+        *orphan_events,
+        *orphan_entities,
+        *alias_ids,
+        *orphan_time_point_ids,
+    }
+    if sync_target_ids:
+        db.execute(
+            delete(GraphDeadLetter).where(
+                GraphDeadLetter.aggregate_id.in_(sync_target_ids)
+            )
+        )
+        db.execute(
+            delete(GraphOutbox).where(GraphOutbox.aggregate_id.in_(sync_target_ids))
+        )
+        db.execute(
+            delete(GraphSyncState).where(
+                GraphSyncState.aggregate_id.in_(sync_target_ids)
+            )
+        )
+
+    projection_version = current_projection_version(db, space_id=space_id)
+    projection_deletes: dict[tuple[str, str], int] = {
+        ("report", report.id): report_document_version,
+        **{("report_chunk", chunk_id): 2 for chunk_id in chunk_ids},
+        **{("evidence", evidence_id): 2 for evidence_id in evidence_ids},
+        **{
+            ("assertion", assertion_id): assertion_versions[assertion_id] + 1
+            for assertion_id in orphan_assertion_ids
+        },
+        **{
+            ("event", event_id): event_versions.get(event_id, 1) + 1
+            for event_id in orphan_events
+        },
+        **{
+            ("entity", entity_id): version
+            for entity_id, version in orphan_entity_versions.items()
+        },
+        **{("alias", alias_id): 2 for alias_id in alias_ids},
+        **{("time_point", time_id): 2 for time_id in orphan_time_point_ids},
+    }
+    for (aggregate_type, aggregate_id), version in projection_deletes.items():
+        db.add(
+            outbox_event(
+                space_id=space_id,
+                projection_version=projection_version,
+                aggregate_type=aggregate_type,
+                aggregate_id=aggregate_id,
+                operation="delete",
+                version=version,
+                payload={
+                    "space_id": space_id,
+                    "graph_id": report.graph_id,
+                    "id": aggregate_id,
+                    "kind": aggregate_type,
+                    "deleted": True,
+                },
+            )
+        )
+
+    source_uris = sorted(
+        {
+            value
+            for value in (
+                report.source_uri,
+                *(item.source_uri for item in versions),
+            )
+            if value
+        }
+    )
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.delete",
+        target_type="report",
+        target_id=report.id,
+        detail={
+            "title": report.title,
+            "reports": 1,
+            "versions": len(version_ids),
+            "evidence": len(evidence_ids),
+            "assertions": len(orphan_assertion_ids),
+            "retained_assertions": len(retained_assertion_ids),
+            "events": len(orphan_events),
+            "entities": len(orphan_entities),
+            "projection_deletes": len(projection_deletes),
+        },
+    )
+    db.delete(report)
+    db.commit()
+    return {
+        "deleted_report_id": report_id,
+        "deleted_entity_ids": sorted(orphan_entities),
+        "deleted_assertion_ids": sorted(orphan_assertion_ids),
+        "retained_assertion_ids": sorted(retained_assertion_ids),
+        "deleted_event_ids": sorted(orphan_events),
+        "deleted_evidence_ids": sorted(evidence_ids),
+        "deleted_chunk_ids": sorted(chunk_ids),
+        "projection_deletes": len(projection_deletes),
+        "source_uris": source_uris,
+    }
+
+
+def purge_orphan_graph_records(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str = "",
+) -> dict[str, int]:
+    """Remove graph records left behind by legacy soft-deleted reports."""
+    event_statement = select(ReportEvent).where(
+        ReportEvent.space_id == space_id,
+        ReportEvent.deleted_at.is_(None),
+    )
+    if graph_id:
+        event_statement = event_statement.where(ReportEvent.graph_id == graph_id)
+    events = list(db.scalars(event_statement).all())
+    referenced_event_ids = set(
+        db.scalars(
+            select(Assertion.event_id).where(
+                Assertion.space_id == space_id,
+                Assertion.event_id.is_not(None),
+            )
+        ).all()
+    )
+    orphan_events = [item for item in events if item.id not in referenced_event_ids]
+    if orphan_events:
+        orphan_event_ids = {item.id for item in orphan_events}
+        alignment_ids = set(
+            db.scalars(
+                select(EventAlignment.id).where(
+                    or_(
+                        EventAlignment.source_event_id.in_(orphan_event_ids),
+                        EventAlignment.target_event_id.in_(orphan_event_ids),
+                    )
+                )
+            ).all()
+        )
+        if alignment_ids:
+            db.execute(
+                delete(EventAlignmentEvidence).where(
+                    EventAlignmentEvidence.alignment_id.in_(alignment_ids)
+                )
+            )
+            db.execute(
+                delete(EventAlignment).where(EventAlignment.id.in_(alignment_ids))
+            )
+        db.execute(
+            delete(ReviewDecision).where(ReviewDecision.target_id.in_(orphan_event_ids))
+        )
+        db.execute(delete(HardCase).where(HardCase.target_id.in_(orphan_event_ids)))
+        db.execute(delete(ReportEvent).where(ReportEvent.id.in_(orphan_event_ids)))
+        db.flush()
+
+    remaining_event_statement = select(ReportEvent).where(
+        ReportEvent.space_id == space_id,
+        ReportEvent.deleted_at.is_(None),
+    )
+    if graph_id:
+        remaining_event_statement = remaining_event_statement.where(
+            ReportEvent.graph_id == graph_id
+        )
+    remaining_events = list(db.scalars(remaining_event_statement).all())
+    participant_entity_ids = {
+        entity_id
+        for event in remaining_events
+        for entity_id in (event.participant_entity_ids or [])
+    }
+    entity_statement = select(Entity).where(
+        Entity.space_id == space_id,
+        Entity.deleted_at.is_(None),
+    )
+    if graph_id:
+        entity_statement = entity_statement.where(Entity.graph_id == graph_id)
+    entities = list(db.scalars(entity_statement).all())
+    orphan_entities: list[Entity] = []
+    for entity in entities:
+        referenced = db.scalar(
+            select(func.count(EntityMention.id)).where(
+                EntityMention.entity_id == entity.id
+            )
+        )
+        related = db.scalar(
+            select(func.count(Assertion.id)).where(
+                or_(
+                    Assertion.subject_entity_id == entity.id,
+                    Assertion.object_entity_id == entity.id,
+                    Assertion.speaker_entity_id == entity.id,
+                )
+            )
+        )
+        in_role = db.scalar(
+            select(func.count(AssertionRole.id)).where(
+                AssertionRole.entity_id == entity.id
+            )
+        )
+        located = db.scalar(
+            select(func.count(ReportEvent.id)).where(
+                ReportEvent.location_entity_id == entity.id
+            )
+        )
+        redirected = db.scalar(
+            select(func.count(Entity.id)).where(Entity.redirect_to_id == entity.id)
+        )
+        if (
+            not referenced
+            and not related
+            and not in_role
+            and not located
+            and not redirected
+            and entity.id not in participant_entity_ids
+        ):
+            orphan_entities.append(entity)
+
+    alias_ids = set(
+        db.scalars(
+            select(EntityAlias.id).where(
+                EntityAlias.entity_id.in_([item.id for item in orphan_entities])
+            )
+        ).all()
+        if orphan_entities
+        else []
+    )
+    entity_ids = {item.id for item in orphan_entities}
+    if entity_ids:
+        db.execute(
+            delete(ReviewDecision).where(ReviewDecision.target_id.in_(entity_ids))
+        )
+        db.execute(delete(HardCase).where(HardCase.target_id.in_(entity_ids)))
+        db.execute(delete(EntityAlias).where(EntityAlias.entity_id.in_(entity_ids)))
+        db.execute(
+            delete(EntityResolutionCandidate).where(
+                or_(
+                    EntityResolutionCandidate.source_entity_id.in_(entity_ids),
+                    EntityResolutionCandidate.candidate_entity_id.in_(entity_ids),
+                )
+            )
+        )
+        db.execute(
+            delete(EntityResolutionDecision).where(
+                or_(
+                    EntityResolutionDecision.source_entity_id.in_(entity_ids),
+                    EntityResolutionDecision.selected_entity_id.in_(entity_ids),
+                )
+            )
+        )
+        db.execute(
+            delete(EntityMergeHistory).where(
+                or_(
+                    EntityMergeHistory.source_entity_id.in_(entity_ids),
+                    EntityMergeHistory.target_entity_id.in_(entity_ids),
+                )
+            )
+        )
+        db.execute(
+            delete(EntitySplitHistory).where(
+                or_(
+                    EntitySplitHistory.source_entity_id.in_(entity_ids),
+                    EntitySplitHistory.new_entity_id.in_(entity_ids),
+                )
+            )
+        )
+        db.execute(delete(Entity).where(Entity.id.in_(entity_ids)))
+
+    remaining_time_point_ids = set()
+    for assertion in db.scalars(
+        select(Assertion).where(
+            Assertion.space_id == space_id,
+            Assertion.deleted_at.is_(None),
+        )
+    ).all():
+        value = assertion.occurred_at or assertion.valid_from
+        if value is not None:
+            remaining_time_point_ids.add(
+                hashlib.sha256(
+                    (
+                        f"{space_id}:{assertion.graph_id}:{value.isoformat()}:"
+                        f"{assertion.time_granularity}"
+                    ).encode("utf-8")
+                ).hexdigest()[:16]
+            )
+    existing_time_point_ids = set(
+        db.scalars(
+            select(GraphSyncState.aggregate_id).where(
+                GraphSyncState.space_id == space_id,
+                GraphSyncState.aggregate_type == "time_point",
+            )
+        ).all()
+    )
+    existing_time_point_ids.update(
+        db.scalars(
+            select(GraphOutbox.aggregate_id).where(
+                GraphOutbox.space_id == space_id,
+                GraphOutbox.aggregate_type == "time_point",
+            )
+        ).all()
+    )
+    orphan_time_point_ids = existing_time_point_ids - remaining_time_point_ids
+
+    projection_deletes: dict[tuple[str, str], int] = {
+        ("event", item.id): item.version + 1 for item in orphan_events
+    }
+    projection_deletes.update(
+        {("entity", item.id): item.version + 1 for item in orphan_entities}
+    )
+    projection_deletes.update({("alias", alias_id): 2 for alias_id in alias_ids})
+    projection_deletes.update(
+        {("time_point", time_id): 2 for time_id in orphan_time_point_ids}
+    )
+    sync_target_ids = {
+        *[item.id for item in orphan_events],
+        *entity_ids,
+        *alias_ids,
+        *orphan_time_point_ids,
+    }
+    if sync_target_ids:
+        db.execute(
+            delete(GraphDeadLetter).where(
+                GraphDeadLetter.aggregate_id.in_(sync_target_ids)
+            )
+        )
+        db.execute(
+            delete(GraphOutbox).where(GraphOutbox.aggregate_id.in_(sync_target_ids))
+        )
+        db.execute(
+            delete(GraphSyncState).where(
+                GraphSyncState.aggregate_id.in_(sync_target_ids)
+            )
+        )
+
+    projection_version = current_projection_version(db, space_id=space_id)
+    for (aggregate_type, aggregate_id), version in projection_deletes.items():
+        db.add(
+            outbox_event(
+                space_id=space_id,
+                projection_version=projection_version,
+                aggregate_type=aggregate_type,
+                aggregate_id=aggregate_id,
+                operation="delete",
+                version=version,
+                payload={
+                    "space_id": space_id,
+                    "id": aggregate_id,
+                    "kind": aggregate_type,
+                    "deleted": True,
+                },
+            )
+        )
+    db.commit()
+    return {
+        "events": len(orphan_events),
+        "entities": len(orphan_entities),
+        "aliases": len(alias_ids),
+        "time_points": len(orphan_time_point_ids),
+        "projection_deletes": len(projection_deletes),
+    }
+
+
 def _serialize_mention(db: Session, mention: EntityMention) -> dict[str, Any]:
     entity = db.get(Entity, mention.entity_id) if mention.entity_id else None
     evidence = db.get(Evidence, mention.evidence_id)
@@ -793,6 +1609,7 @@ def _serialize_assertion(db: Session, assertion: Assertion) -> dict[str, Any]:
     ]
     return {
         "id": assertion.id,
+        "graph_id": assertion.graph_id,
         "subject_entity_id": assertion.subject_entity_id,
         "subject_name": subject.canonical_name if subject else "",
         "predicate_id": assertion.predicate_id,
@@ -838,6 +1655,7 @@ def _serialize_event(db: Session, event: ReportEvent) -> dict[str, Any]:
     ]
     return {
         "id": event.id,
+        "graph_id": event.graph_id,
         "event_type": event.event_type,
         "title": event.title,
         "time_start": _dt(event.time_start),
@@ -892,6 +1710,8 @@ def list_entities(
         Entity.space_id == space_id,
         Entity.deleted_at.is_(None),
     )
+    if graph_id:
+        statement = statement.where(Entity.graph_id == graph_id)
     if q.strip():
         pattern = f"%{q.strip()}%"
         statement = statement.where(
@@ -945,7 +1765,10 @@ def list_entities(
         aliases = list(
             db.scalars(
                 select(EntityAlias.alias)
-                .where(EntityAlias.entity_id == entity.id)
+                .where(
+                    EntityAlias.entity_id == entity.id,
+                    EntityAlias.graph_id == entity.graph_id,
+                )
                 .order_by(EntityAlias.created_at.asc())
                 .limit(50)
             ).all()
@@ -955,6 +1778,7 @@ def list_entities(
         ]
         relation_count_filters = [
             Assertion.space_id == space_id,
+            Assertion.graph_id == entity.graph_id,
             or_(
                 Assertion.subject_entity_id == entity.id,
                 Assertion.object_entity_id == entity.id,
@@ -981,6 +1805,7 @@ def list_entities(
         )
         entry = {
             "id": entity.id,
+            "graph_id": entity.graph_id,
             "entity_type": entity.entity_type,
             "canonical_name": entity.canonical_name,
             "canonical_key": entity.canonical_key,
@@ -1014,7 +1839,12 @@ def entity_detail(
     graph_id: str = "",
 ) -> dict[str, Any]:
     entity = db.get(Entity, entity_id)
-    if entity is None or entity.space_id != space_id or entity.deleted_at is not None:
+    if (
+        entity is None
+        or entity.space_id != space_id
+        or entity.deleted_at is not None
+        or (graph_id and entity.graph_id != graph_id)
+    ):
         raise LookupError("实体不存在")
     visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
     if graph_id:
@@ -1042,6 +1872,7 @@ def entity_detail(
         raise LookupError("实体不存在")
     assertion_filters = [
         Assertion.space_id == space_id,
+        Assertion.graph_id == entity.graph_id,
         or_(
             Assertion.subject_entity_id == entity.id,
             Assertion.object_entity_id == entity.id,
@@ -1064,14 +1895,20 @@ def entity_detail(
     aliases = list(
         db.scalars(
             select(EntityAlias)
-            .where(EntityAlias.entity_id == entity.id)
+            .where(
+                EntityAlias.entity_id == entity.id,
+                EntityAlias.graph_id == entity.graph_id,
+            )
             .order_by(EntityAlias.created_at.asc())
         ).all()
     )
     decisions = list(
         db.scalars(
             select(EntityResolutionDecision)
-            .where(EntityResolutionDecision.source_entity_id == entity.id)
+            .where(
+                EntityResolutionDecision.source_entity_id == entity.id,
+                EntityResolutionDecision.graph_id == entity.graph_id,
+            )
             .order_by(EntityResolutionDecision.created_at.desc())
             .limit(20)
         ).all()
@@ -1100,11 +1937,13 @@ def entity_detail(
                     page=1,
                     page_size=1,
                     q=entity.canonical_name,
+                    graph_id=entity.graph_id,
                 )["entries"]
                 if item["id"] == entity.id
             ),
             {
                 "id": entity.id,
+                "graph_id": entity.graph_id,
                 "entity_type": entity.entity_type,
                 "canonical_name": entity.canonical_name,
                 "status": entity.status,
@@ -1164,6 +2003,8 @@ def list_assertions(
     end_at: datetime | None = None,
 ) -> dict[str, Any]:
     statement = select(Assertion).where(Assertion.space_id == space_id)
+    if graph_id:
+        statement = statement.where(Assertion.graph_id == graph_id)
     visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
     if graph_id:
         visible = _graph_report_ids(
@@ -1239,7 +2080,11 @@ def assertion_detail(
     graph_id: str = "",
 ) -> dict[str, Any]:
     assertion = db.get(Assertion, assertion_id)
-    if assertion is None or assertion.space_id != space_id:
+    if (
+        assertion is None
+        or assertion.space_id != space_id
+        or (graph_id and assertion.graph_id != graph_id)
+    ):
         raise LookupError("关系事实不存在")
     version = db.get(ReportVersion, assertion.report_version_id)
     report = db.get(Report, version.report_id) if version else None
@@ -1268,6 +2113,8 @@ def list_events(
         ReportEvent.space_id == space_id,
         ReportEvent.deleted_at.is_(None),
     )
+    if graph_id:
+        statement = statement.where(ReportEvent.graph_id == graph_id)
     visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
     if graph_id:
         visible = _graph_report_ids(
@@ -1326,7 +2173,11 @@ def event_detail(
     graph_id: str = "",
 ) -> dict[str, Any]:
     event = db.get(ReportEvent, event_id)
-    if event is None or event.space_id != space_id:
+    if (
+        event is None
+        or event.space_id != space_id
+        or (graph_id and event.graph_id != graph_id)
+    ):
         raise LookupError("事件不存在")
     visible = _report_ids_from_clause(
         db,
@@ -1342,6 +2193,7 @@ def event_detail(
         )
     assertion_filters = [
         Assertion.space_id == space_id,
+        Assertion.graph_id == event.graph_id,
         Assertion.event_id == event.id,
     ]
     if visible is not None:
@@ -1381,6 +2233,8 @@ def timeline(
     end_at: datetime | None = None,
 ) -> dict[str, Any]:
     assertion_statement = select(Assertion).where(Assertion.space_id == space_id)
+    if graph_id:
+        assertion_statement = assertion_statement.where(Assertion.graph_id == graph_id)
     if report_id:
         report = get_report(
             db,
@@ -1536,7 +2390,12 @@ def subgraph(
     graph_adapter: GraphProjectionAdapter | None = None,
 ) -> dict[str, Any]:
     entity = db.get(Entity, entity_id)
-    if entity is None or entity.space_id != space_id or entity.deleted_at is not None:
+    if (
+        entity is None
+        or entity.space_id != space_id
+        or entity.deleted_at is not None
+        or (graph_id and entity.graph_id != graph_id)
+    ):
         raise LookupError("实体不存在")
     visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
     if graph_id:
@@ -1604,6 +2463,7 @@ def subgraph(
             break
         edge_filters = [
             Assertion.space_id == space_id,
+            Assertion.graph_id == entity.graph_id,
             Assertion.status.in_(allowed_statuses),
             Assertion.deleted_at.is_(None),
             or_(
@@ -1646,7 +2506,11 @@ def subgraph(
             for value in (edge.subject_entity_id, edge.object_entity_id):
                 if value and value not in node_ids:
                     boundary = db.get(Entity, value)
-                    if boundary and boundary.status in allowed_entity_statuses:
+                    if (
+                        boundary
+                        and boundary.graph_id == entity.graph_id
+                        and boundary.status in allowed_entity_statuses
+                    ):
                         node_ids.add(value)
                         next_frontier.add(value)
         frontier = next_frontier
@@ -1672,7 +2536,7 @@ def subgraph(
     }
     for event_id in event_ids:
         event = db.get(ReportEvent, event_id)
-        if event:
+        if event and event.graph_id == entity.graph_id:
             nodes.append(
                 {
                     "id": event.id,
@@ -1947,6 +2811,7 @@ def graph_overview(
         select(Entity)
         .where(
             Entity.space_id == space_id,
+            Entity.graph_id == graph_id,
             Entity.deleted_at.is_(None),
             Entity.status.in_(allowed_entity_statuses),
             Entity.id.in_(entity_mentions),
@@ -1958,6 +2823,7 @@ def graph_overview(
 
     assertion_filters = [
         Assertion.space_id == space_id,
+        Assertion.graph_id == graph_id,
         Assertion.deleted_at.is_(None),
         Assertion.status.in_(allowed_statuses),
         Assertion.report_version_id.in_(
@@ -2280,6 +3146,7 @@ def decide_review(
     db: Session,
     *,
     space_id: str,
+    graph_id: str = "default",
     viewer: Viewer,
     payload: ReviewRequest,
 ) -> dict[str, Any]:
@@ -2288,7 +3155,11 @@ def decide_review(
         target_type=payload.target_type,
         target_id=payload.target_id,
     )
-    if report.space_id != space_id or not can_review_report(db, report, viewer):
+    if (
+        report.space_id != space_id
+        or report.graph_id != graph_id
+        or not can_review_report(db, report, viewer)
+    ):
         raise PermissionError("无权审核该目标")
     target: Entity | Assertion | ReportEvent | None = None
     previous_status = ""
@@ -2313,6 +3184,7 @@ def decide_review(
             _queue_delete(
                 db,
                 space_id=space_id,
+                graph_id=target.graph_id,
                 aggregate_type="entity",
                 aggregate_id=target.id,
                 version=target.version,
@@ -2342,6 +3214,7 @@ def decide_review(
             _queue_delete(
                 db,
                 space_id=space_id,
+                graph_id=target.graph_id,
                 aggregate_type="assertion",
                 aggregate_id=target.id,
                 version=target.version,
@@ -2370,6 +3243,7 @@ def decide_review(
             _queue_delete(
                 db,
                 space_id=space_id,
+                graph_id=target.graph_id,
                 aggregate_type="event",
                 aggregate_id=target.id,
                 version=target.version,
@@ -2396,6 +3270,7 @@ def decide_review(
             _queue_delete(
                 db,
                 space_id=space_id,
+                graph_id=target.graph_id,
                 aggregate_type="assertion",
                 aggregate_id=target.id,
                 version=target.version,
@@ -2537,6 +3412,7 @@ def _apply_entity_correction(
         select(Entity.id)
         .where(
             Entity.space_id == entity.space_id,
+            Entity.graph_id == entity.graph_id,
             Entity.entity_type == new_type,
             Entity.canonical_key == new_key,
             Entity.id != entity.id,
@@ -2558,6 +3434,7 @@ def _apply_entity_correction(
         existing = db.scalar(
             select(EntityAlias.id)
             .where(
+                EntityAlias.graph_id == entity.graph_id,
                 EntityAlias.entity_id == entity.id,
                 EntityAlias.alias == old_name,
             )
@@ -2567,6 +3444,7 @@ def _apply_entity_correction(
             db.add(
                 EntityAlias(
                     space_id=entity.space_id,
+                    graph_id=entity.graph_id,
                     entity_id=entity.id,
                     alias=old_name,
                     alias_type="corrected",
@@ -2730,6 +3608,7 @@ def _queue_delete(
     db: Session,
     *,
     space_id: str,
+    graph_id: str,
     aggregate_type: str,
     aggregate_id: str,
     version: int,
@@ -2745,6 +3624,7 @@ def _queue_delete(
             version=version,
             payload={
                 "space_id": space_id,
+                "graph_id": graph_id,
                 "id": aggregate_id,
                 "kind": aggregate_type,
                 "deleted": True,
@@ -2757,6 +3637,7 @@ def merge_entities(
     db: Session,
     *,
     space_id: str,
+    graph_id: str = "default",
     viewer: Viewer,
     payload: EntityMergeRequest,
 ) -> dict[str, Any]:
@@ -2769,6 +3650,8 @@ def merge_entities(
         or target is None
         or source.space_id != space_id
         or target.space_id != space_id
+        or source.graph_id != graph_id
+        or target.graph_id != graph_id
     ):
         raise LookupError("实体不存在")
     report = _find_report_for_target(
@@ -2797,6 +3680,7 @@ def merge_entities(
         db.scalar(
             select(func.count(Assertion.id)).where(
                 Assertion.space_id == space_id,
+                Assertion.graph_id == graph_id,
                 or_(
                     Assertion.subject_entity_id == source.id,
                     Assertion.object_entity_id == source.id,
@@ -2817,6 +3701,7 @@ def merge_entities(
     for assertion in db.scalars(
         select(Assertion).where(
             Assertion.space_id == space_id,
+            Assertion.graph_id == graph_id,
             or_(
                 Assertion.subject_entity_id == source.id,
                 Assertion.object_entity_id == source.id,
@@ -2841,6 +3726,7 @@ def merge_entities(
     if not db.scalar(
         select(EntityAlias.id)
         .where(
+            EntityAlias.graph_id == graph_id,
             EntityAlias.entity_id == target.id,
             EntityAlias.alias == old_alias,
         )
@@ -2849,6 +3735,7 @@ def merge_entities(
         db.add(
             EntityAlias(
                 space_id=space_id,
+                graph_id=graph_id,
                 entity_id=target.id,
                 alias=old_alias,
                 alias_type="merged_redirect",
@@ -2865,12 +3752,14 @@ def merge_entities(
     _queue_delete(
         db,
         space_id=space_id,
+        graph_id=source.graph_id,
         aggregate_type="entity",
         aggregate_id=source.id,
         version=source.version,
     )
     history = EntityMergeHistory(
         space_id=space_id,
+        graph_id=graph_id,
         source_entity_id=source.id,
         target_entity_id=target.id,
         reason=payload.reason,
@@ -2909,11 +3798,12 @@ def split_entity(
     db: Session,
     *,
     space_id: str,
+    graph_id: str = "default",
     viewer: Viewer,
     payload: EntitySplitRequest,
 ) -> dict[str, Any]:
     source = db.get(Entity, payload.source_entity_id)
-    if source is None or source.space_id != space_id:
+    if source is None or source.space_id != space_id or source.graph_id != graph_id:
         raise LookupError("实体不存在")
     report = _find_report_for_target(
         db,
@@ -2935,6 +3825,7 @@ def split_entity(
         raise ValueError("部分提及不属于该实体")
     new_entity = Entity(
         space_id=space_id,
+        graph_id=graph_id,
         entity_type=payload.entity_type,
         canonical_name=payload.canonical_name,
         canonical_key=canonical_entity_key(
@@ -2952,6 +3843,7 @@ def split_entity(
     db.add(
         EntityAlias(
             space_id=space_id,
+            graph_id=graph_id,
             entity_id=new_entity.id,
             alias=payload.canonical_name,
             alias_type="canonical",
@@ -2993,6 +3885,7 @@ def split_entity(
     _queue_entity(db, new_entity, space_id=space_id)
     history = EntitySplitHistory(
         space_id=space_id,
+        graph_id=graph_id,
         source_entity_id=source.id,
         new_entity_id=new_entity.id,
         mention_ids=sorted(mention_ids),

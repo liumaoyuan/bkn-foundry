@@ -321,6 +321,7 @@ class Entity(Base, TimestampMixin):
     __table_args__ = (
         UniqueConstraint(
             "space_id",
+            "graph_id",
             "entity_type",
             "canonical_key",
             name="uq_report_graph_entity_canonical",
@@ -339,6 +340,12 @@ class Entity(Base, TimestampMixin):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
     entity_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     canonical_name: Mapped[str] = mapped_column(String(500), nullable=False)
     canonical_key: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -372,6 +379,12 @@ class EntityAlias(Base, TimestampMixin):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
     entity_id: Mapped[str] = mapped_column(
         ForeignKey("report_graph_entity.id"),
         nullable=False,
@@ -620,6 +633,12 @@ class ReportEvent(Base, TimestampMixin):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
     event_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     title: Mapped[str] = mapped_column(String(500), nullable=False)
     time_start: Mapped[datetime | None] = mapped_column(UTCDateTime(), index=True)
@@ -643,6 +662,7 @@ class Assertion(Base, TimestampMixin):
     __table_args__ = (
         UniqueConstraint(
             "space_id",
+            "graph_id",
             "assertion_key",
             name="uq_report_graph_assertion_key",
         ),
@@ -670,6 +690,12 @@ class Assertion(Base, TimestampMixin):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
     subject_entity_id: Mapped[str] = mapped_column(
         ForeignKey("report_graph_entity.id"),
         nullable=False,
@@ -830,6 +856,12 @@ class EventAlignment(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
     source_event_id: Mapped[str] = mapped_column(
         ForeignKey("report_graph_event.id"),
         nullable=False,
@@ -880,6 +912,12 @@ class EntityResolutionCandidate(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
     source_entity_id: Mapped[str] = mapped_column(
         ForeignKey("report_graph_entity.id"),
         nullable=False,
@@ -911,6 +949,12 @@ class EntityResolutionDecision(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
     source_entity_id: Mapped[str] = mapped_column(
         ForeignKey("report_graph_entity.id"),
         nullable=False,
@@ -943,6 +987,12 @@ class EntityMergeHistory(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
     source_entity_id: Mapped[str] = mapped_column(
         String(32), nullable=False, index=True
     )
@@ -966,6 +1016,12 @@ class EntitySplitHistory(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
     source_entity_id: Mapped[str] = mapped_column(
         String(32), nullable=False, index=True
     )

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime
+import hashlib
+import logging
 import mimetypes
 from pathlib import Path
+import threading
 from typing import Annotated, Any
 from urllib.parse import quote
 
@@ -18,7 +22,7 @@ from fastapi import (
     UploadFile,
     Response,
 )
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 
 from ..config import MAX_UPLOAD_BYTES
@@ -70,6 +74,7 @@ from .repository import (
     create_hard_case,
     create_graph_collection,
     decide_review,
+    delete_report,
     entity_detail,
     event_detail,
     evidence_detail,
@@ -134,6 +139,48 @@ from .template import PIPELINE_VERSION, REPORT_GRAPH_PIPELINE_TEMPLATE
 
 
 router = APIRouter(prefix="/api/report-graph", tags=["report-graph"])
+logger = logging.getLogger(__name__)
+_EXTRACTION_LOCKS: dict[str, threading.Lock] = {}
+_EXTRACTION_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _report_extraction_guard(
+    db: Session,
+    *,
+    space_id: str,
+    run_id: str,
+):
+    run = db.get(ExtractionRun, run_id)
+    report = db.get(Report, run.report_id) if run is not None else None
+    if report is None:
+        raise LookupError("报文不存在")
+    lock_key = f"{space_id}:{report.graph_id}"
+    engine = db.get_bind()
+    if engine.dialect.name in {"mysql", "mariadb"}:
+        lock_name = (
+            "report-graph-extract:"
+            + hashlib.sha256(lock_key.encode("utf-8")).hexdigest()[:40]
+        )
+        with engine.connect() as lock_connection:
+            acquired = lock_connection.execute(
+                text("SELECT GET_LOCK(:name, 600)"),
+                {"name": lock_name},
+            ).scalar_one()
+            if acquired != 1:
+                raise RuntimeError("等待同图谱抽取任务锁超时")
+            try:
+                yield
+            finally:
+                lock_connection.execute(
+                    text("SELECT RELEASE_LOCK(:name)"),
+                    {"name": lock_name},
+                )
+        return
+    with _EXTRACTION_LOCKS_GUARD:
+        lock = _EXTRACTION_LOCKS.setdefault(lock_key, threading.Lock())
+    with lock:
+        yield
 
 
 def _adapter(
@@ -260,14 +307,19 @@ def _run_background(
 ) -> None:
     db = session_for_space(space_id)
     try:
-        process_extraction_run(
+        with _report_extraction_guard(
             db,
-            run_id=run_id,
             space_id=space_id,
-            model_runner=model_runner,
-            reranker=reranker,
-            timezone=timezone,
-        )
+            run_id=run_id,
+        ):
+            process_extraction_run(
+                db,
+                run_id=run_id,
+                space_id=space_id,
+                model_runner=model_runner,
+                reranker=reranker,
+                timezone=timezone,
+            )
         _sync_projection_now(
             db,
             space_id=space_id,
@@ -780,13 +832,18 @@ async def retry_run(
             rules=rule_selection.content,
         )
     try:
-        result = retry_extraction_run(
+        with _report_extraction_guard(
             db,
-            run_id=run_id,
             space_id=current_space_id(request),
-            model_runner=runner,
-            reranker=reranker,
-        )
+            run_id=run_id,
+        ):
+            result = retry_extraction_run(
+                db,
+                run_id=run_id,
+                space_id=current_space_id(request),
+                model_runner=runner,
+                reranker=reranker,
+            )
         sync_result = _sync_projection_now(
             db,
             space_id=current_space_id(request),
@@ -828,6 +885,57 @@ def report(
         )
     except Exception as error:
         raise _lookup_error(error) from error
+
+
+@router.delete("/reports/{report_id}")
+def remove_report(
+    report_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    space_id = current_space_id(request)
+    try:
+        result = delete_report(
+            db,
+            space_id=space_id,
+            report_id=report_id,
+            viewer=viewer_from_request(request),
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+    try:
+        sync_result = _sync_projection_now(
+            db,
+            space_id=space_id,
+            access_token=_request_access_token(request),
+        )
+        result["sync"] = sync_result.__dict__
+    except Exception as error:
+        logger.exception("Failed to process report deletion projection: %s", report_id)
+        result["sync"] = {
+            "processed": 0,
+            "succeeded": 0,
+            "skipped": 0,
+            "failed": 1,
+            "dead_lettered": 0,
+            "error": f"{type(error).__name__}: {error}",
+        }
+
+    storage_errors: list[str] = []
+    for uri in result.pop("source_uris", []):
+        try:
+            storage.delete(uri)
+        except Exception as error:
+            storage_errors.append(f"{uri}: {type(error).__name__}: {error}")
+    if storage_errors:
+        logger.warning(
+            "Failed to delete report source objects for %s: %s",
+            report_id,
+            storage_errors,
+        )
+    result["storage_errors"] = storage_errors
+    return result
 
 
 @router.get("/reports/{report_id}/timeline")
@@ -1095,6 +1203,7 @@ def merge(
         return merge_entities(
             db,
             space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
             viewer=viewer_from_request(request),
             payload=payload,
         )
@@ -1112,6 +1221,7 @@ def split(
         return split_entity(
             db,
             space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
             viewer=viewer_from_request(request),
             payload=payload,
         )
@@ -1247,6 +1357,7 @@ def review(
         result = decide_review(
             db,
             space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
             viewer=viewer_from_request(request),
             payload=payload,
         )
@@ -1281,6 +1392,7 @@ def batch_review(
                 decide_review(
                     db,
                     space_id=current_space_id(request),
+                    graph_id=current_graph_id(request),
                     viewer=viewer_from_request(request),
                     payload=ReviewRequest(
                         target_type=item.target_type,

@@ -39,21 +39,29 @@ description: Import TXT, MD, DOCX, and PDF reports into the report knowledge gra
 ## 标准流程
 
 1. 若用户尚未给出文件，要求用户上传 TXT、MD、DOCX 或 PDF 报文。
-2. 调用 `report_graph_capabilities`，确认当前能力与限制。
-3. 调用 `report_graph_rules`，向用户说明当前生效的是用户规则还是平台默认方案，并展示版本。
-4. 如果用户明确上传自己的规则文件，从附件元数据取得路径并调用
+2. 导入任何文件前，先调用 `get_report_graph_storage_target`，向用户明确展示：
+   数据空间、物理数据库和目标图谱库名称。不要向用户展示或索要内部 `graph_id`。
+   关系事实与证据写入该数据空间的
+   `report_graph_*` 表。实体、关系事实、事件和消歧记录按 `graph_id` 强逻辑隔离；
+   即使名称和类型相同，不同图谱库中的实体也不会自动合并。
+3. 存储位置已由用户在 Agent 页面选择并确认。不得要求用户在聊天中回复“确认”，
+   也不得要求用户提供数据库名、图谱库 ID 或 `graph_id`。若用户需要新的图谱库，
+   告知其点击页面中的“新建图谱库”，创建后再继续。
+4. 调用 `report_graph_capabilities`，确认当前能力与限制。
+5. 调用 `report_graph_rules`，向用户说明当前生效的是用户规则还是平台默认方案，并展示版本。
+6. 如果用户明确上传自己的规则文件，从附件元数据取得路径并调用
    `upload_report_rule_file`。默认启用新规则；用户指定历史版本时调用
    `activate_report_rule`。
-5. 用户上传报文附件后，从附件元数据取得受允许的文件路径，并调用
-   `ingest_report_file`。默认 `extraction_mode=auto`，留空 `rule_profile_id`
-   表示使用当前生效规则。
-6. 只有用户明确要求强制模型时使用 `extraction_mode=model`；用户明确要求仅用内置规则时使用 `rules`。
-7. 保存返回的 `report_id`、`run_id`、规则来源和版本，调用
+7. 用户上传报文附件后，从附件元数据取得受允许的文件路径，并直接调用
+   `ingest_report_file`。系统会自动暂停写工具并显示“批准/拒绝”审批卡。默认
+   `extraction_mode=auto`，留空 `rule_profile_id` 表示使用当前生效规则。
+8. 只有用户明确要求强制模型时使用 `extraction_mode=model`；用户明确要求仅用内置规则时使用 `rules`。
+9. 保存返回的 `report_id`、`run_id`、规则来源和版本，调用
    `get_report_graph_report` 检查解析状态、实体、关系、事件、证据和失败原因。
-8. 需要重试时调用 `retry_report_graph_run`，沿用原运行记录的规则和模型上下文，不得重新猜测报文内容。
-9. 需要审核时调用 `review_report_graph`。低置信度结果不得自动发布。
-10. 需要检查双存储时调用 `get_report_graph_sync`，说明 Outbox、投影版本、死信和延迟。
-11. 需要查看关系时调用 `get_report_graph_subgraph`，并明确 1 至 3 跳范围。
+10. 需要重试时调用 `retry_report_graph_run`，沿用原运行记录的规则和模型上下文，不得重新猜测报文内容。
+11. 需要审核时调用 `review_report_graph`。低置信度结果不得自动发布。
+12. 需要检查双存储时调用 `get_report_graph_sync`，说明 Outbox、投影版本、死信和延迟。
+13. 需要查看关系时调用 `get_report_graph_subgraph`，并明确 1 至 3 跳范围。
 
 ## 结果核验
 
@@ -68,6 +76,9 @@ description: Import TXT, MD, DOCX, and PDF reports into the report knowledge gra
 ## 用户确认
 
 - 导入、重试和审核属于写入操作，需要人工批准。
+- 目标数据空间、物理数据库和图谱库由页面选择并由用户点击确认；Agent 只展示人类可读名称，
+  不展示内部 ID，不要求用户回复“确认”。
+- 写工具调用后必须依赖系统的“批准/拒绝”审批卡完成人工批准。
 - 规则上传和规则启用属于写入操作，需要人工批准。
 - 不得猜测文件路径、报文归属、模型名称或审核结论。
 - 附件失败时先说明具体文件和错误，不得静默跳过。

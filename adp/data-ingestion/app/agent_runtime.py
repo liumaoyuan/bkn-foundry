@@ -362,14 +362,31 @@ def _history_messages(db: Session, session_id: str) -> list[dict[str, Any]]:
     messages = db.scalars(
         select(AgentMessage)
         .where(AgentMessage.session_id == session_id)
-        .order_by(AgentMessage.created_at.desc())
+        .order_by(
+            AgentMessage.created_at.desc(),
+            AgentMessage.id.desc(),
+        )
         .limit(AGENT_HISTORY_LIMIT)
     ).all()
     messages.reverse()
-    while messages and messages[0].role == "tool":
-        messages.pop(0)
+    tools_by_call_id = {
+        message.tool_call_id: message
+        for message in messages
+        if message.role == "tool" and message.tool_call_id
+    }
+    conversation = [
+        message
+        for message in messages
+        if message.role != "tool"
+        and not (
+            message.role == "assistant"
+            and not (message.content or "").strip()
+            and not message.tool_calls
+        )
+    ]
     result: list[dict[str, Any]] = []
-    for message in messages:
+
+    def append_message(message: AgentMessage) -> None:
         item: dict[str, Any] = {"role": message.role}
         content = message.content or ""
         attachments = message.attachments or []
@@ -394,6 +411,18 @@ def _history_messages(db: Session, session_id: str) -> list[dict[str, Any]]:
         if message.name:
             item["name"] = message.name
         result.append(item)
+
+    for message in conversation:
+        append_message(message)
+        if message.role != "assistant" or not message.tool_calls:
+            continue
+        for call in message.tool_calls:
+            if not isinstance(call, dict):
+                continue
+            tool_call_id = str(call.get("id") or "")
+            tool_message = tools_by_call_id.pop(tool_call_id, None)
+            if tool_message is not None:
+                append_message(tool_message)
     return result
 
 
@@ -432,13 +461,15 @@ def _system_prompt(db: Session, session_id: str) -> str:
 
 工程约束：
 1. 只能使用当前 profile 暴露的报文图谱工具，不得调用多源表格入库、数据集创建、扫描任务或数据源配置工具。
-2. 用户上传附件后，先确认文件名和意图，再调用 ingest_report_file。不得猜测文件路径。
+2. 用户上传附件后，先确认文件名和意图，再直接调用 ingest_report_file。不得猜测文件路径。
+   存储位置已由用户在页面选择并确认；不要要求用户回复“确认”，不要展示或索要内部 graph_id。
 3. 抽取前先调用 report_graph_rules，查看当前生效规则和优先级。用户规则优先，平台默认规则兜底。
 4. 用户上传自己的规则文件时，先从附件元数据取得路径，调用 upload_report_rule_file；需要切换历史规则时调用 activate_report_rule。
 5. 默认使用 report_graph_standard 和 extraction_mode=auto：模型按用户规则抽取，模型不可用或失败时回退内置规则，并明确说明 fallback。
 6. 默认使用模型管理中的平台 LLM；只有用户明确指定时才覆盖模型。
 7. 每条实体、关系和事件结果必须保留原文证据位置。低置信度结果不能自动发布。
-8. 写入、规则上传/启用、重试和审核操作必须等待人工批准。审批后根据 run_id 或 report_id 核验结果。
+8. 写入、规则上传/启用、重试和审核操作必须直接发起工具调用，由系统的“批准/拒绝”审批卡等待人工批准；
+   不要在聊天中要求用户先回复“确认”。审批后根据 run_id 或 report_id 核验结果。
 9. 本 Agent 只执行报文抽取、证据核验、审核和图谱同步相关流程。
 10. 输出保持简洁，说明规则来源/版本、report_id、run_id、状态、实体/关系/事件数量、失败原因、fallback 和图同步状态。
 11. 只有用户明确要求记住时才调用 remember_memory。
@@ -767,6 +798,7 @@ async def _run_model_loop(
             access_token,
         ) as mcp:
             tools = await _model_tools(mcp, session.tool_profile)
+            empty_response_retried = False
             for _round in range(AGENT_MAX_TOOL_ROUNDS):
                 payload = {
                     "model": "",
@@ -784,6 +816,24 @@ async def _run_model_loop(
                     assistant.get("tool_calls") or []
                 )
                 tool_calls = _sanitized_tool_calls(raw_tool_calls)
+                if not content.strip() and not tool_calls:
+                    if not empty_response_retried:
+                        empty_response_retried = True
+                        messages.append(
+                            {
+                                "role": "system",
+                                "content": (
+                                    "上一条模型回复为空。不要再次要求用户回复确认；"
+                                    "如果用户已选择存储位置且附件仍在上下文，立即调用所需工具。"
+                                    "如无法继续，必须明确说明原因，不得静默结束。"
+                                ),
+                            }
+                        )
+                        continue
+                    content = (
+                        "Agent 未返回有效内容，本次没有执行任何写入。"
+                        "请重新发送“继续执行”，我会直接发起下一步操作。"
+                    )
                 assistant_message = AgentMessage(
                     session_id=session.id,
                     role="assistant",
@@ -979,6 +1029,7 @@ async def _stream_model_loop(
             access_token,
         ) as mcp:
             tools = await _model_tools(mcp, session.tool_profile)
+            empty_response_retried = False
             for round_index in range(AGENT_MAX_TOOL_ROUNDS):
                 payload = {
                     "model": "",
@@ -1010,6 +1061,24 @@ async def _stream_model_loop(
                     assistant.get("tool_calls") or []
                 )
                 tool_calls = _sanitized_tool_calls(raw_tool_calls)
+                if not content.strip() and not tool_calls:
+                    if not empty_response_retried:
+                        empty_response_retried = True
+                        messages.append(
+                            {
+                                "role": "system",
+                                "content": (
+                                    "上一条模型回复为空。不要再次要求用户回复确认；"
+                                    "如果用户已选择存储位置且附件仍在上下文，立即调用所需工具。"
+                                    "如无法继续，必须明确说明原因，不得静默结束。"
+                                ),
+                            }
+                        )
+                        continue
+                    content = (
+                        "Agent 未返回有效内容，本次没有执行任何写入。"
+                        "请重新发送“继续执行”，我会直接发起下一步操作。"
+                    )
                 assistant_message = AgentMessage(
                     session_id=session.id,
                     role="assistant",

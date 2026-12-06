@@ -7,13 +7,15 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+import threading
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 import sqlite3
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from starlette.testclient import TestClient
@@ -24,6 +26,7 @@ from app.models import utc_now
 from app.report_graph import models as _report_graph_models  # noqa: F401
 from app.report_graph.document import parse_report_file, segment_document
 from app.report_graph.evaluation import run_evaluation
+from app.report_graph.extractor import StructuredModelExtractor, _repair_model_payload
 from app.report_graph.graph_projection import (
     BKNRestGraphProjectionAdapter,
     InMemoryGraphProjectionAdapter,
@@ -40,6 +43,7 @@ from app.report_graph.models import (
     Entity,
     EntityMention,
     Evidence,
+    ExtractionRun,
     GraphDeadLetter,
     GraphOutbox,
     GraphProjectionVersion,
@@ -48,9 +52,14 @@ from app.report_graph.models import (
     Report,
     ReportChunk,
     ReportEvent,
+    ReportVersion,
 )
-from app.report_graph.repository import decide_review, graph_overview
-from app.report_graph.router import _adapter, router
+from app.report_graph.repository import (
+    decide_review,
+    graph_overview,
+    purge_orphan_graph_records,
+)
+from app.report_graph.router import _adapter, _report_extraction_guard, router
 from app.report_graph.schemas import ReportIngestOptions, ReviewRequest
 from app.report_graph.security import Viewer
 from app.report_graph.service import create_report_run, process_extraction_run
@@ -86,7 +95,13 @@ class ReportGraphTest(unittest.TestCase):
         self.db.close()
         self.engine.dispose()
 
-    def ingest(self):
+    def ingest(
+        self,
+        *,
+        content: bytes = SAMPLE_TEXT,
+        title: str = "东海方向情况通报",
+        graph_id: str = "default",
+    ):
         def save_bytes(_kind, _run_id, _filename, content):
             uri = f"memory://{len(self.storage_values) + 1}"
             self.storage_values[uri] = content
@@ -104,9 +119,10 @@ class ReportGraphTest(unittest.TestCase):
                 self.db,
                 space_id=SPACE_ID,
                 filename="report.txt",
-                content=SAMPLE_TEXT,
+                content=content,
                 options=ReportIngestOptions(
-                    title="东海方向情况通报",
+                    title=title,
+                    graph_id=graph_id,
                     report_type="intelligence",
                     issuer="东海舰队",
                     issued_at=ANCHOR,
@@ -135,6 +151,158 @@ class ReportGraphTest(unittest.TestCase):
             )
             self.assertEqual(len(chunk.text_hash), 64)
 
+    def test_model_payload_repair_drops_only_invalid_relations(self) -> None:
+        payload = {
+            "mentions": [
+                {
+                    "mention_id": "m1",
+                    "surface": "海锋一号",
+                    "evidence": {
+                        "quote": "海锋一号",
+                        "char_start": 1,
+                        "char_end": 5,
+                    },
+                },
+                {
+                    "mention_id": "m2",
+                    "surface": "东岸甲训练港",
+                    "evidence": {
+                        "quote": "东岸甲训练港",
+                        "char_start": 7,
+                        "char_end": 13,
+                    },
+                },
+            ],
+            "relations": [
+                {
+                    "relation_id": "r1",
+                    "subject_mention_id": "m1",
+                    "object_mention_id": "m2",
+                    "predicate_raw": "离开",
+                    "evidence": {
+                        "quote": "离开",
+                        "char_start": 4,
+                        "char_end": 6,
+                    },
+                },
+                {
+                    "relation_id": "r2",
+                    "subject_mention_id": "m1",
+                    "object_mention_id": "m1",
+                    "predicate_raw": "离开",
+                    "roles": {},
+                    "evidence": {
+                        "quote": "离开",
+                        "char_start": 4,
+                        "char_end": 6,
+                    },
+                },
+                {
+                    "relation_id": "r3",
+                    "subject_mention_id": "m1",
+                    "object_mention_id": "missing",
+                    "predicate_raw": "离开",
+                    "evidence": {
+                        "quote": "离开",
+                        "char_start": 4,
+                        "char_end": 6,
+                    },
+                },
+            ],
+            "events": [
+                {
+                    "event_id": "e1",
+                    "relation_ids": ["r1", "r2", "r3"],
+                    "participant_mention_ids": ["m1", "missing"],
+                }
+            ],
+        }
+
+        repaired = _repair_model_payload(
+            payload,
+            "海锋一号离开东岸甲训练港",
+        )
+
+        self.assertEqual(
+            [item["relation_id"] for item in repaired["relations"]],
+            ["r1"],
+        )
+        self.assertEqual(repaired["mentions"][0]["evidence"]["char_start"], 0)
+        self.assertEqual(repaired["mentions"][0]["evidence"]["char_end"], 4)
+        self.assertEqual(repaired["events"][0]["relation_ids"], ["r1"])
+        self.assertEqual(repaired["events"][0]["participant_mention_ids"], ["m1"])
+
+    def test_model_event_without_relation_uses_chunk_evidence(self) -> None:
+        text = "2026年12月6日，海锋一号巡逻。"
+        parsed = parse_report_file("report.txt", text.encode("utf-8"))
+        chunk = segment_document(parsed)[0]
+        payload = {
+            "mentions": [
+                {
+                    "mention_id": "m1",
+                    "surface": "海锋一号",
+                    "candidate_type": "Equipment",
+                    "candidate_types": ["Equipment"],
+                    "attributes": {},
+                    "evidence": {
+                        "quote": "海锋一号",
+                        "char_start": text.index("海锋一号"),
+                        "char_end": text.index("海锋一号") + 4,
+                    },
+                    "confidence": 0.9,
+                }
+            ],
+            "relations": [],
+            "events": [
+                {
+                    "event_id": "e1",
+                    "event_type": "patrol",
+                    "title": "海锋一号巡逻",
+                    "participant_mention_ids": ["m1"],
+                    "relation_ids": [],
+                    "attributes": {},
+                    "confidence": 0.9,
+                }
+            ],
+        }
+
+        bundle = StructuredModelExtractor(lambda _text, _schema: payload).extract(chunk)
+
+        self.assertEqual(len(bundle.events), 1)
+        self.assertTrue(bundle.events[0].evidence.quote)
+
+    def test_extraction_guard_serializes_same_graph_runs(self) -> None:
+        result = self.ingest()
+        active = 0
+        max_active = 0
+        state_lock = threading.Lock()
+
+        def worker() -> None:
+            nonlocal active, max_active
+            db = self.factory()
+            try:
+                with _report_extraction_guard(
+                    db,
+                    space_id=SPACE_ID,
+                    run_id=result.run.id,
+                ):
+                    with state_lock:
+                        active += 1
+                        max_active = max(max_active, active)
+                    time.sleep(0.02)
+                    with state_lock:
+                        active -= 1
+            finally:
+                db.close()
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(max_active, 1)
+
     def test_report_timeline_route_uses_relational_query(self) -> None:
         result = self.ingest()
         app = FastAPI()
@@ -156,6 +324,264 @@ class ReportGraphTest(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200, response.text)
         self.assertGreater(response.json()["total"], 0)
+
+    def test_delete_report_route_cascades_and_queues_projection_deletes(self) -> None:
+        result = self.ingest()
+        report_id = result.report.id
+        source_uri = result.report.source_uri
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=False,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        with (
+            patch(
+                "app.report_graph.router._sync_projection_now",
+                return_value=SimpleNamespace(
+                    processed=1,
+                    succeeded=1,
+                    skipped=0,
+                    failed=0,
+                    dead_lettered=0,
+                ),
+            ),
+            patch.object(storage, "delete") as delete_storage,
+        ):
+            response = TestClient(app).delete(f"/api/report-graph/reports/{report_id}")
+
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual(payload["deleted_report_id"], report_id)
+        self.assertGreater(payload["projection_deletes"], 0)
+        self.assertEqual(payload["storage_errors"], [])
+        delete_storage.assert_called_once_with(source_uri)
+
+        self.db.expire_all()
+        self.assertIsNone(self.db.get(Report, report_id))
+        for model in (
+            ReportVersion,
+            ExtractionRun,
+            ReportChunk,
+            Evidence,
+            EntityMention,
+            RelationMention,
+            Assertion,
+            ReportEvent,
+        ):
+            count = self.db.scalar(select(func.count()).select_from(model))
+            self.assertEqual(count, 0, model.__tablename__)
+        self.assertEqual(self.db.scalar(select(func.count()).select_from(Entity)), 0)
+        operations = set(self.db.scalars(select(GraphOutbox.operation)).all())
+        self.assertIn("delete", operations)
+        overview = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            mode="canonical",
+            include_unreviewed=True,
+        )
+        self.assertEqual(overview["nodes"], [])
+        self.assertEqual(overview["edges"], [])
+
+    def test_delete_report_preserves_entities_shared_with_another_report(self) -> None:
+        first = self.ingest()
+        first_entity_ids = {
+            item.entity_id
+            for item in self.db.scalars(
+                select(EntityMention).where(
+                    EntityMention.report_id == first.report.id,
+                    EntityMention.entity_id.is_not(None),
+                )
+            ).all()
+        }
+        second = self.ingest(
+            content=SAMPLE_TEXT + "另有补给舰向东南方向移动。".encode("utf-8"),
+            title="东海方向续报",
+        )
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=False,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        with (
+            patch(
+                "app.report_graph.router._sync_projection_now",
+                return_value=SimpleNamespace(
+                    processed=1,
+                    succeeded=1,
+                    skipped=0,
+                    failed=0,
+                    dead_lettered=0,
+                ),
+            ),
+            patch.object(storage, "delete"),
+        ):
+            response = TestClient(app).delete(
+                f"/api/report-graph/reports/{first.report.id}"
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.db.expire_all()
+        self.assertIsNone(self.db.get(Report, first.report.id))
+        self.assertIsNotNone(self.db.get(Report, second.report.id))
+        remaining_entity_ids = {
+            item.entity_id
+            for item in self.db.scalars(
+                select(EntityMention).where(
+                    EntityMention.report_id == second.report.id,
+                    EntityMention.entity_id.is_not(None),
+                )
+            ).all()
+        }
+        self.assertTrue(first_entity_ids)
+        self.assertTrue(first_entity_ids.issubset(remaining_entity_ids))
+        overview = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            mode="canonical",
+            include_unreviewed=True,
+        )
+        self.assertGreater(len(overview["nodes"]), 0)
+        self.assertGreater(len(overview["edges"]), 0)
+
+    def test_purge_orphan_graph_records_breaks_event_entity_cycles(self) -> None:
+        entity = Entity(
+            space_id=SPACE_ID,
+            entity_type="Equipment",
+            canonical_name="遗留测试装备",
+            canonical_key="legacy-test-equipment",
+            status="active",
+            confidence=1.0,
+        )
+        self.db.add(entity)
+        self.db.flush()
+        event = ReportEvent(
+            space_id=SPACE_ID,
+            event_type="movement",
+            title="遗留测试事件",
+            participant_entity_ids=[entity.id],
+        )
+        self.db.add(event)
+        self.db.commit()
+
+        result = purge_orphan_graph_records(self.db, space_id=SPACE_ID)
+
+        self.assertEqual(result["events"], 1)
+        self.assertEqual(result["entities"], 1)
+        self.assertIsNone(self.db.get(Entity, entity.id))
+        self.assertIsNone(self.db.get(ReportEvent, event.id))
+
+    def test_same_entity_name_is_isolated_between_graph_libraries(self) -> None:
+        self.ingest(
+            content=SAMPLE_TEXT,
+            title="图谱 A 报文",
+            graph_id="graph-a",
+        )
+        self.ingest(
+            content=SAMPLE_TEXT,
+            title="图谱 B 报文",
+            graph_id="graph-b",
+        )
+
+        first_entities = list(
+            self.db.scalars(
+                select(Entity).where(
+                    Entity.space_id == SPACE_ID,
+                    Entity.graph_id == "graph-a",
+                )
+            ).all()
+        )
+        second_entities = list(
+            self.db.scalars(
+                select(Entity).where(
+                    Entity.space_id == SPACE_ID,
+                    Entity.graph_id == "graph-b",
+                )
+            ).all()
+        )
+        self.assertTrue(first_entities)
+        self.assertTrue(second_entities)
+        self.assertEqual(
+            {item.canonical_name for item in first_entities},
+            {item.canonical_name for item in second_entities},
+        )
+        self.assertFalse(
+            {item.id for item in first_entities} & {item.id for item in second_entities}
+        )
+
+        first_assertions = list(
+            self.db.scalars(
+                select(Assertion).where(
+                    Assertion.space_id == SPACE_ID,
+                    Assertion.graph_id == "graph-a",
+                )
+            ).all()
+        )
+        second_assertions = list(
+            self.db.scalars(
+                select(Assertion).where(
+                    Assertion.space_id == SPACE_ID,
+                    Assertion.graph_id == "graph-b",
+                )
+            ).all()
+        )
+        self.assertTrue(first_assertions)
+        self.assertTrue(second_assertions)
+        self.assertFalse(
+            {item.id for item in first_assertions}
+            & {item.id for item in second_assertions}
+        )
+        self.assertEqual(
+            {item.graph_id for item in first_assertions},
+            {"graph-a"},
+        )
+        self.assertEqual(
+            {item.graph_id for item in second_assertions},
+            {"graph-b"},
+        )
+
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=False,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        response = TestClient(app).get(
+            "/api/report-graph/entities",
+            headers={"x-data-ingestion-graph": "graph-a"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        returned_ids = {item["id"] for item in response.json()["entries"]}
+        self.assertEqual(returned_ids, {item.id for item in first_entities})
 
     def test_graph_overview_returns_all_facts_in_the_selected_library(self) -> None:
         self.ingest()

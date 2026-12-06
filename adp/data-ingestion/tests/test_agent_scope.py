@@ -3,6 +3,7 @@
 # Licensed under the OpenBKN License. See LICENSE-OPENBKN.txt in the project root.
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 import unittest
 from unittest.mock import MagicMock, patch
 from types import SimpleNamespace
@@ -11,11 +12,12 @@ from starlette.requests import Request
 
 from app.agent_api import create_agent_session
 from app.database import SessionLocal, init_database
-from app.models import AgentSession
+from app.models import AgentMessage, AgentSession
 from app.agent_catalog import REPORT_AGENT_KEY
 from app.agent_runtime import (
     _mcp_environment,
     _claim_agent_session,
+    _history_messages,
     _system_prompt,
     resume_after_approval,
     run_agent_turn,
@@ -158,6 +160,98 @@ class AgentScopeTest(unittest.TestCase):
             self.assertEqual(session.status, "running")
             with self.assertRaisesRegex(RuntimeError, "正在执行"):
                 _claim_agent_session(db, session)
+        finally:
+            db.close()
+
+    def test_history_omits_empty_assistant_turns_after_confirmation(self) -> None:
+        db = SessionLocal()
+        try:
+            session = AgentSession(owner_id="alice", title="Empty response")
+            db.add(session)
+            db.commit()
+            db.refresh(session)
+            db.add_all(
+                [
+                    AgentMessage(
+                        session_id=session.id,
+                        role="assistant",
+                        content="请回复确认。",
+                    ),
+                    AgentMessage(session_id=session.id, role="user", content="确认"),
+                    AgentMessage(session_id=session.id, role="assistant", content=""),
+                ]
+            )
+            db.commit()
+
+            history = _history_messages(db, session.id)
+
+            self.assertEqual(
+                [(item["role"], item["content"]) for item in history],
+                [("assistant", "请回复确认。"), ("user", "确认")],
+            )
+        finally:
+            db.close()
+
+    def test_history_orders_tool_results_by_their_assistant_calls(self) -> None:
+        db = SessionLocal()
+        try:
+            session = AgentSession(owner_id="alice", title="Tool ordering")
+            db.add(session)
+            db.commit()
+            db.refresh(session)
+            started = datetime(2026, 12, 6, 10, 0, tzinfo=UTC)
+            db.add_all(
+                [
+                    AgentMessage(
+                        session_id=session.id,
+                        role="assistant",
+                        content="",
+                        tool_calls=[
+                            {"id": "call-1", "type": "function", "function": {}},
+                            {"id": "call-2", "type": "function", "function": {}},
+                        ],
+                        created_at=started,
+                    ),
+                    AgentMessage(
+                        session_id=session.id,
+                        role="tool",
+                        name="second",
+                        tool_call_id="call-2",
+                        content="second",
+                        created_at=started + timedelta(microseconds=2),
+                    ),
+                    AgentMessage(
+                        session_id=session.id,
+                        role="tool",
+                        name="first",
+                        tool_call_id="call-1",
+                        content="first",
+                        created_at=started + timedelta(microseconds=1),
+                    ),
+                    AgentMessage(
+                        session_id=session.id,
+                        role="assistant",
+                        content="完成",
+                        created_at=started + timedelta(seconds=1),
+                    ),
+                ]
+            )
+            db.commit()
+
+            history = _history_messages(db, session.id)
+
+            self.assertEqual(
+                [
+                    (item["role"], item.get("name", ""), item["content"])
+                    for item in history
+                ],
+                [
+                    ("assistant", "", ""),
+                    ("tool", "first", "first"),
+                    ("tool", "second", "second"),
+                    ("assistant", "", "完成"),
+                ],
+            )
         finally:
             db.close()
 

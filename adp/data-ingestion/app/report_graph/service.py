@@ -615,11 +615,55 @@ def retry_extraction_run(
         raise LookupError("抽取运行不存在")
     if run.status in {"queued", "running"}:
         raise ValueError("抽取运行仍在执行")
-    if run.status in {"success", "success_with_warnings"}:
+    if run.status == "success":
         report = db.get(Report, run.report_id)
         if report is None:
             raise LookupError("报文不存在")
         return ReportRunResult(report, run, True, run.counts or {})
+    current_model_version = str(
+        getattr(model_runner, "model_name", "") or run.model_version
+    )
+    if run.status == "success_with_warnings":
+        report = db.get(Report, run.report_id)
+        if report is None:
+            raise LookupError("报文不存在")
+        retry_run = ExtractionRun(
+            space_id=space_id,
+            report_id=run.report_id,
+            report_version_id=run.report_version_id,
+            pipeline_code=run.pipeline_code,
+            pipeline_version=run.pipeline_version,
+            parser_version=run.parser_version,
+            model_version=current_model_version,
+            prompt_version=run.prompt_version,
+            lexicon_version=run.lexicon_version,
+            ontology_version=run.ontology_version,
+            timezone=run.timezone or timezone,
+            dedupe_key=sha256(
+                f"{run.dedupe_key}:{run.id}:{utc_now().isoformat()}".encode("utf-8")
+            ).hexdigest(),
+            status="queued",
+            current_stage="queued",
+            stage_status={
+                key: value
+                for key, value in (run.stage_status or {}).items()
+                if key in {"rule_profile", "model_resolution"}
+            },
+            counts={},
+            warnings=[],
+        )
+        report.extraction_model = current_model_version
+        db.add(retry_run)
+        db.commit()
+        db.refresh(retry_run)
+        return process_extraction_run(
+            db,
+            run_id=retry_run.id,
+            space_id=space_id,
+            model_runner=model_runner,
+            reranker=reranker,
+            timezone=retry_run.timezone,
+        )
     timezone = run.timezone or timezone
     previous_stage_status = dict(run.stage_status or {})
     run.status = "queued"
@@ -630,6 +674,7 @@ def retry_extraction_run(
         if key in {"rule_profile", "model_resolution"}
     }
     run.error_message = ""
+    run.model_version = current_model_version
     run.retry_count += 1
     run.started_at = None
     run.finished_at = None
@@ -853,6 +898,7 @@ def _persist_extraction(
                 alignment = align_entity(
                     db,
                     space_id=space_id,
+                    graph_id=report.graph_id,
                     surface=alignment_surface,
                     entity_type=mention.candidate_type,
                     extraction_confidence=mention.confidence,
@@ -879,6 +925,7 @@ def _persist_extraction(
             ensure_alias(
                 db,
                 space_id=space_id,
+                graph_id=report.graph_id,
                 entity=entity,
                 surface=mention.surface,
                 confidence=alignment.confidence or mention.confidence,
@@ -1009,6 +1056,7 @@ def _persist_extraction(
             aligned_event = align_event(
                 db,
                 space_id=space_id,
+                graph_id=report.graph_id,
                 event_type=canonical_event_type or event_candidate.event_type,
                 title=event_candidate.title,
                 time_start=time.normalized_start,
@@ -1127,6 +1175,7 @@ def _persist_extraction(
                 select(Assertion)
                 .where(
                     Assertion.space_id == space_id,
+                    Assertion.graph_id == report.graph_id,
                     Assertion.assertion_key == assertion_key,
                 )
                 .limit(1)
@@ -1138,6 +1187,7 @@ def _persist_extraction(
             if assertion is None:
                 assertion = Assertion(
                     space_id=space_id,
+                    graph_id=report.graph_id,
                     subject_entity_id=subject.id,
                     predicate_id=relation_alignment.predicate.id,
                     object_entity_id=obj.id,
@@ -1266,6 +1316,7 @@ def _persist_extraction(
                 _queue_time_point(
                     db,
                     space_id=space_id,
+                    graph_id=report.graph_id,
                     projection_version=projection_version,
                     value=time.occurred_at or time.valid_from,
                     granularity=time.granularity,
@@ -1428,6 +1479,7 @@ def _queue_event(
             version=event.version,
             payload={
                 "space_id": space_id,
+                "graph_id": event.graph_id,
                 "id": event.id,
                 "kind": "event",
                 "event_type": event.event_type,
@@ -1491,6 +1543,7 @@ def _queue_time_point(
     db: Session,
     *,
     space_id: str,
+    graph_id: str,
     projection_version: str = "",
     value: datetime | None,
     granularity: str,
@@ -1502,7 +1555,7 @@ def _queue_time_point(
         space_id=space_id,
     )
     time_id = sha256(
-        f"{space_id}:{value.isoformat()}:{granularity}".encode("utf-8")
+        f"{space_id}:{graph_id}:{value.isoformat()}:{granularity}".encode("utf-8")
     ).hexdigest()[:16]
     _queue_projection(
         db,
@@ -1515,6 +1568,7 @@ def _queue_time_point(
             version=1,
             payload=time_point_projection_payload(
                 space_id=space_id,
+                graph_id=graph_id,
                 time_id=time_id,
                 value=value,
                 granularity=granularity,

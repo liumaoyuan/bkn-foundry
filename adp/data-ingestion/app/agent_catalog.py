@@ -35,6 +35,7 @@ AGENT_PROFILES = {
 REPORT_GRAPH_PROFILE_TOOLS = frozenset(
     {
         "api_health",
+        "get_report_graph_storage_target",
         "report_graph_capabilities",
         "report_graph_rules",
         "upload_report_rule_file",
@@ -367,6 +368,13 @@ MCP_TOOLS = [
 
 REPORT_GRAPH_MCP_TOOLS = [
     {
+        "name": "get_report_graph_storage_target",
+        "display_name": "确认图谱存储位置",
+        "description": "读取当前数据空间、物理数据库和目标图谱库，导入前必须展示给用户确认。",
+        "read_only": True,
+        "requires_approval": False,
+    },
+    {
         "name": "report_graph_capabilities",
         "display_name": "报文图谱能力",
         "description": "读取支持的报文类型、抽取阶段、图投影和审核能力。",
@@ -468,6 +476,10 @@ REPORT_GRAPH_MCP_TOOLS = [
 MCP_TOOLS.extend(REPORT_GRAPH_MCP_TOOLS)
 
 TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
+    "get_report_graph_storage_target": {
+        "arguments": [],
+        "returns": "数据空间、物理数据库、图谱库和逻辑隔离说明",
+    },
     "report_graph_capabilities": {
         "arguments": [],
         "returns": "报文类型、抽取阶段、审核和投影能力",
