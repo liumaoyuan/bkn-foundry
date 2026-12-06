@@ -158,6 +158,7 @@ class DatasetUpdate(BaseModel):
 class DatasetResolveOut(BaseModel):
     status: str
     match: str = ""
+    reason: str = ""
     dataset: DatasetOut | None = None
     candidates: list[DatasetOut] = Field(default_factory=list)
 

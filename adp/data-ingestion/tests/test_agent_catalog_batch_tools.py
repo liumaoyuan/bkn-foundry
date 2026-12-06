@@ -240,6 +240,22 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
         with patch.object(
             mcp_server,
             "_request",
+            return_value=[],
+        ) as request:
+            mcp_server.list_datasets("orders")
+            self.assertTrue(request.call_args.kwargs["params"]["targetable"])
+
+        with patch.object(
+            mcp_server,
+            "_request",
+            return_value={"status": "missing", "candidates": []},
+        ) as request:
+            mcp_server.find_dataset_by_name("orders")
+            self.assertTrue(request.call_args.kwargs["params"]["targetable"])
+
+        with patch.object(
+            mcp_server,
+            "_request",
             return_value={"id": "plan-1"},
         ) as request:
             mcp_server.plan_batch_ingestion(

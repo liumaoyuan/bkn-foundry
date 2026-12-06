@@ -161,7 +161,7 @@ def list_datasets(query: str = "") -> list[dict[str, Any]]:
     return _request(
         "GET",
         "/api/datasets",
-        params={"q": query or None},
+        params={"q": query or None, "targetable": True},
         timeout=15,
     )
 
@@ -172,7 +172,7 @@ def find_dataset_by_name(dataset_ref: str) -> dict[str, Any]:
     return _request(
         "GET",
         "/api/datasets/resolve",
-        params={"ref": dataset_ref},
+        params={"ref": dataset_ref, "targetable": True},
         timeout=15,
     )
 

@@ -28,9 +28,14 @@ from .config import (
 from .database import SessionLocal as ControlSessionLocal
 from .model_access import post_chat_completion, stream_chat_completion
 from .dataset_naming import normalize_dataset_name
+from .dataset_service import (
+    dataset_is_targetable,
+    targetable_dataset_ids,
+)
 from .secret_store import decrypt_secret, encrypt_secret
 from .models import (
     AgentApproval,
+    AgentBatchPlan,
     AgentMemory,
     AgentMessage,
     AgentSession,
@@ -482,6 +487,32 @@ def _system_prompt(db: Session, session_id: str) -> str:
 Agent Skill：
 {skill}
 """.strip()
+    recent_plans = db.scalars(
+        select(AgentBatchPlan)
+        .where(AgentBatchPlan.session_id == session_id)
+        .order_by(AgentBatchPlan.created_at.desc())
+        .limit(5)
+    ).all()
+    batch_state = (
+        "\n".join(
+            "- plan_id={id}；status={status}；total={total}；"
+            "completed={completed}；failed={failed}；"
+            "cancelled={cancelled}；duplicate={duplicate}；"
+            "inserted={inserted}；updated={updated}".format(
+                id=plan.id,
+                status=plan.status,
+                total=(plan.summary or {}).get("total", 0),
+                completed=(plan.summary or {}).get("completed", 0),
+                failed=(plan.summary or {}).get("failed", 0),
+                cancelled=(plan.summary or {}).get("cancelled", 0),
+                duplicate=(plan.summary or {}).get("duplicate", 0),
+                inserted=(plan.summary or {}).get("inserted_count", 0),
+                updated=(plan.summary or {}).get("updated_count", 0),
+            )
+            for plan in recent_plans
+        )
+        or "（当前会话暂无批次计划）"
+    )
     return f"""
 你是“多源数据入库 Agent”。你在受约束的 Harness Runtime 中工作。
 
@@ -501,6 +532,12 @@ Agent Skill：
 9. 数据源操作先 list_sources；创建后 test_source；再 list_source_tables；
    混合文件类型必须先 plan_source_routes，不能静默写入同一数据集。
 10. 同一数据类型分组默认复用同一管线和同一目标数据集，不得无理由拆分。
+11. 下面的批次状态来自数据库最新读取，是本轮对话中计划状态的权威来源；
+    历史消息或工具调用中过期的“草稿/未执行”描述必须忽略。
+    用户询问计划状态时，若计划仍在运行，必须调用 get_batch_status 再回答。
+
+当前会话批次状态：
+{batch_state}
 
 当前会话长期记忆：
 {memory_text}
@@ -518,7 +555,10 @@ def _user_names_dataset(db: Session, content: str) -> bool:
     if not normalized:
         return False
     datasets = db.scalars(select(Dataset)).all()
+    allowed_ids = targetable_dataset_ids(db)
     for dataset in datasets:
+        if not dataset_is_targetable(dataset, allowed_ids):
+            continue
         dataset_name = normalize_dataset_name(dataset.name)
         if dataset.id.casefold() in normalized:
             return True

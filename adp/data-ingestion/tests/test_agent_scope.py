@@ -12,7 +12,7 @@ from starlette.requests import Request
 
 from app.agent_api import create_agent_session, list_agent_sessions
 from app.database import SessionLocal, init_database
-from app.models import AgentMessage, AgentSession
+from app.models import AgentBatchPlan, AgentMessage, AgentSession, new_id
 from app.agent_catalog import REPORT_AGENT_KEY
 from app.agent_runtime import (
     _mcp_environment,
@@ -189,6 +189,50 @@ class AgentScopeTest(unittest.TestCase):
             self.assertIn("报文抽取", prompt)
             for unrelated in ("GraphRAG", "全文检索", "社区发现", "全局摘要"):
                 self.assertNotIn(unrelated, prompt)
+        finally:
+            db.close()
+
+    def test_ingestion_prompt_uses_latest_persisted_batch_status(self) -> None:
+        db = SessionLocal()
+        control_db = MagicMock()
+        try:
+            session = AgentSession(owner_id="alice", title="Batch status")
+            db.add(session)
+            db.flush()
+            plan_id = new_id()
+            plan = AgentBatchPlan(
+                id=plan_id,
+                session_id=session.id,
+                data_space_id="default",
+                status="completed",
+                summary={
+                    "total": 2,
+                    "completed": 2,
+                    "failed": 0,
+                    "cancelled": 0,
+                    "duplicate": 0,
+                    "inserted_count": 5,
+                    "updated_count": 0,
+                },
+            )
+            db.add(plan)
+            db.commit()
+            with (
+                patch(
+                    "app.agent_runtime.ControlSessionLocal",
+                    return_value=control_db,
+                ),
+                patch(
+                    "app.agent_runtime.get_skill_content",
+                    return_value={"content": "control skill", "custom": []},
+                ),
+            ):
+                prompt = _system_prompt(db, session.id)
+
+            self.assertIn(f"plan_id={plan_id}", prompt)
+            self.assertIn("status=completed", prompt)
+            self.assertIn("inserted=5", prompt)
+            self.assertIn("数据库最新读取", prompt)
         finally:
             db.close()
 

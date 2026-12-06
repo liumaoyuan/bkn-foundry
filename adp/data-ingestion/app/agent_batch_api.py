@@ -64,7 +64,10 @@ def _owned_plan(
     db: Session,
     plan_id: str,
 ) -> AgentBatchPlan:
-    plan = load_batch_plan(db, plan_id)
+    try:
+        plan = load_batch_plan(db, plan_id)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail="批次计划不存在") from error
     session = db.get(AgentSession, plan.session_id)
     subject = _caller_subject(request)
     if (
@@ -186,7 +189,21 @@ def create_plan_dataset_records(
 ) -> dict[str, Any]:
     plan = _owned_plan(request, db, plan_id)
     try:
-        return serialize_batch_plan(create_plan_datasets(db, plan))
+        prepared = create_plan_datasets(db, plan)
+        if prepared.status == "failed":
+            failure_messages = [
+                warning
+                for warning in prepared.warnings
+                if "数据集准备失败" in warning
+            ]
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "批次数据集准备失败："
+                    + ("；".join(failure_messages) or "请检查目标数据集")
+                ),
+            )
+        return serialize_batch_plan(prepared)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 

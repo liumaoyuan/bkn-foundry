@@ -76,21 +76,74 @@ def dataset_name_conflict(
     return None
 
 
+def targetable_dataset_ids(db: Session) -> set[str]:
+    rows = list(db.execute(select(Dataset.id, Dataset.source_metadata)).all())
+    metadata_by_id = {
+        str(dataset_id): metadata if isinstance(metadata, dict) else {}
+        for dataset_id, metadata in rows
+    }
+    dataset_ids = set(metadata_by_id)
+    invalid_ids: set[str] = set()
+    for dataset_id in dataset_ids:
+        metadata = metadata_by_id[dataset_id]
+        if metadata.get("kind") != "excel_sheet":
+            continue
+        seen: set[str] = set()
+        current_id = dataset_id
+        while current_id not in seen:
+            seen.add(current_id)
+            current = metadata_by_id.get(current_id, {})
+            if current.get("kind") != "excel_sheet":
+                break
+            parent_id = str(current.get("base_dataset_id") or "").strip()
+            if not parent_id or parent_id not in dataset_ids:
+                invalid_ids.add(dataset_id)
+                break
+            current_id = parent_id
+        else:
+            invalid_ids.add(dataset_id)
+    return dataset_ids - invalid_ids
+
+
+def dataset_is_targetable(dataset: Dataset, allowed_ids: set[str]) -> bool:
+    return dataset.id in allowed_ids
+
+
 def resolve_dataset_reference(
     db: Session,
     reference: str,
+    *,
+    targetable_only: bool = False,
 ) -> dict[str, Any]:
     raw = str(reference or "").strip()
     if not raw:
         return {"status": "missing", "candidates": []}
+    allowed_ids = targetable_dataset_ids(db) if targetable_only else None
     exact_id = db.get(Dataset, raw)
     if exact_id is not None:
+        if allowed_ids is not None and exact_id.id not in allowed_ids:
+            return {
+                "status": "invalid",
+                "reason": "孤儿 Excel Sheet 子数据集不能作为入库目标",
+                "candidates": [],
+            }
         return {"status": "resolved", "match": "id", "dataset": exact_id, "candidates": [exact_id]}
-    exact = db.scalars(
+    all_exact = db.scalars(
         select(Dataset)
         .where(Dataset.name == raw)
         .order_by(Dataset.created_at.asc())
     ).all()
+    exact = (
+        [dataset for dataset in all_exact if dataset.id in allowed_ids]
+        if allowed_ids is not None
+        else all_exact
+    )
+    if all_exact and not exact:
+        return {
+            "status": "invalid",
+            "reason": "孤儿 Excel Sheet 子数据集不能作为入库目标",
+            "candidates": [],
+        }
     if len(exact) == 1:
         return {
             "status": "resolved",
@@ -113,6 +166,7 @@ def resolve_dataset_reference(
             .order_by(Dataset.created_at.asc())
         )
         if normalize_dataset_name(candidate.name) == normalized
+        and (allowed_ids is None or candidate.id in allowed_ids)
     ]
     if len(normalized_matches) == 1:
         return {

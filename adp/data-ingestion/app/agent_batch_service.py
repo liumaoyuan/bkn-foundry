@@ -316,7 +316,11 @@ def _resolve_target(
         }
     reference = dataset_ref.strip() or target_dataset_id.strip()
     if reference:
-        resolved = resolve_dataset_reference(db, reference)
+        resolved = resolve_dataset_reference(
+            db,
+            reference,
+            targetable_only=True,
+        )
         if resolved["status"] == "resolved":
             dataset = resolved["dataset"]
             return {
@@ -330,6 +334,13 @@ def _resolve_target(
                 "dataset_create_spec": _dataset_confirmation(dataset),
                 "target_source": "existing",
             }
+        if resolved["status"] == "invalid":
+            raise ValueError(
+                str(
+                    resolved.get("reason")
+                    or "该 Excel Sheet 子数据集不能作为入库目标"
+                )
+            )
         if resolved["status"] == "ambiguous":
             names = "、".join(item.name for item in resolved["candidates"])
             raise ValueError(f"数据集名称匹配到多个候选，请明确选择：{names}")
@@ -870,6 +881,14 @@ def create_plan_datasets(db: Session, plan: AgentBatchPlan) -> AgentBatchPlan:
     if plan.status not in {"approved", "completed", "completed_with_errors"}:
         raise ValueError("批次计划尚未批准")
     _ensure_plan_datasets(db, plan)
+    failed_groups = [
+        group for group in plan.groups if group.status == "failed"
+    ]
+    if failed_groups:
+        plan.status = "failed"
+        _refresh_plan_summary(plan)
+        db.commit()
+        return load_batch_plan(db, plan.id)
     for group in plan.groups:
         if group.status not in {"failed", "skipped"}:
             group.status = "dataset_ready"
@@ -1154,6 +1173,13 @@ def _refresh_plan_summary(plan: AgentBatchPlan) -> None:
     )
     active = sum(counts[status] for status in ACTIVE_ITEM_STATUSES)
     remaining = max(0, total - finished)
+    counted_runs: dict[str, AgentBatchRun] = {}
+    for item in plan.items:
+        if item.status == "duplicate":
+            continue
+        for run in item.runs:
+            if run.status == "completed":
+                counted_runs.setdefault(run.run_id, run)
     plan.summary = {
         "total": total,
         "completed": counts["completed"],
@@ -1167,13 +1193,13 @@ def _refresh_plan_summary(plan: AgentBatchPlan) -> None:
         "active": active,
         "remaining": remaining,
         "progress": round((finished / total) * 100, 1) if total else 0,
-        "run_count": sum(len(item.runs) for item in plan.items),
+        "run_count": len(counted_runs),
         "planned_run_count": planned_run_count,
         "planned_dataset_creations": planned_dataset_creations,
         "excel_sheet_count": excel_sheet_count,
-        "inserted_count": sum(len(item.runs) and sum(run.inserted_count for run in item.runs) or 0 for item in plan.items),
-        "updated_count": sum(len(item.runs) and sum(run.updated_count for run in item.runs) or 0 for item in plan.items),
-        "duplicate_count": sum(len(item.runs) and sum(run.duplicate_count for run in item.runs) or 0 for item in plan.items),
+        "inserted_count": sum(run.inserted_count for run in counted_runs.values()),
+        "updated_count": sum(run.updated_count for run in counted_runs.values()),
+        "duplicate_count": sum(run.duplicate_count for run in counted_runs.values()),
     }
 
 

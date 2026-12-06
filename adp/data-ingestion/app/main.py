@@ -50,8 +50,10 @@ from .tabular_plan import SheetParsePlan
 from .dataset_service import (
     create_dataset_record,
     dataset_name_conflict,
+    dataset_is_targetable,
     prepare_excel_sheet_runs,
     resolve_dataset_reference,
+    targetable_dataset_ids,
 )
 from .dataset_naming import dataset_slug, normalize_dataset_name
 from .models import (
@@ -453,7 +455,10 @@ def add_stages(
 
 
 @app.get("/api/health")
-def health() -> dict[str, str]:
+async def health() -> dict[str, str]:
+    # Keep liveness independent from the shared sync worker pool. Report
+    # extraction background tasks run in that pool, so a sync health endpoint
+    # can be starved even while the ASGI event loop is still responsive.
     status = control_database_status()
     return {
         "status": "ok",
@@ -545,6 +550,7 @@ def overview(db: Session = Depends(get_db)) -> dict[str, Any]:
 @app.get("/api/datasets", response_model=list[DatasetOut])
 def datasets(
     q: Annotated[str | None, Query()] = None,
+    targetable: Annotated[bool, Query()] = False,
     db: Session = Depends(get_db),
 ) -> list[Dataset]:
     statement = (
@@ -557,15 +563,24 @@ def datasets(
         statement = statement.where(
             or_(Dataset.name.like(like), Dataset.description.like(like))
         )
-    return list(db.scalars(statement).all())
+    items = list(db.scalars(statement).all())
+    if not targetable:
+        return items
+    allowed_ids = targetable_dataset_ids(db)
+    return [dataset for dataset in items if dataset_is_targetable(dataset, allowed_ids)]
 
 
 @app.get("/api/datasets/resolve", response_model=DatasetResolveOut)
 def resolve_dataset(
     ref: Annotated[str, Query(min_length=1)],
+    targetable: Annotated[bool, Query()] = False,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    return resolve_dataset_reference(db, ref)
+    return resolve_dataset_reference(
+        db,
+        ref,
+        targetable_only=targetable,
+    )
 
 
 @app.get("/api/datasets/validate-name", response_model=DatasetNameValidationOut)

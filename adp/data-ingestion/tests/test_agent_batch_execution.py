@@ -10,12 +10,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+from starlette.requests import Request
 
+from app.agent_batch_api import _owned_plan, create_plan_dataset_records
 from app.agent_batch_service import (
     _execute_item,
+    _refresh_plan_summary,
     cancel_batch_plan,
     create_batch_plan,
     create_plan_datasets,
@@ -23,11 +27,15 @@ from app.agent_batch_service import (
     recover_interrupted_batch_plans,
     retry_batch_items,
 )
-from app.dataset_service import resolve_dataset_reference
+from app.dataset_service import (
+    resolve_dataset_reference,
+    targetable_dataset_ids,
+)
 from app.models import (
     AgentBatchGroup,
     AgentBatchItem,
     AgentBatchPlan,
+    AgentBatchRun,
     AgentMessage,
     AgentSession,
     Base,
@@ -141,6 +149,22 @@ class AgentBatchExecutionTest(unittest.TestCase):
         )
         self.db.commit()
         return item
+
+    def _request(self) -> Request:
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/agent/batches/missing/datasets",
+                "headers": [],
+                "query_string": b"",
+                "scheme": "http",
+                "server": ("testserver", 80),
+                "client": ("testclient", 50000),
+            }
+        )
+        request.state.caller = SimpleNamespace(subject="alice")
+        return request
 
     def _fake_run_pipeline(self, run_id: str, _space_id: str):
         db = self.factory()
@@ -769,6 +793,7 @@ class AgentBatchExecutionTest(unittest.TestCase):
             self.db.get(AgentBatchItem, item.id).status,
             "failed",
         )
+        self.assertEqual(prepared.status, "failed")
         self.assertTrue(
             any("数据集准备失败" in warning for warning in prepared.warnings)
         )
@@ -984,6 +1009,150 @@ class AgentBatchExecutionTest(unittest.TestCase):
             self.db.get(AgentBatchItem, second.id).status,
             "failed",
         )
+
+    def test_orphan_excel_sheet_dataset_is_not_targetable(self) -> None:
+        parent = Dataset(
+            id="target-parent",
+            name="可入库父数据集",
+            slug="target-parent",
+            data_type="tabular",
+        )
+        orphan = Dataset(
+            id="orphan-sheet",
+            name="孤儿 Sheet",
+            slug="orphan-sheet",
+            data_type="tabular",
+            source_metadata={
+                "kind": "excel_sheet",
+                "base_dataset_id": "missing-parent",
+                "sheet_name": "Sheet1",
+            },
+        )
+        descendant = Dataset(
+            id="orphan-descendant",
+            name="孤儿 Sheet 子级",
+            slug="orphan-descendant",
+            data_type="tabular",
+            source_metadata={
+                "kind": "excel_sheet",
+                "base_dataset_id": orphan.id,
+                "sheet_name": "Sheet2",
+            },
+        )
+        self.db.add_all([parent, orphan, descendant])
+        self.db.commit()
+
+        allowed_ids = targetable_dataset_ids(self.db)
+        self.assertIn(parent.id, allowed_ids)
+        self.assertNotIn(orphan.id, allowed_ids)
+        self.assertNotIn(descendant.id, allowed_ids)
+        resolved = resolve_dataset_reference(
+            self.db,
+            orphan.name,
+            targetable_only=True,
+        )
+        self.assertEqual(resolved["status"], "invalid")
+        self.assertIn("孤儿", resolved["reason"])
+
+    def test_retry_summary_does_not_reuse_duplicate_item_row_counts(self) -> None:
+        plan = AgentBatchPlan(
+            id=new_id(),
+            session_id=self.session.id,
+            data_space_id="default",
+            status="completed",
+            created_by="alice",
+        )
+        completed = AgentBatchItem(
+            id=new_id(),
+            plan_id=plan.id,
+            group_id=new_id(),
+            attachment_id="completed",
+            filename="completed.csv",
+            file_type="csv",
+            template_code="tabular_standard",
+            target_dataset_id=self.dataset.id,
+            target_dataset_name=self.dataset.name,
+            status="completed",
+        )
+        duplicate = AgentBatchItem(
+            id=new_id(),
+            plan_id=plan.id,
+            group_id=completed.group_id,
+            attachment_id="duplicate",
+            filename="duplicate.csv",
+            file_type="csv",
+            template_code="tabular_standard",
+            target_dataset_id=self.dataset.id,
+            target_dataset_name=self.dataset.name,
+            status="duplicate",
+        )
+        run = IngestionRun(
+            id=new_id(),
+            dataset_id=self.dataset.id,
+            template_code="tabular_standard",
+            status="success",
+            original_name="completed.csv",
+            file_type="csv",
+            inserted_count=3,
+        )
+        self.db.add_all([plan, completed, duplicate, run])
+        self.db.flush()
+        self.db.add_all(
+            [
+                AgentBatchRun(
+                    id=new_id(),
+                    item_id=completed.id,
+                    run_id=run.id,
+                    dataset_id=self.dataset.id,
+                    status="completed",
+                    inserted_count=3,
+                ),
+                AgentBatchRun(
+                    id=new_id(),
+                    item_id=duplicate.id,
+                    run_id=run.id,
+                    dataset_id=self.dataset.id,
+                    status="completed",
+                    inserted_count=3,
+                ),
+            ]
+        )
+        self.db.commit()
+        self.db.expire_all()
+        stored = self.db.get(AgentBatchPlan, plan.id)
+
+        _refresh_plan_summary(stored)
+
+        self.assertEqual(stored.summary["inserted_count"], 3)
+        self.assertEqual(stored.summary["run_count"], 1)
+        self.assertEqual(stored.summary["duplicate"], 1)
+
+    def test_missing_plan_returns_http_404(self) -> None:
+        with self.assertRaises(HTTPException) as caught:
+            _owned_plan(self._request(), self.db, "does-not-exist")
+        self.assertEqual(caught.exception.status_code, 404)
+        self.assertEqual(caught.exception.detail, "批次计划不存在")
+
+    def test_dataset_preparation_failure_returns_http_409(self) -> None:
+        failed = SimpleNamespace(
+            status="failed",
+            warnings=["tabular_group 数据集准备失败：同名数据集已存在"],
+        )
+        with (
+            patch("app.agent_batch_api._owned_plan", return_value=failed),
+            patch(
+                "app.agent_batch_api.create_plan_datasets",
+                return_value=failed,
+            ),
+        ):
+            with self.assertRaises(HTTPException) as caught:
+                create_plan_dataset_records(
+                    "plan-failed",
+                    self._request(),
+                    self.db,
+                )
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertIn("批次数据集准备失败", caught.exception.detail)
 
     def test_retry_only_requeues_requested_failed_items(self) -> None:
         first = self._plan(
