@@ -183,7 +183,7 @@ class ReportIngestOptions(BaseModel):
     )
     rule_checksum: str = Field(default="", max_length=64)
     rule_fallback_reason: str = Field(default="", max_length=2000)
-    model_version: str = Field(default="rules-report-extractor-v2", max_length=120)
+    model_version: str = Field(default="rules-report-extractor-v3", max_length=120)
     prompt_version: str = Field(default="report-graph-prompt-v1", max_length=120)
     lexicon_version: str = Field(default="report-graph-lexicon-v1", max_length=120)
     ontology_version: str = Field(default="report-graph-ontology-v1", max_length=120)

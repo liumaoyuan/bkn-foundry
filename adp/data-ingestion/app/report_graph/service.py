@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..models import utc_now
@@ -82,9 +82,9 @@ from .models import (
 )
 from .schemas import ReportIngestOptions
 from .security import Viewer, audit, initial_acl
-from .temporal import TemporalResult, parse_temporal_expression
+from .temporal import parse_temporal_expression
 from .template import PIPELINE_VERSION
-from .validation import ValidationIssue, validate_bundle, validate_chunks
+from .validation import validate_bundle, validate_chunks
 
 
 REPORT_PIPE_CODE = "report_graph_standard"
@@ -109,8 +109,7 @@ def _media_type(filename: str) -> str:
         ".md": "text/markdown",
         ".pdf": "application/pdf",
         ".docx": (
-            "application/vnd.openxmlformats-officedocument."
-            "wordprocessingml.document"
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         ),
     }.get(suffix, "application/octet-stream")
 
@@ -217,17 +216,17 @@ def create_report_run(
         security_scope=options.security_scope,
         timezone=options.timezone,
         issued_at=(
-            options.issued_at.isoformat()
-            if options.issued_at is not None
-            else ""
+            options.issued_at.isoformat() if options.issued_at is not None else ""
         ),
     )
     existing_run = db.scalar(
-        select(ExtractionRun).where(
+        select(ExtractionRun)
+        .where(
             ExtractionRun.space_id == space_id,
             ExtractionRun.dedupe_key == dedupe_key,
             ExtractionRun.status.in_(("success", "success_with_warnings")),
-        ).limit(1)
+        )
+        .limit(1)
     )
     if existing_run is not None:
         report = db.get(Report, existing_run.report_id)
@@ -542,14 +541,10 @@ def process_extraction_run(
             reranker=reranker,
             timezone=timezone,
         )
-        report.parse_status = (
-            "warning" if parsed.warnings or warnings else "success"
-        )
+        report.parse_status = "warning" if parsed.warnings or warnings else "success"
         report.parse_error = ""
         run.status = (
-            "success_with_warnings"
-            if parsed.warnings or warnings
-            else "success"
+            "success_with_warnings" if parsed.warnings or warnings else "success"
         )
         run.counts = counts
         run.warnings = [*parsed.warnings, *warnings]
@@ -594,7 +589,9 @@ def process_extraction_run(
         run.finished_at = utc_now()
         report.parse_status = "failed"
         report.parse_error = run.error_message
-        _set_stage(run, run.current_stage or "persist", "failed", error=run.error_message)
+        _set_stage(
+            run, run.current_stage or "persist", "failed", error=run.error_message
+        )
         db.commit()
         return ReportRunResult(report, run, False, {})
 
@@ -682,16 +679,12 @@ def _persist_extraction(
     ]
     rule_extractor = RuleBasedExtractor(terms)
     model_extractor = (
-        StructuredModelExtractor(model_runner)
-        if model_runner is not None
-        else None
+        StructuredModelExtractor(model_runner) if model_runner is not None else None
     )
     if model_extractor is not None:
-        if (
-            report.classification == "top_secret"
-            and os.getenv("REPORT_GRAPH_ALLOW_TOP_SECRET_MODEL", "false").lower()
-            not in {"1", "true", "yes"}
-        ):
+        if report.classification == "top_secret" and os.getenv(
+            "REPORT_GRAPH_ALLOW_TOP_SECRET_MODEL", "false"
+        ).lower() not in {"1", "true", "yes"}:
             raise PermissionError("绝密报文默认禁止调用外部模型")
         audit(
             db,
@@ -758,6 +751,7 @@ def _persist_extraction(
             ),
         ),
     )
+
     def extract_chunk(chunk) -> ExtractionBundle:
         bundle = EXTRACTION_CACHE.get_or_create(
             (
@@ -846,8 +840,7 @@ def _persist_extraction(
                 ),
             )
             alignment_surface = str(
-                mention.attributes.get("canonical_surface")
-                or mention.surface
+                mention.attributes.get("canonical_surface") or mention.surface
             )
             alignment_key = (mention.candidate_type, alignment_surface)
             alignment = entity_alignment_cache.get(alignment_key)
@@ -887,9 +880,7 @@ def _persist_extraction(
                 lexicon_version=version.lexicon_version,
             )
             mention_status = (
-                "approved"
-                if entity.review_status == "approved"
-                else "review"
+                "approved" if entity.review_status == "approved" else "review"
             )
             mention_row = EntityMention(
                 space_id=space_id,
@@ -993,9 +984,11 @@ def _persist_extraction(
                 in mention_map
                 else None
             )
-            evidence_lookup = mention_map.get(
-                (chunk.chunk_index, participant_ids[0])
-            ) if participant_ids else None
+            evidence_lookup = (
+                mention_map.get((chunk.chunk_index, participant_ids[0]))
+                if participant_ids
+                else None
+            )
             if evidence_lookup is None and event_candidate.location_mention_id:
                 evidence_lookup = mention_map.get(
                     (chunk.chunk_index, event_candidate.location_mention_id)
@@ -1016,9 +1009,7 @@ def _persist_extraction(
                 time_start=time.normalized_start,
                 time_end=time.normalized_end,
                 location_entity_id=location_entity.id if location_entity else None,
-                participant_entity_ids=[
-                    item.id for item in participant_entities
-                ],
+                participant_entity_ids=[item.id for item in participant_entities],
                 evidence_id=evidence.id,
                 confidence=event_candidate.confidence,
                 attributes=event_candidate.attributes,
@@ -1054,29 +1045,33 @@ def _persist_extraction(
             )
             if subject_lookup is None or object_lookup is None:
                 continue
-            subject_mention, subject, evidence = subject_lookup
-            object_mention, obj, object_evidence = object_lookup
+            raw_subject_mention, raw_subject, raw_subject_evidence = subject_lookup
+            raw_object_mention, raw_object, raw_object_evidence = object_lookup
             relation_alignment = align_relation(
                 db,
                 space_id=space_id,
                 predicate_raw=relation.predicate_raw,
-                subject=subject,
-                obj=obj,
+                subject=raw_subject,
+                obj=raw_object,
             )
+            if relation_alignment.inverse_applied:
+                subject_mention, subject, evidence = object_lookup
+                object_mention, obj, object_evidence = subject_lookup
+            else:
+                subject_mention, subject, evidence = subject_lookup
+                object_mention, obj, object_evidence = object_lookup
             relation_status = (
-                "aligned"
-                if relation_alignment.status == "aligned"
-                else "review"
+                "aligned" if relation_alignment.status == "aligned" else "review"
             )
             relation_row = RelationMention(
                 space_id=space_id,
                 report_id=report.id,
                 chunk_id=chunk_rows[chunk.chunk_index].id,
-                subject_mention_id=subject_mention.id,
+                subject_mention_id=raw_subject_mention.id,
                 predicate_raw=relation.predicate_raw,
                 canonical_predicate=relation_alignment.canonical_name,
                 inverse_applied=relation_alignment.inverse_applied,
-                object_mention_id=object_mention.id,
+                object_mention_id=raw_object_mention.id,
                 time_expression=relation.time_expression,
                 modality=relation.modality,
                 confidence=relation.confidence,
@@ -1100,9 +1095,7 @@ def _persist_extraction(
                 report.issued_at or report.received_at,
                 timezone=timezone,
             )
-            event = event_by_relation.get(
-                (chunk.chunk_index, relation.relation_id)
-            )
+            event = event_by_relation.get((chunk.chunk_index, relation.relation_id))
             roles = dict(relation.roles)
             role_digest = sha256(
                 json.dumps(roles, sort_keys=True).encode("utf-8")
@@ -1117,9 +1110,7 @@ def _persist_extraction(
                         time.normalized_start.isoformat()
                         if time.normalized_start
                         else "",
-                        time.normalized_end.isoformat()
-                        if time.normalized_end
-                        else "",
+                        time.normalized_end.isoformat() if time.normalized_end else "",
                         relation.modality,
                         relation.source_stance,
                         "",
@@ -1128,10 +1119,12 @@ def _persist_extraction(
                 ).encode("utf-8")
             ).hexdigest()
             assertion = db.scalar(
-                select(Assertion).where(
+                select(Assertion)
+                .where(
                     Assertion.space_id == space_id,
                     Assertion.assertion_key == assertion_key,
-                ).limit(1)
+                )
+                .limit(1)
             )
             status = _assertion_status(
                 confidence=relation.confidence,
@@ -1200,10 +1193,12 @@ def _persist_extraction(
                     assertion.status = "published"
                     assertion.version += 1
             existing_link = db.scalar(
-                select(AssertionEvidence.assertion_id).where(
+                select(AssertionEvidence.assertion_id)
+                .where(
                     AssertionEvidence.assertion_id == assertion.id,
                     AssertionEvidence.evidence_id == evidence.id,
-                ).limit(1)
+                )
+                .limit(1)
             )
             if existing_link is None:
                 db.add(
@@ -1213,10 +1208,12 @@ def _persist_extraction(
                     )
                 )
             existing_relation_link = db.scalar(
-                select(AssertionRelationMention.assertion_id).where(
+                select(AssertionRelationMention.assertion_id)
+                .where(
                     AssertionRelationMention.assertion_id == assertion.id,
                     AssertionRelationMention.relation_mention_id == relation_row.id,
-                ).limit(1)
+                )
+                .limit(1)
             )
             if existing_relation_link is None:
                 db.add(
@@ -1226,18 +1223,18 @@ def _persist_extraction(
                     )
                 )
             for role_name, mention_id in roles.items():
-                role_entity_lookup = mention_map.get(
-                    (chunk.chunk_index, mention_id)
-                )
+                role_entity_lookup = mention_map.get((chunk.chunk_index, mention_id))
                 if role_entity_lookup is None:
                     continue
                 role_entity = role_entity_lookup[1]
                 exists = db.scalar(
-                    select(AssertionRole.id).where(
+                    select(AssertionRole.id)
+                    .where(
                         AssertionRole.assertion_id == assertion.id,
                         AssertionRole.role_name == role_name,
                         AssertionRole.entity_id == role_entity.id,
-                    ).limit(1)
+                    )
+                    .limit(1)
                 )
                 if exists is None:
                     db.add(
@@ -1248,7 +1245,10 @@ def _persist_extraction(
                             value={},
                         )
                     )
-            if assertion.status == "published" and assertion.id not in queued_assertions:
+            if (
+                assertion.status == "published"
+                and assertion.id not in queued_assertions
+            ):
                 if _queue_assertion(
                     db,
                     assertion,
@@ -1296,13 +1296,17 @@ def _persist_extraction(
         entities=len(seen_entities),
         assertions=len(queued_assertions),
     )
-    warnings = [
-        {
-            "code": "facts_require_review",
-            "message": "中低置信度或类型约束未通过的关系保留在关系库，未进入图投影。",
-            "count": review_count + candidate_count,
-        }
-    ] if review_count or candidate_count else []
+    warnings = (
+        [
+            {
+                "code": "facts_require_review",
+                "message": "中低置信度或类型约束未通过的关系保留在关系库，未进入图投影。",
+                "count": review_count + candidate_count,
+            }
+        ]
+        if review_count or candidate_count
+        else []
+    )
     return counts, [*warnings, *extraction_warnings]
 
 
@@ -1360,13 +1364,15 @@ def _queue_entity(
         space_id=space_id,
     )
     existing = db.scalar(
-        select(GraphOutbox.id).where(
+        select(GraphOutbox.id)
+        .where(
             GraphOutbox.space_id == space_id,
             GraphOutbox.projection_version == projection_version,
             GraphOutbox.aggregate_type == "entity",
             GraphOutbox.aggregate_id == entity.id,
             GraphOutbox.version == entity.version,
-        ).limit(1)
+        )
+        .limit(1)
     )
     if existing is not None:
         return
@@ -1395,13 +1401,15 @@ def _queue_event(
         space_id=space_id,
     )
     existing = db.scalar(
-        select(GraphOutbox.id).where(
+        select(GraphOutbox.id)
+        .where(
             GraphOutbox.space_id == space_id,
             GraphOutbox.projection_version == projection_version,
             GraphOutbox.aggregate_type == "event",
             GraphOutbox.aggregate_id == event.id,
             GraphOutbox.version == event.version,
-        ).limit(1)
+        )
+        .limit(1)
     )
     if existing is not None:
         return
@@ -1441,13 +1449,15 @@ def _queue_assertion(
         space_id=space_id,
     )
     existing = db.scalar(
-        select(GraphOutbox.id).where(
+        select(GraphOutbox.id)
+        .where(
             GraphOutbox.space_id == space_id,
             GraphOutbox.projection_version == projection_version,
             GraphOutbox.aggregate_type == "assertion",
             GraphOutbox.aggregate_id == assertion.id,
             GraphOutbox.version == assertion.version,
-        ).limit(1)
+        )
+        .limit(1)
     )
     if existing is not None:
         return False
@@ -1510,13 +1520,15 @@ def _queue_time_point(
 
 def _queue_projection(db: Session, event: GraphOutbox) -> bool:
     existing = db.scalar(
-        select(GraphOutbox.id).where(
+        select(GraphOutbox.id)
+        .where(
             GraphOutbox.space_id == event.space_id,
             GraphOutbox.projection_version == event.projection_version,
             GraphOutbox.aggregate_type == event.aggregate_type,
             GraphOutbox.aggregate_id == event.aggregate_id,
             GraphOutbox.version == event.version,
-        ).limit(1)
+        )
+        .limit(1)
     )
     if existing is not None:
         return False

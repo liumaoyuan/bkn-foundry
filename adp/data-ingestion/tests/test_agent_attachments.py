@@ -18,7 +18,10 @@ from app.agent_attachments import (
     store_agent_attachment,
     store_agent_attachments,
 )
-from app.agent_api import validate_agent_attachments
+from app.agent_api import (
+    stream_agent_turn_with_attachment_lifecycle,
+    validate_agent_attachments,
+)
 from app.agent_runtime import (
     _approval_execution_arguments,
     _encrypted_tool_arguments,
@@ -69,7 +72,9 @@ class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
                     session_id="session-multi",
                     uploads=uploads,
                 )
-                self.assertEqual([item["filename"] for item in attachments], ["valid.csv"])
+                self.assertEqual(
+                    [item["filename"] for item in attachments], ["valid.csv"]
+                )
                 self.assertEqual(errors[0]["filename"], "empty.csv")
                 self.assertIn("为空", errors[0]["error"])
                 self.assertTrue(Path(attachments[0]["file_path"]).is_file())
@@ -141,6 +146,61 @@ class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
                 {"filename": "report.docx", "file_type": "document"},
             ],
         )
+
+    async def test_stream_cleanup_preserves_persisted_attachment_only(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as temporary:
+            with patch("app.agent_attachments.MCP_ALLOWED_ROOTS", [temporary]):
+                failed_upload = UploadFile(
+                    file=io.BytesIO(b"name,amount\nbooks,20\n"),
+                    filename="failed.csv",
+                )
+                failed_attachment = await store_agent_attachment(
+                    owner_id="alice",
+                    session_id="session-failed",
+                    upload=failed_upload,
+                )
+
+                async def events():
+                    yield {"type": "error", "message": "model failed"}
+
+                received = [
+                    event
+                    async for event in stream_agent_turn_with_attachment_lifecycle(
+                        events(),
+                        [failed_attachment],
+                    )
+                ]
+                self.assertEqual(received[0]["type"], "error")
+                self.assertFalse(Path(failed_attachment["file_path"]).exists())
+
+                persisted_upload = UploadFile(
+                    file=io.BytesIO(b"name,amount\nbooks,20\n"),
+                    filename="persisted.csv",
+                )
+                persisted_attachment = await store_agent_attachment(
+                    owner_id="alice",
+                    session_id="session-persisted",
+                    upload=persisted_upload,
+                )
+
+                async def persisted_events():
+                    yield {
+                        "type": "user_message",
+                        "message_id": "message-1",
+                    }
+                    yield {"type": "done"}
+
+                [
+                    event
+                    async for event in stream_agent_turn_with_attachment_lifecycle(
+                        persisted_events(),
+                        [persisted_attachment],
+                    )
+                ]
+                self.assertTrue(Path(persisted_attachment["file_path"]).exists())
+                cleanup_agent_attachments([persisted_attachment])
 
 
 class AgentHistoryTest(unittest.TestCase):

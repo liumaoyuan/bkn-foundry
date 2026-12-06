@@ -11,7 +11,7 @@ import re
 from typing import Any, Callable, Iterable
 from unicodedata import normalize as unicode_normalize
 
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .models import (
@@ -126,22 +126,18 @@ def _bm25_scores(
     documents: dict[str, str],
 ) -> dict[str, float]:
     query_tokens = _tokens(query)
-    tokenized = {
-        key: _tokens(value)
-        for key, value in documents.items()
-    }
+    tokenized = {key: _tokens(value) for key, value in documents.items()}
     if not query_tokens or not tokenized:
         return {}
     document_count = len(tokenized)
-    average_length = sum(len(value) for value in tokenized.values()) / max(1, document_count)
+    average_length = sum(len(value) for value in tokenized.values()) / max(
+        1, document_count
+    )
     frequencies: dict[str, Counter[str]] = {
-        key: Counter(value)
-        for key, value in tokenized.items()
+        key: Counter(value) for key, value in tokenized.items()
     }
     document_frequency = Counter(
-        token
-        for tokens in tokenized.values()
-        for token in set(tokens)
+        token for tokens in tokenized.values() for token in set(tokens)
     )
     k1 = 1.5
     b = 0.75
@@ -154,11 +150,13 @@ def _bm25_scores(
             if frequency == 0:
                 continue
             idf = math.log(
-                1 + (document_count - document_frequency[token] + 0.5)
+                1
+                + (document_count - document_frequency[token] + 0.5)
                 / (document_frequency[token] + 0.5)
             )
             score += idf * (
-                frequency * (k1 + 1)
+                frequency
+                * (k1 + 1)
                 / (frequency + k1 * (1 - b + b * length / max(1.0, average_length)))
             )
         scores[key] = score
@@ -217,7 +215,10 @@ def align_entity(
         (
             item
             for item in entities
-            if any(normalize_entity(alias) == normalized for alias in aliases.get(item.id, []))
+            if any(
+                normalize_entity(alias) == normalized
+                for alias in aliases.get(item.id, [])
+            )
         ),
         None,
     )
@@ -297,10 +298,7 @@ def align_entity(
         bm25_score = bm25.get(entity.id, 0.0)
         total = max(
             lexical,
-            0.45 * bm25_score
-            + 0.25 * vector
-            + 0.2 * lexical
-            + 0.1 * phonetic,
+            0.45 * bm25_score + 0.25 * vector + 0.2 * lexical + 0.1 * phonetic,
         )
         ranked.append(
             {
@@ -341,8 +339,7 @@ def align_entity(
                 if isinstance(model_score, (int, float)):
                     item["model_score"] = max(0.0, min(1.0, float(model_score)))
                     item["total_score"] = (
-                        0.65 * float(item["total_score"])
-                        + 0.35 * item["model_score"]
+                        0.65 * float(item["total_score"]) + 0.35 * item["model_score"]
                     )
             ranked.sort(key=lambda item: item["total_score"], reverse=True)
     best = ranked[0] if ranked else None
@@ -386,7 +383,9 @@ def align_entity(
                 review_status="approved",
             )
         )
-        return EntityAlignment(entity, "hybrid_auto", best_score, "auto_merge", len(ranked))
+        return EntityAlignment(
+            entity, "hybrid_auto", best_score, "auto_merge", len(ranked)
+        )
 
     status = "active" if extraction_confidence >= 0.9 else "candidate"
     review_status = "approved" if status == "active" else "pending"
@@ -451,7 +450,9 @@ def align_entity(
         )
     )
     db.flush()
-    return EntityAlignment(entity, "hybrid_candidate", best_score, decision, len(ranked))
+    return EntityAlignment(
+        entity, "hybrid_candidate", best_score, decision, len(ranked)
+    )
 
 
 def ensure_alias(
@@ -467,15 +468,19 @@ def ensure_alias(
     if not normalized:
         return
     existing = db.scalar(
-        select(EntityAlias.id).where(
+        select(EntityAlias.id)
+        .where(
             EntityAlias.space_id == space_id,
             EntityAlias.entity_id == entity.id,
             EntityAlias.alias == surface,
-        ).limit(1)
+        )
+        .limit(1)
     )
     if existing:
         return
-    alias_type = "canonical" if normalized == normalize_entity(entity.canonical_name) else "name"
+    alias_type = (
+        "canonical" if normalized == normalize_entity(entity.canonical_name) else "name"
+    )
     db.add(
         EntityAlias(
             space_id=space_id,
@@ -509,13 +514,19 @@ def align_relation(
     issues: list[str] = []
     source_types = set(predicate.source_type_constraint or [])
     target_types = set(predicate.target_type_constraint or [])
-    if source_types and subject.entity_type not in source_types:
+    aligned_subject = obj if inverse and obj is not None else subject
+    aligned_object = subject if inverse and obj is not None else obj
+    if source_types and aligned_subject.entity_type not in source_types:
         issues.append(
-            f"主体类型 {subject.entity_type} 不满足 {sorted(source_types)}"
+            f"主体类型 {aligned_subject.entity_type} 不满足 {sorted(source_types)}"
         )
-    if obj is not None and target_types and obj.entity_type not in target_types:
+    if (
+        aligned_object is not None
+        and target_types
+        and aligned_object.entity_type not in target_types
+    ):
         issues.append(
-            f"客体类型 {obj.entity_type} 不满足 {sorted(target_types)}"
+            f"客体类型 {aligned_object.entity_type} 不满足 {sorted(target_types)}"
         )
     return RelationAlignment(
         predicate=predicate,
@@ -532,15 +543,18 @@ def _overlap_ratio(
     right_start: datetime | None,
     right_end: datetime | None,
 ) -> float:
-    if left_start is None or left_end is None or right_start is None or right_end is None:
+    if (
+        left_start is None
+        or left_end is None
+        or right_start is None
+        or right_end is None
+    ):
         return 0.0
     left_seconds = max(1.0, (left_end - left_start).total_seconds())
     right_seconds = max(1.0, (right_end - right_start).total_seconds())
     overlap = max(
         0.0,
-        (
-            min(left_end, right_end) - max(left_start, right_start)
-        ).total_seconds(),
+        (min(left_end, right_end) - max(left_start, right_start)).total_seconds(),
     )
     return overlap / max(left_seconds, right_seconds)
 
@@ -599,13 +613,12 @@ def align_event(
         )
         location_score = (
             1.0
-            if location_entity_id
-            and location_entity_id == candidate.location_entity_id
+            if location_entity_id and location_entity_id == candidate.location_entity_id
             else 0.0
         )
         other_participants = set(candidate.participant_entity_ids or [])
-        participant_score = (
-            len(participants & other_participants) / max(1, len(participants | other_participants))
+        participant_score = len(participants & other_participants) / max(
+            1, len(participants | other_participants)
         )
         title_score = SequenceMatcher(None, title, candidate.title).ratio()
         score = (
@@ -630,9 +643,7 @@ def align_event(
         )
 
     score, event, rationale = best
-    participants_union = sorted(
-        set(event.participant_entity_ids or []) | participants
-    )
+    participants_union = sorted(set(event.participant_entity_ids or []) | participants)
     event.participant_entity_ids = participants_union
     event.time_start = min(
         [item for item in (event.time_start, time_start) if item is not None],

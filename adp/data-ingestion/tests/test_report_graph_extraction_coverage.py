@@ -1,0 +1,254 @@
+# Copyright openbkn.ai
+#
+# Licensed under the OpenBKN License. See LICENSE-OPENBKN.txt in the project root.
+
+from __future__ import annotations
+
+from datetime import datetime
+import unittest
+from zoneinfo import ZoneInfo
+
+from app.report_graph.document import ReportChunkData
+from app.report_graph.extractor import (
+    ExtractionBundle,
+    ExtractionEvidence,
+    ExtractionMention,
+    ExtractionRelation,
+    RuleBasedExtractor,
+    combine_model_and_rules,
+)
+from app.report_graph.lexicon import DEFAULT_TERMS
+from app.report_graph.temporal import parse_temporal_expression
+from app.report_graph.validation import validate_bundle
+
+
+ANCHOR = datetime(
+    2026,
+    12,
+    5,
+    8,
+    30,
+    tzinfo=ZoneInfo("Asia/Shanghai"),
+)
+
+
+class ReportGraphExtractionCoverageTest(unittest.TestCase):
+    def extract(self, text: str):
+        chunk = ReportChunkData(
+            chunk_index=0,
+            page_start=1,
+            page_end=1,
+            paragraph_start=1,
+            paragraph_end=10,
+            char_start=0,
+            char_end=len(text),
+            text=text,
+            text_hash="test",
+            metadata={},
+        )
+        bundle = RuleBasedExtractor(list(DEFAULT_TERMS)).extract(chunk)
+        self.assertEqual(validate_bundle(bundle), [])
+        return bundle
+
+    def test_maritime_entities_relations_and_ais_track_are_recovered(self) -> None:
+        text = (
+            "2026年12月4日05:30，蓝鲸联合演训指挥部（虚构）指挥"
+            "海锋一号（虚构，舷号 F-TW-T01，MMSI 999000101）"
+            "离开东岸甲训练港（虚构），驶往台湾南部海域（模拟区域）。\n"
+            "07:00，海锋一号与云雀二号（虚构，舷号 F-TW-T02，"
+            "MMSI 999000102）会合。\n\n"
+            "AIS航迹记录：\n"
+            "时间 | 船名 | MMSI | 纬度 | 经度 | SOG(节) | COG(度) | 航向(度) | 状态\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+            "| 2026-12-04 05:30 | 海锋一号 | 999000101 | 22.25N | 120.05E | 18 | 045 | 045 | 巡逻 |\n"
+            "| 2026-12-04 06:10 | 海锋一号 | 999000101 | 22.33N | 120.08E | 16 | 160 | 160 | 转向 |\n"
+            "| 2026-12-04 07:00 | 海锋一号 | 999000101 | 22.42N | 120.18E | 12 | 175 | 175 | 会合 |\n"
+            "| 2026-12-04 07:00 | 云雀二号 | 999000102 | 22.43N | 120.19E | 11 | 180 | 180 | 会合 |\n"
+        )
+
+        bundle = self.extract(text)
+        surface_by_id = {item.mention_id: item.surface for item in bundle.mentions}
+        triples = {
+            (
+                surface_by_id[relation.subject_mention_id],
+                relation.predicate_raw,
+                surface_by_id[relation.object_mention_id],
+            )
+            for relation in bundle.relations
+        }
+
+        self.assertIn(
+            ("蓝鲸联合演训指挥部", "指挥", "海锋一号"),
+            triples,
+        )
+        self.assertIn(("海锋一号", "离开", "东岸甲训练港"), triples)
+        self.assertIn(("海锋一号", "驶往", "台湾南部海域"), triples)
+        self.assertIn(("海锋一号", "会合", "云雀二号"), triples)
+        self.assertNotIn(
+            ("海锋一号", "驶往", "东岸甲训练港"),
+            triples,
+        )
+
+        tracks = [
+            event
+            for event in bundle.events
+            if event.attributes.get("trigger") == "ais_track"
+        ]
+        self.assertEqual(len(tracks), 1)
+        first_track = next(
+            event for event in tracks if event.title.startswith("海锋一号")
+        )
+        self.assertEqual(first_track.attributes["point_count"], 3)
+        self.assertEqual(
+            first_track.attributes["points"][0]["timestamp"],
+            "2026-12-04 05:30",
+        )
+        self.assertEqual(
+            first_track.attributes["points"][-1]["heading"],
+            "175",
+        )
+
+    def test_no_year_dates_use_anchor_year_and_support_cross_year_range(
+        self,
+    ) -> None:
+        point = parse_temporal_expression(
+            "12月4日05:30",
+            ANCHOR,
+        )
+        self.assertEqual(point.granularity, "minute")
+        self.assertEqual(
+            point.normalized_start.isoformat(),
+            "2026-12-03T21:30:00+00:00",
+        )
+
+        date_range = parse_temporal_expression(
+            "12月4日傍晚至12月5日凌晨",
+            ANCHOR,
+        )
+        self.assertEqual(date_range.expression_type, "absolute_range")
+        self.assertEqual(
+            date_range.normalized_start.isoformat(),
+            "2026-12-04T10:00:00+00:00",
+        )
+        self.assertEqual(
+            date_range.normalized_end.isoformat(),
+            "2026-12-04T22:00:00+00:00",
+        )
+
+        cross_year = parse_temporal_expression(
+            "12月31日至1月2日",
+            ANCHOR,
+        )
+        self.assertEqual(
+            cross_year.normalized_start.isoformat(),
+            "2026-12-30T16:00:00+00:00",
+        )
+        self.assertEqual(
+            cross_year.normalized_end.isoformat(),
+            "2027-01-02T15:59:59.999000+00:00",
+        )
+
+        duration = parse_temporal_expression(
+            "已连续巡逻约6小时",
+            ANCHOR,
+        )
+        self.assertEqual(duration.expression_type, "duration")
+        self.assertEqual(duration.granularity, "fuzzy_range")
+        self.assertEqual(
+            (duration.normalized_end - duration.normalized_start).total_seconds(),
+            6 * 3600,
+        )
+
+    def test_model_and_rule_ids_do_not_collide_when_merged(self) -> None:
+        quote = "蓝鲸指挥部指挥海锋一号驶往东岸港。"
+        evidence = ExtractionEvidence(quote, 0, len(quote), 1, 1)
+
+        def mention(
+            mention_id: str,
+            surface: str,
+            entity_type: str,
+            start: int,
+            end: int,
+        ) -> ExtractionMention:
+            return ExtractionMention(
+                mention_id=mention_id,
+                surface=surface,
+                candidate_type=entity_type,
+                candidate_types=(entity_type,),
+                attributes={"normalized": surface},
+                evidence=ExtractionEvidence(
+                    evidence.quote,
+                    start,
+                    end,
+                    evidence.page_number,
+                    evidence.paragraph_number,
+                ),
+                confidence=0.9,
+            )
+
+        def relation(
+            relation_id: str,
+            subject_id: str,
+            predicate: str,
+            object_id: str,
+        ) -> ExtractionRelation:
+            return ExtractionRelation(
+                relation_id=relation_id,
+                subject_mention_id=subject_id,
+                predicate_raw=predicate,
+                object_mention_id=object_id,
+                time_expression="",
+                modality="actual",
+                source_stance="own_assessment",
+                speaker_mention_id=None,
+                roles={},
+                evidence=evidence,
+                confidence=0.9,
+                credibility=0.6,
+                certainty=0.7,
+            )
+
+        model_bundle = ExtractionBundle(
+            mentions=[
+                mention("m1", "蓝鲸指挥部", "Organization", 0, 5),
+                mention("m2", "海锋一号", "Equipment", 7, 11),
+            ],
+            relations=[
+                relation("r1", "m1", "指挥", "m2"),
+            ],
+        )
+        rule_bundle = ExtractionBundle(
+            mentions=[
+                mention("m1", "海锋一号", "Equipment", 7, 11),
+                mention("m2", "东岸港", "Facility", 13, 16),
+            ],
+            relations=[
+                relation("r1", "m1", "驶往", "m2"),
+            ],
+        )
+
+        merged = combine_model_and_rules(rule_bundle, model_bundle)
+        mentions = {item.mention_id: item.surface for item in merged.mentions}
+        triples = {
+            (
+                mentions[item.subject_mention_id],
+                item.predicate_raw,
+                mentions[item.object_mention_id],
+            )
+            for item in merged.relations
+        }
+        self.assertIn(("蓝鲸指挥部", "指挥", "海锋一号"), triples)
+        self.assertIn(("海锋一号", "驶往", "东岸港"), triples)
+
+    def test_planned_drill_event_keeps_modality_and_candidate_confidence(
+        self,
+    ) -> None:
+        bundle = self.extract("海锋一号计划于12月6日上午实施联合通信演练。")
+        event = next(item for item in bundle.events if item.event_type == "演训")
+        self.assertEqual(event.attributes["modality"], "planned")
+        self.assertLess(event.confidence, 0.9)
+        self.assertEqual(event.time_expression, "12月6日上午")
+
+
+if __name__ == "__main__":
+    unittest.main()

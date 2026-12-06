@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import csv
 import hashlib
 import io
 import json
@@ -45,10 +44,7 @@ from .media_inspection import image_previews, video_browser_preview, video_cover
 
 
 logger = logging.getLogger(__name__)
-STAGE_BY_TEMPLATE = {
-    item["code"]: item["steps"]
-    for item in TEMPLATES
-}
+STAGE_BY_TEMPLATE = {item["code"]: item["steps"] for item in TEMPLATES}
 
 
 def utc_now() -> datetime:
@@ -306,9 +302,7 @@ def extract_rows(
 ) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
     source_context = source_context or {}
     sheet_names = {
-        str(item)
-        for item in source_context.get("sheet_names", [])
-        if str(item).strip()
+        str(item) for item in source_context.get("sheet_names", []) if str(item).strip()
     }
     if not sheet_names and source_context.get("sheet_name"):
         sheet_names = {str(source_context["sheet_name"])}
@@ -435,11 +429,7 @@ def _run_configured_pipeline(
         stage = stages.get(str(step.get("key") or f"step-{index}"))
         if stage is None:
             stage = next(
-                (
-                    item
-                    for item in stages.values()
-                    if item.sequence == index
-                ),
+                (item for item in stages.values() if item.sequence == index),
                 None,
             )
         set_active_stage(stage)
@@ -620,10 +610,10 @@ def _media_derivatives(
             metadata["preview_status"] = "unsupported"
             metadata["transcode_status"] = "failed"
             metadata.setdefault("warnings", []).append(
-                f"浏览器兼容预览生成失败，原视频已保留："
-                f"{type(error).__name__}: {error}"
+                f"浏览器兼容预览生成失败，原视频已保留：{type(error).__name__}: {error}"
             )
     return result
+
 
 def _run_report_graph_pipeline(
     db,
@@ -664,7 +654,7 @@ def _run_report_graph_pipeline(
             security_scope=str(context.get("security_scope") or "default"),
             timezone=str(context.get("timezone") or "Asia/Shanghai"),
             extraction_mode="rules",
-            model_version="rules-report-extractor-v2",
+            model_version="rules-report-extractor-v3",
             rule_profile_id=rule_selection.rule_profile_id,
             rule_source=rule_selection.source,
             rule_version=rule_selection.version,
@@ -702,20 +692,14 @@ def _run_report_graph_pipeline(
         if not status:
             status = {
                 "status": (
-                    "success"
-                    if result.run.status.startswith("success")
-                    else "failed"
+                    "success" if result.run.status.startswith("success") else "failed"
                 ),
                 "error": result.run.error_message,
             }
         stage.status = str(status.get("status") or "success")
         stage.started_at = stage.started_at or result.run.started_at
         stage.finished_at = result.run.finished_at
-        stage.summary = {
-            key: value
-            for key, value in status.items()
-            if key != "status"
-        }
+        stage.summary = {key: value for key, value in status.items() if key != "status"}
     if not result.run.status.startswith("success"):
         raise ValueError(result.run.error_message or "报文图谱抽取失败")
     counts = result.counts or {}
@@ -949,11 +933,7 @@ def run_pipeline(
         extraction_status = str(
             metadata.get("extraction_status")
             or inspection.get("metadata", {}).get("extraction_status")
-            or (
-                "warning"
-                if inspection.get("warnings")
-                else "success"
-            )
+            or ("warning" if inspection.get("warnings") else "success")
         )
         if extraction_status == "failed":
             raise ValueError(
@@ -970,10 +950,7 @@ def run_pipeline(
             len(rows)
             if rows
             else (
-                1
-                if extracted_text.strip()
-                or file_type in {"pdf", "document"}
-                else 0
+                1 if extracted_text.strip() or file_type in {"pdf", "document"} else 0
             )
         )
         run.fetched_count = extracted_count
@@ -1022,7 +999,9 @@ def run_pipeline(
         run.extraction_status = extraction_status
         run.quality_metadata = {
             "extraction_status": extraction_status,
-            "warnings": list(metadata.get("warnings") or inspection.get("warnings") or []),
+            "warnings": list(
+                metadata.get("warnings") or inspection.get("warnings") or []
+            ),
             "metadata": metadata,
         }
         db.commit()
@@ -1081,9 +1060,7 @@ def run_pipeline(
         updated = 0
         duplicates = 0
         payloads: list[dict[str, Any]] = []
-        fingerprint_scope = str(
-            (run.source_context or {}).get("dedupe_scope") or ""
-        )
+        fingerprint_scope = str((run.source_context or {}).get("dedupe_scope") or "")
         if normalized_rows:
             payloads = [
                 {
@@ -1123,9 +1100,7 @@ def run_pipeline(
                     ),
                 }
             ]
-        snapshot_fingerprints = {
-            str(item["fingerprint"]) for item in payloads
-        }
+        snapshot_fingerprints = {str(item["fingerprint"]) for item in payloads}
         if active_stage:
             set_stage(
                 db,

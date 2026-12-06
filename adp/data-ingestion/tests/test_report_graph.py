@@ -13,8 +13,8 @@ import sqlite3
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI
-from sqlalchemy import create_engine, func, select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from starlette.testclient import TestClient
 
@@ -36,6 +36,7 @@ from app.report_graph.graph_projection import (
 )
 from app.report_graph.models import (
     Assertion,
+    AssertionRelationMention,
     Entity,
     EntityMention,
     Evidence,
@@ -43,6 +44,7 @@ from app.report_graph.models import (
     GraphOutbox,
     GraphProjectionVersion,
     GraphSyncState,
+    RelationMention,
     ReportChunk,
     ReportEvent,
 )
@@ -290,11 +292,11 @@ class ReportGraphTest(unittest.TestCase):
         self.assertTrue(all(item.entity_id for item in mentions))
         outbox = list(self.db.scalars(select(GraphOutbox)).all())
         self.assertTrue(outbox)
-        self.assertTrue(
-            any(item.aggregate_type == "assertion" for item in outbox)
-        )
+        self.assertTrue(any(item.aggregate_type == "assertion" for item in outbox))
 
-    def test_outbox_is_idempotent_and_projection_can_be_rebuilt_and_reconciled(self) -> None:
+    def test_outbox_is_idempotent_and_projection_can_be_rebuilt_and_reconciled(
+        self,
+    ) -> None:
         self.ingest()
         adapter = InMemoryGraphProjectionAdapter()
         first = process_outbox(
@@ -321,8 +323,7 @@ class ReportGraphTest(unittest.TestCase):
         )
         self.assertEqual(rebuilt.status, "staged")
         rebuild_types = {
-            item.aggregate_type
-            for item in self.db.scalars(select(GraphOutbox)).all()
+            item.aggregate_type for item in self.db.scalars(select(GraphOutbox)).all()
         }
         self.assertTrue(
             {
@@ -525,11 +526,14 @@ class ReportGraphTest(unittest.TestCase):
         )
         self.assertGreater(staged, 0)
         targeted = self.db.scalar(
-            select(GraphOutbox).where(
+            select(GraphOutbox)
+            .where(
                 GraphOutbox.projection_version == projection.version,
                 GraphOutbox.aggregate_type == "assertion",
                 GraphOutbox.aggregate_id == assertion.id,
-            ).order_by(GraphOutbox.version.desc()).limit(1)
+            )
+            .order_by(GraphOutbox.version.desc())
+            .limit(1)
         )
         self.assertIsNotNone(targeted)
 
@@ -603,9 +607,7 @@ class ReportGraphTest(unittest.TestCase):
         self.ingest()
         events = list(
             self.db.scalars(
-                select(GraphOutbox)
-                .where(GraphOutbox.status == "pending")
-                .limit(3)
+                select(GraphOutbox).where(GraphOutbox.status == "pending").limit(3)
             ).all()
         )
         self.assertTrue(events)
@@ -697,8 +699,7 @@ class ReportGraphTest(unittest.TestCase):
             self.assertTrue(report_tables.issubset(existing_tables))
             for table_name in report_tables:
                 model_columns = {
-                    column.name
-                    for column in Base.metadata.tables[table_name].columns
+                    column.name for column in Base.metadata.tables[table_name].columns
                 }
                 sql_columns = {
                     row[1]
@@ -716,27 +717,25 @@ class ReportGraphTest(unittest.TestCase):
     def test_candidate_entities_do_not_enter_outbox(self) -> None:
         self.ingest()
         candidates = list(
-            self.db.scalars(
-                select(Entity).where(Entity.status == "candidate")
-            ).all()
+            self.db.scalars(select(Entity).where(Entity.status == "candidate")).all()
         )
         queued_entity_ids = {
             item.aggregate_id
             for item in self.db.scalars(
-                select(GraphOutbox).where(
-                    GraphOutbox.aggregate_type == "entity"
-                )
+                select(GraphOutbox).where(GraphOutbox.aggregate_type == "entity")
             ).all()
         }
-        self.assertFalse(
-            any(item.id in queued_entity_ids for item in candidates)
-        )
+        self.assertFalse(any(item.id in queued_entity_ids for item in candidates))
 
     def test_same_input_and_versions_reuse_completed_extraction(self) -> None:
         first = self.ingest()
         with (
-            patch.object(storage, "save_bytes", side_effect=AssertionError("must not store")),
-            patch.object(storage, "read_bytes", side_effect=AssertionError("must not read")),
+            patch.object(
+                storage, "save_bytes", side_effect=AssertionError("must not store")
+            ),
+            patch.object(
+                storage, "read_bytes", side_effect=AssertionError("must not read")
+            ),
         ):
             reused = create_report_run(
                 self.db,
@@ -776,3 +775,55 @@ class ReportGraphTest(unittest.TestCase):
             )
         self.assertFalse(changed.reused)
         self.assertNotEqual(changed.report.id, first.report.id)
+
+    def test_received_signal_is_normalized_to_sender_direction(self) -> None:
+        content = "海锋一号接收云雀二号识别信号。".encode("utf-8")
+
+        def save_bytes(_kind, _run_id, _filename, value):
+            uri = f"memory://{len(self.storage_values) + 1}"
+            self.storage_values[uri] = value
+            return uri
+
+        with (
+            patch.object(storage, "save_bytes", side_effect=save_bytes),
+            patch.object(
+                storage,
+                "read_bytes",
+                side_effect=lambda uri: self.storage_values[uri],
+            ),
+        ):
+            created = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="signal.txt",
+                content=content,
+                options=ReportIngestOptions(
+                    title="信号交互",
+                    issued_at=ANCHOR,
+                ),
+                viewer=VIEWER,
+            )
+            process_extraction_run(
+                self.db,
+                run_id=created.run.id,
+                space_id=SPACE_ID,
+            )
+
+        relation = self.db.scalar(
+            select(RelationMention).where(RelationMention.predicate_raw == "接收")
+        )
+        self.assertIsNotNone(relation)
+        self.assertEqual(relation.canonical_predicate, "发送识别信号")
+        self.assertTrue(relation.inverse_applied)
+        link = self.db.scalar(
+            select(AssertionRelationMention).where(
+                AssertionRelationMention.relation_mention_id == relation.id
+            )
+        )
+        self.assertIsNotNone(link)
+        assertion = self.db.get(Assertion, link.assertion_id)
+        self.assertIsNotNone(assertion)
+        subject = self.db.get(Entity, assertion.subject_entity_id)
+        obj = self.db.get(Entity, assertion.object_entity_id)
+        self.assertEqual(subject.canonical_name, "云雀二号")
+        self.assertEqual(obj.canonical_name, "海锋一号")

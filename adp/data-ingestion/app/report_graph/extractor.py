@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import json
 import re
@@ -9,7 +9,12 @@ from typing import Any, Callable, Protocol
 from pydantic import ValidationError
 
 from .document import ReportChunkData
-from .lexicon import LexiconTerm, predicate_surfaces, surface_forms
+from .lexicon import (
+    TYPE_CONSTRAINTS,
+    LexiconTerm,
+    predicate_surfaces,
+    surface_forms,
+)
 from .schemas import ExtractionEnvelope
 
 
@@ -73,8 +78,7 @@ class ExtractionBundle:
 
 
 class StructuredModelRunner(Protocol):
-    def __call__(self, text: str, schema: dict[str, Any]) -> dict[str, Any]:
-        ...
+    def __call__(self, text: str, schema: dict[str, Any]) -> dict[str, Any]: ...
 
 
 class ExtractionContractError(ValueError):
@@ -88,8 +92,7 @@ def _sentence_span(text: str, start: int, end: int) -> tuple[int, int]:
     ]
     left = max(left_candidates) + 1
     right_candidates = [
-        text.find(mark, end)
-        for mark in ("。", "！", "？", "!", "?", "；", ";", "\n")
+        text.find(mark, end) for mark in ("。", "！", "？", "!", "?", "；", ";", "\n")
     ]
     valid = [item for item in right_candidates if item >= 0]
     right = min(valid) if valid else len(text)
@@ -118,12 +121,24 @@ def _evidence_for(
 
 def _infer_entity_type(surface: str) -> tuple[str, tuple[str, ...]]:
     patterns = (
-        ("Person", r"(?:[^，。；\s]{2,4})(?:上将|中将|少将|大校|上校|中校|少校|将军|司令|指挥员|部长|局长)$"),
+        (
+            "Person",
+            r"(?:[^，。；\s]{2,4})(?:上将|中将|少将|大校|上校|中校|少校|将军|司令|指挥员|部长|局长)$",
+        ),
         ("Event", r".*(?:行动|演训|演习|会议|任务|事件|事故|谈判)$"),
-        ("Facility", r".*(?:基地|机场|军港|码头|仓库|站点|阵地)$"),
+        (
+            "Facility",
+            r".*(?:基地|机场|军港|港口|码头|仓库|站点|阵地|训练港|锚地|观察区|补给点|观察站)$",
+        ),
         ("Location", r".*(?:省|市|县|区|海域|岛|港|湾|地区)$"),
-        ("Equipment", r".*(?:舰|艇|飞机|战机|战车|雷达|导弹|系统|装备)$"),
-        ("Organization", r".*(?:舰队|支队|大队|中队|部队|单位|公司|集团|部门|政府|委员会|研究所)$"),
+        (
+            "Equipment",
+            r".*(?:舰|艇|航母|飞机|战机|无人机|直升机|战车|雷达|导弹|系统|装备|平台)$",
+        ),
+        (
+            "Organization",
+            r".*(?:指挥部|司令部|舰队|支队|大队|中队|部队|保障中心|观察组|保障队|单位|力量|公司|集团|部门|政府|委员会|研究所)$",
+        ),
         ("Report", r"《.*》"),
     )
     if surface in {
@@ -151,33 +166,184 @@ def _entity_patterns(
     text: str,
     occupied: list[tuple[int, int]] | None = None,
 ) -> list[tuple[int, int, str]]:
-    patterns = (
+    patterns: tuple[tuple[str, str, str | None], ...] = (
         (
-            r"(?:中华人民共和国|中国|美国|日本|菲律宾|越南|韩国|朝鲜|俄罗斯|澳大利亚)",
+            r"(?:中华人民共和国|中国|美国|日本|菲律宾|越南|韩国|朝鲜|俄罗斯|澳大利亚|地区[一二三四五六七八九十A-Za-z0-9]+)",
             "Country",
+            None,
         ),
-        (r"(?:[\u4e00-\u9fffA-Za-z0-9“”\-]{2,32}?)(?:舰队|支队|大队|中队|部队|单位|公司|集团|委员会|研究所)", "Organization"),
-        (r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,28}?)(?:基地|机场|军港|港口|码头|仓库|阵地|发射场|雷达站)", "Facility"),
-        (r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,24}?)(?:省|市|县|区|海域|岛|地区)", "Location"),
-        (r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,24}?)(?:舰|艇|航母|飞机|战机|无人机|直升机|战车|雷达|导弹|系统|平台)", "Equipment"),
-        (r"(?:[\u4e00-\u9fff]{2,4})(?:上将|中将|少将|大校|上校|中校|少校|将军|司令|指挥员|部长|局长)", "Person"),
-        (r"《[^》\n]{2,120}》", "Report"),
+        (
+            r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,32}?)(?:指挥部|司令部|舰队|支队|大队|中队|部队|保障中心|保障组|观察组|保障队|单位|力量|公司|集团|委员会|研究所)",
+            "Organization",
+            None,
+        ),
+        (
+            r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,28}?)(?:基地|机场|军港|港口|码头|仓库|阵地|发射场|雷达站|训练港|锚地|观察区|补给点|观察站)",
+            "Facility",
+            None,
+        ),
+        (
+            r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,24}?)(?:省|市|县|区|海域|岛|地区)",
+            "Location",
+            None,
+        ),
+        (
+            r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,24}?)(?:舰|艇|航母|飞机|战机|无人机|直升机|战车|雷达|导弹|系统|平台)",
+            "Equipment",
+            None,
+        ),
+        (
+            r"(?:[\u4e00-\u9fffA-Za-z]{1,20}?)(?:[一二三四五六七八九十0-9]+号)",
+            "Equipment",
+            None,
+        ),
+        (
+            r"(?:无人机|战机|飞机|目标群|目标|装备|平台)[：:\s]*(?P<code>[A-Z]{1,8}[-－][A-Z0-9]{1,8})",
+            "Equipment",
+            "code",
+        ),
+        (
+            r"(?:[\u4e00-\u9fff]{2,4})(?:上将|中将|少将|大校|上校|中校|少校|将军|司令|指挥员|部长|局长)",
+            "Person",
+            None,
+        ),
+        (r"《[^》\n]{2,120}》", "Report", None),
     )
     results: list[tuple[int, int, str]] = []
-    for pattern, entity_type in patterns:
+    for pattern, entity_type, group_name in patterns:
         for match in re.finditer(pattern, text):
-            if occupied and any(
-                match.start() < end and match.end() > start
-                for start, end in occupied
-            ):
-                continue
-            value = match.group(0).strip()
-            if value:
-                results.append((match.start(), match.end(), entity_type))
+            match_start, match_end = (
+                match.span(group_name) if group_name is not None else match.span()
+            )
+            cleaned = _clean_entity_span(
+                text,
+                match_start,
+                match_end,
+                entity_type,
+            )
+            if cleaned is not None:
+                results.append((cleaned[0], cleaned[1], entity_type))
     return results
 
 
+_ENTITY_LEADING_ACTIONS = (
+    "前往",
+    "驶往",
+    "驶向",
+    "调往",
+    "驶离",
+    "离开",
+    "进入",
+    "经过",
+    "穿越",
+    "位于",
+    "出现于",
+    "出现在",
+    "隶属",
+    "所属",
+    "派出",
+    "部署于",
+    "部署到",
+    "停泊在",
+    "停泊于",
+    "驻泊在",
+    "驻泊于",
+    "下辖",
+    "部署",
+    "支援",
+    "参加",
+    "参与",
+    "指挥",
+    "接收",
+    "发送",
+    "伴随",
+    "否认",
+    "计划在",
+    "负责对",
+    "据",
+    "经",
+    "与",
+    "和",
+    "及",
+    "并",
+    "艇",
+    "但",
+    "为显式日期",
+    "由",
+    "向",
+    "从",
+    "至",
+    "到",
+)
+
+_ENTITY_ACTION_TYPES = {
+    "艇": {"Equipment"},
+    "与": {"Equipment"},
+    "和": {"Equipment"},
+    "及": {"Equipment"},
+    "并": {"Equipment"},
+    "但": {"Location", "Facility"},
+    "据": {"Location"},
+    "经": {"Location"},
+    "负责对": {"Location"},
+    "为显式日期": {"Location"},
+}
+
+_ENTITY_STOPWORDS = {
+    "签发单位",
+    "报送单位",
+    "来源单位",
+    "派出单位",
+    "不对应现实单位",
+    "该舰",
+    "无人机",
+    "伴航无人机",
+    "为显式日期区",
+}
+
+
+def _clean_entity_span(
+    text: str,
+    start: int,
+    end: int,
+    entity_type: str,
+) -> tuple[int, int] | None:
+    surface = text[start:end]
+    if not surface or surface in _ENTITY_STOPWORDS:
+        return None
+    if entity_type == "Country":
+        return start, end
+    cleaned_start = start
+    while cleaned_start < end and text[cleaned_start] in "“”\"'‘’":
+        cleaned_start += 1
+    surface = text[cleaned_start:end]
+    for action in _ENTITY_LEADING_ACTIONS:
+        allowed_types = _ENTITY_ACTION_TYPES.get(action)
+        if allowed_types is not None and entity_type not in allowed_types:
+            continue
+        position = surface.rfind(action)
+        if position < 0:
+            continue
+        candidate = surface[position + len(action) :]
+        if len(candidate) >= 2:
+            cleaned_start = max(cleaned_start, start + position + len(action))
+    cleaned_surface = text[cleaned_start:end]
+    if entity_type == "Equipment":
+        code_surface = re.fullmatch(
+            r"([A-Z]{1,8}[-－][A-Z0-9]{1,8})"
+            r"(?:无人机|无人艇|战机|飞机|平台|装备)",
+            cleaned_surface,
+        )
+        if code_surface:
+            end = cleaned_start + len(code_surface.group(1))
+            cleaned_surface = code_surface.group(1)
+    if not cleaned_surface or cleaned_surface in _ENTITY_STOPWORDS:
+        return None
+    return cleaned_start, end
+
+
 def _dedupe_spans(
+    text: str,
     values: list[tuple[int, int, str, float, tuple[str, ...]]],
 ) -> list[tuple[int, int, str, float, tuple[str, ...]]]:
     values.sort(key=lambda item: (item[0], -(item[1] - item[0]), -item[3]))
@@ -185,21 +351,173 @@ def _dedupe_spans(
     occupied: list[tuple[int, int]] = []
     for item in values:
         start, end = item[0], item[1]
-        if any(start < used_end and end > used_start for used_start, used_end in occupied):
-            continue
+        overlapping = [
+            selected_item
+            for selected_item in selected
+            if start < selected_item[1] and end > selected_item[0]
+        ]
+        if overlapping:
+            item_surface = text[start:end]
+            nested = all(
+                (
+                    start >= existing[0]
+                    and end <= existing[1]
+                    and existing[2] == "Organization"
+                    and item[2] == "Equipment"
+                    and bool(
+                        re.search(
+                            r"(?:[0-9]+号|[A-Z][A-Z0-9-]+|型|"
+                            r"无人机|无人艇|保障船|战机|飞机)",
+                            item_surface,
+                        )
+                    )
+                )
+                or (
+                    existing[0] >= start
+                    and existing[1] <= end
+                    and item[2] == "Organization"
+                    and existing[2] == "Equipment"
+                    and bool(
+                        re.search(
+                            r"(?:[0-9]+号|[A-Z][A-Z0-9-]+|型|"
+                            r"无人机|无人艇|保障船|战机|飞机)",
+                            text[existing[0] : existing[1]],
+                        )
+                    )
+                )
+                for existing in overlapping
+            )
+            if not nested:
+                continue
         selected.append(item)
         occupied.append((start, end))
     return selected
 
 
+def _table_cells(line: str) -> list[str]:
+    if "|" not in line:
+        return []
+    return [item.strip() for item in line.strip().strip("|").split("|")]
+
+
+def _column_index(
+    headers: list[str],
+    aliases: tuple[str, ...],
+) -> int | None:
+    normalized = [re.sub(r"[\s()（）度节°]", "", item).upper() for item in headers]
+    for alias in aliases:
+        needle = re.sub(r"[\s()（）]", "", alias).upper()
+        if needle in normalized:
+            return normalized.index(needle)
+    return None
+
+
+def _ais_records(text: str) -> list[dict[str, Any]]:
+    """Parse a Markdown-like AIS table while retaining exact evidence offsets."""
+    lines = list(re.finditer(r"[^\r\n]+", text))
+    for index, line_match in enumerate(lines):
+        headers = _table_cells(line_match.group(0))
+        time_index = _column_index(headers, ("时间", "timestamp", "UTC"))
+        name_index = _column_index(headers, ("船名", "舰名", "名称", "vessel"))
+        mmsi_index = _column_index(headers, ("MMSI",))
+        if time_index is None or name_index is None or mmsi_index is None:
+            continue
+        latitude_index = _column_index(headers, ("纬度", "lat", "latitude"))
+        longitude_index = _column_index(headers, ("经度", "lon", "lng", "longitude"))
+        sog_index = _column_index(headers, ("SOG", "航速"))
+        cog_index = _column_index(headers, ("COG",))
+        heading_index = _column_index(headers, ("航向", "heading"))
+        status_index = _column_index(headers, ("状态", "status"))
+        records: list[dict[str, Any]] = []
+        for row_match in lines[index + 1 :]:
+            cells = _table_cells(row_match.group(0))
+            if not cells:
+                if records:
+                    break
+                continue
+            if all(set(cell) <= {"-", ":", " "} for cell in cells):
+                continue
+            required_index = max(time_index, name_index, mmsi_index)
+            if len(cells) <= required_index:
+                if records:
+                    break
+                continue
+            timestamp = cells[time_index]
+            ship_name = cells[name_index]
+            mmsi = cells[mmsi_index]
+            if not re.search(r"\d", timestamp) or not ship_name or not mmsi:
+                if records:
+                    break
+                continue
+
+            def value(position: int | None) -> str:
+                if position is None or position >= len(cells):
+                    return ""
+                return cells[position]
+
+            records.append(
+                {
+                    "timestamp": timestamp,
+                    "ship_name": ship_name,
+                    "mmsi": mmsi,
+                    "latitude": value(latitude_index),
+                    "longitude": value(longitude_index),
+                    "sog": value(sog_index),
+                    "cog": value(cog_index),
+                    "heading": value(heading_index),
+                    "status": value(status_index),
+                    "raw_line": row_match.group(0).strip(),
+                    "char_start": row_match.start(),
+                    "char_end": row_match.end(),
+                }
+            )
+        if records:
+            return records
+    return []
+
+
+def _identity_attributes(
+    text: str,
+    start: int,
+    end: int,
+) -> dict[str, str]:
+    context_end = min(len(text), end + 120)
+    context = text[end:context_end]
+    attributes: dict[str, str] = {}
+    patterns = {
+        "hull_number": r"舷号\s*[：:]?\s*([A-Za-z0-9][A-Za-z0-9-]{1,32})",
+        "mmsi": r"MMSI\s*[：:]?\s*(\d{6,12})",
+        "imo": r"IMO\s*[：:]?\s*([A-Za-z0-9-]{4,24})",
+        "callsign": r"呼号\s*[：:]?\s*([A-Za-z0-9-]{2,24})",
+    }
+    for key, pattern in patterns.items():
+        match = re.search(pattern, context, flags=re.IGNORECASE)
+        if match:
+            attributes[key] = match.group(1)
+    return attributes
+
+
 def _modality(text: str) -> str:
-    if any(token in text for token in ("否认", "没有发生", "并未", "未实施")):
+    if any(
+        token in text
+        for token in (
+            "否认",
+            "没有发生",
+            "并未",
+            "未实施",
+            "不得",
+            "不能",
+            "不应",
+        )
+    ):
         return "denied"
     if any(token in text for token in ("计划", "拟于", "拟将", "将于")):
         return "planned"
     if any(token in text for token in ("可能", "或将", "疑似")):
         return "possible"
-    if any(token in text for token in ("据称", "据报道", "转述", "声称")):
+    if any(token in text for token in ("据称", "据报道", "转述", "声称")) or re.search(
+        r"据[^。；\n]{0,30}(?:称|报道|表示)", text
+    ):
         return "reported"
     if any(token in text for token in ("不隶属", "不位于", "未参与")):
         return "negated"
@@ -213,21 +531,63 @@ def _source_stance(text: str, modality: str) -> str:
         return "claimed_by_opponent"
     if any(token in text for token in ("历史上", "当年", "此前资料")):
         return "historical_reference"
-    if any(token in text for token in ("据称", "报道", "转述", "声称")):
+    if any(token in text for token in ("据称", "报道", "转述", "声称")) or re.search(
+        r"据[^。；\n]{0,30}(?:称|报道|表示)", text
+    ):
         return "reported_by_other"
     if modality == "actual":
         return "own_assessment"
     return "unconfirmed"
 
 
+def _mention_matches_type(
+    mention: ExtractionMention,
+    allowed: tuple[str, ...],
+) -> bool:
+    return not allowed or bool(set(mention.candidate_types).intersection(allowed))
+
+
+def _choose_relation_pair(
+    subject_candidates: list[tuple[int, int, ExtractionMention]],
+    object_candidates: list[tuple[int, int, ExtractionMention]],
+    source_types: tuple[str, ...],
+    target_types: tuple[str, ...],
+) -> (
+    tuple[
+        tuple[int, int, ExtractionMention],
+        tuple[int, int, ExtractionMention],
+    ]
+    | None
+):
+    for subject in subject_candidates:
+        if not _mention_matches_type(subject[2], source_types):
+            continue
+        for obj in object_candidates:
+            if (
+                obj[2].mention_id == subject[2].mention_id
+                or (
+                    obj[2].attributes.get("normalized")
+                    == subject[2].attributes.get("normalized")
+                )
+                or not _mention_matches_type(obj[2], target_types)
+            ):
+                continue
+            return subject, obj
+    return None
+
+
 class RuleBasedExtractor:
-    version = "rules-report-extractor-v2"
+    version = "rules-report-extractor-v3"
 
     def __init__(self, terms: list[LexiconTerm]) -> None:
         self.terms = terms
 
     def extract(self, chunk: ReportChunkData) -> ExtractionBundle:
         text = chunk.text
+        ais_records = _ais_records(text)
+        ais_by_name: dict[str, list[dict[str, Any]]] = {}
+        for record in ais_records:
+            ais_by_name.setdefault(str(record["ship_name"]), []).append(record)
         raw_spans: list[tuple[int, int, str, float, tuple[str, ...]]] = []
         lexicon_spans: list[tuple[int, int]] = []
         lexicon_canonical: dict[tuple[int, int], str] = {}
@@ -268,7 +628,7 @@ class RuleBasedExtractor:
             lexicon_spans,
         ):
             raw_spans.append((start, end, entity_type, 0.78, (entity_type,)))
-        selected = _dedupe_spans(raw_spans)
+        selected = _dedupe_spans(text, raw_spans)
 
         mentions: list[ExtractionMention] = []
         by_span: list[tuple[int, int, ExtractionMention]] = []
@@ -276,17 +636,19 @@ class RuleBasedExtractor:
             surface = text[start:end]
             normalized = re.sub(r"\s+", "", surface)
             alternatives = span_terms.get((start, end), [])
-            conflicting_meanings = {
-                item[0]
-                for item in alternatives
-            }
+            conflicting_meanings = {item[0] for item in alternatives}
             conflicting_types = tuple(
-                dict.fromkeys(
-                    [entity_type, *(item[1] for item in alternatives)]
-                )
+                dict.fromkeys([entity_type, *(item[1] for item in alternatives)])
             )
             if len(conflicting_meanings) > 1:
                 confidence = min(confidence, 0.74)
+            identity_attributes = _identity_attributes(text, start, end)
+            matching_ais = ais_by_name.get(surface, [])
+            if matching_ais:
+                identity_attributes.setdefault(
+                    "mmsi",
+                    str(matching_ais[0]["mmsi"]),
+                )
             mention = ExtractionMention(
                 mention_id=f"m{index + 1}",
                 surface=surface,
@@ -296,9 +658,7 @@ class RuleBasedExtractor:
                     "normalized": normalized,
                     **({"lexicon": True} if confidence >= 0.9 else {}),
                     **(
-                        {
-                            "canonical_surface": lexicon_canonical[(start, end)]
-                        }
+                        {"canonical_surface": lexicon_canonical[(start, end)]}
                         if (start, end) in lexicon_canonical
                         else {}
                     ),
@@ -316,6 +676,7 @@ class RuleBasedExtractor:
                         if len(conflicting_meanings) > 1
                         else {}
                     ),
+                    **identity_attributes,
                 },
                 evidence=_evidence_for(chunk, text, start, end),
                 confidence=confidence,
@@ -323,101 +684,261 @@ class RuleBasedExtractor:
             mentions.append(mention)
             by_span.append((start, end, mention))
 
+        known_surfaces = {item.surface for item in mentions}
+        for ship_name, records in ais_by_name.items():
+            first_record = records[0]
+            if ship_name in known_surfaces:
+                for mention in mentions:
+                    if mention.surface == ship_name:
+                        mention.attributes.setdefault(
+                            "mmsi",
+                            str(first_record["mmsi"]),
+                        )
+                continue
+            line = text[first_record["char_start"] : first_record["char_end"]]
+            local_start = line.find(ship_name)
+            if local_start < 0:
+                continue
+            start = first_record["char_start"] + local_start
+            end = start + len(ship_name)
+            mention = ExtractionMention(
+                mention_id=f"m{len(mentions) + 1}",
+                surface=ship_name,
+                candidate_type="Equipment",
+                candidate_types=("Equipment",),
+                attributes={
+                    "normalized": re.sub(r"\s+", "", ship_name),
+                    "mmsi": str(first_record["mmsi"]),
+                    "source": "ais_table",
+                },
+                evidence=_evidence_for(chunk, text, start, end),
+                confidence=0.9,
+            )
+            mentions.append(mention)
+            by_span.append((start, end, mention))
+            known_surfaces.add(ship_name)
+
         relations: list[ExtractionRelation] = []
         relation_sentences: list[tuple[int, int, str]] = []
-        for alias, _canonical in predicate_surfaces():
+        seen_relations: set[tuple[str, str, str, int, int]] = set()
+        predicate_matches: list[tuple[int, int, str, str]] = []
+        for alias, canonical in predicate_surfaces():
             for predicate_match in re.finditer(re.escape(alias), text):
-                sentence_start, sentence_end = _sentence_span(
-                    text,
-                    predicate_match.start(),
-                    predicate_match.end(),
-                )
-                sentence = text[sentence_start:sentence_end]
-                candidates = [
-                    item
-                    for item in by_span
-                    if item[0] >= sentence_start and item[1] <= sentence_end
-                ]
-                left = [
-                    item for item in candidates if item[1] <= predicate_match.start()
-                ]
-                right = [
-                    item for item in candidates if item[0] >= predicate_match.end()
-                ]
-                passive_index = text.find(
-                    "由",
-                    sentence_start,
-                    predicate_match.start(),
-                )
-                passive = passive_index >= 0
-                if passive:
-                    before = [
-                        item
-                        for item in candidates
-                        if item[1] <= passive_index
-                    ]
-                    after = [
-                        item
-                        for item in candidates
-                        if item[0] > passive_index
-                        and item[1] <= predicate_match.start()
-                    ]
-                    if not before or not after:
-                        continue
-                    before.sort(key=lambda item: item[1], reverse=True)
-                    after.sort(key=lambda item: item[1], reverse=True)
-                    object_start, object_end, obj = before[0]
-                    subject_start, subject_end, subject = after[0]
-                else:
-                    if not left or not right:
-                        continue
-                    left.sort(key=lambda item: item[1], reverse=True)
-                    right.sort(key=lambda item: item[0])
-                    subject_start, subject_end, subject = left[0]
-                    object_start, object_end, obj = right[0]
-                predicate_start = predicate_match.start()
-                passed = text[object_end : sentence_end]
-                modality = _modality(sentence)
-                stance = _source_stance(sentence, modality)
-                time_expression = _find_time_text(sentence)
-                roles = {}
-                locations = [
-                    item[2]
-                    for item in candidates
-                    if item[2].candidate_type in {"Location", "Facility"}
-                    and item[2].mention_id
-                    not in {subject.mention_id, obj.mention_id}
-                ]
-                if locations:
-                    roles["location"] = locations[0].mention_id
-                relations.append(
-                    ExtractionRelation(
-                        relation_id=f"r{len(relations) + 1}",
-                        subject_mention_id=subject.mention_id,
-                        predicate_raw=alias,
-                        object_mention_id=obj.mention_id,
-                        time_expression=time_expression,
-                        modality=modality,
-                        source_stance=stance,
-                        speaker_mention_id=None,
-                        roles=roles,
-                        evidence=_evidence_for(
-                            chunk,
-                            text,
-                            start=sentence_start,
-                            end=sentence_end,
-                        ),
-                        confidence=min(
-                            subject.confidence,
-                            obj.confidence,
-                            0.98,
-                        )
-                        * 0.98,
-                        credibility=0.55,
-                        certainty=0.65 if modality == "actual" else 0.45,
+                if any(
+                    start <= predicate_match.start() and predicate_match.end() <= end
+                    for start, end, _mention in by_span
+                ):
+                    continue
+                predicate_matches.append(
+                    (
+                        predicate_match.start(),
+                        predicate_match.end(),
+                        alias,
+                        canonical,
                     )
                 )
-                relation_sentences.append((sentence_start, sentence_end, sentence))
+        predicate_matches.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+        last_relation_by_sentence: dict[
+            tuple[int, int],
+            ExtractionRelation,
+        ] = {}
+        for predicate_start, predicate_end, alias, canonical in predicate_matches:
+            source_types, target_types = TYPE_CONSTRAINTS.get(
+                canonical,
+                ((), ()),
+            )
+            sentence_start, sentence_end = _sentence_span(
+                text,
+                predicate_start,
+                predicate_end,
+            )
+            sentence = text[sentence_start:sentence_end]
+            candidates = [
+                item
+                for item in by_span
+                if item[0] >= sentence_start and item[1] <= sentence_end
+            ]
+            left = [item for item in candidates if item[1] <= predicate_start]
+            right = [item for item in candidates if item[0] >= predicate_end]
+            passive_index = text.rfind(
+                "由",
+                sentence_start,
+                predicate_start,
+            )
+            passive_bridge = (
+                text[passive_index + 1 : predicate_start] if passive_index >= 0 else ""
+            )
+            passive = passive_index >= 0 and not re.search(
+                r"[，,；;]|并|且",
+                passive_bridge,
+            )
+            if canonical == "会合":
+                conjunction = max(
+                    (
+                        text.rfind(token, sentence_start, predicate_start)
+                        for token in ("与", "和", "同", "跟")
+                    ),
+                    default=-1,
+                )
+                subject_side = [item for item in candidates if item[1] <= conjunction]
+                if not subject_side and conjunction >= 0:
+                    paragraph_start = (
+                        text.rfind(
+                            "\n\n",
+                            0,
+                            sentence_start,
+                        )
+                        + 2
+                    )
+                    prior_equipment = [
+                        item
+                        for item in by_span
+                        if item[0] >= paragraph_start
+                        and item[1] <= sentence_start
+                        and item[2].candidate_type == "Equipment"
+                    ]
+                    if prior_equipment:
+                        subject_side = [prior_equipment[-1]]
+                object_side = [
+                    item
+                    for item in candidates
+                    if item[0] >= conjunction + 1 and item[1] <= predicate_start
+                ]
+                subject_side.sort(key=lambda item: item[1], reverse=True)
+                object_side.sort(key=lambda item: item[0])
+                selected_pair = _choose_relation_pair(
+                    subject_side,
+                    object_side,
+                    source_types,
+                    target_types,
+                )
+            elif passive:
+                before = [item for item in candidates if item[1] <= passive_index]
+                after = [
+                    item
+                    for item in candidates
+                    if item[0] > passive_index and item[1] <= predicate_start
+                ]
+                if not before or not after:
+                    continue
+                before.sort(key=lambda item: item[1], reverse=True)
+                after.sort(key=lambda item: item[1], reverse=True)
+                selected_pair = _choose_relation_pair(
+                    after,
+                    before,
+                    source_types,
+                    target_types,
+                )
+            else:
+                if not left or not right:
+                    continue
+                left.sort(key=lambda item: item[1], reverse=True)
+                right.sort(key=lambda item: item[0])
+                selected_pair = _choose_relation_pair(
+                    left,
+                    right,
+                    source_types,
+                    target_types,
+                )
+            chain_index = text.rfind(
+                "并",
+                sentence_start,
+                predicate_start,
+            )
+            previous_relation = last_relation_by_sentence.get(
+                (sentence_start, sentence_end)
+            )
+            if (
+                selected_pair is not None
+                and chain_index >= 0
+                and previous_relation is not None
+                and previous_relation.object_mention_id
+                != selected_pair[0][2].mention_id
+            ):
+                previous_object = next(
+                    (
+                        item
+                        for item in by_span
+                        if item[2].mention_id == previous_relation.object_mention_id
+                    ),
+                    None,
+                )
+                if (
+                    previous_object is not None
+                    and _mention_matches_type(
+                        previous_object[2],
+                        source_types,
+                    )
+                    and _mention_matches_type(
+                        selected_pair[1][2],
+                        target_types,
+                    )
+                ):
+                    selected_pair = (previous_object, selected_pair[1])
+            if selected_pair is None:
+                continue
+            (
+                (
+                    _subject_start,
+                    _subject_end,
+                    subject,
+                ),
+                (
+                    _object_start,
+                    _object_end,
+                    obj,
+                ),
+            ) = selected_pair
+            relation_key = (
+                subject.mention_id,
+                canonical,
+                obj.mention_id,
+                sentence_start,
+                sentence_end,
+            )
+            if relation_key in seen_relations:
+                continue
+            seen_relations.add(relation_key)
+            modality = _modality(sentence)
+            stance = _source_stance(sentence, modality)
+            time_expression = _find_time_text(sentence)
+            roles = {}
+            locations = [
+                item[2]
+                for item in candidates
+                if item[2].candidate_type in {"Location", "Facility"}
+                and item[2].mention_id not in {subject.mention_id, obj.mention_id}
+            ]
+            if locations:
+                roles["location"] = locations[0].mention_id
+            created_relation = ExtractionRelation(
+                relation_id=f"r{len(relations) + 1}",
+                subject_mention_id=subject.mention_id,
+                predicate_raw=alias,
+                object_mention_id=obj.mention_id,
+                time_expression=time_expression,
+                modality=modality,
+                source_stance=stance,
+                speaker_mention_id=None,
+                roles=roles,
+                evidence=_evidence_for(
+                    chunk,
+                    text,
+                    start=sentence_start,
+                    end=sentence_end,
+                ),
+                confidence=min(
+                    subject.confidence,
+                    obj.confidence,
+                    0.98,
+                )
+                * 0.98,
+                credibility=0.55,
+                certainty=0.65 if modality == "actual" else 0.45,
+            )
+            relations.append(created_relation)
+            last_relation_by_sentence[(sentence_start, sentence_end)] = created_relation
+            relation_sentences.append((sentence_start, sentence_end, sentence))
 
         events: list[ExtractionEvent] = []
         event_sentences: set[tuple[int, int]] = set()
@@ -439,16 +960,26 @@ class RuleBasedExtractor:
                 continue
             event_sentences.add((sentence_start, sentence_end))
             subject = next(
-                item for item in mentions if item.mention_id == relation.subject_mention_id
+                item
+                for item in mentions
+                if item.mention_id == relation.subject_mention_id
             )
             obj = next(
-                item for item in mentions if item.mention_id == relation.object_mention_id
+                item
+                for item in mentions
+                if item.mention_id == relation.object_mention_id
             )
+            sentence_candidates = [
+                item[2]
+                for item in by_span
+                if item[0] >= sentence_start and item[1] <= sentence_end
+            ]
             location = next(
                 (
                     item
-                    for item in mentions
+                    for item in sentence_candidates
                     if item.candidate_type in {"Location", "Facility"}
+                    and item.mention_id not in {subject.mention_id, obj.mention_id}
                 ),
                 None,
             )
@@ -465,6 +996,7 @@ class RuleBasedExtractor:
                         "time_expression": time_text,
                         "predicate_raw": relation.predicate_raw,
                         "modality": relation.modality,
+                        "source_stance": relation.source_stance,
                     },
                     evidence=_evidence_for(
                         chunk,
@@ -476,7 +1008,8 @@ class RuleBasedExtractor:
                 )
             )
         event_trigger = re.compile(
-            r"演习|演训|会议|事故|行动|任务|谈判|袭击|部署|调动|支援"
+            r"演习|演练|演训|出航|抵港|离港|会合|派出|"
+            r"会议|事故|行动|任务|谈判|袭击|部署|调动|支援"
         )
         for sentence_match in re.finditer(r"[^。！？!?；;\n]+", text):
             sentence_start, sentence_end = sentence_match.span()
@@ -500,12 +1033,18 @@ class RuleBasedExtractor:
                 ),
                 None,
             )
+            modality = _modality(sentence)
+            stance = _source_stance(sentence, modality)
+            base_confidence = min(
+                0.86,
+                max(item[2].confidence for item in participants),
+            )
             events.append(
                 ExtractionEvent(
                     event_id=f"e{len(events) + 1}",
                     event_type=(
                         "演训"
-                        if "演训" in sentence or "演习" in sentence
+                        if any(token in sentence for token in ("演训", "演习", "演练"))
                         else "事件"
                     ),
                     title=sentence[:180],
@@ -518,6 +1057,8 @@ class RuleBasedExtractor:
                     attributes={
                         "time_expression": _find_time_text(sentence),
                         "trigger": "rule_event",
+                        "modality": modality,
+                        "source_stance": stance,
                     },
                     evidence=_evidence_for(
                         chunk,
@@ -525,10 +1066,67 @@ class RuleBasedExtractor:
                         sentence_start,
                         sentence_end,
                     ),
-                    confidence=min(
-                        0.86,
-                        max(item[2].confidence for item in participants),
+                    confidence=(
+                        base_confidence
+                        if modality == "actual"
+                        else base_confidence * 0.75
                     ),
+                )
+            )
+        mention_by_surface = {
+            item.surface: item
+            for item in mentions
+            if item.candidate_type == "Equipment"
+        }
+        for ship_name, records in sorted(ais_by_name.items()):
+            participant = mention_by_surface.get(ship_name)
+            if participant is None or len(records) < 2:
+                continue
+            ordered_records = sorted(
+                records,
+                key=lambda item: (str(item["timestamp"]), item["char_start"]),
+            )
+            first_record = ordered_records[0]
+            last_record = ordered_records[-1]
+            patrol = any(
+                "巡逻" in str(item["status"]) or "巡航" in str(item["status"])
+                for item in ordered_records
+            )
+            events.append(
+                ExtractionEvent(
+                    event_id=f"e{len(events) + 1}",
+                    event_type="巡逻轨迹" if patrol else "航行轨迹",
+                    title=(
+                        f"{ship_name} AIS"
+                        f"{'巡逻' if patrol else '航行'}轨迹"
+                        f"（{len(ordered_records)} 个点）"
+                    ),
+                    time_expression=(
+                        f"{first_record['timestamp']} 至 {last_record['timestamp']}"
+                    ),
+                    location_mention_id=None,
+                    participant_mention_ids=(participant.mention_id,),
+                    relation_ids=(),
+                    attributes={
+                        "trigger": "ais_track",
+                        "mmsi": str(first_record["mmsi"]),
+                        "point_count": len(ordered_records),
+                        "points": [
+                            {
+                                key: value
+                                for key, value in item.items()
+                                if key not in {"char_start", "char_end"}
+                            }
+                            for item in ordered_records
+                        ],
+                    },
+                    evidence=_evidence_for(
+                        chunk,
+                        text,
+                        first_record["char_start"],
+                        last_record["char_end"],
+                    ),
+                    confidence=0.92,
                 )
             )
         return ExtractionBundle(mentions=mentions, relations=relations, events=events)
@@ -538,12 +1136,23 @@ def _find_time_text(sentence: str) -> str:
     patterns = (
         r"20\d{2}\s*[年./-]\s*(?:1[0-2]|0?[1-9])\s*[月./-]\s*"
         r"(?:3[01]|[12]\d|0?[1-9])\s*日?"
+        r"(?:\s*(?:凌晨|上午|中午|下午|傍晚|晚上|夜间))?"
+        r"(?:\s*(?:[01]?\d|2[0-3]):[0-5]\d)?"
         r"(?:\s*(?:至|到|—|-)\s*(?:(?:1[0-2]|0?[1-9])\s*月\s*)?"
-        r"(?:3[01]|[12]\d|0?[1-9])\s*日?)?",
+        r"(?:3[01]|[12]\d|0?[1-9])\s*日?"
+        r"(?:\s*(?:凌晨|上午|中午|下午|傍晚|晚上|夜间))?)?",
+        r"(?<!\d)(?:1[0-2]|0?[1-9])\s*月\s*"
+        r"(?:3[01]|[12]\d|0?[1-9])\s*日?"
+        r"(?:\s*(?:凌晨|上午|中午|下午|傍晚|晚上|夜间))?"
+        r"(?:\s*(?:[01]?\d|2[0-3]):[0-5]\d)?"
+        r"(?:\s*(?:至|到|—|-)\s*(?:(?:1[0-2]|0?[1-9])\s*月\s*)?"
+        r"(?:3[01]|[12]\d|0?[1-9])\s*日?"
+        r"(?:\s*(?:凌晨|上午|中午|下午|傍晚|晚上|夜间))?)?",
         r"(?:大前天|前天|昨天|昨日|今天|今日|当天|明天|明日)"
         r"(?:凌晨|上午|中午|下午|傍晚|晚上|夜间)?",
         r"(?:近日|最近|此前|之前)(?:[^。；\n]{0,30})?",
-        r"(?:持续|连续|历时)\s*[一二三四五六七八九十\d]+\s*(?:天|日|周|月)",
+        r"(?:持续|连续|历时|约)\s*(?:[^。；\n]{0,12}?)"
+        r"[一二三四五六七八九十\d]+\s*(?:小时|钟头|分钟|天|日|周|月)",
         r"(?:凌晨|上午|中午|下午|傍晚|晚上|夜间)",
     )
     for pattern in patterns:
@@ -576,10 +1185,15 @@ class StructuredModelExtractor:
         try:
             envelope = ExtractionEnvelope.model_validate(payload)
         except ValidationError as error:
-            raise ExtractionContractError(f"模型输出不符合抽取 Schema：{error}") from error
+            raise ExtractionContractError(
+                f"模型输出不符合抽取 Schema：{error}"
+            ) from error
         text = chunk.text
         for mention in envelope.mentions:
-            if text[mention.evidence.char_start : mention.evidence.char_end] != mention.evidence.quote:
+            if (
+                text[mention.evidence.char_start : mention.evidence.char_end]
+                != mention.evidence.quote
+            ):
                 raise ExtractionContractError(
                     f"mention {mention.mention_id} 的证据跨度与原文不一致"
                 )
@@ -631,9 +1245,7 @@ class StructuredModelExtractor:
             )
             for item in envelope.relations
         ]
-        evidence_by_relation = {
-            item.relation_id: item.evidence for item in relations
-        }
+        evidence_by_relation = {item.relation_id: item.evidence for item in relations}
         events = [
             ExtractionEvent(
                 event_id=item.event_id,
@@ -679,17 +1291,181 @@ def combine_model_and_rules(
     rule_bundle: ExtractionBundle,
     model_bundle: ExtractionBundle,
 ) -> ExtractionBundle:
-    """Use model findings while retaining rule evidence as recall fallback."""
-    mentions = {item.mention_id: item for item in rule_bundle.mentions}
-    mentions.update({item.mention_id: item for item in model_bundle.mentions})
-    relations = {item.relation_id: item for item in rule_bundle.relations}
-    relations.update({item.relation_id: item for item in model_bundle.relations})
-    events = {item.event_id: item for item in rule_bundle.events}
-    events.update({item.event_id: item for item in model_bundle.events})
+    """Merge findings without allowing model/rule-local IDs to collide."""
+    scoped_model = _scope_bundle_ids(model_bundle, "model:")
+    scoped_rules = _scope_bundle_ids(rule_bundle, "rule:")
+    mentions: list[ExtractionMention] = []
+    mention_id_map: dict[str, str] = {}
+    mention_signatures: dict[tuple[Any, ...], str] = {}
+    for mention in [*scoped_model.mentions, *scoped_rules.mentions]:
+        signature = (
+            mention.surface,
+            mention.candidate_type,
+            mention.evidence.char_start,
+            mention.evidence.char_end,
+        )
+        canonical_id = mention_signatures.get(signature)
+        if canonical_id is None:
+            canonical_id = mention.mention_id
+            mention_signatures[signature] = canonical_id
+            mentions.append(mention)
+        mention_id_map[mention.mention_id] = canonical_id
+
+    mention_by_id = {item.mention_id: item for item in mentions}
+    relations: list[ExtractionRelation] = []
+    relation_id_map: dict[str, str] = {}
+    relation_signatures: dict[tuple[Any, ...], str] = {}
+    for relation in [*scoped_model.relations, *scoped_rules.relations]:
+        subject_id = mention_id_map.get(
+            relation.subject_mention_id,
+            relation.subject_mention_id,
+        )
+        object_id = mention_id_map.get(
+            relation.object_mention_id,
+            relation.object_mention_id,
+        )
+        subject = mention_by_id.get(subject_id)
+        obj = mention_by_id.get(object_id)
+        if subject is None or obj is None:
+            continue
+        mapped = replace(
+            relation,
+            subject_mention_id=subject_id,
+            object_mention_id=object_id,
+            speaker_mention_id=(
+                mention_id_map.get(relation.speaker_mention_id)
+                if relation.speaker_mention_id
+                else None
+            ),
+            roles={
+                name: mention_id_map.get(value, value)
+                for name, value in relation.roles.items()
+            },
+        )
+        signature = (
+            subject.attributes.get("normalized", subject.surface),
+            subject.candidate_type,
+            mapped.predicate_raw,
+            obj.attributes.get("normalized", obj.surface),
+            obj.candidate_type,
+            mapped.evidence.char_start,
+            mapped.evidence.char_end,
+        )
+        canonical_id = relation_signatures.get(signature)
+        if canonical_id is None:
+            canonical_id = mapped.relation_id
+            relation_signatures[signature] = canonical_id
+            relations.append(mapped)
+        relation_id_map[relation.relation_id] = canonical_id
+
+    events: list[ExtractionEvent] = []
+    event_signatures: set[tuple[Any, ...]] = set()
+    for event in [*scoped_model.events, *scoped_rules.events]:
+        signature = (
+            event.event_type,
+            event.title,
+            event.evidence.char_start,
+            event.evidence.char_end,
+        )
+        if signature in event_signatures:
+            continue
+        participant_ids = tuple(
+            mention_id_map[item]
+            for item in event.participant_mention_ids
+            if item in mention_id_map
+        )
+        location_id = (
+            mention_id_map.get(event.location_mention_id)
+            if event.location_mention_id
+            else None
+        )
+        relation_ids = tuple(
+            relation_id_map[item]
+            for item in event.relation_ids
+            if item in relation_id_map
+        )
+        events.append(
+            replace(
+                event,
+                participant_mention_ids=participant_ids,
+                location_mention_id=location_id,
+                relation_ids=relation_ids,
+            )
+        )
+        event_signatures.add(signature)
     return ExtractionBundle(
-        mentions=list(mentions.values()),
-        relations=list(relations.values()),
-        events=list(events.values()),
+        mentions=mentions,
+        relations=relations,
+        events=events,
+        warnings=[
+            *model_bundle.warnings,
+            *rule_bundle.warnings,
+        ],
+    )
+
+
+def _scope_bundle_ids(
+    bundle: ExtractionBundle,
+    prefix: str,
+) -> ExtractionBundle:
+    mention_ids = {
+        item.mention_id: f"{prefix}{item.mention_id}" for item in bundle.mentions
+    }
+    relation_ids = {
+        item.relation_id: f"{prefix}{item.relation_id}" for item in bundle.relations
+    }
+    return ExtractionBundle(
+        mentions=[
+            replace(
+                item,
+                mention_id=mention_ids[item.mention_id],
+            )
+            for item in bundle.mentions
+        ],
+        relations=[
+            replace(
+                item,
+                relation_id=relation_ids[item.relation_id],
+                subject_mention_id=mention_ids.get(
+                    item.subject_mention_id,
+                    item.subject_mention_id,
+                ),
+                object_mention_id=mention_ids.get(
+                    item.object_mention_id,
+                    item.object_mention_id,
+                ),
+                speaker_mention_id=(
+                    mention_ids.get(item.speaker_mention_id)
+                    if item.speaker_mention_id
+                    else None
+                ),
+                roles={
+                    name: mention_ids.get(value, value)
+                    for name, value in item.roles.items()
+                },
+            )
+            for item in bundle.relations
+        ],
+        events=[
+            replace(
+                item,
+                event_id=f"{prefix}{item.event_id}",
+                location_mention_id=(
+                    mention_ids.get(item.location_mention_id)
+                    if item.location_mention_id
+                    else None
+                ),
+                participant_mention_ids=tuple(
+                    mention_ids.get(value, value)
+                    for value in item.participant_mention_ids
+                ),
+                relation_ids=tuple(
+                    relation_ids.get(value, value) for value in item.relation_ids
+                ),
+            )
+            for item in bundle.events
+        ],
+        warnings=list(bundle.warnings),
     )
 
 

@@ -189,9 +189,7 @@ async def _authorize_tool_call(
     subject, _client_id = await introspect_token(access_token)
     operation = TOOL_PERMISSIONS.get(tool_name, "view")
     if not await check_permission(subject, operation):
-        raise PermissionError(
-            f"当前用户没有执行 {tool_name} 所需的 {operation} 权限"
-        )
+        raise PermissionError(f"当前用户没有执行 {tool_name} 所需的 {operation} 权限")
 
 
 def _bounded_tool_result(name: str, value: Any) -> Any:
@@ -311,8 +309,7 @@ async def _execute_tool(
         ).all()
         return {
             "memories": [
-                {"key": item.memory_key, "value": item.value}
-                for item in memories
+                {"key": item.memory_key, "value": item.value} for item in memories
             ]
         }
 
@@ -322,9 +319,7 @@ async def _execute_tool(
         payload = result.structuredContent
     else:
         texts = [
-            item.text
-            for item in result.content
-            if getattr(item, "type", "") == "text"
+            item.text for item in result.content if getattr(item, "type", "") == "text"
         ]
         if len(texts) == 1:
             try:
@@ -365,9 +360,7 @@ def _history_messages(db: Session, session_id: str) -> list[dict[str, Any]]:
                 )
                 for attachment in attachments
             )
-            content = (
-                f"{content}\n\n[用户上传附件]\n{attachment_context}".strip()
-            )
+            content = f"{content}\n\n[用户上传附件]\n{attachment_context}".strip()
         item["content"] = content
         if message.tool_calls:
             item["tool_calls"] = _sanitized_tool_calls(message.tool_calls)
@@ -391,19 +384,23 @@ def _system_prompt(db: Session, session_id: str) -> str:
     finally:
         control_db.close()
     skill = skill_bundle["content"]
-    custom_skills = "\n\n".join(
-        f"### {item['display_name']} ({item['name']})\n{item['content']}"
-        for item in skill_bundle.get("custom", [])
-        if item.get("enabled")
-    ) or "（无用户自定义 Skill）"
+    custom_skills = (
+        "\n\n".join(
+            f"### {item['display_name']} ({item['name']})\n{item['content']}"
+            for item in skill_bundle.get("custom", [])
+            if item.get("enabled")
+        )
+        or "（无用户自定义 Skill）"
+    )
     memories = db.scalars(
         select(AgentMemory)
         .where(AgentMemory.session_id == session_id)
         .order_by(AgentMemory.updated_at.asc())
     ).all()
-    memory_text = "\n".join(
-        f"- {item.memory_key}: {item.value}" for item in memories
-    ) or "（暂无）"
+    memory_text = (
+        "\n".join(f"- {item.memory_key}: {item.value}" for item in memories)
+        or "（暂无）"
+    )
     if agent_key == REPORT_AGENT_KEY:
         return f"""
 你是“报文图谱 Agent”。你只处理 TXT、MD、DOCX、PDF 报文的解析、实体/关系/事件抽取、时间规范化、证据核验、审核和图谱同步检查。
@@ -551,9 +548,7 @@ def _approval_execution_arguments(approval: AgentApproval) -> dict[str, Any]:
 
 
 def _encrypted_tool_arguments(arguments: dict[str, Any]) -> str:
-    return encrypt_secret(
-        json.dumps(arguments, ensure_ascii=False, default=str)
-    )
+    return encrypt_secret(json.dumps(arguments, ensure_ascii=False, default=str))
 
 
 def _claim_agent_session(
@@ -680,6 +675,7 @@ async def resume_after_approval(
     from .database import session_for_space
 
     db = session_for_space(space_id)
+    claimed = False
     try:
         session = db.get(AgentSession, session_id)
         if session is None:
@@ -697,7 +693,15 @@ async def resume_after_approval(
             session,
             allow_approval_resume=True,
         )
+        claimed = True
         return await _run_model_loop(db, session, access_token, space_id)
+    except Exception:
+        db.rollback()
+        session = db.get(AgentSession, session_id)
+        if claimed and session is not None and session.status == "running":
+            session.status = "failed"
+            db.commit()
+        raise
     finally:
         db.close()
 
@@ -784,11 +788,7 @@ async def _run_model_loop(
                         await _authorize_tool_call(access_token, name)
                     except Exception as error:
                         content_text = json.dumps(
-                            {
-                                "error": (
-                                    f"{type(error).__name__}: {error}"
-                                )
-                            },
+                            {"error": (f"{type(error).__name__}: {error}")},
                             ensure_ascii=False,
                         )
                         db.add(
@@ -809,10 +809,10 @@ async def _run_model_loop(
                             }
                         )
                         continue
-                    if (
-                        requires_dataset_clarification
-                        and name in {"ingest_local_file", "ingest_text"}
-                    ):
+                    if requires_dataset_clarification and name in {
+                        "ingest_local_file",
+                        "ingest_text",
+                    }:
                         content_text = json.dumps(
                             {
                                 "error": (
@@ -848,9 +848,7 @@ async def _run_model_loop(
                             tool_call_id=str(call.get("id", "")),
                             tool_name=name,
                             arguments=execution_arguments,
-                            arguments_encrypted=_encrypted_tool_arguments(
-                                arguments
-                            ),
+                            arguments_encrypted=_encrypted_tool_arguments(arguments),
                             status="pending",
                             reason="写入数据库属于需要人工确认的操作",
                         )
@@ -1025,11 +1023,7 @@ async def _stream_model_loop(
                         await _authorize_tool_call(access_token, name)
                     except Exception as error:
                         content_text = json.dumps(
-                            {
-                                "error": (
-                                    f"{type(error).__name__}: {error}"
-                                )
-                            },
+                            {"error": (f"{type(error).__name__}: {error}")},
                             ensure_ascii=False,
                         )
                         db.add(
@@ -1055,10 +1049,10 @@ async def _stream_model_loop(
                             "result": {"error": content_text},
                         }
                         continue
-                    if (
-                        requires_dataset_clarification
-                        and name in {"ingest_local_file", "ingest_text"}
-                    ):
+                    if requires_dataset_clarification and name in {
+                        "ingest_local_file",
+                        "ingest_text",
+                    }:
                         content_text = json.dumps(
                             {
                                 "error": (
@@ -1099,9 +1093,7 @@ async def _stream_model_loop(
                             tool_call_id=str(call.get("id", "")),
                             tool_name=name,
                             arguments=execution_arguments,
-                            arguments_encrypted=_encrypted_tool_arguments(
-                                arguments
-                            ),
+                            arguments_encrypted=_encrypted_tool_arguments(arguments),
                             status="pending",
                             reason="写入数据库属于需要人工确认的操作",
                         )
@@ -1170,9 +1162,7 @@ async def _stream_model_loop(
                             {
                                 "id": approval.id,
                                 "tool_name": approval.tool_name,
-                                "arguments": _redact_tool_arguments(
-                                    approval.arguments
-                                ),
+                                "arguments": _redact_tool_arguments(approval.arguments),
                             }
                             for approval in approvals
                         ],
@@ -1322,11 +1312,7 @@ async def stream_approval_decision(
             await _authorize_tool_call(access_token, approval.tool_name)
 
         next_status = "approved" if approve else "rejected"
-        claim_reason = (
-            reason
-            if approve
-            else reason or "用户拒绝执行"
-        )
+        claim_reason = reason if approve else reason or "用户拒绝执行"
         _claim_approval_decision(
             db,
             approval,
@@ -1429,12 +1415,8 @@ async def stream_approval_decision(
     except Exception as error:
         db.rollback()
         session = db.get(AgentSession, session_id)
-        should_fail_session = (
-            approval_claimed and not session_claimed
-        ) or (
-            session_claimed
-            and session is not None
-            and session.status == "running"
+        should_fail_session = (approval_claimed and not session_claimed) or (
+            session_claimed and session is not None and session.status == "running"
         )
         if session and should_fail_session:
             session.status = "failed"
@@ -1504,9 +1486,7 @@ def get_session_detail(db: Session, session_id: str) -> dict[str, Any]:
                 "result": approval.result,
                 "created_at": approval.created_at.isoformat(),
                 "resolved_at": (
-                    approval.resolved_at.isoformat()
-                    if approval.resolved_at
-                    else None
+                    approval.resolved_at.isoformat() if approval.resolved_at else None
                 ),
             }
             for approval in session.approvals

@@ -77,6 +77,21 @@ def stream_events(events):
     )
 
 
+async def stream_agent_turn_with_attachment_lifecycle(
+    events,
+    attachments: list[dict[str, Any]],
+):
+    persisted = False
+    try:
+        async for event in events:
+            if event.get("type") == "user_message":
+                persisted = True
+            yield event
+    finally:
+        if not persisted:
+            cleanup_agent_attachments(attachments)
+
+
 def current_owner(request: Request) -> str:
     caller = getattr(request.state, "caller", None)
     owner_id = str(getattr(caller, "subject", "") or "").strip()
@@ -116,9 +131,9 @@ def validate_agent_attachments(
         str(item.get("filename") or "")
         for item in attachments
         if (
-            not str(item.get("filename") or "").lower().endswith(
-                tuple(REPORT_AGENT_FILE_SUFFIXES)
-            )
+            not str(item.get("filename") or "")
+            .lower()
+            .endswith(tuple(REPORT_AGENT_FILE_SUFFIXES))
             or str(item.get("file_type") or "") not in REPORT_AGENT_FILE_TYPES
         )
     ]
@@ -228,7 +243,9 @@ def delete_agent_session(
 ) -> dict[str, bool]:
     session = owned_session(db, session_id, current_owner(request))
     if session.status in {"running", "awaiting_approval"}:
-        raise HTTPException(status_code=409, detail="会话正在执行或等待审批，暂不能删除")
+        raise HTTPException(
+            status_code=409, detail="会话正在执行或等待审批，暂不能删除"
+        )
     running_batch = db.scalar(
         select(AgentBatchPlan.id)
         .where(
@@ -251,7 +268,9 @@ def delete_agent_session(
             .limit(1)
         )
     if running_batch:
-        raise HTTPException(status_code=409, detail="会话仍有运行中的入库批次，暂不能删除")
+        raise HTTPException(
+            status_code=409, detail="会话仍有运行中的入库批次，暂不能删除"
+        )
     attachments = [
         attachment
         for message in session.messages
@@ -259,32 +278,28 @@ def delete_agent_session(
     ]
     plan_ids = list(
         db.scalars(
-            select(AgentBatchPlan.id).where(
-                AgentBatchPlan.session_id == session.id
-            )
+            select(AgentBatchPlan.id).where(AgentBatchPlan.session_id == session.id)
         )
     )
     if plan_ids:
         item_ids = list(
             db.scalars(
-                select(AgentBatchItem.id).where(
-                    AgentBatchItem.plan_id.in_(plan_ids)
-                )
+                select(AgentBatchItem.id).where(AgentBatchItem.plan_id.in_(plan_ids))
             )
         )
         if item_ids:
-            db.query(AgentBatchRun).filter(
-                AgentBatchRun.item_id.in_(item_ids)
-            ).delete(synchronize_session=False)
-        db.query(AgentBatchItem).filter(
-            AgentBatchItem.plan_id.in_(plan_ids)
-        ).delete(synchronize_session=False)
-        db.query(AgentBatchGroup).filter(
-            AgentBatchGroup.plan_id.in_(plan_ids)
-        ).delete(synchronize_session=False)
-        db.query(AgentBatchPlan).filter(
-            AgentBatchPlan.id.in_(plan_ids)
-        ).delete(synchronize_session=False)
+            db.query(AgentBatchRun).filter(AgentBatchRun.item_id.in_(item_ids)).delete(
+                synchronize_session=False
+            )
+        db.query(AgentBatchItem).filter(AgentBatchItem.plan_id.in_(plan_ids)).delete(
+            synchronize_session=False
+        )
+        db.query(AgentBatchGroup).filter(AgentBatchGroup.plan_id.in_(plan_ids)).delete(
+            synchronize_session=False
+        )
+        db.query(AgentBatchPlan).filter(AgentBatchPlan.id.in_(plan_ids)).delete(
+            synchronize_session=False
+        )
     db.delete(session)
     db.commit()
     cleanup_agent_attachments(attachments)
@@ -404,10 +419,7 @@ async def send_agent_message_with_attachments(
         if errors:
             content = (
                 f"{content}\n\n[附件校验警告]\n"
-                + "\n".join(
-                    f"- {item['filename']}: {item['error']}"
-                    for item in errors
-                )
+                + "\n".join(f"- {item['filename']}: {item['error']}" for item in errors)
             ).strip()
         try:
             validate_agent_attachments(session, attachments)
@@ -456,12 +468,15 @@ async def send_agent_message_with_attachment_stream(
         try:
             validate_agent_attachments(session, [attachment])
             return stream_events(
-                stream_agent_turn(
-                    session_id,
-                    current_access_token(request),
-                    content or None,
-                    current_space_id(request),
-                    attachments=[attachment],
+                stream_agent_turn_with_attachment_lifecycle(
+                    stream_agent_turn(
+                        session_id,
+                        current_access_token(request),
+                        content or None,
+                        current_space_id(request),
+                        attachments=[attachment],
+                    ),
+                    [attachment],
                 )
             )
         except Exception:
@@ -502,20 +517,20 @@ async def send_agent_message_with_attachments_stream(
         if errors:
             content = (
                 f"{content}\n\n[附件校验警告]\n"
-                + "\n".join(
-                    f"- {item['filename']}: {item['error']}"
-                    for item in errors
-                )
+                + "\n".join(f"- {item['filename']}: {item['error']}" for item in errors)
             ).strip()
         try:
             validate_agent_attachments(session, attachments)
             return stream_events(
-                stream_agent_turn(
-                    session_id,
-                    current_access_token(request),
-                    content or None,
-                    current_space_id(request),
-                    attachments=attachments,
+                stream_agent_turn_with_attachment_lifecycle(
+                    stream_agent_turn(
+                        session_id,
+                        current_access_token(request),
+                        content or None,
+                        current_space_id(request),
+                        attachments=attachments,
+                    ),
+                    attachments,
                 )
             )
         except Exception:

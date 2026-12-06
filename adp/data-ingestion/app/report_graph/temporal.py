@@ -55,7 +55,9 @@ def _day_end(day: date, zone: ZoneInfo) -> datetime:
     return datetime.combine(day, time(23, 59, 59, 999000), tzinfo=zone)
 
 
-def _period_bounds(day: date, period: str, zone: ZoneInfo) -> tuple[datetime, datetime, str]:
+def _period_bounds(
+    day: date, period: str, zone: ZoneInfo
+) -> tuple[datetime, datetime, str]:
     if period in {"凌晨", "夜间"}:
         return (
             datetime.combine(day, time(0, 0), tzinfo=zone),
@@ -135,6 +137,34 @@ def _absolute_date_pattern(text: str) -> re.Match[str] | None:
     )
 
 
+def _month_day_pattern(
+    text: str,
+) -> re.Match[str] | None:
+    return re.search(
+        r"(?<!\d)(?P<month>1[0-2]|0?[1-9])\s*月\s*"
+        r"(?P<day>3[01]|[12]\d|0?[1-9])\s*日?",
+        text,
+    )
+
+
+def _nearest_year(
+    anchor: datetime,
+    month: int,
+    day: int,
+) -> date | None:
+    candidates = [
+        candidate
+        for year in (anchor.year - 1, anchor.year, anchor.year + 1)
+        if (candidate := _safe_date(year, month, day)) is not None
+    ]
+    if not candidates:
+        return None
+    return min(
+        candidates,
+        key=lambda candidate: abs((candidate - anchor.date()).days),
+    )
+
+
 def _safe_date(year: int, month: int, day: int) -> date | None:
     try:
         return date(year, month, day)
@@ -175,16 +205,25 @@ def parse_temporal_expression(
         if first_day is not None:
             tail = text[absolute.end() :]
             range_match = re.search(
-                r"(?:至|到|—|-)\s*"
-                r"(?:(?P<month>1[0-2]|0?[1-9])\s*月\s*)?"
-                r"(?P<day>3[01]|[12]\d|0?[1-9])\s*日?",
+                r"\s*(?P<start_period>凌晨|上午|中午|下午|傍晚|晚上|夜间)?"
+                r"\s*(?:至|到|—|-)\s*(?:"
+                r"(?P<full_year>20\d{2})\s*[年./-]\s*"
+                r"(?P<full_month>1[0-2]|0?[1-9])\s*[月./-]\s*"
+                r"(?P<full_day>3[01]|[12]\d|0?[1-9])\s*日?"
+                r"|(?:(?P<month>1[0-2]|0?[1-9])\s*月\s*)?"
+                r"(?P<day>3[01]|[12]\d|0?[1-9])\s*日?"
+                r")\s*(?P<end_period>凌晨|上午|中午|下午|傍晚|晚上|夜间)?",
                 tail,
             )
             if range_match:
                 end_day = _safe_date(
-                    first_day.year,
-                    int(range_match.group("month") or first_day.month),
-                    int(range_match.group("day")),
+                    int(range_match.group("full_year") or first_day.year),
+                    int(
+                        range_match.group("full_month")
+                        or range_match.group("month")
+                        or first_day.month
+                    ),
+                    int(range_match.group("full_day") or range_match.group("day")),
                 )
                 if end_day is not None:
                     if end_day < first_day:
@@ -199,8 +238,16 @@ def parse_temporal_expression(
                             inferred_by="reversed_date_range",
                             observed_at=observed_at,
                         )
-                    start = _day_start(first_day, zone)
-                    end = _day_end(end_day, zone)
+                    start, _unused_end, _unused_granularity = _period_bounds(
+                        first_day,
+                        range_match.group("start_period") or "",
+                        zone,
+                    )
+                    _unused_start, end, _unused_granularity = _period_bounds(
+                        end_day,
+                        range_match.group("end_period") or "",
+                        zone,
+                    )
                     return _result(
                         raw_text=text,
                         start=start,
@@ -243,11 +290,137 @@ def parse_temporal_expression(
                 observed_at=observed_at,
             )
 
-    duration = re.search(r"(?:持续|连续|历时)\s*(?P<count>[一二三四五六七八九十\d]+)\s*(?P<unit>天|日|周|月)", text)
+    month_day = _month_day_pattern(text)
+    if month_day:
+        first_day = _nearest_year(
+            anchor_local,
+            int(month_day.group("month")),
+            int(month_day.group("day")),
+        )
+        if first_day is not None:
+            tail = text[month_day.end() :]
+            range_match = re.search(
+                r"(?:至|到|—|-)\s*"
+                r"(?:(?P<month>1[0-2]|0?[1-9])\s*月\s*)?"
+                r"(?P<day>3[01]|[12]\d|0?[1-9])\s*日?"
+                r"\s*(?P<end_period>凌晨|上午|中午|下午|傍晚|晚上|夜间)?",
+                tail,
+            )
+            if range_match:
+                end_day = _safe_date(
+                    first_day.year,
+                    int(range_match.group("month") or first_day.month),
+                    int(range_match.group("day")),
+                )
+                if end_day is not None and end_day < first_day:
+                    end_day = _safe_date(
+                        first_day.year + 1,
+                        end_day.month,
+                        end_day.day,
+                    )
+                if end_day is not None:
+                    start_period = next(
+                        (
+                            item
+                            for item in (
+                                "凌晨",
+                                "上午",
+                                "中午",
+                                "下午",
+                                "傍晚",
+                                "晚上",
+                                "夜间",
+                            )
+                            if item in text[month_day.end() :]
+                            and text.find(
+                                item,
+                                month_day.end(),
+                            )
+                            < month_day.end() + range_match.start()
+                        ),
+                        "",
+                    )
+                    end_period = range_match.group("end_period") or ""
+                    start, _unused_end, _unused_granularity = _period_bounds(
+                        first_day,
+                        start_period,
+                        zone,
+                    )
+                    _unused_start, end, _unused_granularity = _period_bounds(
+                        end_day,
+                        end_period,
+                        zone,
+                    )
+                    return _result(
+                        raw_text=text,
+                        start=start,
+                        end=end,
+                        granularity="range",
+                        anchor=anchor_local,
+                        expression_type="absolute_range",
+                        timezone=timezone,
+                        inferred_by="anchor_year_month_day_range",
+                        observed_at=observed_at,
+                    )
+            period = next(
+                (
+                    item
+                    for item in (
+                        "凌晨",
+                        "上午",
+                        "中午",
+                        "下午",
+                        "傍晚",
+                        "晚上",
+                        "夜间",
+                    )
+                    if item in text
+                ),
+                "",
+            )
+            start, end, granularity = _period_bounds(
+                first_day,
+                period,
+                zone,
+            )
+            clock = re.search(
+                r"(?P<hour>[01]?\d|2[0-3]):(?P<minute>[0-5]\d)",
+                text,
+            )
+            if clock:
+                point = datetime.combine(
+                    first_day,
+                    time(int(clock.group("hour")), int(clock.group("minute"))),
+                    tzinfo=zone,
+                )
+                start = point
+                end = point + timedelta(minutes=1)
+                granularity = "minute"
+            return _result(
+                raw_text=text,
+                start=start,
+                end=end,
+                granularity=granularity,
+                anchor=anchor_local,
+                expression_type="absolute",
+                timezone=timezone,
+                inferred_by="anchor_year_month_day",
+                observed_at=observed_at,
+            )
+
+    duration = re.search(
+        r"(?:持续|连续|历时|约)\s*(?:[^。；\n]{0,12}?)"
+        r"(?P<count>[一二三四五六七八九十\d]+)\s*"
+        r"(?P<unit>小时|钟头|分钟|天|日|周|月)",
+        text,
+    )
     if duration:
         count = _parse_count(duration.group("count"))
         unit = duration.group("unit")
         delta = {
+            "小时": timedelta(hours=count),
+            "钟头": timedelta(hours=count),
+            "分钟": timedelta(minutes=count),
             "天": timedelta(days=count),
             "日": timedelta(days=count),
             "周": timedelta(days=count * 7),
@@ -333,7 +506,9 @@ def parse_temporal_expression(
             observed_at=observed_at,
         )
 
-    military_date = re.search(r"(?<!\d)(?P<month>0[1-9]|1[0-2])(?P<day>0[1-9]|[12]\d|3[01])(?!\d)", text)
+    military_date = re.search(
+        r"(?<!\d)(?P<month>0[1-9]|1[0-2])(?P<day>0[1-9]|[12]\d|3[01])(?!\d)", text
+    )
     if military_date:
         month = int(military_date.group("month"))
         day_value = int(military_date.group("day"))
@@ -349,9 +524,7 @@ def parse_temporal_expression(
         if candidates:
             day = min(
                 candidates,
-                key=lambda candidate: abs(
-                    (candidate - anchor_local.date()).days
-                ),
+                key=lambda candidate: abs((candidate - anchor_local.date()).days),
             )
             start, end, granularity = _period_bounds(day, "", zone)
             return _result(
@@ -440,7 +613,8 @@ def find_temporal_expression(
         r"(?:大前天|前天|昨天|昨日|今天|今日|当天|明天|明日)"
         r"(?:凌晨|上午|中午|下午|傍晚|晚上|夜间)?",
         r"(?:近日|最近|此前|之前)(?:[^。；\n]{0,30})?",
-        r"(?:持续|连续|历时)\s*[一二三四五六七八九十\d]+\s*(?:天|日|周|月)",
+        r"(?:持续|连续|历时|约)\s*(?:[^。；\n]{0,12}?)"
+        r"[一二三四五六七八九十\d]+\s*(?:小时|钟头|分钟|天|日|周|月)",
         r"(?<!\d)(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)",
         r"(?:凌晨|上午|中午|下午|傍晚|晚上|夜间)",
     )

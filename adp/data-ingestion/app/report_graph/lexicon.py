@@ -3,9 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
-import json
 import re
-from typing import Iterable
 from unicodedata import normalize as unicode_normalize
 
 from sqlalchemy import select
@@ -38,7 +36,9 @@ DEFAULT_TERMS: tuple[LexiconTerm, ...] = (
     LexiconTerm("俄罗斯", "俄罗斯", "Country"),
     LexiconTerm("澳大利亚", "澳大利亚", "Country"),
     LexiconTerm("东海舰队", "东海舰队", "Organization"),
-    LexiconTerm("第3驱逐舰支队", "第3驱逐舰支队", "Organization", aliases=("第三驱逐舰支队",)),
+    LexiconTerm(
+        "第3驱逐舰支队", "第3驱逐舰支队", "Organization", aliases=("第三驱逐舰支队",)
+    ),
     LexiconTerm("宁波基地", "宁波基地", "Facility"),
     LexiconTerm("宁波", "宁波", "Location", aliases=("甬城",)),
     LexiconTerm("辽宁舰", "辽宁舰", "Equipment", aliases=("16号舰",)),
@@ -55,27 +55,32 @@ PREDICATE_ALIASES: dict[str, tuple[str, ...]] = {
     "指挥": ("指挥",),
     "下辖": ("下辖", "管辖"),
     "驻泊": ("驻泊于", "驻泊", "停泊于", "停泊", "驻扎于", "驻扎"),
-    "位于": ("位于", "地处"),
+    "位于": ("位于", "地处", "出现于", "出现在"),
     "配备": ("配备", "装备", "列装"),
     "参与": ("参与", "参加"),
     "发生于": ("发生于", "发生在", "举行于"),
-    "调动": ("调往", "调动到", "调动", "转隶", "前往"),
+    "调动": ("调往", "调动到", "调动", "转隶"),
     "伴随": ("伴随", "随同"),
     "支援": ("支援", "保障"),
     "对应": ("对应",),
     "别名": ("又称", "别名", "代号"),
     "隶属国家": ("隶属国家", "所属国家", "归属国家", "国籍为"),
     "出发": ("驶离", "离开", "出港"),
-    "驶往": ("驶往", "航向", "前往", "开往", "抵近", "返回"),
+    "驶往": ("驶往", "驶向", "前往", "开往", "抵近", "返回"),
     "经过": ("经过", "途经", "通过", "穿越", "进入"),
     "巡逻": ("巡逻", "巡航", "战备巡航"),
-    "侦察": ("侦察", "抵近侦察", "监视"),
+    "侦察": ("侦察", "抵近侦察", "监视", "观察"),
     "跟踪": ("跟踪", "尾随", "持续跟踪"),
     "接近": ("接近", "逼近", "靠拢"),
     "拦截": ("拦截", "驱离", "警告驱离"),
     "部署": ("部署", "前出", "调动", "转场"),
     "发射": ("发射", "试射", "齐射"),
     "起降": ("起降", "降落", "起飞", "回收"),
+    "会合": ("会合", "汇合", "集结"),
+    "派出": ("派出", "派遣", "调派"),
+    "组成编队": ("组成", "编成"),
+    "发送识别信号": ("发送", "播发", "传输"),
+    "接收识别信号": ("接收", "收到"),
 }
 
 INVERSE_PREDICATES = {
@@ -86,19 +91,37 @@ INVERSE_PREDICATES = {
 }
 
 PASSIVE_PREFIXES = ("由", "受到", "被")
+DIRECTION_INVERSE_PREDICATES = {
+    "接收识别信号": "发送识别信号",
+}
 
 TYPE_CONSTRAINTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-    "隶属": (("Organization", "Facility", "Equipment"), ("Organization", "Facility")),
+    "隶属": (
+        ("Organization", "Facility", "Equipment"),
+        ("Organization", "Facility", "Equipment"),
+    ),
     "指挥": (("Person", "Organization"), ("Organization", "Equipment")),
     "下辖": (("Organization",), ("Organization", "Facility", "Equipment")),
     "驻泊": (("Equipment", "Organization"), ("Facility", "Location")),
-    "位于": (("Organization", "Facility", "Equipment", "Event"), ("Location", "Facility")),
+    "位于": (
+        ("Organization", "Facility", "Equipment", "Event"),
+        ("Location", "Facility"),
+    ),
     "配备": (("Organization", "Facility"), ("Equipment",)),
     "参与": (("Person", "Organization", "Equipment"), ("Event",)),
     "发生于": (("Event",), ("Location", "Facility")),
-    "调动": (("Person", "Organization", "Equipment"), ("Organization", "Facility", "Location")),
-    "伴随": (("Person", "Organization", "Equipment"), ("Person", "Organization", "Equipment")),
-    "支援": (("Person", "Organization", "Equipment"), ("Person", "Organization", "Equipment")),
+    "调动": (
+        ("Person", "Organization", "Equipment"),
+        ("Organization", "Facility", "Location"),
+    ),
+    "伴随": (
+        ("Person", "Organization", "Equipment"),
+        ("Person", "Organization", "Equipment"),
+    ),
+    "支援": (
+        ("Person", "Organization", "Equipment"),
+        ("Person", "Organization", "Equipment"),
+    ),
     "隶属国家": (("Organization", "Equipment", "Facility"), ("Country",)),
     "出发": (("Equipment", "Organization"), ("Location", "Facility")),
     "驶往": (("Equipment", "Organization"), ("Location", "Facility")),
@@ -111,6 +134,23 @@ TYPE_CONSTRAINTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "部署": (("Equipment", "Organization"), ("Facility", "Location")),
     "发射": (("Equipment", "Organization"), ("Equipment", "Facility")),
     "起降": (("Equipment",), ("Facility",)),
+    "会合": (("Equipment", "Organization"), ("Equipment", "Organization")),
+    "派出": (
+        ("Organization", "Facility"),
+        ("Equipment", "Person", "Organization"),
+    ),
+    "组成编队": (
+        ("Equipment", "Organization"),
+        ("Equipment", "Organization"),
+    ),
+    "发送识别信号": (
+        ("Equipment", "Organization"),
+        ("Equipment", "Organization"),
+    ),
+    "接收识别信号": (
+        ("Equipment", "Organization"),
+        ("Equipment", "Organization"),
+    ),
 }
 
 
@@ -308,8 +348,12 @@ def surface_forms(term: TermLexicon) -> list[str]:
 
 def predicate_surfaces() -> list[tuple[str, str]]:
     surfaces: list[tuple[str, str]] = []
+    seen: set[str] = set()
     for canonical, aliases in PREDICATE_ALIASES.items():
         for alias in aliases:
+            if alias in seen:
+                continue
+            seen.add(alias)
             surfaces.append((alias, canonical))
     return sorted(surfaces, key=lambda item: len(item[0]), reverse=True)
 
@@ -369,6 +413,10 @@ def resolve_predicate(
         elif canonical in INVERSE_PREDICATES:
             predicate = predicates.get(INVERSE_PREDICATES[canonical], predicate)
             canonical = INVERSE_PREDICATES[canonical]
+    elif canonical in DIRECTION_INVERSE_PREDICATES:
+        inverse = True
+        canonical = DIRECTION_INVERSE_PREDICATES[canonical]
+        predicate = predicates.get(canonical, predicate)
     return predicate, canonical, inverse
 
 
