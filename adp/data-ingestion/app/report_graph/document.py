@@ -5,13 +5,18 @@ from hashlib import sha256
 import io
 from pathlib import Path
 import re
+import time
 from typing import Any
 
-from ..document_extraction import table_to_markdown
+from ..config import (
+    MAX_DOCUMENT_PAGES,
+    MAX_DOCUMENT_PROCESSING_SECONDS,
+)
+from ..document_extraction import _pdf_tables, table_to_markdown
 from ..file_inspector import decode_text
 
 
-REPORT_PARSER_VERSION = "report-parser-v1"
+REPORT_PARSER_VERSION = "report-parser-v2"
 SUPPORTED_SUFFIXES = {".txt", ".md", ".docx", ".pdf"}
 MAX_PARAGRAPH_TITLE_CHARS = 120
 
@@ -217,10 +222,20 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
     tables_by_page: dict[int, list[dict[str, Any]]] = {}
     table_warning = ""
     try:
-        from ..document_extraction import _pdf_tables
-
-        for table in _pdf_tables(content):
+        table_deadline = time.monotonic() + max(
+            1.0,
+            MAX_DOCUMENT_PROCESSING_SECONDS,
+        )
+        extracted_tables, _failed_pages, table_warnings = _pdf_tables(
+            content,
+            page_limit=min(len(pages), max(1, MAX_DOCUMENT_PAGES)),
+            deadline=table_deadline,
+        )
+        for table in extracted_tables:
             tables_by_page.setdefault(int(table["page"]), []).append(table)
+        table_warning = "；".join(
+            str(item) for item in table_warnings if str(item).strip()
+        )
     except Exception as error:
         table_warning = (
             f"PDF 表格结构识别失败，已保留文本层内容：{type(error).__name__}"

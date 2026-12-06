@@ -5,10 +5,15 @@
 from __future__ import annotations
 
 from datetime import datetime
+import io
 import unittest
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from pypdf import PdfWriter
+
 from app.report_graph.document import ReportChunkData
+from app.report_graph.document import parse_report_file
 from app.report_graph.extractor import (
     ExtractionBundle,
     ExtractionEvidence,
@@ -248,6 +253,37 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
         self.assertEqual(event.attributes["modality"], "planned")
         self.assertLess(event.confidence, 0.9)
         self.assertEqual(event.time_expression, "12月6日上午")
+
+    def test_report_pdf_uses_extracted_tables_without_false_failure(
+        self,
+    ) -> None:
+        buffer = io.BytesIO()
+        writer = PdfWriter()
+        writer.add_blank_page(width=595, height=842)
+        writer.write(buffer)
+        table = {
+            "source": "pdf",
+            "index": 1,
+            "page": 1,
+            "row_count": 2,
+            "column_count": 2,
+            "rows": [
+                ["时间", "状态"],
+                ["2026-12-04 05:30", "巡逻"],
+            ],
+        }
+
+        with patch(
+            "app.report_graph.document._pdf_tables",
+            return_value=([table], [], []),
+        ):
+            parsed = parse_report_file("table.pdf", buffer.getvalue())
+
+        self.assertEqual(parsed.metadata["table_count"], 1)
+        self.assertIn("2026-12-04 05:30", parsed.text)
+        self.assertFalse(
+            any(item["code"] == "pdf_table_warning" for item in parsed.warnings)
+        )
 
 
 if __name__ == "__main__":
