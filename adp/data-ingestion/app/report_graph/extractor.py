@@ -211,7 +211,14 @@ def _canonicalize_bundle(
     mentions = list(mention_by_id.values())
     mention_ids = {item.mention_id for item in mentions}
     relations = [
-        item
+        replace(
+            item,
+            speaker_mention_id=(
+                item.speaker_mention_id
+                if item.speaker_mention_id in mention_ids
+                else None
+            ),
+        )
         for item in bundle.relations
         if item.subject_mention_id in mention_ids
         and item.object_mention_id in mention_ids

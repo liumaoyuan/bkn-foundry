@@ -30,6 +30,7 @@ from app.report_graph.extractor import (
     ExtractionBundle,
     ExtractionEvidence,
     ExtractionMention,
+    ExtractionRelation,
     StructuredModelExtractor,
     _canonicalize_bundle,
     _repair_model_payload,
@@ -347,6 +348,44 @@ class ReportGraphTest(unittest.TestCase):
                     ),
                     confidence=0.99,
                 ),
+                ExtractionMention(
+                    mention_id="m4",
+                    surface="云雀二号",
+                    candidate_type="Equipment",
+                    candidate_types=("Equipment",),
+                    attributes={},
+                    evidence=ExtractionEvidence(
+                        quote="云雀二号",
+                        char_start=21,
+                        char_end=25,
+                        page_number=1,
+                        paragraph_number=1,
+                    ),
+                    confidence=0.95,
+                ),
+            ],
+            relations=[
+                ExtractionRelation(
+                    relation_id="r1",
+                    subject_mention_id="m1",
+                    predicate_raw="伴航",
+                    object_mention_id="m4",
+                    time_expression="",
+                    modality="actual",
+                    source_stance="own_assessment",
+                    speaker_mention_id="m3",
+                    roles={},
+                    evidence=ExtractionEvidence(
+                        quote="伴航",
+                        char_start=5,
+                        char_end=7,
+                        page_number=1,
+                        paragraph_number=1,
+                    ),
+                    confidence=0.9,
+                    credibility=0.9,
+                    certainty=0.9,
+                )
             ]
         )
 
@@ -355,17 +394,20 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(dropped, 2)
         self.assertEqual(
             [item.surface for item in filtered.mentions],
-            ["海锋一号"],
+            ["海锋一号", "云雀二号"],
         )
         attached = filtered.mentions[0].attributes["extracted_attributes"]
         self.assertEqual(
             attached["time_reference"][0]["value"],
             "12月4日18:20",
         )
+        attached_locations = filtered.mentions[1].attributes["extracted_attributes"]
         self.assertEqual(
-            attached["location_reference"][0]["value"],
+            attached_locations["location_reference"][0]["value"],
             "该锚地",
         )
+        self.assertEqual(len(filtered.relations), 1)
+        self.assertIsNone(filtered.relations[0].speaker_mention_id)
 
     def test_model_event_without_relation_uses_chunk_evidence(self) -> None:
         text = "2026年12月6日，海锋一号巡逻。"
