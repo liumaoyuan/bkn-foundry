@@ -10,7 +10,10 @@ from typing import Any
 
 from ..config import (
     MAX_DOCUMENT_PAGES,
+    MAX_DOCUMENT_OCR_PAGES,
     MAX_DOCUMENT_PROCESSING_SECONDS,
+    PDF_OCR_DPI,
+    PDF_OCR_LANGUAGE,
 )
 from ..document_extraction import _pdf_tables, table_to_markdown
 from ..file_inspector import decode_text
@@ -243,7 +246,9 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
         table_warning = (
             f"PDF 表格结构识别失败，已保留文本层内容：{type(error).__name__}"
         )
-    for page_number, page in enumerate(pages, start=1):
+    page_limit = min(len(pages), max(1, MAX_DOCUMENT_PAGES))
+    processed_pages = pages[:page_limit]
+    for page_number, page in enumerate(processed_pages, start=1):
         try:
             page_text = (page.extract_text() or "").replace("\x00", "")
         except Exception:
@@ -323,6 +328,16 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
         )
     if table_warning:
         warnings.append({"code": "pdf_table_warning", "message": table_warning})
+    if len(pages) > page_limit:
+        warnings.append(
+            {
+                "code": "pdf_page_limit",
+                "message": (
+                    f"PDF 共 {len(pages)} 页，正文仅处理前 {page_limit} 页；"
+                    "可通过 MAX_DOCUMENT_PAGES 调整上限。"
+                ),
+            }
+        )
     return ParsedDocument(
         text=text,
         media_type="application/pdf",
@@ -335,6 +350,7 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
                 else "pypdf"
             ),
             "page_count": len(pages),
+            "processed_page_count": page_limit,
             "pages_with_text": pages_with_text,
             "table_count": sum(len(items) for items in tables_by_page.values()),
             "character_count": len(text),
@@ -364,6 +380,27 @@ def parse_report_file(filename: str, content: bytes) -> ParsedDocument:
     if parsed.page_count <= 0:
         raise ReportParseError("PAGE_COUNT_INVALID", "报文页数无效。")
     return parsed
+
+
+def report_parser_cache_key(
+    *,
+    filename: str,
+    file_fingerprint: str,
+    parser_version: str,
+) -> tuple[str, ...]:
+    """Include every parser/OCR setting that changes the resulting text."""
+
+    return (
+        "document",
+        filename,
+        file_fingerprint,
+        parser_version,
+        str(max(1, MAX_DOCUMENT_PAGES)),
+        str(max(1, MAX_DOCUMENT_OCR_PAGES)),
+        str(max(1, PDF_OCR_DPI)),
+        PDF_OCR_LANGUAGE,
+        f"{max(1.0, MAX_DOCUMENT_PROCESSING_SECONDS):.3f}",
+    )
 
 
 def _overlap_page(

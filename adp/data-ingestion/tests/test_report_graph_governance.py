@@ -18,7 +18,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.models import Base, Dataset, IngestionRun, StageRun
 from app.report_graph import models as _report_graph_models  # noqa: F401
-from app.report_graph.alignment import align_entity
+from app.report_graph.alignment import align_entity, canonical_entity_key
 from app.report_graph.graph_projection import BKNRestGraphProjectionAdapter
 from app.report_graph.models import (
     Assertion,
@@ -37,6 +37,7 @@ from app.report_graph.models import (
 )
 from app.report_graph.repository import (
     create_hard_case,
+    decide_event_alignment,
     decide_review,
     entity_detail,
     list_hard_cases,
@@ -52,6 +53,7 @@ from app.report_graph.router import _lookup_error
 from app.report_graph.schemas import (
     EntityMergeRequest,
     EntitySplitRequest,
+    EventAlignmentDecisionRequest,
     HardCaseRequest,
     ReportAclRequest,
     ReportIngestOptions,
@@ -549,6 +551,59 @@ class ReportGraphGovernanceTest(unittest.TestCase):
                 viewer=OWNER,
             )
 
+    def test_quality_gate_uses_actual_model_id_not_rules_version(self) -> None:
+        with self.assertRaisesRegex(ValueError, "评测门槛"):
+            create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="report.txt",
+                content=CONTENT,
+                options=ReportIngestOptions(
+                    model_id="deepseek-chat",
+                    model_name="DeepSeek",
+                    model_resolution="platform_default",
+                    model_version="rules-report-extractor-v3",
+                    extraction_mode="auto",
+                ),
+                viewer=OWNER,
+            )
+
+    def test_new_entity_status_uses_alignment_score(self) -> None:
+        existing = Entity(
+            space_id=SPACE_ID,
+            graph_id="default",
+            entity_type="Organization",
+            canonical_name="东海舰队",
+            canonical_key=canonical_entity_key("Organization", "东海舰队"),
+            status="active",
+            review_status="approved",
+            confidence=1.0,
+        )
+        self.db.add(existing)
+        self.db.commit()
+
+        medium = align_entity(
+            self.db,
+            space_id=SPACE_ID,
+            surface="东海舰",
+            entity_type="Organization",
+            extraction_confidence=0.99,
+        )
+        low = align_entity(
+            self.db,
+            space_id=SPACE_ID,
+            surface="完全无关名称",
+            entity_type="Organization",
+            extraction_confidence=0.99,
+        )
+        self.assertEqual(medium.entity.status, "review")
+        self.assertEqual(medium.entity.review_status, "pending")
+        self.assertGreaterEqual(medium.confidence, 0.72)
+        self.assertLess(medium.confidence, 0.92)
+        self.assertEqual(low.entity.status, "candidate")
+        self.assertEqual(low.entity.review_status, "pending")
+        self.assertLess(low.confidence, 0.72)
+
     def test_model_reranker_scores_are_persisted(self) -> None:
         self._ingest()
         candidate_selection = {}
@@ -620,11 +675,42 @@ class ReportGraphGovernanceTest(unittest.TestCase):
                                 "aggregate_id": "assertion-1",
                                 "payload_json": {
                                     "id": "assertion-1",
+                                    "report_id": "report-1",
                                     "subject_entity_id": "entity-1",
                                     "object_entity_id": "entity-2",
+                                    "event_id": "event-1",
                                     "predicate_id": "predicate-1",
+                                    "predicate_name": "指挥",
+                                    "evidence_ids": ["evidence-1"],
                                     "confidence": 0.95,
                                     "status": "published",
+                                },
+                            },
+                            {
+                                "aggregate_type": "report",
+                                "aggregate_id": "report-1",
+                                "payload_json": {
+                                    "id": "report-1",
+                                    "title": "测试报文",
+                                    "status": "success",
+                                },
+                            },
+                            {
+                                "aggregate_type": "event",
+                                "aggregate_id": "event-1",
+                                "payload_json": {
+                                    "id": "event-1",
+                                    "title": "联合演训",
+                                    "participant_entity_ids": ["entity-1", "entity-2"],
+                                    "confidence": 0.95,
+                                },
+                            },
+                            {
+                                "aggregate_type": "evidence",
+                                "aggregate_id": "evidence-1",
+                                "payload_json": {
+                                    "id": "evidence-1",
+                                    "quote": "东海舰队指挥第3驱逐舰支队",
                                 },
                             },
                         ]
@@ -646,8 +732,19 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             hops=1,
             max_nodes=20,
         )
-        self.assertEqual(len(result["nodes"]), 2)
-        self.assertEqual(len(result["edges"]), 1)
+        self.assertEqual(len(result["nodes"]), 6)
+        self.assertEqual(len(result["edges"]), 7)
+        labels = {edge["label"] for edge in result["edges"]}
+        self.assertTrue(
+            {
+                "SUBJECT",
+                "OBJECT",
+                "REFERS_TO_EVENT",
+                "MAKES_ASSERTION",
+                "SUPPORTED_BY",
+                "INVOLVES",
+            }.issubset(labels)
+        )
         client.close()
 
     def test_lexicon_abbreviation_aligns_to_canonical_entity(self) -> None:
@@ -871,9 +968,49 @@ class ReportGraphGovernanceTest(unittest.TestCase):
         alignment = self.db.scalar(select(EventAlignment))
         self.assertIsNotNone(alignment)
         self.assertTrue(alignment.same_event)
-        merged_events = list(
-            self.db.scalars(
-                select(ReportEvent).where(ReportEvent.status == "merged")
-            ).all()
+        self.assertEqual(alignment.review_status, "pending")
+        source_event = self.db.get(ReportEvent, alignment.source_event_id)
+        target_event = self.db.get(ReportEvent, alignment.target_event_id)
+        self.assertIsNotNone(source_event)
+        self.assertIsNotNone(target_event)
+        self.assertEqual(source_event.status, "review")
+        second_version = self.db.scalar(
+            select(ReportVersion).where(
+                ReportVersion.original_name == "event-b.txt"
+            )
         )
-        self.assertTrue(merged_events)
+        self.assertIsNotNone(second_version)
+        second_event_ids = {
+            item.event_id
+            for item in self.db.scalars(
+                select(Assertion).where(
+                    Assertion.report_version_id == second_version.id,
+                    Assertion.event_id.is_not(None),
+                )
+            ).all()
+        }
+        self.assertEqual(second_event_ids, {source_event.id})
+        merged = decide_event_alignment(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="default",
+            viewer=OWNER,
+            payload=EventAlignmentDecisionRequest(
+                alignment_id=alignment.id,
+                decision="approve",
+                reason="同一事件",
+            ),
+        )
+        self.assertEqual(merged["moved_assertions"], 1)
+        self.db.expire_all()
+        self.assertEqual(self.db.get(EventAlignment, alignment.id).review_status, "approved")
+        moved_event_ids = {
+            item.event_id
+            for item in self.db.scalars(
+                select(Assertion).where(
+                    Assertion.report_version_id == second_version.id,
+                    Assertion.event_id.is_not(None),
+                )
+            ).all()
+        }
+        self.assertEqual(moved_event_ids, {target_event.id})

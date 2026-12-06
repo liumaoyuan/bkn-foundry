@@ -24,13 +24,14 @@ from app.database import get_db
 from app.models import Base
 from app.models import utc_now
 from app.report_graph import models as _report_graph_models  # noqa: F401
-from app.report_graph.document import parse_report_file, segment_document
+from app.report_graph.document import ParsedDocument, parse_report_file, segment_document
 from app.report_graph.evaluation import run_evaluation
 from app.report_graph.extractor import StructuredModelExtractor, _repair_model_payload
 from app.report_graph.graph_projection import (
     BKNRestGraphProjectionAdapter,
     InMemoryGraphProjectionAdapter,
     activate_projection_version,
+    current_projection_version,
     process_outbox,
     rebuild_projection,
     reconcile,
@@ -48,11 +49,13 @@ from app.report_graph.models import (
     GraphOutbox,
     GraphProjectionVersion,
     GraphSyncState,
+    HardCase,
     RelationMention,
     Report,
     ReportChunk,
     ReportEvent,
     ReportVersion,
+    TermLexicon,
 )
 from app.report_graph.repository import (
     decide_review,
@@ -63,6 +66,7 @@ from app.report_graph.router import _adapter, _report_extraction_guard, router
 from app.report_graph.schemas import ReportIngestOptions, ReviewRequest
 from app.report_graph.security import Viewer
 from app.report_graph.service import create_report_run, process_extraction_run
+from app.report_graph.service import _refresh_fact_conflict_counts
 from app.report_graph.temporal import parse_temporal_expression
 from app.storage import storage
 
@@ -152,6 +156,55 @@ class ReportGraphTest(unittest.TestCase):
                 parsed.text[chunk.char_start : chunk.char_end],
             )
             self.assertEqual(len(chunk.text_hash), 64)
+
+    def test_scanned_pdf_without_ocr_text_reports_ocr_required(self) -> None:
+        values: dict[str, bytes] = {}
+
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://{len(values) + 1}"
+            values[uri] = content
+            return uri
+
+        empty = ParsedDocument(
+            text="",
+            media_type="application/pdf",
+            page_count=1,
+            blocks=[],
+            metadata={"ocr_required": True},
+            warnings=[
+                {
+                    "code": "ocr_required",
+                    "message": "PDF 无可用文本层",
+                }
+            ],
+        )
+        with (
+            patch.object(storage, "save_bytes", side_effect=save_bytes),
+            patch.object(
+                storage,
+                "read_bytes",
+                side_effect=lambda uri: values[uri],
+            ),
+            patch(
+                "app.report_graph.service.parse_report_file",
+                return_value=empty,
+            ),
+        ):
+            created = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="scan.pdf",
+                content=b"%PDF-1.4 fake",
+                options=ReportIngestOptions(title="scan"),
+                viewer=VIEWER,
+            )
+            result = process_extraction_run(
+                self.db,
+                run_id=created.run.id,
+                space_id=SPACE_ID,
+            )
+        self.assertEqual(result.run.status, "ocr_required")
+        self.assertIn("OCR_REQUIRED", result.run.error_message)
 
     def test_model_payload_repair_drops_only_invalid_relations(self) -> None:
         payload = {
@@ -670,22 +723,27 @@ class ReportGraphTest(unittest.TestCase):
             "/api/report-graph/rules",
             "/api/report-graph/reports",
             f"/api/report-graph/reports/{result.report.id}",
+            f"/api/report-graph/reports/{result.report.id}/chunks",
+            f"/api/report-graph/reports/{result.report.id}/mentions",
+            f"/api/report-graph/reports/{result.report.id}/assertions",
+            f"/api/report-graph/reports/{result.report.id}/events",
             f"/api/report-graph/reports/{result.report.id}/timeline",
             "/api/report-graph/timeline",
             "/api/report-graph/entities",
             f"/api/report-graph/entities/{entity.id}",
             f"/api/report-graph/entities/{entity.id}/subgraph",
+            "/api/report-graph/entity-alignments",
             "/api/report-graph/graph-overview",
             "/api/report-graph/assertions",
             f"/api/report-graph/assertions/{assertion.id}",
             "/api/report-graph/events",
             f"/api/report-graph/events/{event.id}",
+            "/api/report-graph/event-alignments",
             f"/api/report-graph/evidence/{evidence.id}",
             "/api/report-graph/hard-cases",
             "/api/report-graph/terms",
             "/api/report-graph/sync",
             "/api/report-graph/sync/dead-letters",
-            "/api/report-graph/audit",
             "/api/report-graph/evaluation",
         ]
         for url in urls:
@@ -695,6 +753,10 @@ class ReportGraphTest(unittest.TestCase):
                 200,
                 f"{url}: {response.text}",
             )
+        self.assertEqual(
+            client.get("/api/report-graph/audit").status_code,
+            403,
+        )
 
     def test_retry_after_rule_fallback_uses_current_platform_model(self) -> None:
         result = self.ingest()
@@ -837,7 +899,10 @@ class ReportGraphTest(unittest.TestCase):
 
     def test_end_to_end_extraction_persists_facts_evidence_and_outbox(self) -> None:
         result = self.ingest()
-        self.assertEqual(result.run.status, "success")
+        self.assertIn(
+            result.run.status,
+            {"success", "success_with_warnings"},
+        )
         self.assertGreater(result.counts["entity_mentions"], 0)
         self.assertGreater(result.counts["assertions"], 0)
         self.assertGreater(result.counts["events"], 0)
@@ -904,7 +969,7 @@ class ReportGraphTest(unittest.TestCase):
             self.db,
             rebuilt_adapter,
             space_id=SPACE_ID,
-            projection_version=rebuilt.version,
+            projection_version=rebuilt.storage_version,
             limit=100000,
         )
         self.assertGreater(rebuilt_result.processed, 0)
@@ -912,9 +977,25 @@ class ReportGraphTest(unittest.TestCase):
         report = reconcile(
             self.db,
             space_id=SPACE_ID,
-            projection_version=rebuilt.version,
+            projection_version=rebuilt.storage_version,
         )
         self.assertTrue(report["consistent"])
+        state = self.db.scalar(
+            select(GraphSyncState).where(
+                GraphSyncState.projection_version == rebuilt.storage_version
+            )
+        )
+        self.assertIsNotNone(state)
+        state_type = state.aggregate_type
+        self.db.delete(state)
+        self.db.commit()
+        drifted = reconcile(
+            self.db,
+            space_id=SPACE_ID,
+            projection_version=rebuilt.storage_version,
+        )
+        self.assertFalse(drifted["consistent"])
+        self.assertIn(state_type, drifted["count_drift"])
 
     def test_projection_versions_use_independent_resources_and_query_routing(
         self,
@@ -942,12 +1023,12 @@ class ReportGraphTest(unittest.TestCase):
         ).resource_id
         resource_one = BKNRestGraphProjectionAdapter(
             space_id=SPACE_ID,
-            projection_version=version_one.version,
+            projection_version=version_one.storage_version,
             resource_id=version_one.resource_id,
         ).resource_id
         resource_two = BKNRestGraphProjectionAdapter(
             space_id=SPACE_ID,
-            projection_version=version_two.version,
+            projection_version=version_two.storage_version,
             resource_id=version_two.resource_id,
         ).resource_id
         self.assertEqual(len({live_resource, resource_one, resource_two}), 3)
@@ -956,11 +1037,11 @@ class ReportGraphTest(unittest.TestCase):
                 self.db,
                 BKNRestGraphProjectionAdapter(
                     space_id=SPACE_ID,
-                    projection_version=version_one.version,
+                    projection_version=version_one.storage_version,
                     resource_id=version_one.resource_id,
                 ),
                 space_id=SPACE_ID,
-                projection_version=version_two.version,
+                projection_version=version_two.storage_version,
             )
 
         adapter_one = InMemoryGraphProjectionAdapter()
@@ -969,13 +1050,13 @@ class ReportGraphTest(unittest.TestCase):
             self.db,
             adapter_one,
             space_id=SPACE_ID,
-            projection_version=version_one.version,
+            projection_version=version_one.storage_version,
         )
         second = process_outbox(
             self.db,
             adapter_two,
             space_id=SPACE_ID,
-            projection_version=version_two.version,
+            projection_version=version_two.storage_version,
         )
         self.assertGreater(first.processed, 0)
         self.assertGreater(second.processed, 0)
@@ -985,14 +1066,14 @@ class ReportGraphTest(unittest.TestCase):
             self.db.scalars(
                 select(GraphOutbox.projection_version).where(
                     GraphOutbox.projection_version.in_(
-                        (version_one.version, version_two.version)
+                        (version_one.storage_version, version_two.storage_version)
                     )
                 )
             ).all()
         )
         self.assertEqual(
             outbox_versions,
-            {version_one.version, version_two.version},
+            {version_one.storage_version, version_two.storage_version},
         )
         with self.assertRaisesRegex(ValueError, "尚未完成"):
             activate_projection_version(
@@ -1058,7 +1139,7 @@ class ReportGraphTest(unittest.TestCase):
         )
         self.assertEqual(
             latest_event.projection_version,
-            version_one.version,
+            version_one.storage_version,
         )
 
     def test_graph_projection_uses_the_callers_access_token(self) -> None:
@@ -1169,7 +1250,7 @@ class ReportGraphTest(unittest.TestCase):
 
         self.assertEqual(
             replayed.projection_version,
-            projection.version,
+            projection.storage_version,
         )
         self.assertEqual(replayed.status, "pending")
         self.db.refresh(dead_letter)
@@ -1361,6 +1442,9 @@ class ReportGraphTest(unittest.TestCase):
         self.assertTrue(run.gate_passed, run.metrics)
         self.assertGreaterEqual(run.metrics["entity_recall"], 0.8)
         self.assertGreaterEqual(run.metrics["evidence_coverage"], 0.95)
+        self.assertIn("entity_alignment_precision", run.metrics)
+        self.assertIn("event_alignment_accuracy", run.metrics)
+        self.assertIn("publish_error_rate", run.metrics)
 
     def test_router_and_sql_migration_cover_all_new_tables(self) -> None:
         paths = {item.path for item in router.routes if hasattr(item, "path")}
@@ -1528,3 +1612,418 @@ class ReportGraphTest(unittest.TestCase):
         obj = self.db.get(Entity, assertion.object_entity_id)
         self.assertEqual(subject.canonical_name, "云雀二号")
         self.assertEqual(obj.canonical_name, "海锋一号")
+
+    def test_sync_dead_letters_and_immediate_sync_are_graph_scoped(self) -> None:
+        self.ingest(graph_id="graph-a")
+        self.ingest(graph_id="graph-b")
+        version_a = current_projection_version(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="graph-a",
+        )
+        version_b = current_projection_version(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="graph-b",
+        )
+        outbox_a = self.db.scalar(
+            select(GraphOutbox)
+            .where(
+                GraphOutbox.graph_id == "graph-a",
+                GraphOutbox.projection_version == version_a,
+            )
+            .limit(1)
+        )
+        outbox_b = self.db.scalar(
+            select(GraphOutbox)
+            .where(
+                GraphOutbox.graph_id == "graph-b",
+                GraphOutbox.projection_version == version_b,
+            )
+            .limit(1)
+        )
+        self.assertIsNotNone(outbox_a)
+        self.assertIsNotNone(outbox_b)
+        outbox_a.status = "failed"
+        outbox_b.status = "failed"
+        self.db.add_all(
+            [
+                GraphDeadLetter(
+                    space_id=SPACE_ID,
+                    graph_id="graph-a",
+                    projection_version=version_a,
+                    outbox_id=outbox_a.id,
+                    aggregate_type=outbox_a.aggregate_type,
+                    aggregate_id=outbox_a.aggregate_id,
+                    version=outbox_a.version,
+                    payload=outbox_a.payload,
+                    error="graph-a failed",
+                    retry_count=8,
+                ),
+                GraphDeadLetter(
+                    space_id=SPACE_ID,
+                    graph_id="graph-b",
+                    projection_version=version_b,
+                    outbox_id=outbox_b.id,
+                    aggregate_type=outbox_b.aggregate_type,
+                    aggregate_id=outbox_b.aggregate_id,
+                    version=outbox_b.version,
+                    payload=outbox_b.payload,
+                    error="graph-b failed",
+                    retry_count=8,
+                ),
+            ]
+        )
+        self.db.commit()
+
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.data_graph_id = request.headers.get(
+                "x-data-ingestion-graph",
+                "default",
+            )
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=False,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        client = TestClient(app)
+        headers = {"x-data-ingestion-graph": "graph-a"}
+
+        sync = client.get("/api/report-graph/sync", headers=headers)
+        self.assertEqual(sync.status_code, 200, sync.text)
+        self.assertEqual(sync.json()["active_projection_version"], version_a)
+        self.assertEqual(sync.json()["failed"], 1)
+        self.assertEqual(sync.json()["dead_letter_count"], 1)
+
+        dead_letters = client.get(
+            "/api/report-graph/sync/dead-letters",
+            headers=headers,
+        )
+        self.assertEqual(dead_letters.status_code, 200, dead_letters.text)
+        self.assertEqual(dead_letters.json()["total"], 1)
+
+        adapter = InMemoryGraphProjectionAdapter()
+        with patch(
+            "app.report_graph.router._adapter",
+            return_value=adapter,
+        ):
+            processed = client.post(
+                "/api/report-graph/sync/process",
+                headers=headers,
+                json={"limit": 1000, "worker_id": "qa", "max_attempts": 2},
+            )
+        self.assertEqual(processed.status_code, 200, processed.text)
+        self.db.expire_all()
+        graph_b_pending = self.db.scalar(
+            select(func.count(GraphOutbox.id)).where(
+                GraphOutbox.graph_id == "graph-b",
+                GraphOutbox.status == "pending",
+            )
+        )
+        graph_a_synced = self.db.scalar(
+            select(func.count(GraphOutbox.id)).where(
+                GraphOutbox.graph_id == "graph-a",
+                GraphOutbox.status == "synced",
+            )
+        )
+        self.assertGreater(int(graph_a_synced or 0), 0)
+        self.assertGreater(int(graph_b_pending or 0), 0)
+
+    def test_audit_requires_dedicated_audit_role(self) -> None:
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.data_graph_id = "default"
+            roles = (
+                ["audit_reader"]
+                if request.headers.get("x-test-audit-reader") == "true"
+                else []
+            )
+            request.state.caller = SimpleNamespace(
+                subject="viewer",
+                is_admin=False,
+                roles=roles,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        client = TestClient(app)
+        self.assertEqual(client.get("/api/report-graph/audit").status_code, 403)
+        allowed = client.get(
+            "/api/report-graph/audit",
+            headers={"x-test-audit-reader": "true"},
+        )
+        self.assertEqual(allowed.status_code, 200, allowed.text)
+
+    def test_graph_overview_hides_unreviewed_by_default(self) -> None:
+        self.ingest()
+        candidate = self.db.scalar(select(Entity).limit(1))
+        self.assertIsNotNone(candidate)
+        candidate.status = "candidate"
+        candidate.review_status = "pending"
+        self.db.commit()
+
+        default_view = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            max_nodes=200,
+        )
+        review_view = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            max_nodes=200,
+            include_unreviewed=True,
+        )
+        self.assertNotIn(candidate.id, {item["id"] for item in default_view["nodes"]})
+        self.assertIn(candidate.id, {item["id"] for item in review_view["nodes"]})
+
+    def test_review_terms_hard_cases_and_dead_letters_are_server_paged(self) -> None:
+        self.ingest()
+        entities = list(self.db.scalars(select(Entity).limit(3)).all())
+        for entity in entities:
+            entity.status = "candidate"
+            entity.review_status = "pending"
+        self.db.add_all(
+            [
+                TermLexicon(
+                    space_id=SPACE_ID,
+                    surface_form=f"术语-{index}",
+                    canonical_meaning=f"含义-{index}",
+                    entity_type="Other",
+                    aliases=[],
+                    abbreviations=[],
+                    phonetic_keys=[],
+                    scope="default",
+                    examples=[],
+                    negative_examples=[],
+                    review_status="approved",
+                    version=1,
+                )
+                for index in range(12)
+            ]
+        )
+        self.db.add_all(
+            [
+                HardCase(
+                    space_id=SPACE_ID,
+                    target_type="entity",
+                    target_id=f"case-{index}",
+                    reason="QA pagination",
+                    notes="",
+                    tags=[],
+                    status="open",
+                    created_by="qa",
+                )
+                for index in range(12)
+            ]
+        )
+        outboxes = list(self.db.scalars(select(GraphOutbox).limit(2)).all())
+        self.db.add_all(
+            [
+                GraphDeadLetter(
+                    space_id=SPACE_ID,
+                    graph_id=item.graph_id,
+                    projection_version=item.projection_version,
+                    outbox_id=item.id,
+                    aggregate_type=item.aggregate_type,
+                    aggregate_id=item.aggregate_id,
+                    version=item.version,
+                    payload=item.payload,
+                    error="dead",
+                    retry_count=8,
+                )
+                for item in outboxes
+            ]
+        )
+        self.db.commit()
+
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.data_graph_id = "default"
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=False,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        client = TestClient(app)
+        review = client.get(
+            "/api/report-graph/entities",
+            params={"status": "review", "page": 2, "page_size": 1},
+        )
+        terms = client.get(
+            "/api/report-graph/terms",
+            params={"page": 2, "page_size": 10},
+        )
+        hard_cases = client.get(
+            "/api/report-graph/hard-cases",
+            params={"page": 2, "page_size": 10},
+        )
+        dead_letters = client.get(
+            "/api/report-graph/sync/dead-letters",
+            params={"page": 2, "page_size": 1},
+        )
+        self.assertEqual(review.status_code, 200, review.text)
+        self.assertEqual(review.json()["total"], 3)
+        self.assertEqual(len(review.json()["entries"]), 1)
+        self.assertEqual(terms.status_code, 200, terms.text)
+        self.assertGreaterEqual(terms.json()["total"], 12)
+        self.assertEqual(
+            len(terms.json()["entries"]),
+            min(10, terms.json()["total"] - 10),
+        )
+        self.assertEqual(hard_cases.status_code, 200, hard_cases.text)
+        self.assertEqual(hard_cases.json()["total"], 12)
+        self.assertEqual(len(hard_cases.json()["entries"]), 2)
+        self.assertEqual(dead_letters.status_code, 200, dead_letters.text)
+        self.assertEqual(dead_letters.json()["total"], 2)
+        self.assertEqual(len(dead_letters.json()["entries"]), 1)
+
+    def test_cross_assertion_conflict_counts_share_fact_group(self) -> None:
+        self.ingest()
+        base = self.db.scalar(select(Assertion).limit(1))
+        self.assertIsNotNone(base)
+        conflicting = Assertion(
+            space_id=base.space_id,
+            graph_id=base.graph_id,
+            subject_entity_id=base.subject_entity_id,
+            predicate_id=base.predicate_id,
+            object_entity_id=base.object_entity_id,
+            event_id=base.event_id,
+            extraction_run_id=base.extraction_run_id,
+            report_version_id=base.report_version_id,
+            time_granularity=base.time_granularity,
+            timezone=base.timezone,
+            time_raw_text=base.time_raw_text,
+            time_inferred_by=base.time_inferred_by,
+            modality="denied",
+            source_stance="denied",
+            reported_source="opponent denial",
+            certainty=0.7,
+            confidence=0.8,
+            credibility=0.4,
+            status="review",
+            evidence_count=1,
+            support_count=0,
+            contradict_count=1,
+            assertion_key="conflicting-assertion",
+            fact_key=base.fact_key,
+            relation_role_digest=base.relation_role_digest,
+            version=1,
+            graph_sync_status="pending",
+        )
+        base.support_count = 1
+        base.contradict_count = 0
+        base.evidence_count = 1
+        self.db.add(conflicting)
+        self.db.flush()
+        _refresh_fact_conflict_counts(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="default",
+            fact_key=base.fact_key,
+        )
+        self.db.commit()
+        self.db.refresh(base)
+        self.db.refresh(conflicting)
+        self.assertEqual(base.support_count, 1)
+        self.assertEqual(base.contradict_count, 1)
+        self.assertEqual(conflicting.support_count, 1)
+        self.assertEqual(conflicting.contradict_count, 1)
+        self.assertEqual(base.fact_key, conflicting.fact_key)
+
+    def test_projection_resources_are_physically_scoped_to_graph_library(self) -> None:
+        live_a = BKNRestGraphProjectionAdapter(
+            space_id=SPACE_ID,
+            graph_id="graph-a",
+            projection_version="live",
+        ).resource_id
+        live_b = BKNRestGraphProjectionAdapter(
+            space_id=SPACE_ID,
+            graph_id="graph-b",
+            projection_version="live",
+        ).resource_id
+        self.assertNotEqual(live_a, live_b)
+
+        first = rebuild_projection(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="graph-a",
+            projection_version="same-version",
+        )
+        second = rebuild_projection(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="graph-b",
+            projection_version="same-version",
+        )
+        self.assertNotEqual(first.resource_id, second.resource_id)
+        self.assertNotEqual(first.storage_version, second.storage_version)
+        self.assertEqual(first.graph_id, "graph-a")
+        self.assertEqual(second.graph_id, "graph-b")
+
+    def test_projection_version_rollback_restores_previous_physical_resource(self) -> None:
+        self.ingest()
+        first = rebuild_projection(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="default",
+            projection_version="rollback-v1",
+        )
+        second = rebuild_projection(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="default",
+            projection_version="rollback-v2",
+        )
+        first.status = "ready"
+        second.status = "ready"
+        self.db.commit()
+        activate_projection_version(
+            self.db,
+            space_id=SPACE_ID,
+            projection_id=first.id,
+        )
+        activate_projection_version(
+            self.db,
+            space_id=SPACE_ID,
+            projection_id=second.id,
+        )
+        rolled_back = activate_projection_version(
+            self.db,
+            space_id=SPACE_ID,
+            projection_id=first.id,
+            rollback=True,
+        )
+        self.db.expire_all()
+        self.assertEqual(rolled_back.status, "active")
+        self.assertEqual(
+            self.db.get(GraphProjectionVersion, second.id).status,
+            "rolled_back",
+        )
+        self.assertEqual(
+            _adapter(self.db, SPACE_ID).resource_id,
+            first.resource_id,
+        )

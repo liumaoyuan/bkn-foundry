@@ -169,7 +169,7 @@ REPORT_GRAPH_PIPELINE_TEMPLATE = {
             "可入库事实",
             "关系事实",
             "report_graph.service",
-            {"single_fact_source": True, "soft_delete": True},
+            {"single_fact_source": True, "hard_delete": True},
         ),
         _step(
             "outbox",
@@ -179,7 +179,7 @@ REPORT_GRAPH_PIPELINE_TEMPLATE = {
             "已发布事实",
             "Outbox 事件",
             "report_graph.graph_projection",
-            {"incremental": True, "tombstone": True, "max_retries": 8},
+            {"incremental": True, "max_retries": 8},
         ),
         _step(
             "verify",
@@ -195,4 +195,4 @@ REPORT_GRAPH_PIPELINE_TEMPLATE = {
 }
 
 
-PIPELINE_VERSION = "report-graph-pipeline-v2"
+PIPELINE_VERSION = "report-graph-pipeline-v3"
