@@ -330,8 +330,8 @@ class DataAssetOut(ORMModel):
     size: int
     sha256: str
     kind: str
-    thumbnail_path: str
-    preview_path: str
+    thumbnail_path: str | None = None
+    preview_path: str | None = None
     asset_metadata: dict[str, Any] | None = None
     created_at: datetime
 
@@ -358,6 +358,7 @@ class RunOut(ORMModel):
     quality_metadata: dict[str, Any] | None = None
     incremental_cursor_before: str
     incremental_cursor_after: str
+    cancel_requested: bool = False
     error_message: str
     started_at: datetime | None
     finished_at: datetime | None
@@ -745,3 +746,12 @@ class AutoScanJobUpdate(BaseModel):
     cron_expression: str | None = None
     timezone: str | None = None
     enabled: bool | None = None
+
+
+class AutoScanConcurrencyUpdate(BaseModel):
+    max_concurrency: int = Field(ge=1, le=32)
+
+
+class AutoScanRetryRequest(BaseModel):
+    parse_plan: dict[str, Any] | None = None
+    sheet_plans: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None

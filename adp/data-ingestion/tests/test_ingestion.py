@@ -20,8 +20,9 @@ from app.ingestion_service import (
     content_fingerprint,
     create_ingestion_run,
     find_duplicate_ingestion_run,
+    ingestion_dedupe_fingerprint,
 )
-from app.main import create_dataset, create_run
+from app.main import cancel_run, create_dataset, create_run
 from app.record_storage import drop_dedicated_table
 from app.models import Dataset, DatasetRecord, IngestionRun, PipelineTemplate
 from app.pipeline import build_document_payload, run_pipeline
@@ -186,6 +187,134 @@ class IngestionServiceTest(unittest.TestCase):
             )
             self.assertIsNotNone(matched)
             self.assertEqual(matched.id, first["id"])
+        finally:
+            db.close()
+
+    def test_changing_header_plan_creates_a_new_ingestion_identity(self) -> None:
+        content = b"title\nid,value\n1,alpha\n"
+        automatic = {"header_mode": "auto", "header_row": 2}
+        manual = {"header_mode": "manual", "header_row": 1}
+
+        self.assertNotEqual(
+            ingestion_dedupe_fingerprint(content, parse_plans=automatic),
+            ingestion_dedupe_fingerprint(content, parse_plans=manual),
+        )
+
+    def test_cancelled_queued_run_is_not_executed(self) -> None:
+        db = SessionLocal()
+        try:
+            suffix = str(time_ns())
+            dataset = Dataset(
+                name=f"Cancelled run {suffix}",
+                slug=f"cancelled-run-{suffix}",
+                data_type="tabular",
+                target_table="cancelled_run",
+            )
+            db.add(dataset)
+            db.commit()
+            db.refresh(dataset)
+            run = create_ingestion_run(
+                db,
+                filename="cancel.csv",
+                content=b"id,value\n1,alpha\n",
+                dataset_id=dataset.id,
+                template_code="tabular_standard",
+            )
+            run.cancel_requested = True
+            db.commit()
+
+            run_pipeline(run.id, "default")
+            db.expire_all()
+            stored = db.get(IngestionRun, run.id)
+            self.assertIsNotNone(stored)
+            self.assertEqual(stored.status, "cancelled")
+            self.assertEqual(
+                db.scalar(
+                    select(func.count(DatasetRecord.id)).where(
+                        DatasetRecord.dataset_id == dataset.id
+                    )
+                ),
+                0,
+            )
+        finally:
+            db.close()
+
+    def test_cancel_endpoint_marks_queued_run_cancelled(self) -> None:
+        db = SessionLocal()
+        try:
+            suffix = str(time_ns())
+            dataset = Dataset(
+                name=f"Cancel endpoint {suffix}",
+                slug=f"cancel-endpoint-{suffix}",
+                data_type="tabular",
+                target_table="cancel_endpoint",
+            )
+            db.add(dataset)
+            db.commit()
+            db.refresh(dataset)
+            run = create_ingestion_run(
+                db,
+                filename="queued.csv",
+                content=b"id,value\n1,queued\n",
+                dataset_id=dataset.id,
+                template_code="tabular_standard",
+            )
+
+            result = cancel_run(run.id, db)
+
+            self.assertEqual(result["status"], "cancelled")
+            self.assertTrue(result["cancel_requested"])
+            db.refresh(run)
+            self.assertEqual(run.status, "cancelled")
+            self.assertTrue(run.cancel_requested)
+        finally:
+            db.close()
+
+    def test_cancellation_requested_during_pipeline_stops_before_persist(self) -> None:
+        db = SessionLocal()
+        try:
+            suffix = str(time_ns())
+            dataset = Dataset(
+                name=f"Running cancel {suffix}",
+                slug=f"running-cancel-{suffix}",
+                data_type="tabular",
+                target_table="running_cancel",
+            )
+            db.add(dataset)
+            db.commit()
+            db.refresh(dataset)
+            run = create_ingestion_run(
+                db,
+                filename="running.csv",
+                content=b"id,value\n1,running\n",
+                dataset_id=dataset.id,
+                template_code="tabular_standard",
+            )
+
+            def cancel_during_extract(*_args, **_kwargs):
+                other = SessionLocal()
+                try:
+                    current = other.get(IngestionRun, run.id)
+                    current.cancel_requested = True
+                    other.commit()
+                finally:
+                    other.close()
+                return [], {"extraction_status": "success"}, ""
+
+            with patch("app.pipeline.extract_rows", side_effect=cancel_during_extract):
+                run_pipeline(run.id, "default")
+
+            db.expire_all()
+            stored = db.get(IngestionRun, run.id)
+            self.assertEqual(stored.status, "cancelled")
+            self.assertEqual(
+                db.scalar(
+                    select(func.count(DatasetRecord.id)).where(
+                        DatasetRecord.dataset_id == dataset.id
+                    )
+                ),
+                0,
+            )
         finally:
             db.close()
 

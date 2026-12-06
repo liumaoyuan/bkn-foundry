@@ -34,6 +34,39 @@ Downstream ontology extraction and other consumers should use the
 Independent MySQL/MariaDB data-space routing is documented in
 [data spaces](docs/data-spaces.md).
 
+## Catalog baseline and controlled cleanup
+
+Use `scripts/catalog_reliability_audit.py` before changing catalog resources:
+
+```bash
+python scripts/catalog_reliability_audit.py snapshot \
+  --database-url "$DATA_SPACE_DATABASE_URL" \
+  --database-name bkn \
+  --output artifacts/catalog-snapshot.json
+
+python scripts/catalog_reliability_audit.py dry-run \
+  --snapshot artifacts/catalog-snapshot.json \
+  --resources artifacts/vega-resources.json \
+  --output artifacts/catalog-dry-run.json
+```
+
+The dry-run report separates internal tables, stale resources, active user
+resources, and unknown resources. Cleanup only disables the explicit resource
+IDs in the report:
+
+```bash
+python scripts/catalog_reliability_audit.py cleanup \
+  --report artifacts/catalog-dry-run.json \
+  --gateway-url "$BKN_GATEWAY_URL" \
+  --access-token "$ACCESS_TOKEN" \
+  --apply \
+  --output artifacts/catalog-cleanup.json
+```
+
+Omit `--apply` to inspect the exact resource IDs first. The script never deletes
+MySQL user tables and refuses to mark resources stale when discovery was
+incomplete.
+
 ## Local development
 
 ```bash

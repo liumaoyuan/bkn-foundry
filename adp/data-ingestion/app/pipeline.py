@@ -7,13 +7,14 @@ import logging
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import func, select
 
 from .config import DATA_DIR, MAX_DOCUMENT_TEXT_CHARS
 from .database import session_for_space
 from .document_extraction import extract_document_content
+from .errors import IngestionCancelled
 from .file_inspector import (
     inspect_file,
     read_csv_rows,
@@ -45,6 +46,13 @@ from .media_inspection import image_previews, video_browser_preview, video_cover
 
 logger = logging.getLogger(__name__)
 STAGE_BY_TEMPLATE = {item["code"]: item["steps"] for item in TEMPLATES}
+
+
+def _raise_if_cancelled(db, run: IngestionRun) -> None:
+    db.expire(run, ["status", "cancel_requested"])
+    db.refresh(run, ["status", "cancel_requested"])
+    if run.cancel_requested or run.status == "cancelled":
+        raise IngestionCancelled("入库任务已取消")
 
 
 def utc_now() -> datetime:
@@ -245,7 +253,7 @@ def set_stage(
         stage.summary = summary
     if logs is not None:
         stage.logs = logs
-    if status in {"success", "failed", "skipped"}:
+    if status in {"success", "failed", "skipped", "cancelled"}:
         stage.finished_at = now
         if stage.started_at:
             stage.duration_ms = max(
@@ -299,6 +307,7 @@ def extract_rows(
     *,
     source_context: dict[str, Any] | None = None,
     include_sheet_markers: bool = True,
+    cancel_check: Callable[[], None] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
     source_context = source_context or {}
     sheet_names = {
@@ -317,12 +326,14 @@ def extract_rows(
 
         workbook = load_workbook(
             io.BytesIO(content),
-            read_only=True,
+            read_only=False,
             data_only=True,
         )
         rows: list[dict[str, Any]] = []
         sheet_summaries: list[dict[str, Any]] = []
         for sheet_index, sheet in enumerate(workbook.worksheets):
+            if cancel_check is not None:
+                cancel_check()
             if sheet_names and sheet.title not in sheet_names:
                 continue
             physical_rows = [
@@ -337,6 +348,15 @@ def extract_rows(
                 physical_rows,
                 plan_map.get(sheet.title),
                 sheet_name=sheet.title,
+                merged_ranges=[
+                    {
+                        "min_row": item.min_row,
+                        "max_row": item.max_row,
+                        "min_col": item.min_col,
+                        "max_col": item.max_col,
+                    }
+                    for item in sheet.merged_cells.ranges
+                ],
             )
             columns = parsed["columns"]
             for row in parsed["rows"]:
@@ -369,7 +389,11 @@ def extract_rows(
         return rows, metadata, ""
 
     if file_type in {"pdf", "document"}:
-        extracted = extract_document_content(file_type, content)
+        extracted = extract_document_content(
+            file_type,
+            content,
+            cancel_check=cancel_check,
+        )
         return [], extracted.metadata, extracted.text
 
     if file_type == "image":
@@ -746,6 +770,7 @@ def run_pipeline(
         run = db.get(IngestionRun, run_id)
         if run is None:
             return None
+        _raise_if_cancelled(db, run)
         run.status = "running"
         run.started_at = utc_now()
         db.commit()
@@ -768,6 +793,7 @@ def run_pipeline(
                 summary={"filename": run.original_name, "phase": "reading"},
             )
         content = storage.read_bytes(run.source_path)
+        _raise_if_cancelled(db, run)
         source_context = run.source_context or {}
         selected_sheet_names = {
             str(item)
@@ -890,6 +916,7 @@ def run_pipeline(
             run.original_name,
             content,
             sheet_plans=source_context.get("sheet_plans"),
+            cancel_check=lambda: _raise_if_cancelled(db, run),
         )
         if file_type == "unknown":
             raise ValueError("暂不支持该文件类型，请先扩展解析器。")
@@ -929,6 +956,7 @@ def run_pipeline(
             content,
             source_context=source_context,
             include_sheet_markers=not selected_sheet_names,
+            cancel_check=lambda: _raise_if_cancelled(db, run),
         )
         extraction_status = str(
             metadata.get("extraction_status")
@@ -1017,6 +1045,8 @@ def run_pipeline(
             )
         normalized_rows = []
         for index, row in enumerate(rows):
+            if index % 1000 == 0:
+                _raise_if_cancelled(db, run)
             cleaned = {}
             for key, value in row.items():
                 cleaned_key = " ".join(str(key).split())
@@ -1056,6 +1086,7 @@ def run_pipeline(
             )
 
         active_stage = stages.get("persist")
+        _raise_if_cancelled(db, run)
         inserted = 0
         updated = 0
         duplicates = 0
@@ -1101,6 +1132,7 @@ def run_pipeline(
                 }
             ]
         snapshot_fingerprints = {str(item["fingerprint"]) for item in payloads}
+        _raise_if_cancelled(db, run)
         if active_stage:
             set_stage(
                 db,
@@ -1308,6 +1340,25 @@ def run_pipeline(
         run.error_count = 0
         db.commit()
         return snapshot_fingerprints
+    except IngestionCancelled:
+        db.rollback()
+        run = db.get(IngestionRun, run_id)
+        if run:
+            run.status = "cancelled"
+            run.cancel_requested = True
+            run.finished_at = utc_now()
+            run.error_message = "入库任务已取消"
+            db.commit()
+        if active_stage:
+            stage = db.get(StageRun, active_stage.id)
+            if stage:
+                set_stage(
+                    db,
+                    stage,
+                    status="cancelled",
+                    summary={"error": "入库任务已取消"},
+                    logs=["用户取消了正在执行或排队中的入库任务。"],
+                )
     except Exception as error:
         logger.exception("Ingestion run failed: %s", run_id)
         db.rollback()

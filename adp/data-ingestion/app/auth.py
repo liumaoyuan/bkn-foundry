@@ -113,7 +113,7 @@ def required_operation(request: Request) -> str:
         ):
             return "task_manage"
         return "modify"
-    if path.startswith("/api/auto-scan/jobs"):
+    if path.startswith("/api/auto-scan"):
         return "view" if method == "GET" else "task_manage"
     if path.startswith("/api/instance-mounts"):
         return "view" if method == "GET" else "modify"
@@ -125,7 +125,9 @@ def required_operation(request: Request) -> str:
         return "create"
     if path == "/api/runs/excel-sheets" and method == "POST":
         return "create"
-    if path.startswith("/api/runs/") and path.endswith("/retry"):
+    if path.startswith("/api/runs/") and (
+        path.endswith("/retry") or path.endswith("/cancel")
+    ):
         return "task_manage"
     if path == "/api/uploads/inspect":
         return "view"

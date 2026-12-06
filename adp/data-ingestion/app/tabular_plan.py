@@ -137,13 +137,27 @@ def _keyword_score(values: list[str]) -> float:
     return min(1.0, matches / max(1, len(values)))
 
 
-def header_candidates(rows: list[tuple[int, list[Any]]]) -> list[dict[str, Any]]:
+def header_candidates(
+    rows: list[tuple[int, list[Any]]],
+    *,
+    merged_ranges: Iterable[dict[str, int]] | None = None,
+) -> list[dict[str, Any]]:
     nonempty_rows = [
         (row_number, values)
         for row_number, values in rows
         if _nonempty_values(values)
     ][:HEADER_SCAN_LIMIT]
     width = max((len(values) for _, values in nonempty_rows), default=0)
+    normalized_merges = [
+        {
+            "min_row": int(item.get("min_row") or 0),
+            "max_row": int(item.get("max_row") or 0),
+            "min_col": int(item.get("min_col") or 0),
+            "max_col": int(item.get("max_col") or 0),
+        }
+        for item in (merged_ranges or [])
+        if isinstance(item, dict)
+    ]
     candidates: list[dict[str, Any]] = []
     for index, (row_number, values) in enumerate(nonempty_rows):
         cells = _nonempty_values(values)
@@ -160,6 +174,27 @@ def header_candidates(rows: list[tuple[int, list[Any]]]) -> list[dict[str, Any]]
         uniqueness = distinct / max(1, len(cells))
         text_ratio = sum(not _is_numeric(cell) for cell in cells) / len(cells)
         keyword_ratio = _keyword_score(cells)
+        row_merges = [
+            item
+            for item in normalized_merges
+            if item["min_row"] <= row_number <= item["max_row"]
+        ]
+        merged_column_span = max(
+            (
+                item["max_col"] - item["min_col"] + 1
+                for item in row_merges
+                if item["max_col"] >= item["min_col"]
+            ),
+            default=0,
+        )
+        merges_into_following_row = bool(
+            any(item["max_row"] > row_number for item in row_merges)
+        )
+        merged_score = (
+            min(1.0, len(row_merges) / max(1, len(cells))) * 0.8
+            + min(1.0, merged_column_span / max(1, width)) * 0.7
+            + (0.4 if merges_into_following_row else 0.0)
+        )
         single_cell_penalty = 0.45 if len(cells) == 1 else 0.0
         duplicate_penalty = 0.25 if uniqueness < 0.8 else 0.0
         score = (
@@ -168,6 +203,7 @@ def header_candidates(rows: list[tuple[int, list[Any]]]) -> list[dict[str, Any]]
             + uniqueness * 1.5
             + text_ratio
             + keyword_ratio * 1.5
+            + merged_score
             - single_cell_penalty
             - duplicate_penalty
         )
@@ -180,6 +216,8 @@ def header_candidates(rows: list[tuple[int, list[Any]]]) -> list[dict[str, Any]]
                 "uniqueness": round(uniqueness, 4),
                 "continuity": round(continuity, 4),
                 "keyword_score": round(keyword_ratio, 4),
+                "merged_score": round(merged_score, 4),
+                "merged_cell_count": len(row_merges),
                 "score": round(score, 4),
             }
         )
@@ -235,6 +273,7 @@ def parse_tabular_rows(
     plan: SheetParsePlan | dict[str, Any] | None = None,
     *,
     sheet_name: str = "",
+    merged_ranges: Iterable[dict[str, int]] | None = None,
 ) -> dict[str, Any]:
     resolved_plan = (
         plan
@@ -248,7 +287,10 @@ def parse_tabular_rows(
         for row_number, values in rows
         if _nonempty_values(values)
     ]
-    candidates = header_candidates(nonempty_rows)
+    candidates = header_candidates(
+        nonempty_rows,
+        merged_ranges=merged_ranges,
+    )
     recommended, reliable = _choose_auto(candidates)
     mode = resolved_plan.header_mode
     header_row: int | None = None
@@ -352,6 +394,7 @@ def parse_tabular_rows(
         "header_candidates": candidates[:8],
         "recommended_header_row": recommended["row_number"] if recommended else None,
         "header_confidence": round(float(recommended["score"]) / 10.0, 4) if recommended else 0.0,
+        "merged_cells": list(merged_ranges or []),
         "requires_header_confirmation": requires_confirmation,
         "parse_plan": resolved.as_dict(),
         "warnings": warnings,

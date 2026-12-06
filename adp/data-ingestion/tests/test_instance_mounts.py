@@ -1103,5 +1103,98 @@ class InstanceMountTest(unittest.TestCase):
             space_db.close()
 
 
+class InvalidMediaMountTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        init_database()
+
+    def test_batch_mount_rejects_invalid_media_record(self) -> None:
+        suffix = uuid4().hex[:10]
+        space_db = session_for_space("default")
+        dataset = Dataset(
+            name=f"Invalid media {suffix}",
+            slug=f"invalid-media-{suffix}",
+            data_type="video",
+            target_table="invalid_media",
+        )
+        space_db.add(dataset)
+        space_db.commit()
+        space_db.refresh(dataset)
+        run = IngestionRun(
+            dataset_id=dataset.id,
+            template_code="media_standard",
+            status="success",
+            original_name="broken.mp4",
+            file_type="video",
+        )
+        space_db.add(run)
+        space_db.commit()
+        record = DatasetRecord(
+            dataset_id=dataset.id,
+            run_id=run.id,
+            fingerprint=f"invalid-{suffix}",
+            record_key=f"invalid-key-{suffix}",
+            data_type="video",
+            payload={
+                "filename": "broken.mp4",
+                "media_type": "video/mp4",
+                "metadata": {"validation_status": "failed"},
+            },
+        )
+        space_db.add(record)
+        space_db.commit()
+        try:
+            payload = {
+                "mounts": [
+                    {
+                        "source_space_id": "default",
+                        "dataset_id": dataset.id,
+                        "record_id": record.id,
+                        "stable_record_id": record.stable_record_id,
+                        "target_kn_id": "equipment-network",
+                        "target_object_type_id": "device",
+                        "target_scope": "instance",
+                        "target_instance_key": {"device_code": "EQ-X"},
+                        "mount_kind": "evidence",
+                        "origin": "manual",
+                    }
+                ]
+            }
+            with (
+                patch("app.auth.AUTH_ENABLED", False),
+                patch(
+                    "app.instance_mount_api.verify_mount_targets_same_object_type",
+                    return_value={
+                        "0": TargetCheck(
+                            True,
+                            network_name="设备网络",
+                            object_type_name="设备",
+                        )
+                    },
+                ),
+                patch(
+                    "app.instance_mount_api.MEDIA_EVIDENCE_SYNC_ENABLED",
+                    False,
+                ),
+                TestClient(app) as client,
+            ):
+                response = client.post(
+                    "/api/instance-mounts/batch",
+                    headers={"x-data-ingestion-space": "default"},
+                    json=payload,
+                )
+
+            self.assertEqual(response.status_code, 200, response.text)
+            body = response.json()
+            self.assertEqual(body["succeeded"], 0)
+            self.assertIn("真实格式或解码校验", body["items"][0]["error"])
+        finally:
+            space_db.delete(record)
+            space_db.delete(run)
+            space_db.delete(dataset)
+            space_db.commit()
+            space_db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,12 +13,20 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi import BackgroundTasks
+from sqlalchemy import select
 from starlette.requests import Request
 
 from app.auto_scan import AutoScanScheduler
 from app.auto_scan_api import run_job_now as run_scan_job_now
 from app.database import SessionLocal, init_database
-from app.models import AutoScanJob, DataSource, Dataset, DatasetRecord
+from app.models import (
+    AutoScanEvent,
+    AutoScanJob,
+    AutoScanRun,
+    DataSource,
+    Dataset,
+    DatasetRecord,
+)
 from app.record_storage import (
     count_dedicated_records,
     drop_dedicated_table,
@@ -270,6 +278,178 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
         self.assertEqual(result["status"], "queued")
         self.assertEqual(job.status, "queued")
         self.assertEqual(len(background_tasks.tasks), 1)
+
+    def test_unreliable_header_pauses_then_single_item_retry_resumes(self) -> None:
+        root = Path(self.temporary.name)
+        source_file = root / "ambiguous.csv"
+        source_file.write_text(
+            "A,B\nC,D\n1,2\n3,4\n",
+            encoding="utf-8",
+        )
+        source = DataSource(
+            name=f"Header confirmation source {self.suffix}",
+            source_type="local_dir",
+            config={"path": str(root)},
+        )
+        self.db.add(source)
+        self.db.flush()
+        job = AutoScanJob(
+            name=f"Header confirmation job {self.suffix}",
+            source_id=source.id,
+            dataset_id=self.dataset.id,
+            template_code="auto",
+            scan_type="local",
+            path=str(root),
+            file_pattern="*.csv",
+            enabled=True,
+        )
+        self.db.add(job)
+        self.db.commit()
+        scheduler = AutoScanScheduler()
+
+        with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]):
+            scheduler._scan_job_sync(job.id, "default")
+        self.db.expire_all()
+        job = self.db.get(AutoScanJob, job.id)
+        self.assertEqual(job.status, "paused")
+        scan_run = self.db.get(
+            AutoScanRun,
+            str((job.scan_state or {})["last_scan_run_id"]),
+        )
+        event = self.db.scalar(
+            select(AutoScanEvent).where(
+                AutoScanEvent.scan_run_id == scan_run.id
+            )
+        )
+        self.assertEqual(event.status, "requires_confirmation")
+
+        with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]):
+            result = asyncio.run(
+                scheduler.retry_event(
+                    scan_run.id,
+                    event.id,
+                    "default",
+                    parse_plan={
+                        "sheet_name": "ambiguous.csv",
+                        "header_mode": "manual",
+                        "header_row": 1,
+                    },
+                )
+            )
+
+        self.db.expire_all()
+        job = self.db.get(AutoScanJob, job.id)
+        event = self.db.get(AutoScanEvent, event.id)
+        self.assertEqual(result["event"]["status"], "succeeded")
+        self.assertEqual(event.status, "succeeded")
+        self.assertEqual(job.status, "ready")
+        self.assertGreater(job.processed_count, 0)
+        self.assertEqual(
+            self.db.scalar(
+                select(DatasetRecord).where(
+                    DatasetRecord.dataset_id == self.dataset.id
+                )
+            ).payload["A"],
+            "C",
+        )
+
+    def test_scan_concurrency_limit_is_runtime_configurable(self) -> None:
+        scheduler = AutoScanScheduler()
+        scheduler.set_max_concurrency(2)
+        self.assertEqual(scheduler.concurrency_status()["max_concurrency"], 2)
+        scheduler.set_max_concurrency(99)
+        self.assertEqual(scheduler.concurrency_status()["max_concurrency"], 32)
+
+    def test_scan_job_can_be_paused_and_resumed(self) -> None:
+        source = DataSource(
+            name=f"Pause source {self.suffix}",
+            source_type="local_dir",
+            config={"path": self.temporary.name},
+        )
+        self.db.add(source)
+        self.db.flush()
+        job = AutoScanJob(
+            name=f"Pause job {self.suffix}",
+            source_id=source.id,
+            dataset_id=self.dataset.id,
+            template_code="auto",
+            scan_type="local",
+            path=self.temporary.name,
+            file_pattern="*.csv",
+            enabled=True,
+            status="ready",
+        )
+        self.db.add(job)
+        self.db.commit()
+        scheduler = AutoScanScheduler()
+
+        self.assertTrue(asyncio.run(scheduler.pause_job(job.id, timeout=1)))
+        self.db.expire_all()
+        paused = self.db.get(AutoScanJob, job.id)
+        self.assertEqual(paused.status, "paused")
+        self.assertIsNone(paused.next_scan_at)
+
+        self.assertTrue(asyncio.run(scheduler.resume_job(job.id)))
+        self.db.expire_all()
+        resumed = self.db.get(AutoScanJob, job.id)
+        self.assertEqual(resumed.status, "ready")
+        self.assertIsNotNone(resumed.next_scan_at)
+
+    def test_oversized_local_file_is_rejected_before_reading(self) -> None:
+        root = Path(self.temporary.name)
+        oversized = root / "oversized.csv"
+        oversized.write_text("id,value\n1,x\n", encoding="utf-8")
+        source = DataSource(
+            name=f"Oversized source {self.suffix}",
+            source_type="local_dir",
+            config={"path": str(root)},
+        )
+        self.db.add(source)
+        self.db.flush()
+        job = AutoScanJob(
+            name=f"Oversized job {self.suffix}",
+            source_id=source.id,
+            dataset_id=self.dataset.id,
+            template_code="auto",
+            scan_type="local",
+            path=str(root),
+            file_pattern="*.csv",
+            enabled=True,
+        )
+        self.db.add(job)
+        self.db.commit()
+        scan_run = AutoScanScheduler._begin_scan_run(
+            self.db,
+            job,
+            str(root),
+        )
+        assert scan_run is not None
+
+        with (
+            patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]),
+            patch("app.auto_scan.MAX_UPLOAD_BYTES", 4),
+            patch.object(
+                AutoScanScheduler,
+                "_read_local_file",
+                side_effect=AssertionError("oversized file must not be read"),
+            ),
+        ):
+            AutoScanScheduler()._scan_local(
+                self.db,
+                job,
+                source,
+                "default",
+                scan_run=scan_run,
+            )
+        AutoScanScheduler._finish_scan_run(self.db, scan_run)
+
+        event = self.db.scalar(
+            select(AutoScanEvent).where(
+                AutoScanEvent.scan_run_id == scan_run.id
+            )
+        )
+        self.assertEqual(event.status, "failed")
+        self.assertIn("超过上限", event.message)
 
     def test_database_full_snapshot_removes_stale_rows(self) -> None:
         source_path = Path(self.temporary.name) / "source.db"

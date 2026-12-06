@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import unittest
+import io
 
 from app.file_inspector import inspect_file
 from app.pipeline import extract_rows
@@ -78,6 +79,38 @@ class TabularPlanTest(unittest.TestCase):
             SheetParsePlan.from_value(
                 {"header_mode": "manual", "header_row": 0}
             )
+
+    def test_excel_merged_ranges_participate_in_header_scoring(self) -> None:
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "军港"
+        sheet["A1"] = "军港"
+        sheet.merge_cells("A1:C1")
+        sheet["A2"] = "军港ID"
+        sheet.merge_cells("A2:A3")
+        sheet["B2"] = "位置"
+        sheet.merge_cells("B2:C2")
+        sheet["B3"] = "名称"
+        sheet["C3"] = "数量"
+        sheet.append([1, "甲港", 3])
+        output = io.BytesIO()
+        workbook.save(output)
+
+        inspection = inspect_file("merged.xlsx", output.getvalue())
+        title_candidate = next(
+            item
+            for item in inspection["header_candidates"]
+            if item["row_number"] == 1
+        )
+
+        self.assertGreater(title_candidate["merged_score"], 0)
+        self.assertGreater(title_candidate["merged_cell_count"], 0)
+        self.assertGreater(
+            inspection["sheets"][0]["metadata"]["merged_cell_count"],
+            0,
+        )
 
 
 if __name__ == "__main__":

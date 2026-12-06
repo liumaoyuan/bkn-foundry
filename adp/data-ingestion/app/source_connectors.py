@@ -17,6 +17,8 @@ import httpx
 from sqlalchemy import create_engine, inspect as sqlalchemy_inspect, text
 from sqlalchemy.engine import Engine
 
+from .config import MAX_UPLOAD_BYTES
+
 
 _DATE_TYPE_MARKERS = ("DATE", "TIME")
 _INTEGER_TYPE_MARKERS = ("INT", "NUMBER", "NUMERIC", "DECIMAL")
@@ -389,11 +391,10 @@ def request_api_source(
                 payload_body[page_param] = page_number
                 payload_body[page_size_param] = page_size
             kwargs["json"] = payload_body
-        response = httpx.request(
+        response = _limited_api_response(
             method,
             current_url,
             timeout=float(config.get("timeout_seconds") or 30),
-            follow_redirects=True,
             **kwargs,
         )
         if response.status_code == 304:
@@ -496,6 +497,55 @@ def request_api_source(
         records_to_csv(records),
         len(records),
     )
+
+
+def _limited_api_response(
+    method: str,
+    url: str,
+    *,
+    timeout: float,
+    **kwargs: Any,
+) -> httpx.Response:
+    with httpx.stream(
+        method,
+        url,
+        timeout=timeout,
+        follow_redirects=True,
+        **kwargs,
+    ) as response:
+        if response.status_code == 304:
+            return httpx.Response(
+                response.status_code,
+                headers=response.headers,
+                content=b"",
+                request=response.request,
+            )
+        declared = response.headers.get("content-length", "").strip()
+        if declared:
+            try:
+                if int(declared) > MAX_UPLOAD_BYTES:
+                    raise ValueError(
+                        f"API 响应声明大小 {int(declared)} 字节，"
+                        f"超过上限 {MAX_UPLOAD_BYTES} 字节"
+                    )
+            except ValueError as error:
+                if "超过上限" in str(error):
+                    raise
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in response.iter_bytes():
+            total += len(chunk)
+            if total > MAX_UPLOAD_BYTES:
+                raise ValueError(
+                    f"API 响应超过上限 {MAX_UPLOAD_BYTES} 字节"
+                )
+            chunks.append(chunk)
+        return httpx.Response(
+            response.status_code,
+            headers=response.headers,
+            content=b"".join(chunks),
+            request=response.request,
+        )
 
 
 def _record_schema_digest(records: list[dict[str, Any]]) -> str:

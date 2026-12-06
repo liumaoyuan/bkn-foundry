@@ -4,7 +4,7 @@ import csv
 import io
 import mimetypes
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .document_extraction import extract_document_content
 from .media_inspection import image_metadata, video_metadata
@@ -165,7 +165,7 @@ def inspect_excel(
     from openpyxl import load_workbook
 
     plans = _sheet_plans(sheet_plans)
-    workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+    workbook = load_workbook(io.BytesIO(content), read_only=False, data_only=True)
     active_sheet_name = workbook.active.title
     sheet_previews: list[dict[str, Any]] = []
     total_rows = 0
@@ -182,6 +182,15 @@ def inspect_excel(
             physical_rows,
             plans.get(worksheet.title),
             sheet_name=worksheet.title,
+            merged_ranges=[
+                {
+                    "min_row": item.min_row,
+                    "max_row": item.max_row,
+                    "min_col": item.min_col,
+                    "max_col": item.max_col,
+                }
+                for item in worksheet.merged_cells.ranges
+            ],
         )
         columns = parsed["columns"]
         raw_rows = parsed["rows"][:20]
@@ -205,6 +214,7 @@ def inspect_excel(
             "recommended_header_row": parsed["recommended_header_row"],
             "header_confidence": parsed["header_confidence"],
             "header_candidates": parsed["header_candidates"],
+            "merged_cell_count": len(parsed["merged_cells"]),
             "requires_header_confirmation": parsed[
                 "requires_header_confirmation"
             ],
@@ -273,8 +283,16 @@ def inspect_excel(
     }
 
 
-def inspect_pdf(content: bytes) -> dict[str, Any]:
-    extracted = extract_document_content("pdf", content)
+def inspect_pdf(
+    content: bytes,
+    *,
+    cancel_check: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    extracted = extract_document_content(
+        "pdf",
+        content,
+        cancel_check=cancel_check,
+    )
     text = extracted.text
     excerpt = " ".join(text.split())[:1200]
     warnings = list(extracted.metadata.get("warnings") or extracted.warnings)
@@ -290,8 +308,16 @@ def inspect_pdf(content: bytes) -> dict[str, Any]:
     }
 
 
-def inspect_docx(content: bytes) -> dict[str, Any]:
-    extracted = extract_document_content("document", content)
+def inspect_docx(
+    content: bytes,
+    *,
+    cancel_check: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    extracted = extract_document_content(
+        "document",
+        content,
+        cancel_check=cancel_check,
+    )
     text = extracted.text
     warnings = list(extracted.metadata.get("warnings") or extracted.warnings)
     return {
@@ -350,6 +376,7 @@ def inspect_file(
     content: bytes,
     *,
     sheet_plans: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     file_type, media_type = detect_file_type(filename, content)
     if file_type == "csv":
@@ -358,9 +385,9 @@ def inspect_file(
     elif file_type == "excel":
         result = inspect_excel(content, sheet_plans=sheet_plans)
     elif file_type == "pdf":
-        result = inspect_pdf(content)
+        result = inspect_pdf(content, cancel_check=cancel_check)
     elif file_type == "document":
-        result = inspect_docx(content)
+        result = inspect_docx(content, cancel_check=cancel_check)
     elif file_type == "txt":
         result = inspect_text(content)
     elif file_type == "image":
