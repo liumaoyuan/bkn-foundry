@@ -71,6 +71,7 @@ from .models import (
     EntityMention,
     EntityMentionEvidence,
     Evidence,
+    EvaluationRun,
     ExtractionRun,
     GraphOutbox,
     LexiconVersion,
@@ -222,15 +223,38 @@ def create_report_run(
         if options.model_resolution != "rules" and options.model_id
         else options.model_version
     )
-    ensure_quality_gate(
-        db,
-        space_id=space_id,
-        model_version=effective_model_version,
-        prompt_version=options.prompt_version,
-        lexicon_version=options.lexicon_version,
-        ontology_version=options.ontology_version,
-        model_runner=model_runner,
-    )
+    quality_gate_warning = ""
+    if options.extraction_mode == "model":
+        ensure_quality_gate(
+            db,
+            space_id=space_id,
+            model_version=effective_model_version,
+            prompt_version=options.prompt_version,
+            lexicon_version=options.lexicon_version,
+            ontology_version=options.ontology_version,
+            model_runner=model_runner,
+        )
+    elif options.extraction_mode == "auto":
+        latest_evaluation = db.scalar(
+            select(EvaluationRun)
+            .where(
+                EvaluationRun.space_id == space_id,
+                EvaluationRun.model_version == effective_model_version,
+                EvaluationRun.prompt_version == options.prompt_version,
+                EvaluationRun.lexicon_version == options.lexicon_version,
+                EvaluationRun.ontology_version == options.ontology_version,
+            )
+            .order_by(EvaluationRun.created_at.desc())
+            .limit(1)
+        )
+        if latest_evaluation is None:
+            quality_gate_warning = (
+                "当前模型与规则版本尚未完成质量评测；auto 模式继续执行。"
+            )
+        elif not latest_evaluation.gate_passed:
+            quality_gate_warning = (
+                "当前模型与规则版本未通过质量评测门槛；auto 模式继续执行。"
+            )
     fingerprint = sha256(content).hexdigest()
     dedupe_key = _dedupe_key(
         owner_subject=viewer.subject,
@@ -388,6 +412,19 @@ def create_report_run(
                 "checksum": options.rule_checksum,
                 "fallback_reason": options.rule_fallback_reason,
             },
+            **(
+                {
+                    "quality_gate": {
+                        "status": "warning",
+                        "message": (
+                            f"{quality_gate_warning} 本次 auto 模式继续执行，"
+                            "保留模型与规则兜底。"
+                        ),
+                    }
+                }
+                if quality_gate_warning
+                else {}
+            ),
             **(
                 {
                     "model_resolution": {
@@ -760,6 +797,15 @@ def _persist_extraction(
                 "message": fallback_reason,
             }
         )
+    quality_gate = (run.stage_status or {}).get("quality_gate") or {}
+    quality_gate_message = str(quality_gate.get("message") or "").strip()
+    if quality_gate_message:
+        extraction_warnings.append(
+            {
+                "code": "quality_gate_nonblocking",
+                "message": quality_gate_message,
+            }
+        )
     terms = [
         LexiconTerm(
             surface_form=item.surface_form,
@@ -923,6 +969,7 @@ def _persist_extraction(
     mention_map: dict[tuple[int, str], tuple[EntityMention, Entity, Evidence]] = {}
     entity_alignment_cache: dict[tuple[str, str], Any] = {}
     seen_entities: set[str] = set()
+    aligned_entity_ids: set[str] = set()
     evidence_count = 0
     for chunk in chunks:
         chunk_row = chunk_rows[chunk.chunk_index]
@@ -1033,6 +1080,7 @@ def _persist_extraction(
                 entity,
                 evidence,
             )
+            aligned_entity_ids.add(entity.id)
             if (
                 entity.id not in seen_entities
                 and entity.status == "active"
@@ -1046,7 +1094,12 @@ def _persist_extraction(
                 )
                 seen_entities.add(entity.id)
 
-    _set_stage(run, "align_entities", "success", entities=len(seen_entities))
+    _set_stage(
+        run,
+        "align_entities",
+        "success",
+        entities=len(aligned_entity_ids),
+    )
     for alias in db.scalars(
         select(EntityAlias).where(
             EntityAlias.space_id == space_id,
@@ -1067,7 +1120,7 @@ def _persist_extraction(
             ),
         )
     event_by_relation: dict[tuple[int, str], ReportEvent] = {}
-    event_count = 0
+    aligned_event_ids: set[str] = set()
     for chunk in chunks:
         bundle = bundles[chunk.chunk_index]
         for event_candidate in bundle.events:
@@ -1162,8 +1215,13 @@ def _persist_extraction(
                 event_by_relation[(chunk.chunk_index, relation.relation_id)] = (
                     aligned_event.event
                 )
-            event_count += 1
-    _set_stage(run, "normalize_time", "success", events=event_count)
+            aligned_event_ids.add(aligned_event.event.id)
+    _set_stage(
+        run,
+        "normalize_time",
+        "success",
+        events=len(aligned_event_ids),
+    )
     _set_stage(run, "align_relations", "running")
 
     assertion_count = 0
@@ -1450,14 +1508,22 @@ def _persist_extraction(
     counts = {
         "chunks": len(chunks),
         "entity_mentions": len(mention_map),
-        "entities": len(seen_entities),
+        "entities": len(aligned_entity_ids),
         "relations": relation_count,
         "assertions": assertion_count,
-        "events": len(event_by_relation),
+        "events": len(aligned_event_ids),
         "evidence": evidence_count,
         "review_items": review_count,
         "candidates": candidate_count,
     }
+    if counts["entity_mentions"] <= 0 and counts["events"] <= 0:
+        raise ValueError(
+            "抽取未识别到任何实体或事件，已终止本次运行。"
+        )
+    if counts["events"] <= 0 and counts["relations"] <= 0:
+        raise ValueError(
+            "抽取仅得到实体提及，但没有形成可审核关系或事件，已终止本次运行。"
+        )
     _set_stage(run, "persist", "success", counts=counts)
     _set_stage(
         run,

@@ -20,6 +20,7 @@ from .agent_runtime import (
     _claim_approval_decision,
     _execute_tool,
     _mcp_session,
+    business_error_message,
     get_session_detail,
     resume_after_approval,
     run_agent_turn,
@@ -41,6 +42,7 @@ from .models import (
     utc_now,
 )
 from .schemas import (
+    AgentApprovalBatchRequest,
     AgentApprovalRequest,
     AgentMemoryCreate,
     AgentSessionCreate,
@@ -565,6 +567,78 @@ async def send_agent_message_with_attachments_stream(
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
+async def _approve_one(
+    db: Session,
+    *,
+    session: AgentSession,
+    approval: AgentApproval,
+    access_token: str,
+    space_id: str,
+    reason: str = "",
+) -> dict[str, Any]:
+    if approval is None or approval.session_id != session.id:
+        raise HTTPException(status_code=404, detail="审批记录不存在")
+    if approval.status != "pending":
+        raise HTTPException(status_code=409, detail="该操作已经处理")
+    try:
+        await _authorize_tool_call(access_token, approval.tool_name)
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
+    try:
+        _claim_approval_decision(
+            db,
+            approval,
+            status="approved",
+            reason=reason,
+        )
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+    error_message = ""
+    try:
+        async with _mcp_session(
+            space_id,
+            session.graph_id,
+            session.id,
+            session.owner_id,
+            access_token,
+        ) as mcp:
+            result = await _execute_tool(
+                db,
+                session.id,
+                mcp,
+                approval.tool_name,
+                _approval_execution_arguments(approval),
+            )
+        content = json.dumps(result, ensure_ascii=False, default=str)
+        approval.result = result
+    except Exception as error:
+        error_message = business_error_message(error)
+        content = json.dumps(
+            {"error": error_message},
+            ensure_ascii=False,
+        )
+        approval.result = {"error": content}
+    approval.status = "approved"
+    db.add(
+        AgentMessage(
+            session_id=session.id,
+            role="tool",
+            name=approval.tool_name,
+            tool_call_id=approval.tool_call_id,
+            content=content,
+        )
+    )
+    db.commit()
+    return {
+        "approval_id": approval.id,
+        "status": approval.status,
+        "success": not error_message,
+        "result": approval.result,
+        "error": error_message,
+    }
+
+
 @router.post("/sessions/{session_id}/approvals/{approval_id}/approve")
 async def approve_agent_tool(
     session_id: str,
@@ -577,63 +651,86 @@ async def approve_agent_tool(
     approval = db.get(AgentApproval, approval_id)
     if approval is None or approval.session_id != session.id:
         raise HTTPException(status_code=404, detail="审批记录不存在")
-    if approval.status != "pending":
-        raise HTTPException(status_code=409, detail="该操作已经处理")
+    await _approve_one(
+        db,
+        session=session,
+        approval=approval,
+        access_token=current_access_token(request),
+        space_id=current_space_id(request),
+        reason=payload.reason,
+    )
+    return await resume_after_approval(
+        session_id,
+        current_access_token(request),
+        current_space_id(request),
+    )
+
+
+@router.post("/sessions/{session_id}/approvals/approve-batch")
+async def approve_agent_tools_batch(
+    session_id: str,
+    payload: AgentApprovalBatchRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    session = owned_session(db, session_id, current_owner(request))
     access_token = current_access_token(request)
     space_id = current_space_id(request)
-    try:
-        await _authorize_tool_call(access_token, approval.tool_name)
-    except PermissionError as error:
-        raise HTTPException(status_code=403, detail=str(error)) from error
-    try:
-        _claim_approval_decision(
-            db,
-            approval,
-            status="approved",
-            reason=payload.reason,
-        )
-    except RuntimeError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-
-    try:
-        async with _mcp_session(
-            space_id,
-            session.graph_id,
-            session_id,
-            session.owner_id,
-            access_token,
-        ) as mcp:
-            result = await _execute_tool(
-                db,
-                session_id,
-                mcp,
-                approval.tool_name,
-                _approval_execution_arguments(approval),
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for approval_id in payload.approval_ids:
+        if approval_id in seen:
+            continue
+        seen.add(approval_id)
+        approval = db.get(AgentApproval, approval_id)
+        try:
+            if approval is None or approval.session_id != session.id:
+                raise HTTPException(status_code=404, detail="审批记录不存在")
+            items.append(
+                await _approve_one(
+                    db,
+                    session=session,
+                    approval=approval,
+                    access_token=access_token,
+                    space_id=space_id,
+                    reason=payload.reason,
+                )
             )
-        content = json.dumps(result, ensure_ascii=False, default=str)
-        approval.result = result
-    except Exception as error:
-        content = json.dumps(
-            {"error": f"{type(error).__name__}: {error}"},
-            ensure_ascii=False,
-        )
-        approval.result = {"error": content}
-    approval.status = "approved"
-    db.add(
-        AgentMessage(
-            session_id=session_id,
-            role="tool",
-            name=approval.tool_name,
-            tool_call_id=approval.tool_call_id,
-            content=content,
-        )
-    )
-    db.commit()
-    return await resume_after_approval(
+        except HTTPException as error:
+            items.append(
+                {
+                    "approval_id": approval_id,
+                    "status": (
+                        approval.status if approval is not None else "missing"
+                    ),
+                    "success": False,
+                    "result": approval.result if approval is not None else {},
+                    "error": str(error.detail),
+                }
+            )
+        except Exception as error:
+            items.append(
+                {
+                    "approval_id": approval_id,
+                    "status": (
+                        approval.status if approval is not None else "error"
+                    ),
+                    "success": False,
+                    "result": approval.result if approval is not None else {},
+                    "error": business_error_message(error),
+                }
+            )
+    session_detail = await resume_after_approval(
         session_id,
         access_token,
         space_id,
     )
+    return {
+        "items": items,
+        "succeeded": sum(1 for item in items if item["success"]),
+        "failed": sum(1 for item in items if not item["success"]),
+        "session": session_detail,
+    }
 
 
 @router.post(

@@ -16,6 +16,8 @@ from pypdf import PdfWriter
 from app.pdf_ocr import PdfOcrResult
 from app.report_graph.document import (
     ReportChunkData,
+    _table_is_redundant,
+    normalize_ocr_text,
     parse_report_file,
     report_parser_cache_key,
 )
@@ -39,6 +41,38 @@ ANCHOR = datetime(
     30,
     tzinfo=ZoneInfo("Asia/Shanghai"),
 )
+
+TAIWAN_01 = """报文编号：TWN-AUD-01
+发布时间：2026-12-01 08:30
+发布单位：台湾海军
+接收单位：高雄港务中心
+
+2026年12月1日，台湾海军“成功舰”从高雄港出发，向西南海域航行。
+同期，台湾海巡署“安平舰”在澎湖海域执行例行巡防任务。
+高雄港位于台湾西南部，是本次公开航情记录的出发点。
+
+事件：成功舰航行事件
+时间：2026-12-01
+地点：高雄港至西南海域
+参与方：台湾海军、成功舰
+原文依据：2026年12月1日，台湾海军“成功舰”从高雄港出发，向西南海域航行。"""
+
+TAIWAN_02 = """2026年12月2日下午，台湾海巡署“安平舰”从马公港出发，前往澎湖海域执行联合搜救演练。
+原文依据：2026年12月2日下午，台湾海巡署“安平舰”从马公港出发，前往澎湖海域执行联合搜救演练。"""
+
+TAIWAN_03 = """台湾海军“基隆舰”从苏澳港出发，在台湾东北部海域参加公开训练活动。
+原文依据：台湾海军“基隆舰”从苏澳港出发，参加台湾东北部海域公开训练活动。"""
+
+TAIWAN_04 = """On 4 December 2026, Taiwan Navy vessel Cheng Kung departed Hualien Port and moved east toward the open sea for a routine public training activity.
+Event: Cheng Kung training movement
+Location: Hualien Port and eastern waters"""
+
+TAIWAN_05 = """报文编号：TWN-AUD-05
+发布单位：台湾海军
+接收单位：苏澳港务协调中心
+2026年12月5日上午，台湾海军基隆舰从苏澳港出发，
+在台湾东北部海域参加公开训练活动。
+参与方：台湾海军、基隆舰、苏澳港务协调中心"""
 
 
 class ReportGraphExtractionCoverageTest(unittest.TestCase):
@@ -115,6 +149,34 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
         self.assertEqual(
             first_track.attributes["points"][-1]["heading"],
             "175",
+        )
+
+    def test_taiwan_01_to_05_regression_extracts_auditable_facts(self) -> None:
+        expected = {
+            "01": (TAIWAN_01, {"成功舰", "高雄港"}, {"出发"}),
+            "02": (TAIWAN_02, {"安平舰", "澎湖海域"}, {"驶往", "前往", "出发"}),
+            "03": (TAIWAN_03, {"基隆舰", "苏澳港"}, {"出发"}),
+            "04": (TAIWAN_04, {"Cheng Kung", "Hualien Port"}, {"departed"}),
+            "05": (TAIWAN_05, {"基隆舰", "苏澳港"}, {"出发"}),
+        }
+        for _name, (text, surfaces, predicates) in expected.items():
+            with self.subTest(name=_name):
+                bundle = self.extract(text)
+                extracted_surfaces = {item.surface for item in bundle.mentions}
+                self.assertTrue(surfaces.issubset(extracted_surfaces))
+                self.assertNotIn("发布单位", extracted_surfaces)
+                self.assertNotIn("单位", extracted_surfaces)
+                self.assertTrue(
+                    predicates.intersection(
+                        item.predicate_raw for item in bundle.relations
+                    )
+                )
+                self.assertTrue(bundle.events)
+
+        expected_02 = self.extract(TAIWAN_02)
+        self.assertEqual(
+            sum(1 for item in expected_02.relations if item.predicate_raw == "前往"),
+            1,
         )
 
     def test_no_year_dates_use_anchor_year_and_support_cross_year_range(
@@ -298,6 +360,32 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
             any(item["code"] == "pdf_table_warning" for item in parsed.warnings)
         )
 
+    def test_pdf_full_page_false_table_is_filtered_and_ocr_labels_are_normalized(
+        self,
+    ) -> None:
+        page_text = (
+            "Taiwan Public Maritime Bulletin. Report ID TWN-AUD-04. "
+            "Taiwan Navy vessel Cheng Kung departed Hualien Port."
+        )
+        self.assertTrue(
+            _table_is_redundant(
+                page_text,
+                [
+                    ["Taiwan Public", "Maritime Bulletin"],
+                    ["Report ID TWN", "AUD-04"],
+                    ["Taiwan Navy", "vessel Cheng Kung"],
+                    ["departed", "Hualien Port"],
+                    ["Taiwan", "Navy"],
+                ],
+            )
+        )
+        normalized, changes = normalize_ocr_text(
+            "發人布單位: 台湾海军\nBGT: 台湾海军、基隆舰"
+        )
+        self.assertIn("发布单位: 台湾海军", normalized)
+        self.assertIn("参与方：台湾海军、基隆舰", normalized)
+        self.assertEqual(len(changes), 2)
+
     def test_scanned_report_pdf_uses_ocr_text(self) -> None:
         buffer = io.BytesIO()
         writer = PdfWriter()
@@ -313,7 +401,7 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
                 "app.report_graph.document.ocr_pdf_pages",
                 return_value=PdfOcrResult(
                     text_by_page={
-                        1: "2026年12月4日，海锋一号在台湾南部海域巡逻。"
+                        1: "2026年12月4日，海锋一号在台湾南部海域巡逻。\nBGT：海锋一号"
                     },
                     metadata={
                         "engine": "tesseract",
@@ -325,6 +413,7 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
             parsed = parse_report_file("scanned.pdf", buffer.getvalue())
 
         self.assertIn("海锋一号", parsed.text)
+        self.assertIn("参与方：海锋一号", parsed.text)
         self.assertEqual(parsed.metadata["pages_with_text"], 1)
         self.assertTrue(parsed.metadata["ocr_used"])
         self.assertFalse(parsed.metadata["ocr_required"])

@@ -1187,7 +1187,7 @@ def reconcile(
     if projection_version:
         outbox_filters.append(GraphOutbox.projection_version == projection_version)
         state_filters.append(GraphSyncState.projection_version == projection_version)
-    outbox_max = {
+    outbox_max_all = {
         (aggregate_type, aggregate_id): int(version or 0)
         for aggregate_type, aggregate_id, version in db.execute(
             select(
@@ -1204,7 +1204,7 @@ def reconcile(
             )
         ).all()
     }
-    state_values = {
+    state_values_all = {
         (item.aggregate_type, item.aggregate_id): item.synced_version
         for item in db.scalars(select(GraphSyncState).where(*state_filters)).all()
     }
@@ -1217,87 +1217,98 @@ def reconcile(
             )
         ).all()
     )
+    entity_ids = set(
+        db.scalars(
+            select(Entity.id).where(
+                Entity.space_id == space_id,
+                Entity.graph_id == graph_id,
+                Entity.deleted_at.is_(None),
+                Entity.status == "active",
+                Entity.review_status == "approved",
+            )
+        ).all()
+    )
+    assertion_rows = list(
+        db.scalars(
+            select(Assertion).where(
+                Assertion.space_id == space_id,
+                Assertion.graph_id == graph_id,
+                Assertion.deleted_at.is_(None),
+                Assertion.status == "published",
+            )
+        ).all()
+    )
+    assertion_ids = {item.id for item in assertion_rows}
+    event_ids = set(
+        db.scalars(
+            select(ReportEvent.id).where(
+                ReportEvent.space_id == space_id,
+                ReportEvent.graph_id == graph_id,
+                ReportEvent.deleted_at.is_(None),
+                ReportEvent.review_status == "approved",
+            )
+        ).all()
+    )
+    chunk_ids = set(
+        db.scalars(
+            select(ReportChunk.id).where(
+                ReportChunk.space_id == space_id,
+                ReportChunk.report_id.in_(report_ids),
+            )
+        ).all()
+    )
+    evidence_ids = set(
+        db.scalars(
+            select(Evidence.id).where(
+                Evidence.space_id == space_id,
+                Evidence.report_id.in_(report_ids),
+            )
+        ).all()
+    )
+    alias_ids = set(
+        db.scalars(
+            select(EntityAlias.id).where(
+                EntityAlias.space_id == space_id,
+                EntityAlias.graph_id == graph_id,
+                EntityAlias.review_status == "approved",
+                EntityAlias.entity_id.in_(entity_ids),
+            )
+        ).all()
+    )
+    time_ids = {
+        hashlib.sha256(
+            (
+                f"{space_id}:{graph_id}:"
+                f"{(item.occurred_at or item.valid_from).isoformat()}:"
+                f"{item.time_granularity}"
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+        for item in assertion_rows
+        if item.occurred_at or item.valid_from
+    }
+    expected_ids: dict[str, set[str]] = {
+        "entity": entity_ids,
+        "assertion": assertion_ids,
+        "event": event_ids,
+        "report": set(report_ids),
+        "report_chunk": chunk_ids,
+        "evidence": evidence_ids,
+        "alias": alias_ids,
+        "time_point": time_ids,
+    }
     expected_counts = {
-        "entity": int(
-            db.scalar(
-                select(func.count(Entity.id)).where(
-                    Entity.space_id == space_id,
-                    Entity.graph_id == graph_id,
-                    Entity.deleted_at.is_(None),
-                    Entity.status == "active",
-                    Entity.review_status == "approved",
-                )
-            )
-            or 0
-        ),
-        "assertion": int(
-            db.scalar(
-                select(func.count(Assertion.id)).where(
-                    Assertion.space_id == space_id,
-                    Assertion.graph_id == graph_id,
-                    Assertion.deleted_at.is_(None),
-                    Assertion.status == "published",
-                )
-            )
-            or 0
-        ),
-        "event": int(
-            db.scalar(
-                select(func.count(ReportEvent.id)).where(
-                    ReportEvent.space_id == space_id,
-                    ReportEvent.graph_id == graph_id,
-                    ReportEvent.deleted_at.is_(None),
-                    ReportEvent.review_status == "approved",
-                )
-            )
-            or 0
-        ),
-        "report": len(report_ids),
-        "report_chunk": int(
-            db.scalar(
-                select(func.count(ReportChunk.id)).where(
-                    ReportChunk.space_id == space_id,
-                    ReportChunk.report_id.in_(report_ids),
-                )
-            )
-            or 0
-        ),
-        "evidence": int(
-            db.scalar(
-                select(func.count(Evidence.id)).where(
-                    Evidence.space_id == space_id,
-                    Evidence.report_id.in_(report_ids),
-                )
-            )
-            or 0
-        ),
-        "alias": int(
-            db.scalar(
-                select(func.count(EntityAlias.id)).where(
-                    EntityAlias.space_id == space_id,
-                    EntityAlias.graph_id == graph_id,
-                    EntityAlias.review_status == "approved",
-                )
-            )
-            or 0
-        ),
-        "time_point": len(
-            {
-                (
-                    item.occurred_at or item.valid_from,
-                    item.time_granularity,
-                )
-                for item in db.scalars(
-                    select(Assertion).where(
-                        Assertion.space_id == space_id,
-                        Assertion.graph_id == graph_id,
-                        Assertion.deleted_at.is_(None),
-                        Assertion.status == "published",
-                    )
-                ).all()
-                if item.occurred_at or item.valid_from
-            }
-        ),
+        aggregate_type: len(aggregate_ids)
+        for aggregate_type, aggregate_ids in expected_ids.items()
+    }
+    outbox_max = {
+        key: version
+        for key, version in outbox_max_all.items()
+        if key[1] in expected_ids.get(key[0], set())
+    }
+    state_values = {
+        key: version
+        for key, version in state_values_all.items()
+        if key[1] in expected_ids.get(key[0], set())
     }
     outbox_counts = Counter(key[0] for key in outbox_max)
     graph_counts = Counter(key[0] for key in state_values)
@@ -1336,24 +1347,25 @@ def reconcile(
         for key, version in outbox_max.items()
         if state_values.get(key, 0) != version
     ]
+    drift_count = len(drift) + len(count_drift)
     return {
         "space_id": space_id,
         "graph_id": graph_id,
         "projection_version": projection_version,
         "outbox_aggregates": len(outbox_max),
         "graph_aggregates": len(state_values),
-        "drift_count": len(drift),
+        "drift_count": drift_count,
         "drift": drift[:200],
+        "row_drift_count": len(drift),
+        "count_drift_count": len(count_drift),
         "relational_counts": expected_counts,
         "outbox_counts": dict(outbox_counts),
         "graph_counts": dict(graph_counts),
         "count_drift": count_drift,
         "summary_digest": summary_digest,
-        "consistent": (
-            not drift
-            and not count_drift
-            and len(outbox_max) == len(state_values)
-        ),
+        "historical_outbox_ignored": len(outbox_max_all) - len(outbox_max),
+        "historical_graph_ignored": len(state_values_all) - len(state_values),
+        "consistent": drift_count == 0,
     }
 
 

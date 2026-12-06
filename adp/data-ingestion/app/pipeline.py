@@ -701,7 +701,7 @@ def _run_report_graph_pipeline(
         ),
         viewer=Viewer(
             subject=str(context.get("owner_subject") or "system:data-ingestion"),
-            is_admin=True,
+            is_admin=bool(context.get("owner_is_admin", False)),
         ),
         source_uri=run.source_path,
     )

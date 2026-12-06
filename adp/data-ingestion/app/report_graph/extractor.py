@@ -119,6 +119,30 @@ def _evidence_for(
     )
 
 
+def _repeated_evidence_spans(text: str) -> list[tuple[int, int]]:
+    """Return sentence spans that merely repeat text already present earlier."""
+
+    spans: list[tuple[int, int]] = []
+    label = re.compile(
+        r"(?:原文依据|原文证据|证据原文|evidence)\s*[：:]\s*"
+        r"(?P<quote>[^\n]+)",
+        re.IGNORECASE,
+    )
+    for match in label.finditer(text):
+        quote = match.group("quote").strip()
+        normalized = re.sub(r"[\s，。；,.!?！？:：\"“”'‘’]+", "", quote)
+        if len(normalized) < 8:
+            continue
+        prior = re.sub(
+            r"[\s，。；,.!?！？:：\"“”'‘’]+",
+            "",
+            text[: match.start()],
+        )
+        if normalized in prior:
+            spans.append(match.span("quote"))
+    return spans
+
+
 def _infer_entity_type(surface: str) -> tuple[str, tuple[str, ...]]:
     patterns = (
         (
@@ -168,22 +192,37 @@ def _entity_patterns(
 ) -> list[tuple[int, int, str]]:
     patterns: tuple[tuple[str, str, str | None], ...] = (
         (
-            r"(?:中华人民共和国|中国|美国|日本|菲律宾|越南|韩国|朝鲜|俄罗斯|澳大利亚|地区[一二三四五六七八九十A-Za-z0-9]+)",
+            r"(?:中华人民共和国|中国|台湾|美国|日本|菲律宾|越南|韩国|朝鲜|俄罗斯|澳大利亚|地区[一二三四五六七八九十A-Za-z0-9]+)",
             "Country",
             None,
         ),
         (
-            r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,32}?)(?:指挥部|司令部|舰队|支队|大队|中队|部队|保障中心|保障组|观察组|保障队|单位|力量|公司|集团|委员会|研究所)",
+            r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,32}?)(?:指挥部|司令部|舰队|支队|大队|中队|部队|海军|海警|海巡署|空军|陆军|港务中心|协调中心|救援中心|保障中心|保障组|观察组|保障队|单位|力量|公司|集团|委员会|研究所|中心)",
             "Organization",
             None,
         ),
         (
-            r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,28}?)(?:基地|机场|军港|港口|码头|仓库|阵地|发射场|雷达站|训练港|锚地|观察区|补给点|观察站)",
+            r"\bTaiwan Navy\b|\bTaiwan Coast Guard\b",
+            "Organization",
+            None,
+        ),
+        (
+            r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,28}?)(?:基地|机场|军港|港口|码头|仓库|阵地|发射场|雷达站|训练港|锚地|观察区|补给点|观察站|港)",
             "Facility",
             None,
         ),
         (
-            r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,24}?)(?:省|市|县|区|海域|岛|地区)",
+            r"\b[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)*\s+(?:Port|Harbor|Base|Airport)\b",
+            "Facility",
+            None,
+        ),
+        (
+            r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,24}?)(?:省|市|县|区|海域|海峡|水道|运河|岛|地区)",
+            "Location",
+            None,
+        ),
+        (
+            r"\b(?:eastern|western|northern|southern|open)\s+(?:waters|sea)\b",
             "Location",
             None,
         ),
@@ -191,6 +230,11 @@ def _entity_patterns(
             r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,24}?)(?:舰|艇|航母|飞机|战机|无人机|直升机|战车|雷达|导弹|系统|平台)",
             "Equipment",
             None,
+        ),
+        (
+            r"(?:vessel|ship)\s+(?P<name>[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)?)",
+            "Equipment",
+            "name",
         ),
         (
             r"(?:[\u4e00-\u9fffA-Za-z]{1,20}?)(?:[一二三四五六七八九十0-9]+号)",
@@ -292,9 +336,12 @@ _ENTITY_ACTION_TYPES = {
 
 _ENTITY_STOPWORDS = {
     "签发单位",
+    "发布单位",
+    "接收单位",
     "报送单位",
     "来源单位",
     "派出单位",
+    "单位",
     "不对应现实单位",
     "该舰",
     "无人机",
@@ -328,6 +375,18 @@ def _clean_entity_span(
         candidate = surface[position + len(action) :]
         if len(candidate) >= 2:
             cleaned_start = max(cleaned_start, start + position + len(action))
+    surface = text[cleaned_start:end]
+    for opening_quote in ("“", "‘", '"', "'"):
+        position = surface.rfind(opening_quote)
+        if position >= 0 and len(surface) - position > 2:
+            cleaned_start += position + 1
+            surface = text[cleaned_start:end]
+    for connector in ("及", "和", "与", "至", "到", "、"):
+        position = surface.rfind(connector)
+        candidate = surface[position + 1 :]
+        if position >= 0 and len(candidate) >= 2:
+            cleaned_start += position + 1
+            surface = candidate
     cleaned_surface = text[cleaned_start:end]
     if entity_type == "Equipment":
         code_surface = re.fullmatch(
@@ -585,6 +644,14 @@ class RuleBasedExtractor:
 
     def extract(self, chunk: ReportChunkData) -> ExtractionBundle:
         text = chunk.text
+        repeated_evidence_spans = _repeated_evidence_spans(text)
+
+        def is_repeated_evidence(start: int, end: int) -> bool:
+            return any(
+                start < duplicate_end and end > duplicate_start
+                for duplicate_start, duplicate_end in repeated_evidence_spans
+            )
+
         ais_records = _ais_records(text)
         ais_by_name: dict[str, list[dict[str, Any]]] = {}
         for record in ais_records:
@@ -601,6 +668,8 @@ class RuleBasedExtractor:
                     continue
                 seen_values.add(key)
                 for match in re.finditer(re.escape(surface), text):
+                    if is_repeated_evidence(match.start(), match.end()):
+                        continue
                     lexicon_spans.append((match.start(), match.end()))
                     lexicon_canonical[(match.start(), match.end())] = (
                         term.canonical_meaning
@@ -628,6 +697,8 @@ class RuleBasedExtractor:
             text,
             lexicon_spans,
         ):
+            if is_repeated_evidence(start, end):
+                continue
             raw_spans.append((start, end, entity_type, 0.78, (entity_type,)))
         selected = _dedupe_spans(text, raw_spans)
 
@@ -721,7 +792,7 @@ class RuleBasedExtractor:
 
         relations: list[ExtractionRelation] = []
         relation_sentences: list[tuple[int, int, str]] = []
-        seen_relations: set[tuple[str, str, str, int, int]] = set()
+        seen_relations: set[tuple[str, str, str, str, str]] = set()
         predicate_matches: list[tuple[int, int, str, str]] = []
         for alias, canonical in predicate_surfaces():
             for predicate_match in re.finditer(re.escape(alias), text):
@@ -744,6 +815,8 @@ class RuleBasedExtractor:
             ExtractionRelation,
         ] = {}
         for predicate_start, predicate_end, alias, canonical in predicate_matches:
+            if is_repeated_evidence(predicate_start, predicate_end):
+                continue
             source_types, target_types = TYPE_CONSTRAINTS.get(
                 canonical,
                 ((), ()),
@@ -773,7 +846,30 @@ class RuleBasedExtractor:
                 r"[，,；;]|并|且",
                 passive_bridge,
             )
-            if canonical == "会合":
+            departure_index = text.rfind(
+                "从",
+                sentence_start,
+                predicate_start,
+            )
+            if canonical == "出发" and departure_index >= 0:
+                subject_side = [
+                    item for item in candidates if item[1] <= departure_index
+                ]
+                object_side = [
+                    item
+                    for item in candidates
+                    if item[0] >= departure_index + 1
+                    and item[1] <= predicate_start
+                ]
+                subject_side.sort(key=lambda item: item[1], reverse=True)
+                object_side.sort(key=lambda item: item[0])
+                selected_pair = _choose_relation_pair(
+                    subject_side,
+                    object_side,
+                    source_types,
+                    target_types,
+                )
+            elif canonical == "会合":
                 conjunction = max(
                     (
                         text.rfind(token, sentence_start, predicate_start)
@@ -890,19 +986,19 @@ class RuleBasedExtractor:
                     obj,
                 ),
             ) = selected_pair
+            time_expression = _find_time_text(sentence)
             relation_key = (
-                subject.mention_id,
+                str(subject.attributes.get("normalized") or subject.surface),
                 canonical,
-                obj.mention_id,
-                sentence_start,
-                sentence_end,
+                str(obj.attributes.get("normalized") or obj.surface),
+                time_expression,
+                _modality(sentence),
             )
             if relation_key in seen_relations:
                 continue
             seen_relations.add(relation_key)
             modality = _modality(sentence)
             stance = _source_stance(sentence, modality)
-            time_expression = _find_time_text(sentence)
             roles = {}
             locations = [
                 item[2]
@@ -1010,11 +1106,14 @@ class RuleBasedExtractor:
             )
         event_trigger = re.compile(
             r"演习|演练|演训|出航|抵港|离港|会合|派出|"
-            r"会议|事故|行动|任务|谈判|袭击|部署|调动|支援"
+            r"会议|事故|行动|任务|谈判|袭击|部署|调动|支援|训练|"
+            r"training|exercise|deployment|patrol"
         )
         for sentence_match in re.finditer(r"[^。！？!?；;\n]+", text):
             sentence_start, sentence_end = sentence_match.span()
             sentence = sentence_match.group(0)
+            if is_repeated_evidence(sentence_start, sentence_end):
+                continue
             if (sentence_start, sentence_end) in event_sentences:
                 continue
             if not event_trigger.search(sentence):
@@ -1130,11 +1229,30 @@ class RuleBasedExtractor:
                     confidence=0.92,
                 )
             )
-        return ExtractionBundle(mentions=mentions, relations=relations, events=events)
+        deduped_events: list[ExtractionEvent] = []
+        seen_events: set[tuple[str, tuple[str, ...], str]] = set()
+        for event in events:
+            key = (
+                event.event_type,
+                tuple(sorted(event.participant_mention_ids)),
+                event.time_expression,
+            )
+            if key in seen_events:
+                continue
+            seen_events.add(key)
+            deduped_events.append(event)
+        return ExtractionBundle(
+            mentions=mentions,
+            relations=relations,
+            events=deduped_events,
+        )
 
 
 def _find_time_text(sentence: str) -> str:
     patterns = (
+        r"\b(?:3[01]|[12]\d|0?[1-9])\s+"
+        r"(?:January|February|March|April|May|June|July|August|September|October|November|December)"
+        r"\s+\d{4}\b",
         r"20\d{2}\s*[年./-]\s*(?:1[0-2]|0?[1-9])\s*[月./-]\s*"
         r"(?:3[01]|[12]\d|0?[1-9])\s*日?"
         r"(?:\s*(?:凌晨|上午|中午|下午|傍晚|晚上|夜间))?"
