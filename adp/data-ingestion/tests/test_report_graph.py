@@ -68,6 +68,7 @@ from app.report_graph.models import (
 from app.report_graph.repository import (
     decide_review,
     graph_overview,
+    list_entities,
     purge_orphan_graph_records,
 )
 from app.report_graph.router import _adapter, _report_extraction_guard, router
@@ -874,6 +875,18 @@ class ReportGraphTest(unittest.TestCase):
         visible_ids = {item["id"] for item in overview["nodes"]}
         self.assertNotIn(entity.id, visible_ids)
         self.assertNotIn(generic.id, visible_ids)
+        listed_ids = {
+            item["id"]
+            for item in list_entities(
+                self.db,
+                space_id=SPACE_ID,
+                viewer=VIEWER,
+                page=1,
+                page_size=200,
+            )["entries"]
+        }
+        self.assertNotIn(entity.id, listed_ids)
+        self.assertNotIn(generic.id, listed_ids)
         self.assertTrue(
             all(
                 item["entity_type"]

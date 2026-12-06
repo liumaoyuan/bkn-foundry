@@ -2024,6 +2024,8 @@ def list_entities(
     statement = select(Entity).where(
         Entity.space_id == space_id,
         Entity.deleted_at.is_(None),
+        Entity.entity_type.in_(CANONICAL_ENTITY_TYPES),
+        Entity.canonical_name.notin_(GENERIC_GRAPH_ENTITY_LABELS),
     )
     if graph_id:
         statement = statement.where(Entity.graph_id == graph_id)
