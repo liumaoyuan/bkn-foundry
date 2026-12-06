@@ -570,7 +570,9 @@ class AutoScanScheduler:
                     "存在需要人工确认表头的文件，自动扫描已暂停。"
                 )
             else:
-                if scan_run is not None and scan_run.failed_count:
+                if scan_run is None:
+                    pass
+                elif scan_run.failed_count:
                     job.last_error = scan_run.error_message or job.last_error
                 else:
                     job.last_error = ""
@@ -813,6 +815,7 @@ class AutoScanScheduler:
                 if item_key in previous_seen
                 else "added"
             )
+            job.last_run_id = None
             succeeded = self._ingest_file(
                 db,
                 job,
@@ -821,6 +824,11 @@ class AutoScanScheduler:
                 space_id=space_id,
                 source_object=source_object,
                 source_context={"kind": "file", "path": str(resolved_path)},
+            )
+            succeeded = self._succeeded_from_persisted_run(
+                db,
+                job,
+                succeeded,
             )
             attempted += 1
             run_id = job.last_run_id
@@ -1039,6 +1047,7 @@ class AutoScanScheduler:
                         if item_key in previous_seen
                         else "added"
                     )
+                    job.last_run_id = None
                     succeeded = self._ingest_file(
                         db,
                         job,
@@ -1047,6 +1056,11 @@ class AutoScanScheduler:
                         space_id=space_id,
                         source_object=full_path,
                         source_context={"kind": "sftp", "path": full_path},
+                    )
+                    succeeded = self._succeeded_from_persisted_run(
+                        db,
+                        job,
+                        succeeded,
                     )
                     attempted += 1
                     confirmation_pending = self._header_confirmation_pending(
@@ -1252,6 +1266,7 @@ class AutoScanScheduler:
                         if item_key in previous_seen
                         else "added"
                     )
+                    job.last_run_id = None
                     succeeded = self._ingest_file(
                         db,
                         job,
@@ -1260,6 +1275,11 @@ class AutoScanScheduler:
                         space_id=space_id,
                         source_object=full_path,
                         source_context={"kind": "ftp", "path": full_path},
+                    )
+                    succeeded = self._succeeded_from_persisted_run(
+                        db,
+                        job,
+                        succeeded,
                     )
                     attempted += 1
                     confirmation_pending = self._header_confirmation_pending(
@@ -1937,6 +1957,7 @@ class AutoScanScheduler:
             )
             db.commit()
             return
+        job.last_run_id = None
         succeeded = self._ingest_file(
             db,
             job,
@@ -1945,6 +1966,11 @@ class AutoScanScheduler:
             space_id=space_id,
             source_object=source_object,
             source_context={"kind": "api", "url": str(config.get("url") or "")},
+        )
+        succeeded = self._succeeded_from_persisted_run(
+            db,
+            job,
+            succeeded,
         )
         confirmation_pending = self._header_confirmation_pending(
             job,
@@ -2129,6 +2155,7 @@ class AutoScanScheduler:
             else:
                 raise ValueError("该数据源不支持单项文件重试")
 
+            job.last_run_id = None
             succeeded = self._ingest_file(
                 db,
                 job,
@@ -2139,6 +2166,11 @@ class AutoScanScheduler:
                 source_context=source_context,
                 parse_plan=parse_plan,
                 sheet_plans=sheet_plans,
+            )
+            succeeded = self._succeeded_from_persisted_run(
+                db,
+                job,
+                succeeded,
             )
             retry_count = int((event.details or {}).get("retry_count") or 0) + 1
             event.details = {
@@ -2198,6 +2230,13 @@ class AutoScanScheduler:
         return bool(
             dict((job.scan_state or {}).get("pending_confirmations") or {})
         )
+
+    @staticmethod
+    def _succeeded_from_persisted_run(db, job: AutoScanJob, succeeded: bool) -> bool:
+        if succeeded or not job.last_run_id:
+            return succeeded
+        run = db.get(IngestionRun, job.last_run_id)
+        return bool(run is not None and run.status == "success")
 
     def _ingest(
         self,
