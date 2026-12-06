@@ -58,7 +58,9 @@ from .models import (
     AgentBatchItem,
     AgentBatchPlan,
     AgentBatchRun,
+    AutoScanEvent,
     AutoScanJob,
+    AutoScanRun,
     DataAsset,
     DataQualityCheck,
     DataSource,
@@ -739,10 +741,31 @@ def delete_dataset(
     dataset = db.get(Dataset, dataset_id)
     if dataset is None:
         raise HTTPException(status_code=404, detail="数据集不存在")
-    physical_table = dataset.physical_table
+    dataset_links = list(
+        db.execute(select(Dataset.id, Dataset.source_metadata)).all()
+    )
+    child_ids_by_parent: dict[str, list[str]] = {}
+    for candidate_id, metadata in dataset_links:
+        parent_id = str((metadata or {}).get("base_dataset_id") or "")
+        if parent_id:
+            child_ids_by_parent.setdefault(parent_id, []).append(candidate_id)
+    dataset_ids = [dataset_id]
+    pending = [dataset_id]
+    while pending:
+        parent_id = pending.pop()
+        for child_id in child_ids_by_parent.get(parent_id, []):
+            if child_id not in dataset_ids:
+                dataset_ids.append(child_id)
+                pending.append(child_id)
+    dataset_rows = list(
+        db.scalars(select(Dataset).where(Dataset.id.in_(dataset_ids))).all()
+    )
+    physical_tables = {
+        item.physical_table for item in dataset_rows if item.physical_table
+    }
     active = db.scalar(
         select(IngestionRun.id).where(
-            IngestionRun.dataset_id == dataset_id,
+            IngestionRun.dataset_id.in_(dataset_ids),
             IngestionRun.status.in_(["queued", "running"]),
         )
     )
@@ -755,7 +778,7 @@ def delete_dataset(
             AgentBatchPlan.id == AgentBatchItem.plan_id,
         )
         .where(
-            AgentBatchItem.target_dataset_id == dataset_id,
+            AgentBatchItem.target_dataset_id.in_(dataset_ids),
             AgentBatchItem.status.in_(["queued", "running"]),
             AgentBatchPlan.status.in_(["approved", "running"]),
         )
@@ -764,7 +787,11 @@ def delete_dataset(
     if active_batch:
         raise HTTPException(status_code=409, detail="数据集仍被待执行或运行中的入库批次引用")
     run_ids = list(
-        db.scalars(select(IngestionRun.id).where(IngestionRun.dataset_id == dataset_id))
+        db.scalars(
+            select(IngestionRun.id).where(
+                IngestionRun.dataset_id.in_(dataset_ids)
+            )
+        )
     )
     stored_paths: set[str] = set()
     if run_ids:
@@ -786,16 +813,30 @@ def delete_dataset(
         )
     try:
         db.query(DataSourceRoute).filter(
-            DataSourceRoute.target_dataset_id == dataset_id
+            DataSourceRoute.target_dataset_id.in_(dataset_ids)
         ).delete(synchronize_session=False)
-        db.query(AutoScanJob).filter(AutoScanJob.dataset_id == dataset_id).delete(
+        job_ids = select(AutoScanJob.id).where(
+            AutoScanJob.dataset_id.in_(dataset_ids)
+        )
+        scan_run_ids = select(AutoScanRun.id).where(
+            AutoScanRun.job_id.in_(job_ids)
+        )
+        db.query(AutoScanEvent).filter(
+            AutoScanEvent.scan_run_id.in_(scan_run_ids)
+        ).delete(synchronize_session=False)
+        db.query(AutoScanRun).filter(
+            AutoScanRun.job_id.in_(job_ids)
+        ).delete(synchronize_session=False)
+        db.query(AutoScanJob).filter(
+            AutoScanJob.dataset_id.in_(dataset_ids)
+        ).delete(
             synchronize_session=False
         )
         db.query(DatasetPublication).filter(
-            DatasetPublication.dataset_id == dataset_id
+            DatasetPublication.dataset_id.in_(dataset_ids)
         ).delete(synchronize_session=False)
         db.query(DataQualityCheck).filter(
-            DataQualityCheck.dataset_id == dataset_id
+            DataQualityCheck.dataset_id.in_(dataset_ids)
         ).delete(synchronize_session=False)
         if run_ids:
             db.query(AgentBatchRun).filter(
@@ -807,30 +848,34 @@ def delete_dataset(
             db.query(StageRun).filter(StageRun.run_id.in_(run_ids)).delete(
                 synchronize_session=False
             )
-        db.query(DatasetRecord).filter(DatasetRecord.dataset_id == dataset_id).delete(
-            synchronize_session=False
-        )
+        db.query(DatasetRecord).filter(
+            DatasetRecord.dataset_id.in_(dataset_ids)
+        ).delete(synchronize_session=False)
         db.query(AgentBatchRun).filter(
-            AgentBatchRun.dataset_id == dataset_id
+            AgentBatchRun.dataset_id.in_(dataset_ids)
         ).delete(synchronize_session=False)
         if run_ids:
             db.query(IngestionRun).filter(IngestionRun.id.in_(run_ids)).delete(
                 synchronize_session=False
             )
-        db.delete(dataset)
+        db.query(Dataset).filter(Dataset.id.in_(dataset_ids)).delete(
+            synchronize_session=False
+        )
         db.commit()
         mount_db = SessionLocal()
         try:
-            mark_dataset_mounts_stale(
-                mount_db,
-                source_space_id=current_space_id(request),
-                dataset_id=dataset_id,
-                actor=getattr(
-                    getattr(request.state, "caller", None),
-                    "subject",
-                    "system:dataset-deleted",
-                ),
+            actor = getattr(
+                getattr(request.state, "caller", None),
+                "subject",
+                "system:dataset-deleted",
             )
+            for deleted_dataset_id in dataset_ids:
+                mark_dataset_mounts_stale(
+                    mount_db,
+                    source_space_id=current_space_id(request),
+                    dataset_id=deleted_dataset_id,
+                    actor=actor,
+                )
             mount_db.commit()
         except Exception as error:
             mount_db.rollback()
@@ -854,7 +899,7 @@ def delete_dataset(
                 storage.delete(stored_path)
             except Exception:
                 logger.warning("Failed to delete dataset file: %s", stored_path)
-        if physical_table:
+        for physical_table in physical_tables:
             drop_dedicated_table(db.get_bind(), physical_table)
     except Exception as error:
         db.rollback()

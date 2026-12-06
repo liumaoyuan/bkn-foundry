@@ -13,7 +13,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import func, inspect as sqlalchemy_inspect, select
 
 from app.database import SessionLocal, init_database
 from app.dataset_service import (
@@ -251,6 +251,7 @@ class ExcelSheetSplitTest(unittest.TestCase):
             data_type="tabular",
             upsert_keys=[],
         )
+        base_id = base.id
         path = PROJECT_ROOT / "taiwan_marine_multi_sheet.xlsx"
         created_run_ids: list[str] = []
         created_dataset_ids: list[str] = []
@@ -294,6 +295,39 @@ class ExcelSheetSplitTest(unittest.TestCase):
                 for dataset_id in created_dataset_ids
             }
             self.assertEqual(list(counts.values()), [4, 5])
+            physical_tables = {
+                db.get(Dataset, dataset_id).physical_table
+                for dataset_id in created_dataset_ids
+            }
+            with patch("app.auth.AUTH_ENABLED", False):
+                with TestClient(app) as client:
+                    deleted = client.delete(
+                        f"/api/datasets/{base.id}",
+                        headers={"x-data-ingestion-space": "default"},
+                    )
+            self.assertEqual(deleted.status_code, 204, deleted.text)
+            db.expire_all()
+            self.assertIsNone(db.get(Dataset, base_id))
+            self.assertEqual(
+                db.scalar(
+                    select(func.count(Dataset.id)).where(
+                        Dataset.id.in_(created_dataset_ids)
+                    )
+                ),
+                0,
+            )
+            remaining_tables = set(
+                sqlalchemy_inspect(db.get_bind()).get_table_names()
+            )
+            self.assertFalse(physical_tables & remaining_tables)
+            self.assertEqual(
+                db.scalar(
+                    select(func.count(IngestionRun.id)).where(
+                        IngestionRun.id.in_(created_run_ids)
+                    )
+                ),
+                0,
+            )
         finally:
             for run_id in created_run_ids:
                 run = db.get(IngestionRun, run_id)
@@ -310,7 +344,7 @@ class ExcelSheetSplitTest(unittest.TestCase):
                     )
                     db.delete(run)
             db.commit()
-            for dataset_id in [base.id, *created_dataset_ids]:
+            for dataset_id in [base_id, *created_dataset_ids]:
                 dataset = db.get(Dataset, dataset_id)
                 if dataset is None:
                     continue
