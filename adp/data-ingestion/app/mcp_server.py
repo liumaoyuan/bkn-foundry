@@ -34,6 +34,7 @@ SERVER_INSTRUCTIONS = """
 或管线代码，也不要在无匹配路由时把混合文件写入同一数据集。
 """.strip()
 
+
 class OpenBKNTokenVerifier(TokenVerifier):
     async def verify_token(self, token: str) -> AccessToken | None:
         try:
@@ -103,9 +104,7 @@ def _request(
 def _allowed_path(file_path: str) -> Path:
     path = Path(file_path).expanduser().resolve(strict=True)
     roots = [
-        Path(root).expanduser().resolve()
-        for root in MCP_ALLOWED_ROOTS
-        if root.strip()
+        Path(root).expanduser().resolve() for root in MCP_ALLOWED_ROOTS if root.strip()
     ]
     if not roots or not any(path.is_relative_to(root) for root in roots):
         raise PermissionError(
@@ -363,9 +362,7 @@ def ingest_local_file(
     content = path.read_bytes()
     inspection = _inspect_upload(path.name, content)
     resolved_template = (
-        inspection["recommended_pipeline"]
-        if template_code == "auto"
-        else template_code
+        inspection["recommended_pipeline"] if template_code == "auto" else template_code
     )
     media_type = inspection["media_type"] or "application/octet-stream"
     data = {
@@ -375,9 +372,7 @@ def ingest_local_file(
     if source_id:
         data["source_id"] = source_id
     endpoint = (
-        "/api/runs/excel-sheets"
-        if inspection["file_type"] == "excel"
-        else "/api/runs"
+        "/api/runs/excel-sheets" if inspection["file_type"] == "excel" else "/api/runs"
     )
     if inspection["file_type"] == "excel":
         data["sheet_names"] = "[]"
@@ -421,12 +416,12 @@ def ingest_text(
     """
     encoded = content.encode("utf-8")
     if len(encoded) > 10 * 1024 * 1024:
-        raise ValueError("ingest_text 单次最多写入 10 MB；大文件请使用 ingest_local_file")
+        raise ValueError(
+            "ingest_text 单次最多写入 10 MB；大文件请使用 ingest_local_file"
+        )
     inspection = _inspect_upload(filename, encoded)
     resolved_template = (
-        inspection["recommended_pipeline"]
-        if template_code == "auto"
-        else template_code
+        inspection["recommended_pipeline"] if template_code == "auto" else template_code
     )
     run = _request(
         "POST",
@@ -962,7 +957,7 @@ def ingest_report_file(
     wait: bool = False,
 ) -> dict[str, Any]:
     """
-    把允许目录中的 TXT、DOCX 或 PDF 报文提交到 report_graph_standard。
+    把允许目录中的 TXT、MD、DOCX 或 PDF 报文提交到 report_graph_standard。
     extraction_mode=auto 时优先使用当前用户规则和平台默认 LLM，
     模型不可用或失败时回退到内置规则；extraction_mode=model 时强制使用模型。
     """
@@ -1132,7 +1127,8 @@ def _execute_user_pipeline(
         implementation = globals().get(tool_name)
         if tool_name.startswith("_") or (
             not callable(implementation)
-            and tool_name not in {
+            and tool_name
+            not in {
                 item["name"]
                 for item in _request("GET", "/api/capabilities/mcp-tools", timeout=20)
                 if item.get("enabled")

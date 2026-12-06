@@ -60,6 +60,7 @@ def tool_allowed_for_profile(tool_name: str, tool_profile: str) -> bool:
         return tool_name in REPORT_GRAPH_PROFILE_TOOLS
     return False
 
+
 MCP_TOOLS = [
     {
         "name": "api_health",
@@ -410,7 +411,7 @@ REPORT_GRAPH_MCP_TOOLS = [
     {
         "name": "ingest_report_file",
         "display_name": "导入报文并抽取",
-        "description": "把允许目录中的 TXT、DOCX 或 PDF 报文提交到报文图谱管线。",
+        "description": "把允许目录中的 TXT、MD、DOCX 或 PDF 报文提交到报文图谱管线。",
         "read_only": False,
         "requires_approval": True,
     },
@@ -884,7 +885,7 @@ def _report_graph_agent_manifest() -> dict[str, Any]:
         "agent_profiles": {REPORT_AGENT_KEY: AGENT_PROFILES[REPORT_AGENT_KEY]},
         "name": "报文图谱 Agent",
         "description": (
-            "展示优先抽取规则，导入 TXT、DOCX、PDF 和用户规则文件，"
+            "展示优先抽取规则，导入 TXT、MD、DOCX、PDF 和用户规则文件，"
             "抽取国家、舰船装备、阵地、移动事件与 AIS 航迹，并核验证据和同步状态。"
         ),
         "preset": {
@@ -941,7 +942,9 @@ def get_agent_manifest(
 ) -> dict[str, Any]:
     if agent_key == REPORT_AGENT_KEY:
         return _report_graph_agent_manifest()
-    skill_content = SKILL_PATH.read_text(encoding="utf-8") if SKILL_PATH.exists() else ""
+    skill_content = (
+        SKILL_PATH.read_text(encoding="utf-8") if SKILL_PATH.exists() else ""
+    )
     custom_tools = []
     custom_skills = []
     if db is not None:
@@ -1045,10 +1048,7 @@ def get_agent_manifest(
                 "agent_keys": [AGENT_KEY],
                 "capability_group": (
                     "batch"
-                    if any(
-                        token in tool["name"]
-                        for token in ("batch", "attachments")
-                    )
+                    if any(token in tool["name"] for token in ("batch", "attachments"))
                     else "source"
                     if "source" in tool["name"]
                     else "dataset"
@@ -1060,8 +1060,8 @@ def get_agent_manifest(
                 **TOOL_INPUT_DETAILS.get(tool["name"], {}),
                 "qualifiedName": f"mcp__marine_ingestion__{tool['name']}",
             }
-        for tool in MCP_TOOLS
-        if tool_allowed_for_profile(tool["name"], TOOL_PROFILE)
+            for tool in MCP_TOOLS
+            if tool_allowed_for_profile(tool["name"], TOOL_PROFILE)
         ]
         + custom_tools,
     }

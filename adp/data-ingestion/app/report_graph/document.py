@@ -89,7 +89,9 @@ def _parse_text(content: bytes) -> ParsedDocument:
     paragraph = 0
     for raw in re.split(r"\n\s*\n", text):
         paragraph += 1
-        _append_block(parts, blocks, raw.replace("\x00", ""), page=1, paragraph=paragraph)
+        _append_block(
+            parts, blocks, raw.replace("\x00", ""), page=1, paragraph=paragraph
+        )
     document_text = "".join(parts)
     return ParsedDocument(
         text=document_text,
@@ -166,8 +168,7 @@ def _parse_docx(content: bytes) -> ParsedDocument:
     return ParsedDocument(
         text=text,
         media_type=(
-            "application/vnd.openxmlformats-officedocument."
-            "wordprocessingml.document"
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         ),
         page_count=1,
         blocks=blocks,
@@ -222,8 +223,7 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
             tables_by_page.setdefault(int(table["page"]), []).append(table)
     except Exception as error:
         table_warning = (
-            "PDF 表格结构识别失败，已保留文本层内容："
-            f"{type(error).__name__}"
+            f"PDF 表格结构识别失败，已保留文本层内容：{type(error).__name__}"
         )
     for page_number, page in enumerate(pages, start=1):
         try:
@@ -232,7 +232,9 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
             page_text = ""
         if page_text.strip():
             pages_with_text += 1
-        for raw in re.split(r"\n\s*\n|\n(?=\s*(?:第[一二三四五六七八九十0-9]+[章节部分]))", page_text):
+        for raw in re.split(
+            r"\n\s*\n|\n(?=\s*(?:第[一二三四五六七八九十0-9]+[章节部分]))", page_text
+        ):
             paragraph += 1
             _append_block(
                 parts,
@@ -286,7 +288,7 @@ def parse_report_file(filename: str, content: bytes) -> ParsedDocument:
     if suffix not in SUPPORTED_SUFFIXES:
         raise ReportParseError(
             "UNSUPPORTED_REPORT_TYPE",
-            "报文首期仅支持 TXT、DOCX、PDF。",
+            "报文首期仅支持 TXT、MD、DOCX、PDF。",
         )
     if suffix == ".pdf" or content.startswith(b"%PDF"):
         parsed = _parse_pdf(content)
@@ -305,18 +307,16 @@ def _overlap_page(
     start: int,
     end: int,
 ) -> tuple[int | None, int | None]:
-    pages = [
-        block.page
-        for block in blocks
-        if block.end > start and block.start < end
-    ]
+    pages = [block.page for block in blocks if block.end > start and block.start < end]
     if not pages:
         return None, None
     return min(pages), max(pages)
 
 
 def _candidate_title(text: str) -> str:
-    first = next((line.strip("# ").strip() for line in text.splitlines() if line.strip()), "")
+    first = next(
+        (line.strip("# ").strip() for line in text.splitlines() if line.strip()), ""
+    )
     return first[:MAX_PARAGRAPH_TITLE_CHARS]
 
 

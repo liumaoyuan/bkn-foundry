@@ -32,7 +32,7 @@ REPORT_GRAPH_PIPELINE_TEMPLATE = {
     "code": "report_graph_standard",
     "name": "报文知识与事件图谱抽取",
     "description": (
-        "解析 TXT、DOCX、PDF 报文，保留页码和字符证据，抽取实体、关系、事件与时间，"
+        "解析 TXT、MD、DOCX、PDF 报文，保留页码和字符证据，抽取实体、关系、事件与时间，"
         "优先应用用户上传规则，平台默认规则兜底；写入关系数据库事实，并通过 Outbox "
         "异步投影到 BKN 图谱。"
     ),
@@ -62,7 +62,7 @@ REPORT_GRAPH_PIPELINE_TEMPLATE = {
             "validate",
             "格式与安全校验",
             "validation",
-            "校验 TXT、DOCX、PDF；加密或损坏文件返回明确错误，扫描版 PDF 标记 OCR。",
+            "校验 TXT、MD、DOCX、PDF；加密或损坏文件返回明确错误，扫描版 PDF 标记 OCR。",
             "原始报文",
             "解析输入",
             "report_graph.document.parse_report_file",
