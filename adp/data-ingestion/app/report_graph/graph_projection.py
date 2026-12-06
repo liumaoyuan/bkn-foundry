@@ -152,9 +152,7 @@ class InMemoryGraphProjectionAdapter:
         max_nodes: int,
     ) -> dict[str, Any]:
         selected = [
-            item
-            for item in self.documents.values()
-            if item["operation"] != "delete"
+            item for item in self.documents.values() if item["operation"] != "delete"
         ]
         nodes = {
             item["aggregate_id"]: item["payload"]
@@ -189,9 +187,7 @@ class InMemoryGraphProjectionAdapter:
         visible = set(list(visible)[:max_nodes])
         return {
             "nodes": [
-                {"id": key, **value}
-                for key, value in nodes.items()
-                if key in visible
+                {"id": key, **value} for key, value in nodes.items() if key in visible
             ],
             "edges": [
                 edge
@@ -216,6 +212,7 @@ class BKNRestGraphProjectionAdapter:
         space_id: str = "",
         projection_version: str = LIVE_PROJECTION_VERSION,
         resource_id: str = "",
+        access_token: str = "",
         client: httpx.Client | None = None,
     ) -> None:
         self.gateway_url = gateway_url.rstrip("/")
@@ -235,7 +232,9 @@ class BKNRestGraphProjectionAdapter:
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
-        if INTERNAL_SERVICE_TOKEN:
+        if access_token.strip():
+            headers["Authorization"] = f"Bearer {access_token.strip()}"
+        elif INTERNAL_SERVICE_TOKEN:
             headers["Authorization"] = f"Bearer {INTERNAL_SERVICE_TOKEN}"
         self.headers = headers
 
@@ -282,7 +281,9 @@ class BKNRestGraphProjectionAdapter:
     def _ensure_schema(self) -> None:
         if self._schema_ready:
             return
-        catalog_path = f"/api/vega-backend/v1/catalogs/{quote(self.catalog_id, safe='')}"
+        catalog_path = (
+            f"/api/vega-backend/v1/catalogs/{quote(self.catalog_id, safe='')}"
+        )
         if self._optional_get(catalog_path) is None:
             try:
                 self._request(
@@ -645,8 +646,7 @@ class BKNRestGraphProjectionAdapter:
             neighbours = {
                 value
                 for edge in edges
-                if edge.get("source") in frontier
-                or edge.get("target") in frontier
+                if edge.get("source") in frontier or edge.get("target") in frontier
                 for value in (edge.get("source"), edge.get("target"))
                 if value and value not in selected
             }
@@ -667,9 +667,7 @@ class BKNRestGraphProjectionAdapter:
         return {
             "root_entity_id": entity_id,
             "nodes": [
-                node
-                for node_id, node in nodes_by_id.items()
-                if node_id in selected
+                node for node_id, node in nodes_by_id.items() if node_id in selected
             ],
             "edges": [
                 edge
@@ -710,10 +708,7 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, datetime):
         return value.isoformat()
     if isinstance(value, dict):
-        return {
-            str(key): _json_safe(item)
-            for key, item in value.items()
-        }
+        return {str(key): _json_safe(item) for key, item in value.items()}
     if isinstance(value, (list, tuple, set)):
         return [_json_safe(item) for item in value]
     if value is None or isinstance(value, (str, int, float, bool)):
@@ -765,16 +760,10 @@ def process_outbox(
 ) -> OutboxProcessResult:
     now = utc_now()
     target_version = projection_version or LIVE_PROJECTION_VERSION
-    adapter_version = str(
-        getattr(adapter, "projection_version", "") or ""
-    )
+    adapter_version = str(getattr(adapter, "projection_version", "") or "")
     if adapter_version and adapter_version != target_version:
-        raise ValueError(
-            "Outbox 目标投影版本与图适配器版本不一致"
-        )
-    stale_cutoff = now - timedelta(
-        seconds=max(1, REPORT_GRAPH_OUTBOX_LEASE_SECONDS)
-    )
+        raise ValueError("Outbox 目标投影版本与图适配器版本不一致")
+    stale_cutoff = now - timedelta(seconds=max(1, REPORT_GRAPH_OUTBOX_LEASE_SECONDS))
     db.execute(
         update(GraphOutbox)
         .where(
@@ -835,12 +824,14 @@ def process_outbox(
         if event is None:
             continue
         state = db.scalar(
-            select(GraphSyncState).where(
+            select(GraphSyncState)
+            .where(
                 GraphSyncState.space_id == event.space_id,
                 GraphSyncState.projection_version == event.projection_version,
                 GraphSyncState.aggregate_type == event.aggregate_type,
                 GraphSyncState.aggregate_id == event.aggregate_id,
-            ).limit(1)
+            )
+            .limit(1)
         )
         if state is not None and state.synced_version >= event.version:
             event.status = "synced"
@@ -966,9 +957,7 @@ def sync_status(
 ) -> OutboxStatus:
     filters = [GraphOutbox.space_id == space_id]
     if projection_version:
-        filters.append(
-            GraphOutbox.projection_version == projection_version
-        )
+        filters.append(GraphOutbox.projection_version == projection_version)
     counts = {
         status: int(count or 0)
         for status, count in db.execute(
@@ -981,21 +970,17 @@ def sync_status(
         *filters,
         GraphOutbox.status.in_(("pending", "processing", "failed")),
     ]
-    oldest = db.scalar(
-        select(func.min(GraphOutbox.created_at)).where(*lag_filters)
-    )
+    oldest = db.scalar(select(func.min(GraphOutbox.created_at)).where(*lag_filters))
     lag = max(0.0, (datetime.now(UTC) - oldest).total_seconds()) if oldest else 0.0
     dead_filters = [
         GraphDeadLetter.space_id == space_id,
         GraphDeadLetter.replayed.is_(False),
     ]
     if projection_version:
-        dead_filters.append(
-            GraphDeadLetter.projection_version == projection_version
-        )
-    dead_letter_count = db.scalar(
-        select(func.count(GraphDeadLetter.id)).where(*dead_filters)
-    ) or 0
+        dead_filters.append(GraphDeadLetter.projection_version == projection_version)
+    dead_letter_count = (
+        db.scalar(select(func.count(GraphDeadLetter.id)).where(*dead_filters)) or 0
+    )
     return OutboxStatus(
         pending=counts.get("pending", 0),
         processing=counts.get("processing", 0),
@@ -1007,7 +992,9 @@ def sync_status(
     )
 
 
-def replay_dead_letter(db: Session, *, space_id: str, dead_letter_id: str) -> GraphOutbox:
+def replay_dead_letter(
+    db: Session, *, space_id: str, dead_letter_id: str
+) -> GraphOutbox:
     dead_letter = db.get(GraphDeadLetter, dead_letter_id)
     if dead_letter is None or dead_letter.space_id != space_id:
         raise LookupError("死信不存在")
@@ -1016,13 +1003,15 @@ def replay_dead_letter(db: Session, *, space_id: str, dead_letter_id: str) -> Gr
         raise LookupError("对应 Outbox 记录不存在")
     target_version = current_projection_version(db, space_id=space_id)
     replay_target = db.scalar(
-        select(GraphOutbox).where(
+        select(GraphOutbox)
+        .where(
             GraphOutbox.space_id == space_id,
             GraphOutbox.projection_version == target_version,
             GraphOutbox.aggregate_type == dead_letter.aggregate_type,
             GraphOutbox.aggregate_id == dead_letter.aggregate_id,
             GraphOutbox.version == dead_letter.version,
-        ).limit(1)
+        )
+        .limit(1)
     )
     result = replay_target or outbox
     result.projection_version = target_version
@@ -1055,12 +1044,8 @@ def reconcile(
     ]
     state_filters = [GraphSyncState.space_id == space_id]
     if projection_version:
-        outbox_filters.append(
-            GraphOutbox.projection_version == projection_version
-        )
-        state_filters.append(
-            GraphSyncState.projection_version == projection_version
-        )
+        outbox_filters.append(GraphOutbox.projection_version == projection_version)
+        state_filters.append(GraphSyncState.projection_version == projection_version)
     outbox_max = {
         (aggregate_type, aggregate_id): int(version or 0)
         for aggregate_type, aggregate_id, version in db.execute(
@@ -1080,9 +1065,7 @@ def reconcile(
     }
     state_values = {
         (item.aggregate_type, item.aggregate_id): item.synced_version
-        for item in db.scalars(
-            select(GraphSyncState).where(*state_filters)
-        ).all()
+        for item in db.scalars(select(GraphSyncState).where(*state_filters)).all()
     }
     drift = [
         {
@@ -1111,10 +1094,12 @@ def rebuild_projection(
     projection_version: str,
 ) -> GraphProjectionVersion:
     existing = db.scalar(
-        select(GraphProjectionVersion.id).where(
+        select(GraphProjectionVersion.id)
+        .where(
             GraphProjectionVersion.space_id == space_id,
             GraphProjectionVersion.version == projection_version,
-        ).limit(1)
+        )
+        .limit(1)
     )
     if existing is not None:
         raise ValueError("该投影版本已存在，请使用新的版本号")
@@ -1168,14 +1153,10 @@ def rebuild_projection(
         ).all()
     )
     chunks = list(
-        db.scalars(
-            select(ReportChunk).where(ReportChunk.space_id == space_id)
-        ).all()
+        db.scalars(select(ReportChunk).where(ReportChunk.space_id == space_id)).all()
     )
     evidence_items = list(
-        db.scalars(
-            select(Evidence).where(Evidence.space_id == space_id)
-        ).all()
+        db.scalars(select(Evidence).where(Evidence.space_id == space_id)).all()
     )
     aliases = list(
         db.scalars(
@@ -1308,10 +1289,9 @@ def rebuild_projection(
         if value is None:
             continue
         time_id = hashlib.sha256(
-            (
-                f"{space_id}:{value.isoformat()}:"
-                f"{assertion.time_granularity}"
-            ).encode("utf-8")
+            (f"{space_id}:{value.isoformat()}:{assertion.time_granularity}").encode(
+                "utf-8"
+            )
         ).hexdigest()[:16]
         time_points[time_id] = (value, assertion.time_granularity)
     for time_id, (value, granularity) in time_points.items():
@@ -1387,9 +1367,7 @@ def activate_projection_version(
             locked_by="",
             locked_at=None,
             next_retry_at=None,
-            last_error=(
-                f"superseded by projection version {target.version}"
-            ),
+            last_error=(f"superseded by projection version {target.version}"),
         )
         .execution_options(synchronize_session=False)
     )
@@ -1448,13 +1426,15 @@ def stage_projection_delta(
 
 def _stage_rebuild_event(db: Session, candidate: GraphOutbox) -> None:
     existing = db.scalar(
-        select(GraphOutbox).where(
+        select(GraphOutbox)
+        .where(
             GraphOutbox.space_id == candidate.space_id,
             GraphOutbox.projection_version == candidate.projection_version,
             GraphOutbox.aggregate_type == candidate.aggregate_type,
             GraphOutbox.aggregate_id == candidate.aggregate_id,
             GraphOutbox.version == candidate.version,
-        ).limit(1)
+        )
+        .limit(1)
     )
     if existing is None:
         db.add(candidate)
@@ -1472,12 +1452,14 @@ def _stage_rebuild_event(db: Session, candidate: GraphOutbox) -> None:
         existing.processed_at = None
         outbox = existing
     state = db.scalar(
-        select(GraphSyncState).where(
+        select(GraphSyncState)
+        .where(
             GraphSyncState.space_id == outbox.space_id,
             GraphSyncState.projection_version == outbox.projection_version,
             GraphSyncState.aggregate_type == outbox.aggregate_type,
             GraphSyncState.aggregate_id == outbox.aggregate_id,
-        ).limit(1)
+        )
+        .limit(1)
     )
     if state is not None:
         state.synced_version = 0

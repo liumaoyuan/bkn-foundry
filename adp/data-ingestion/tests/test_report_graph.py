@@ -499,6 +499,16 @@ class ReportGraphTest(unittest.TestCase):
             version_one.version,
         )
 
+    def test_graph_projection_uses_the_callers_access_token(self) -> None:
+        adapter = BKNRestGraphProjectionAdapter(
+            space_id=SPACE_ID,
+            access_token="user-token",
+        )
+        self.assertEqual(
+            adapter.headers["Authorization"],
+            "Bearer user-token",
+        )
+
     def test_projection_delta_catches_changes_after_snapshot(self) -> None:
         self.ingest()
         projection = rebuild_projection(

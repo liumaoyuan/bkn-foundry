@@ -18,7 +18,7 @@ from fastapi import (
     UploadFile,
     Response,
 )
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from ..config import MAX_UPLOAD_BYTES
@@ -56,6 +56,7 @@ from .models import (
     Entity,
     EvaluationRun,
     ExtractionRun,
+    GraphOutbox,
     GraphProjectionVersion,
     Predicate,
     Report,
@@ -133,6 +134,7 @@ router = APIRouter(prefix="/api/report-graph", tags=["report-graph"])
 def _adapter(
     db: Session | None = None,
     space_id: str = "",
+    access_token: str = "",
 ) -> GraphProjectionAdapter:
     active = (
         active_projection_version(db, space_id=space_id)
@@ -144,10 +146,12 @@ def _adapter(
             space_id=space_id,
             projection_version=active.version,
             resource_id=active.resource_id,
+            access_token=access_token,
         )
     return BKNRestGraphProjectionAdapter(
         space_id=space_id,
         projection_version="live",
+        access_token=access_token,
     )
 
 
@@ -212,6 +216,27 @@ def _lookup_error(error: Exception) -> HTTPException:
     )
 
 
+def _sync_projection_now(
+    db: Session,
+    *,
+    space_id: str,
+    access_token: str,
+    limit: int = 1000,
+) -> OutboxProcessResult:
+    projection_version = current_projection_version(
+        db,
+        space_id=space_id,
+    )
+    return process_outbox(
+        db,
+        _adapter(db, space_id, access_token),
+        space_id=space_id,
+        projection_version=projection_version,
+        limit=limit,
+        worker_id="report-graph:auto-sync",
+    )
+
+
 def _run_background(
     *,
     space_id: str,
@@ -219,6 +244,7 @@ def _run_background(
     model_runner=None,
     reranker=None,
     timezone: str,
+    access_token: str,
 ) -> None:
     db = session_for_space(space_id)
     try:
@@ -229,6 +255,11 @@ def _run_background(
             model_runner=model_runner,
             reranker=reranker,
             timezone=timezone,
+        )
+        _sync_projection_now(
+            db,
+            space_id=space_id,
+            access_token=access_token,
         )
     finally:
         db.close()
@@ -506,6 +537,7 @@ async def ingest_report(
             model_name=resolved_model.model_name,
             rules=rule_selection.content,
         )
+    access_token = _request_access_token(request)
     try:
         created = create_report_run(
             db,
@@ -528,6 +560,11 @@ async def ingest_report(
         else None
     )
     if created.reused:
+        sync_result = _sync_projection_now(
+            db,
+            space_id=current_space_id(request),
+            access_token=access_token,
+        )
         return {
             "report_id": created.report.id,
             "run_id": created.run.id,
@@ -535,6 +572,7 @@ async def ingest_report(
             "reused": True,
             "counts": created.run.counts or {},
             "model": model_info,
+            "sync": sync_result.__dict__,
             "rules": {
                 "source": rule_selection.source,
                 "profile_id": rule_selection.rule_profile_id,
@@ -550,6 +588,11 @@ async def ingest_report(
             reranker=reranker,
             timezone=options.timezone,
         )
+        sync_result = _sync_projection_now(
+            db,
+            space_id=current_space_id(request),
+            access_token=access_token,
+        )
         return {
             "report_id": result.report.id,
             "run_id": result.run.id,
@@ -558,6 +601,7 @@ async def ingest_report(
             "counts": result.counts,
             "error": result.run.error_message,
             "model": model_info,
+            "sync": sync_result.__dict__,
             "rules": {
                 "source": rule_selection.source,
                 "profile_id": rule_selection.rule_profile_id,
@@ -571,6 +615,7 @@ async def ingest_report(
         model_runner=runner,
         reranker=reranker,
         timezone=options.timezone,
+        access_token=access_token,
     )
     return {
         "report_id": created.report.id,
@@ -639,14 +684,10 @@ async def retry_run(
         selection = await _resolve_model_or_error(
             request,
             model_id=(
-                str(model_resolution.get("model_id") or "")
-                if is_override
-                else ""
+                str(model_resolution.get("model_id") or "") if is_override else ""
             ),
             model_name=(
-                str(model_resolution.get("model_name") or "")
-                if is_override
-                else ""
+                str(model_resolution.get("model_name") or "") if is_override else ""
             ),
         )
         runner = OpenAICompatibleStructuredRunner(
@@ -686,6 +727,11 @@ async def retry_run(
             model_runner=runner,
             reranker=reranker,
         )
+        sync_result = _sync_projection_now(
+            db,
+            space_id=current_space_id(request),
+            access_token=_request_access_token(request),
+        )
         return {
             "report_id": result.report.id,
             "run_id": result.run.id,
@@ -701,6 +747,7 @@ async def retry_run(
                 if selection is not None
                 else None
             ),
+            "sync": sync_result.__dict__,
         }
     except Exception as error:
         raise _lookup_error(error) from error
@@ -773,10 +820,7 @@ def report_source(
             content=content,
             media_type=report.media_type or "application/octet-stream",
             headers={
-                "Content-Disposition": (
-                    "inline; filename*=UTF-8''"
-                    + quote(filename)
-                )
+                "Content-Disposition": ("inline; filename*=UTF-8''" + quote(filename))
             },
         )
     except Exception as error:
@@ -930,13 +974,15 @@ def entity_subgraph(
             include_unreviewed=include_unreviewed,
             mode=mode,
             relation_types=[
-                item.strip()
-                for item in relation_types.split(",")
-                if item.strip()
+                item.strip() for item in relation_types.split(",") if item.strip()
             ],
             start_at=start_at,
             end_at=end_at,
-            graph_adapter=_adapter(db, current_space_id(request)),
+            graph_adapter=_adapter(
+                db,
+                current_space_id(request),
+                _request_access_token(request),
+            ),
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -1094,12 +1140,21 @@ def review(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
-        return decide_review(
+        result = decide_review(
             db,
             space_id=current_space_id(request),
             viewer=viewer_from_request(request),
             payload=payload,
         )
+        sync_result = _sync_projection_now(
+            db,
+            space_id=current_space_id(request),
+            access_token=_request_access_token(request),
+        )
+        return {
+            **result,
+            "sync": sync_result.__dict__,
+        }
     except Exception as error:
         raise _lookup_error(error) from error
 
@@ -1241,9 +1296,24 @@ def process_sync(
         db,
         space_id=space_id,
     )
+    db.execute(
+        update(GraphOutbox)
+        .where(
+            GraphOutbox.space_id == space_id,
+            GraphOutbox.projection_version == projection_version,
+            GraphOutbox.status == "failed",
+        )
+        .values(next_retry_at=utc_now())
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
     result = process_outbox(
         db,
-        _adapter(db, space_id),
+        _adapter(
+            db,
+            space_id,
+            _request_access_token(request),
+        ),
         space_id=space_id,
         projection_version=projection_version,
         limit=payload.limit,
@@ -1334,6 +1404,7 @@ def rebuild(
             space_id=space_id,
             projection_version=projection.version,
             resource_id=projection.resource_id,
+            access_token=_request_access_token(request),
         ),
         space_id=space_id,
         projection_version=projection.version,
@@ -1360,6 +1431,7 @@ def rebuild(
                 space_id=space_id,
                 projection_version=projection.version,
                 resource_id=projection.resource_id,
+                access_token=_request_access_token(request),
             ),
             space_id=space_id,
             projection_version=projection.version,
@@ -1378,9 +1450,7 @@ def rebuild(
         failed=failed,
         dead_lettered=dead_lettered,
     )
-    projection.status = (
-        "partial" if process_result.failed else "ready"
-    )
+    projection.status = "partial" if process_result.failed else "ready"
     db.commit()
     db.refresh(projection)
     if payload.activate and process_result.failed == 0:
@@ -1447,6 +1517,7 @@ def activate_projection(
             space_id=space_id,
             projection_version=projection.version,
             resource_id=projection.resource_id,
+            access_token=_request_access_token(request),
         )
         initial_drain = process_outbox(
             db,
