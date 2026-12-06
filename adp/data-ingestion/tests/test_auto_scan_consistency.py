@@ -9,16 +9,21 @@ import tempfile
 import unittest
 import asyncio
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-from fastapi import BackgroundTasks
+from fastapi import BackgroundTasks, FastAPI
 from sqlalchemy import select
 from starlette.requests import Request
+from starlette.testclient import TestClient
 
 from app.auto_scan import AutoScanScheduler
-from app.auto_scan_api import run_job_now as run_scan_job_now
-from app.database import SessionLocal, init_database
+from app.auto_scan_api import (
+    delete_job,
+    router as auto_scan_router,
+    run_job_now as run_scan_job_now,
+)
+from app.database import SessionLocal, get_db, init_database
 from app.models import (
     AutoScanEvent,
     AutoScanJob,
@@ -785,6 +790,76 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
                 ),
                 "first",
             )
+
+    def test_delete_job_removes_scan_runs_and_events_first(self) -> None:
+        source = DataSource(
+            name=f"Delete source {self.suffix}",
+            source_type="local_dir",
+            config={"path": self.temporary.name},
+        )
+        self.db.add(source)
+        self.db.flush()
+        job = AutoScanJob(
+            name=f"Delete job {self.suffix}",
+            source_id=source.id,
+            dataset_id=self.dataset.id,
+            template_code="auto",
+            scan_type="local",
+            path=self.temporary.name,
+            enabled=True,
+        )
+        self.db.add(job)
+        self.db.flush()
+        scan_run = AutoScanRun(job_id=job.id, source_id=source.id)
+        self.db.add(scan_run)
+        self.db.flush()
+        self.db.add(
+            AutoScanEvent(
+                scan_run_id=scan_run.id,
+                item_name="bad.csv",
+                status="failed",
+            )
+        )
+        self.db.commit()
+
+        with patch(
+            "app.auto_scan_api.auto_scan_scheduler.cancel_job",
+            new=AsyncMock(return_value=True),
+        ):
+            response = asyncio.run(delete_job(job.id, db=self.db))
+
+        self.assertEqual(response, {"deleted": True})
+        self.assertIsNone(self.db.get(AutoScanJob, job.id))
+        self.assertIsNone(self.db.get(AutoScanRun, scan_run.id))
+        self.assertIsNone(
+            self.db.scalar(
+                select(AutoScanEvent).where(
+                    AutoScanEvent.scan_run_id == scan_run.id
+                )
+            )
+        )
+
+    def test_retry_route_establishes_space_context(self) -> None:
+        app = FastAPI()
+        app.include_router(auto_scan_router)
+
+        def override_db(request: Request):
+            request.state.data_space_id = "default"
+            yield self.db
+
+        app.dependency_overrides[get_db] = override_db
+        expected = {"scan_run_id": "scan-run", "event_id": "event"}
+        with patch(
+            "app.auto_scan_api.auto_scan_scheduler.retry_event",
+            new=AsyncMock(return_value=expected),
+        ):
+            response = TestClient(app).post(
+                "/api/auto-scan/runs/scan-run/events/event/retry",
+                json={},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), expected)
 
 
 if __name__ == "__main__":

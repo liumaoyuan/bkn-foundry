@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, selectinload
 
 from .auto_scan import auto_scan_scheduler, next_scan_at
@@ -381,6 +381,13 @@ async def delete_job(job_id: str, db: Session = Depends(get_db)) -> dict[str, bo
         raise HTTPException(status_code=404, detail="扫描任务不存在")
     if not await auto_scan_scheduler.cancel_job(job_id):
         raise HTTPException(status_code=409, detail="扫描任务正在停止，请稍后重试")
+    scan_run_ids = select(AutoScanRun.id).where(AutoScanRun.job_id == job_id)
+    db.execute(
+        delete(AutoScanEvent).where(
+            AutoScanEvent.scan_run_id.in_(scan_run_ids)
+        )
+    )
+    db.execute(delete(AutoScanRun).where(AutoScanRun.job_id == job_id))
     db.delete(job)
     db.commit()
     return {"deleted": True}
@@ -461,6 +468,7 @@ async def retry_scan_event(
     event_id: str,
     payload: AutoScanRetryRequest,
     request: Request,
+    _space_db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
         result = await auto_scan_scheduler.retry_event(

@@ -920,8 +920,32 @@ def run_pipeline(
         )
         if file_type == "unknown":
             raise ValueError("暂不支持该文件类型，请先扩展解析器。")
+        raw_validation_status = str(
+            inspection["metadata"].get("validation_status") or "valid"
+        ).strip().lower()
+        if raw_validation_status == "failed":
+            validation_logs = list(
+                inspection["warnings"]
+                or inspection["metadata"].get("warnings")
+                or ["媒体文件无法解码或内容与文件类型不符。"]
+            )
+            if active_stage:
+                set_stage(
+                    db,
+                    active_stage,
+                    status="failed",
+                    input_count=1,
+                    summary={
+                        "file_type": inspection["file_type"],
+                        "preview_type": inspection["preview_type"],
+                        "metadata": inspection["metadata"],
+                        "warnings": validation_logs,
+                    },
+                    logs=validation_logs,
+                )
+            raise ValueError("媒体文件校验失败：" + "；".join(validation_logs))
         if inspection["warnings"]:
-            validation_status = "success"
+            validation_status = "warning"
             validation_logs = inspection["warnings"]
         else:
             validation_status = "success"

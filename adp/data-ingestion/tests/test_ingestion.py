@@ -551,3 +551,70 @@ class IngestionServiceTest(unittest.TestCase):
             self.assertTrue(records[0].record_key)
         finally:
             db.close()
+
+    def test_failed_media_validation_does_not_persist_a_record(self) -> None:
+        db = SessionLocal()
+        try:
+            suffix = str(time_ns())
+            dataset = Dataset(
+                name=f"Invalid media test {suffix}",
+                slug=f"invalid-media-test-{suffix}",
+                description="",
+                data_type="media",
+                target_table="invalid_media_test",
+                storage_mode="shared",
+            )
+            db.add(dataset)
+            db.commit()
+            db.refresh(dataset)
+            valid_inspection = {
+                "file_type": "video",
+                "media_type": "video/mp4",
+                "preview_type": "media",
+                "metadata": {
+                    "validation_status": "valid",
+                    "decode_status": "success",
+                    "warnings": [],
+                },
+                "warnings": [],
+            }
+            run = create_ingestion_run(
+                db,
+                filename="disguised.mp4",
+                content=b"not-a-video",
+                dataset_id=dataset.id,
+                template_code="media_standard",
+                inspection_override=valid_inspection,
+            )
+            failed_inspection = {
+                **valid_inspection,
+                "metadata": {
+                    "validation_status": "failed",
+                    "decode_status": "failed",
+                    "warnings": ["视频流无法解码"],
+                },
+                "warnings": ["视频流无法解码"],
+            }
+
+            with patch(
+                "app.pipeline.inspect_file",
+                return_value=failed_inspection,
+            ):
+                run_pipeline(run.id, "default")
+
+            db.expire_all()
+            stored_run = db.get(IngestionRun, run.id)
+            self.assertIsNotNone(stored_run)
+            self.assertEqual(stored_run.status, "failed")
+            self.assertIn("媒体文件校验失败", stored_run.error_message)
+            self.assertEqual(stored_run.inserted_count, 0)
+            self.assertEqual(
+                db.scalar(
+                    select(func.count(DatasetRecord.id)).where(
+                        DatasetRecord.dataset_id == dataset.id
+                    )
+                ),
+                0,
+            )
+        finally:
+            db.close()
