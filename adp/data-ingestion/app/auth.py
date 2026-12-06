@@ -228,11 +228,16 @@ class PlatformAuthMiddleware(BaseHTTPMiddleware):
             actor_subject = request.headers.get(
                 "x-data-ingestion-actor-subject", ""
             ).strip()[:128]
+            actor_access_token = request.headers.get(
+                "x-data-ingestion-actor-access-token",
+                "",
+            ).strip()
             request.state.caller = CallerIdentity(
                 subject=actor_subject or "internal:data-ingestion",
                 client_id="data-ingestion",
                 account_type="user" if actor_subject else "app",
                 trace_id=trace_id,
+                access_token=actor_access_token,
             )
             response = await call_next(request)
             response.headers["x-trace-id"] = trace_id

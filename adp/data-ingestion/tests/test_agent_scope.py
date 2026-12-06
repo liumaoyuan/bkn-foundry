@@ -259,6 +259,7 @@ class AgentScopeTest(unittest.TestCase):
             "space-1",
             "session-1",
             "alice",
+            "user-token",
         )
         self.assertEqual(environment["DATA_INGESTION_SPACE_ID"], "space-1")
         self.assertEqual(
@@ -268,4 +269,8 @@ class AgentScopeTest(unittest.TestCase):
         self.assertEqual(
             environment["DATA_INGESTION_ACTOR_SUBJECT"],
             "alice",
+        )
+        self.assertEqual(
+            environment["DATA_INGESTION_ACTOR_ACCESS_TOKEN"],
+            "user-token",
         )

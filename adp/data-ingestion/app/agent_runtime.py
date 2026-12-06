@@ -123,6 +123,7 @@ def _mcp_environment(
     space_id: str = "default",
     session_id: str = "",
     actor_subject: str = "",
+    actor_access_token: str = "",
 ) -> dict[str, str]:
     return {
         **os.environ,
@@ -133,6 +134,7 @@ def _mcp_environment(
         "DATA_INGESTION_SPACE_ID": space_id,
         "DATA_INGESTION_AGENT_SESSION_ID": session_id,
         "DATA_INGESTION_ACTOR_SUBJECT": actor_subject,
+        "DATA_INGESTION_ACTOR_ACCESS_TOKEN": actor_access_token,
     }
 
 
@@ -141,11 +143,13 @@ async def _mcp_session(
     space_id: str = "default",
     session_id: str = "",
     actor_subject: str = "",
+    actor_access_token: str = "",
 ):
     environment = _mcp_environment(
         space_id,
         session_id,
         actor_subject,
+        actor_access_token,
     )
     parameters = StdioServerParameters(
         command=sys.executable,
@@ -755,6 +759,7 @@ async def _run_model_loop(
             space_id,
             session.id,
             session.owner_id,
+            access_token,
         ) as mcp:
             tools = await _model_tools(mcp, session.tool_profile)
             for _round in range(AGENT_MAX_TOOL_ROUNDS):
@@ -965,6 +970,7 @@ async def _stream_model_loop(
             space_id,
             session.id,
             session.owner_id,
+            access_token,
         ) as mcp:
             tools = await _model_tools(mcp, session.tool_profile)
             for round_index in range(AGENT_MAX_TOOL_ROUNDS):
@@ -1366,6 +1372,7 @@ async def stream_approval_decision(
                     space_id,
                     session_id,
                     session.owner_id,
+                    access_token,
                 ) as mcp:
                     result = await _execute_tool(
                         db,

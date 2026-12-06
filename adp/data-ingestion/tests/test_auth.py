@@ -148,6 +148,7 @@ class DataIngestionAuthTest(unittest.TestCase):
                 return {
                     "subject": caller.subject,
                     "account_type": caller.account_type,
+                    "access_token": caller.access_token,
                 }
 
             app.add_middleware(PlatformAuthMiddleware)
@@ -156,13 +157,18 @@ class DataIngestionAuthTest(unittest.TestCase):
                 headers={
                     "x-data-ingestion-internal-token": "internal-secret",
                     "x-data-ingestion-actor-subject": "alice",
+                    "x-data-ingestion-actor-access-token": "user-token",
                 },
             )
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             response.json(),
-            {"subject": "alice", "account_type": "user"},
+            {
+                "subject": "alice",
+                "account_type": "user",
+                "access_token": "user-token",
+            },
         )
 
 

@@ -37,6 +37,7 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
                     "DATA_INGESTION_SPACE_ID": "space-1",
                     "DATA_INGESTION_AGENT_SESSION_ID": "session-1",
                     "DATA_INGESTION_ACTOR_SUBJECT": "alice",
+                    "DATA_INGESTION_ACTOR_ACCESS_TOKEN": "user-token",
                 },
             ),
             patch.object(mcp_server.httpx, "Client", return_value=client),
@@ -47,6 +48,10 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
         request = client.__enter__.return_value.request
         headers = request.call_args.kwargs["headers"]
         self.assertEqual(headers["x-data-ingestion-actor-subject"], "alice")
+        self.assertEqual(
+            headers["x-data-ingestion-actor-access-token"],
+            "user-token",
+        )
         self.assertEqual(headers["x-data-ingestion-space"], "space-1")
         self.assertEqual(
             headers["x-data-ingestion-agent-session-id"],

@@ -597,6 +597,7 @@ async def approve_agent_tool(
             space_id,
             session_id,
             session.owner_id,
+            access_token,
         ) as mcp:
             result = await _execute_tool(
                 db,

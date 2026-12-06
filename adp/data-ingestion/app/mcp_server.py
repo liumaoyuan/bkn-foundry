@@ -90,6 +90,12 @@ def _request(
         ).strip()
         if actor_subject:
             headers["x-data-ingestion-actor-subject"] = actor_subject
+        actor_access_token = os.getenv(
+            "DATA_INGESTION_ACTOR_ACCESS_TOKEN",
+            "",
+        ).strip()
+        if actor_access_token:
+            headers["x-data-ingestion-actor-access-token"] = actor_access_token
         headers["x-data-ingestion-space"] = os.getenv(
             "DATA_INGESTION_SPACE_ID",
             "default",
