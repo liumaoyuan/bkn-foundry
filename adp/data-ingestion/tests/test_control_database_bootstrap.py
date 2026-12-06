@@ -28,6 +28,7 @@ from app.database import (
     control_database_url,
     create_control_schema,
     create_space_schema,
+    _engine_options,
     init_database,
     list_data_spaces,
     reset_control_database,
@@ -46,6 +47,15 @@ from app.report_graph.models import REPORT_GRAPH_TABLE_NAMES
 
 
 class ControlDatabaseBootstrapTest(unittest.TestCase):
+    def test_mysql_pool_capacity_handles_long_agent_turns(self) -> None:
+        options = _engine_options("mysql+pymysql://user:secret@db/example")
+
+        self.assertGreaterEqual(options["pool_size"], 20)
+        self.assertGreaterEqual(options["max_overflow"], 40)
+        self.assertEqual(options["pool_timeout"], 30)
+        self.assertEqual(options["pool_recycle"], 1800)
+        self.assertTrue(options["pool_use_lifo"])
+
     def test_mariadb_approval_encryption_column_migration_is_valid(self) -> None:
         statements: list[str] = []
 
