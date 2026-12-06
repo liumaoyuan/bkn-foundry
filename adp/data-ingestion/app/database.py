@@ -282,6 +282,7 @@ def init_database() -> None:
             from .models import (
                 AgentBatchItem,
                 AgentBatchPlan,
+                AgentSession,
                 PipelineExecution,
                 utc_now,
             )
@@ -326,6 +327,15 @@ def init_database() -> None:
                         },
                         synchronize_session=False,
                     )
+                space_db.query(AgentSession).filter(
+                    AgentSession.status == "running"
+                ).update(
+                    {
+                        AgentSession.status: "failed",
+                        AgentSession.updated_at: utc_now(),
+                    },
+                    synchronize_session=False,
+                )
                 space_db.commit()
             finally:
                 space_db.close()
@@ -702,11 +712,43 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
     """Add report-graph columns introduced after the initial schema."""
     inspector = inspect(target_engine)
     additions = {
-        "report_graph_entity_mention": ("attributes_json", "JSON"),
-        "report_graph_event": ("attributes_json", "JSON"),
+        "report_graph_entity_mention": (
+            "attributes_json",
+            "JSON NULL",
+            "'{}'",
+        ),
+        "report_graph_event": (
+            "attributes_json",
+            "JSON NULL",
+            "'{}'",
+        ),
+        "report_graph_outbox": (
+            "projection_version",
+            "VARCHAR(64) NOT NULL DEFAULT 'live'",
+            "'live'",
+        ),
+        "report_graph_sync_state": (
+            "projection_version",
+            "VARCHAR(64) NOT NULL DEFAULT 'live'",
+            "'live'",
+        ),
+        "report_graph_dead_letter": (
+            "projection_version",
+            "VARCHAR(64) NOT NULL DEFAULT 'live'",
+            "'live'",
+        ),
+        "report_graph_projection_version": (
+            "resource_id",
+            "VARCHAR(160) NOT NULL DEFAULT ''",
+            "''",
+        ),
     }
     with target_engine.begin() as connection:
-        for table_name, (column_name, column_type) in additions.items():
+        for table_name, (
+            column_name,
+            column_type,
+            default_sql,
+        ) in additions.items():
             if not inspector.has_table(table_name):
                 continue
             columns = {
@@ -718,15 +760,103 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
             connection.execute(
                 text(
                     f"ALTER TABLE {table_name} "
-                    f"ADD COLUMN {column_name} {column_type} NULL"
+                    f"ADD COLUMN {column_name} {column_type}"
                 )
             )
             connection.execute(
                 text(
-                    f"UPDATE {table_name} SET {column_name} = '{{}}' "
+                    f"UPDATE {table_name} SET {column_name} = {default_sql} "
                     f"WHERE {column_name} IS NULL"
                 )
             )
+        _ensure_versioned_unique_index(
+            connection,
+            target_engine,
+            table_name="report_graph_outbox",
+            constraint_name="uq_report_graph_outbox_version",
+            columns=(
+                "space_id",
+                "projection_version",
+                "aggregate_type",
+                "aggregate_id",
+                "version",
+            ),
+        )
+        _ensure_versioned_unique_index(
+            connection,
+            target_engine,
+            table_name="report_graph_sync_state",
+            constraint_name="uq_report_graph_sync_aggregate",
+            columns=(
+                "space_id",
+                "projection_version",
+                "aggregate_type",
+                "aggregate_id",
+            ),
+        )
+        _ensure_versioned_unique_index(
+            connection,
+            target_engine,
+            table_name="report_graph_projection_version",
+            constraint_name="uq_report_graph_projection_space_version",
+            columns=("space_id", "version"),
+        )
+
+
+def _ensure_versioned_unique_index(
+    connection,
+    target_engine: Engine,
+    *,
+    table_name: str,
+    constraint_name: str,
+    columns: tuple[str, ...],
+) -> None:
+    inspector = inspect(target_engine)
+    if not inspector.has_table(table_name):
+        return
+    existing_columns: tuple[str, ...] = ()
+    existing_kind = ""
+    for item in inspector.get_unique_constraints(table_name):
+        if item.get("name") == constraint_name:
+            existing_columns = tuple(item.get("column_names") or ())
+            existing_kind = "constraint"
+            break
+    if not existing_kind:
+        for item in inspector.get_indexes(table_name):
+            if item.get("name") == constraint_name:
+                existing_columns = tuple(item.get("column_names") or ())
+                existing_kind = "index"
+                break
+    if existing_columns == columns:
+        return
+    if existing_columns:
+        if target_engine.dialect.name in {"mysql", "mariadb"}:
+            connection.execute(
+                text(
+                    f"ALTER TABLE {table_name} "
+                    f"DROP INDEX {constraint_name}"
+                )
+            )
+        elif (
+            target_engine.dialect.name == "postgresql"
+            and existing_kind == "constraint"
+        ):
+            connection.execute(
+                text(
+                    f"ALTER TABLE {table_name} "
+                    f"DROP CONSTRAINT {constraint_name}"
+                )
+            )
+        elif target_engine.dialect.name == "postgresql":
+            connection.execute(text(f"DROP INDEX {constraint_name}"))
+        else:
+            return
+    connection.execute(
+        text(
+            f"CREATE UNIQUE INDEX {constraint_name} "
+            f"ON {table_name} ({', '.join(columns)})"
+        )
+    )
 
 
 def _ensure_agent_session_columns(target_engine: Engine) -> None:

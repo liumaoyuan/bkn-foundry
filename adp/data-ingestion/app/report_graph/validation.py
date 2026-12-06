@@ -106,6 +106,25 @@ def validate_bundle(bundle: ExtractionBundle) -> list[ValidationIssue]:
                     target_id=relation.relation_id,
                 )
             )
+        if relation.evidence.char_end <= relation.evidence.char_start:
+            issues.append(
+                ValidationIssue(
+                    "RELATION_EVIDENCE_INVALID",
+                    "关系提及证据跨度无效。",
+                    target_id=relation.relation_id,
+                )
+            )
+        if (
+            relation.speaker_mention_id is not None
+            and relation.speaker_mention_id not in mention_ids
+        ):
+            issues.append(
+                ValidationIssue(
+                    "RELATION_SPEAKER_MISSING",
+                    "关系来源说话者提及不存在。",
+                    target_id=relation.relation_id,
+                )
+            )
     for event in bundle.events:
         if any(item not in relation_ids for item in event.relation_ids):
             issues.append(
@@ -120,6 +139,33 @@ def validate_bundle(bundle: ExtractionBundle) -> list[ValidationIssue]:
                 ValidationIssue(
                     "EVENT_PARTICIPANT_MISSING",
                     "事件参与者提及不存在。",
+                    target_id=event.event_id,
+                )
+            )
+        if (
+            event.location_mention_id is not None
+            and event.location_mention_id not in mention_ids
+        ):
+            issues.append(
+                ValidationIssue(
+                    "EVENT_LOCATION_MISSING",
+                    "事件地点提及不存在。",
+                    target_id=event.event_id,
+                )
+            )
+        if not event.evidence.quote:
+            issues.append(
+                ValidationIssue(
+                    "EVENT_EVIDENCE_MISSING",
+                    "事件缺少原文证据。",
+                    target_id=event.event_id,
+                )
+            )
+        if event.evidence.char_end <= event.evidence.char_start:
+            issues.append(
+                ValidationIssue(
+                    "EVENT_EVIDENCE_INVALID",
+                    "事件证据跨度无效。",
                     target_id=event.event_id,
                 )
             )

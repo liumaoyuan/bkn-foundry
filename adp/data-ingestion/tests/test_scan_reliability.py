@@ -133,6 +133,88 @@ class ScanReliabilityTest(unittest.TestCase):
         self.db.commit()
         return source, job
 
+    def test_startup_reset_finishes_interrupted_scan_runs(self) -> None:
+        dataset = self._dataset("startup-reset")
+        source, job = self._local_job(dataset)
+        job.status = "running"
+        scan_run = AutoScanRun(
+            job_id=job.id,
+            source_id=source.id,
+            scope=str(self.root),
+            status="running",
+        )
+        self.db.add(scan_run)
+        self.db.commit()
+
+        AutoScanScheduler._reset_interrupted_jobs()
+
+        self.db.expire_all()
+        refreshed_job = self.db.get(AutoScanJob, job.id)
+        refreshed_run = self.db.get(AutoScanRun, scan_run.id)
+        self.assertEqual(refreshed_job.status, "error")
+        self.assertIn("服务重启", refreshed_job.last_error)
+        self.assertEqual(refreshed_run.status, "failed")
+        self.assertIn("服务重启", refreshed_run.error_message)
+        self.assertIsNotNone(refreshed_run.finished_at)
+
+    def test_unreadable_local_file_does_not_block_other_files(self) -> None:
+        broken = self.root / "broken.csv"
+        good = self.root / "good.csv"
+        broken.write_text("id,value\n1,broken\n", encoding="utf-8")
+        good.write_text("id,value\n2,good\n", encoding="utf-8")
+        dataset = self._dataset("unreadable-file")
+        source, job = self._local_job(dataset)
+        scan_run = AutoScanScheduler._begin_scan_run(
+            self.db,
+            job,
+            str(self.root),
+        )
+        assert scan_run is not None
+        real_read_bytes = Path.read_bytes
+
+        def read_bytes(path: Path) -> bytes:
+            if path.name == broken.name:
+                raise PermissionError("file is locked")
+            return real_read_bytes(path)
+
+        with (
+            patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(self.root)]),
+            patch.object(Path, "read_bytes", read_bytes),
+        ):
+            AutoScanScheduler()._scan_local(
+                self.db,
+                job,
+                source,
+                "default",
+                scan_run=scan_run,
+            )
+        AutoScanScheduler._finish_scan_run(self.db, scan_run)
+        self.db.expire_all()
+
+        self.db.refresh(dataset)
+        records = sample_dedicated_records(
+            self.db.get_bind(),
+            dataset.physical_table,
+            limit=10,
+        )
+        self.assertEqual(
+            {record["payload"]["value"] for record in records},
+            {"good"},
+        )
+        failed_events = list(
+            self.db.scalars(
+                select(AutoScanEvent).where(
+                    AutoScanEvent.scan_run_id == scan_run.id,
+                    AutoScanEvent.change_type == "failed",
+                )
+            )
+        )
+        self.assertEqual(
+            [event.item_name for event in failed_events],
+            ["broken.csv"],
+        )
+        self.assertIn("file is locked", job.last_error)
+
     def test_same_content_at_different_paths_keeps_both_sources(self) -> None:
         (self.root / "a.csv").write_text("id,value\n1,same\n", encoding="utf-8")
         (self.root / "b.csv").write_text("id,value\n1,same\n", encoding="utf-8")

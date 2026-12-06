@@ -14,6 +14,7 @@ from .graph_projection import (
     GraphProjectionAdapter,
     GraphProjectionError,
     assertion_projection_payload,
+    current_projection_version,
     entity_projection_payload,
     outbox_event,
     reconcile,
@@ -644,6 +645,11 @@ def list_entities(
     report_id: str = "",
     include_attributes: bool = False,
 ) -> dict[str, Any]:
+    visible = _report_ids_from_clause(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+    )
     statement = select(Entity).where(
         Entity.space_id == space_id,
         Entity.deleted_at.is_(None),
@@ -667,6 +673,7 @@ def list_entities(
             report_id=report_id,
             viewer=viewer,
         )
+        visible = {report_id}
         statement = statement.where(
             Entity.id.in_(
                 select(EntityMention.entity_id).where(
@@ -676,11 +683,6 @@ def list_entities(
             )
         )
     else:
-        visible = _report_ids_from_clause(
-            db,
-            space_id=space_id,
-            viewer=viewer,
-        )
         if visible is not None:
             statement = statement.where(
                 Entity.id.in_(
@@ -710,19 +712,34 @@ def list_entities(
                 .limit(50)
             ).all()
         )
+        mention_count_filters = [
+            EntityMention.entity_id == entity.id,
+        ]
+        relation_count_filters = [
+            Assertion.space_id == space_id,
+            or_(
+                Assertion.subject_entity_id == entity.id,
+                Assertion.object_entity_id == entity.id,
+            ),
+        ]
+        if visible is not None:
+            mention_count_filters.append(
+                EntityMention.report_id.in_(visible)
+            )
+            relation_count_filters.append(
+                Assertion.report_version_id.in_(
+                    select(ReportVersion.id).where(
+                        ReportVersion.report_id.in_(visible)
+                    )
+                )
+            )
         source_report_count = db.scalar(
             select(func.count(func.distinct(EntityMention.report_id))).where(
-                EntityMention.entity_id == entity.id
+                *mention_count_filters
             )
         ) or 0
         relation_count = db.scalar(
-            select(func.count(Assertion.id)).where(
-                Assertion.space_id == space_id,
-                or_(
-                    Assertion.subject_entity_id == entity.id,
-                    Assertion.object_entity_id == entity.id,
-                ),
-            )
+            select(func.count(Assertion.id)).where(*relation_count_filters)
         ) or 0
         entry = {
                 "id": entity.id,
@@ -777,16 +794,25 @@ def entity_detail(
     )
     if visible is not None and not mentions and entity.status != "merged":
         raise LookupError("实体不存在")
+    assertion_filters = [
+        Assertion.space_id == space_id,
+        or_(
+            Assertion.subject_entity_id == entity.id,
+            Assertion.object_entity_id == entity.id,
+        ),
+    ]
+    if visible is not None:
+        assertion_filters.append(
+            Assertion.report_version_id.in_(
+                select(ReportVersion.id).where(
+                    ReportVersion.report_id.in_(visible)
+                )
+            )
+        )
     assertions = list(
         db.scalars(
             select(Assertion)
-            .where(
-                Assertion.space_id == space_id,
-                or_(
-                    Assertion.subject_entity_id == entity.id,
-                    Assertion.object_entity_id == entity.id,
-                ),
-            )
+            .where(*assertion_filters)
             .order_by(Assertion.occurred_at.desc())
             .limit(200)
         ).all()
@@ -1049,12 +1075,30 @@ def event_detail(
     event = db.get(ReportEvent, event_id)
     if event is None or event.space_id != space_id:
         raise LookupError("事件不存在")
+    visible = _report_ids_from_clause(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+    )
+    assertion_filters = [
+        Assertion.space_id == space_id,
+        Assertion.event_id == event.id,
+    ]
+    if visible is not None:
+        assertion_filters.append(
+            Assertion.report_version_id.in_(
+                select(ReportVersion.id).where(
+                    ReportVersion.report_id.in_(visible)
+                )
+            )
+        )
     assertion = db.scalar(
         select(Assertion).where(
-            Assertion.space_id == space_id,
-            Assertion.event_id == event.id,
+            *assertion_filters,
         ).limit(1)
     )
+    if visible is not None and assertion is None:
+        raise LookupError("事件不存在")
     version = (
         db.get(ReportVersion, assertion.report_version_id)
         if assertion is not None
@@ -1243,7 +1287,14 @@ def subgraph(
                     )
                     if predicate is not None:
                         edge["label"] = predicate.canonical_name
-                status = sync_status(db, space_id=space_id)
+                status = sync_status(
+                    db,
+                    space_id=space_id,
+                    projection_version=current_projection_version(
+                        db,
+                        space_id=space_id,
+                    ),
+                )
                 projected["projection"] = {
                     "lag_seconds": status.lag_seconds,
                     "failed": status.failed + status.dead_letter,
@@ -1541,7 +1592,14 @@ def subgraph(
                 "status": assertion.status,
             }
         )
-    sync = sync_status(db, space_id=space_id)
+    sync = sync_status(
+        db,
+        space_id=space_id,
+        projection_version=current_projection_version(
+            db,
+            space_id=space_id,
+        ),
+    )
     if mode == "evidence":
         graph_edges.extend(evidence_edges)
     return {
@@ -1989,9 +2047,11 @@ def _parse_datetime(value: str) -> datetime:
 
 
 def _queue_entity(db: Session, entity: Entity, *, space_id: str) -> None:
+    projection_version = current_projection_version(db, space_id=space_id)
     db.add(
         outbox_event(
             space_id=space_id,
+            projection_version=projection_version,
             aggregate_type="entity",
             aggregate_id=entity.id,
             operation="upsert",
@@ -2002,9 +2062,11 @@ def _queue_entity(db: Session, entity: Entity, *, space_id: str) -> None:
 
 
 def _queue_event(db: Session, event: ReportEvent, *, space_id: str) -> None:
+    projection_version = current_projection_version(db, space_id=space_id)
     db.add(
         outbox_event(
             space_id=space_id,
+            projection_version=projection_version,
             aggregate_type="event",
             aggregate_id=event.id,
             operation="upsert",
@@ -2025,9 +2087,11 @@ def _queue_event(db: Session, event: ReportEvent, *, space_id: str) -> None:
 
 
 def _queue_assertion(db: Session, assertion: Assertion, *, space_id: str) -> None:
+    projection_version = current_projection_version(db, space_id=space_id)
     db.add(
         outbox_event(
             space_id=space_id,
+            projection_version=projection_version,
             aggregate_type="assertion",
             aggregate_id=assertion.id,
             operation="upsert",
@@ -2052,9 +2116,11 @@ def _queue_delete(
     aggregate_id: str,
     version: int,
 ) -> None:
+    projection_version = current_projection_version(db, space_id=space_id)
     db.add(
         outbox_event(
             space_id=space_id,
+            projection_version=projection_version,
             aggregate_type=aggregate_type,
             aggregate_id=aggregate_id,
             operation="delete",
@@ -2094,6 +2160,13 @@ def merge_entities(
     )
     if not can_review_report(db, report, viewer):
         raise PermissionError("无权合并该实体")
+    target_report = _find_report_for_target(
+        db,
+        target_type="entity",
+        target_id=target.id,
+    )
+    if not can_review_report(db, target_report, viewer):
+        raise PermissionError("无权访问合并目标实体")
     mentions = list(
         db.scalars(
             select(EntityMention).where(
@@ -2472,13 +2545,23 @@ def update_term(
 
 
 def sync_overview(db: Session, *, space_id: str) -> dict[str, Any]:
-    status = sync_status(db, space_id=space_id)
+    projection_version = current_projection_version(
+        db,
+        space_id=space_id,
+    )
+    status = sync_status(
+        db,
+        space_id=space_id,
+        projection_version=projection_version,
+    )
     return {
         **status.__dict__,
+        "active_projection_version": projection_version,
         "projection_versions": [
             {
                 "id": item.id,
                 "version": item.version,
+                "resource_id": item.resource_id,
                 "status": item.status,
                 "summary": item.summary or {},
                 "error": item.error,
@@ -2500,6 +2583,7 @@ def list_dead_letters(
     db: Session,
     *,
     space_id: str,
+    projection_version: str = "",
     page: int,
     page_size: int,
 ) -> dict[str, Any]:
@@ -2507,12 +2591,17 @@ def list_dead_letters(
         GraphDeadLetter.space_id == space_id,
         GraphDeadLetter.replayed.is_(False),
     ]
+    if projection_version:
+        filters.append(
+            GraphDeadLetter.projection_version == projection_version
+        )
     total = db.scalar(
         select(func.count(GraphDeadLetter.id)).where(*filters)
     ) or 0
     entries = [
         {
             "id": item.id,
+            "projection_version": item.projection_version,
             "outbox_id": item.outbox_id,
             "aggregate_type": item.aggregate_type,
             "aggregate_id": item.aggregate_id,
@@ -2538,7 +2627,14 @@ def list_dead_letters(
 
 
 def reconcile_projection(db: Session, *, space_id: str) -> dict[str, Any]:
-    return reconcile(db, space_id=space_id)
+    return reconcile(
+        db,
+        space_id=space_id,
+        projection_version=current_projection_version(
+            db,
+            space_id=space_id,
+        ),
+    )
 
 
 def list_audit_logs(
@@ -2676,6 +2772,19 @@ def create_hard_case(
             report_id=payload.report_id,
             viewer=viewer,
         )
+    else:
+        try:
+            report = _find_report_for_target(
+                db,
+                target_type=payload.target_type,
+                target_id=payload.target_id,
+            )
+        except LookupError:
+            report = None
+        if report is not None:
+            if report.space_id != space_id:
+                raise PermissionError("无权访问该困难样本目标")
+            ensure_report_visible(db, report, viewer)
     hard_case = HardCase(
         space_id=space_id,
         report_id=payload.report_id,
@@ -2755,6 +2864,24 @@ def resolve_hard_case(
     hard_case = db.get(HardCase, hard_case_id)
     if hard_case is None or hard_case.space_id != space_id:
         raise LookupError("困难样本不存在")
+    report = (
+        db.get(Report, hard_case.report_id)
+        if hard_case.report_id
+        else None
+    )
+    if report is None:
+        try:
+            report = _find_report_for_target(
+                db,
+                target_type=hard_case.target_type,
+                target_id=hard_case.target_id,
+            )
+        except LookupError:
+            report = None
+    if report is not None:
+        if report.space_id != space_id:
+            raise PermissionError("无权解决该困难样本")
+        ensure_report_visible(db, report, viewer)
     hard_case.status = "resolved"
     hard_case.resolved_at = utc_now()
     audit(

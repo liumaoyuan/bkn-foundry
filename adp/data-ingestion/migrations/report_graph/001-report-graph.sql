@@ -590,6 +590,7 @@ CREATE TABLE IF NOT EXISTS report_graph_review_decision (
 CREATE TABLE IF NOT EXISTS report_graph_outbox (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  projection_version VARCHAR(64) NOT NULL DEFAULT 'live',
   aggregate_type VARCHAR(32) NOT NULL,
   aggregate_id VARCHAR(32) NOT NULL,
   operation VARCHAR(24) NOT NULL,
@@ -606,12 +607,13 @@ CREATE TABLE IF NOT EXISTS report_graph_outbox (
   processed_at DATETIME NULL,
   PRIMARY KEY (id),
   CONSTRAINT uq_report_graph_outbox_version
-    UNIQUE (space_id, aggregate_type, aggregate_id, version)
+    UNIQUE (space_id, projection_version, aggregate_type, aggregate_id, version)
 );
 
 CREATE TABLE IF NOT EXISTS report_graph_sync_state (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  projection_version VARCHAR(64) NOT NULL DEFAULT 'live',
   aggregate_type VARCHAR(32) NOT NULL,
   aggregate_id VARCHAR(32) NOT NULL,
   synced_version INTEGER NOT NULL,
@@ -622,12 +624,13 @@ CREATE TABLE IF NOT EXISTS report_graph_sync_state (
   updated_at DATETIME NOT NULL,
   PRIMARY KEY (id),
   CONSTRAINT uq_report_graph_sync_aggregate
-    UNIQUE (space_id, aggregate_type, aggregate_id)
+    UNIQUE (space_id, projection_version, aggregate_type, aggregate_id)
 );
 
 CREATE TABLE IF NOT EXISTS report_graph_dead_letter (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  projection_version VARCHAR(64) NOT NULL DEFAULT 'live',
   outbox_id VARCHAR(32) NOT NULL,
   aggregate_type VARCHAR(32) NOT NULL,
   aggregate_id VARCHAR(32) NOT NULL,
@@ -648,13 +651,16 @@ CREATE TABLE IF NOT EXISTS report_graph_projection_version (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
   version VARCHAR(64) NOT NULL,
+  resource_id VARCHAR(160) NOT NULL,
   status VARCHAR(24) NOT NULL,
   summary JSON NOT NULL,
   error TEXT NOT NULL,
   started_at DATETIME NOT NULL,
   activated_at DATETIME NULL,
   finished_at DATETIME NULL,
-  PRIMARY KEY (id)
+  PRIMARY KEY (id),
+  CONSTRAINT uq_report_graph_projection_space_version
+    UNIQUE (space_id, version)
 );
 
 CREATE TABLE IF NOT EXISTS report_graph_term_lexicon (

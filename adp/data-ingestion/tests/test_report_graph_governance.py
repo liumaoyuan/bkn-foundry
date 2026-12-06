@@ -10,6 +10,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import httpx
+from fastapi import HTTPException
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -28,6 +29,7 @@ from app.report_graph.models import (
     EventAlignment,
     ExtractionRun,
     Report,
+    ReportAcl,
     ReportEvent,
     ReportVersion,
     TermLexicon,
@@ -35,13 +37,17 @@ from app.report_graph.models import (
 from app.report_graph.repository import (
     create_hard_case,
     decide_review,
+    entity_detail,
     list_hard_cases,
+    list_entities,
+    list_reports,
     report_acls,
     resolve_hard_case,
     set_report_acl,
     merge_entities,
     split_entity,
 )
+from app.report_graph.router import _lookup_error
 from app.report_graph.schemas import (
     EntityMergeRequest,
     EntitySplitRequest,
@@ -50,7 +56,12 @@ from app.report_graph.schemas import (
     ReportIngestOptions,
     ReviewRequest,
 )
-from app.report_graph.security import Viewer, can_view_report
+from app.report_graph.security import (
+    Viewer,
+    can_export_report,
+    can_view_report,
+    visible_report_ids,
+)
 from app.report_graph.service import (
     create_report_run,
     process_extraction_run,
@@ -139,6 +150,7 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             ),
         )
         self.assertTrue(can_view_report(self.db, report, reader))
+        self.assertTrue(can_export_report(self.db, report, reader))
         entries = report_acls(
             self.db,
             space_id=SPACE_ID,
@@ -146,6 +158,224 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             report_id=report.id,
         )
         self.assertIn("reader", {item["subject"] for item in entries})
+
+    def test_same_content_is_not_reused_across_report_owners(self) -> None:
+        save_patch, read_patch = self._storage_context()
+        other = Viewer(subject="other-owner")
+        with save_patch, read_patch:
+            first = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="same.txt",
+                content=CONTENT,
+                options=ReportIngestOptions(
+                    title="第一份",
+                    issued_at=ANCHOR,
+                    classification="internal",
+                ),
+                viewer=OWNER,
+            )
+            process_extraction_run(
+                self.db,
+                run_id=first.run.id,
+                space_id=SPACE_ID,
+            )
+            second = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="same.txt",
+                content=CONTENT,
+                options=ReportIngestOptions(
+                    title="第二份",
+                    issued_at=ANCHOR,
+                    classification="secret",
+                    security_scope="restricted",
+                ),
+                viewer=other,
+            )
+
+        self.assertFalse(second.reused)
+        self.assertNotEqual(second.report.id, first.report.id)
+        self.assertEqual(second.report.owner_subject, "other-owner")
+        first_report = self.db.get(Report, first.report.id)
+        self.assertEqual(first_report.owner_subject, OWNER.subject)
+        self.assertEqual(first_report.classification, "internal")
+
+    def test_missing_stored_source_maps_to_not_found(self) -> None:
+        error = _lookup_error(FileNotFoundError("missing"))
+        self.assertEqual(error.status_code, 404)
+
+    def test_acl_requires_export_permission_for_source_download(self) -> None:
+        created, _ = self._ingest()
+        report = self.db.get(Report, created.report.id)
+        reader = Viewer(subject="view-only-reader")
+        set_report_acl(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=OWNER,
+            report_id=report.id,
+            payload=ReportAclRequest(
+                subject="view-only-reader",
+                can_view=True,
+                can_review=False,
+                can_export=False,
+            ),
+        )
+        self.assertTrue(can_view_report(self.db, report, reader))
+        self.assertFalse(can_export_report(self.db, report, reader))
+
+    def test_unrestricted_reports_remain_visible_when_other_acls_exist(
+        self,
+    ) -> None:
+        restricted, _ = self._ingest(
+            CONTENT,
+            filename="restricted.txt",
+        )
+        public, _ = self._ingest(
+            (
+                "今日上午，东海舰队所属舰艇在东海海域执行巡逻任务。"
+            ).encode("utf-8"),
+            filename="public.txt",
+        )
+        reader = Viewer(subject="reader")
+        set_report_acl(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=OWNER,
+            report_id=restricted.report.id,
+            payload=ReportAclRequest(
+                subject="reader",
+                can_view=True,
+                can_review=False,
+                can_export=False,
+            ),
+        )
+        public_acl = self.db.scalar(
+            select(ReportAcl).where(
+                ReportAcl.report_id == public.report.id,
+            )
+        )
+        self.assertIsNotNone(public_acl)
+        self.db.delete(public_acl)
+        self.db.commit()
+
+        visible = visible_report_ids(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=reader,
+        )
+        self.assertEqual(
+            visible,
+            {restricted.report.id, public.report.id},
+        )
+        listed = list_reports(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=reader,
+            page=1,
+            page_size=20,
+        )
+        self.assertEqual(
+            {item["id"] for item in listed["entries"]},
+            {restricted.report.id, public.report.id},
+        )
+
+    def test_entity_detail_hides_assertions_from_restricted_reports(
+        self,
+    ) -> None:
+        visible_report, _ = self._ingest(
+            CONTENT,
+            filename="visible.txt",
+        )
+        hidden_report, _ = self._ingest(
+            (
+                "昨日凌晨，东海舰队下辖第3驱逐舰支队，"
+                "李四调往东海舰队。"
+            ).encode("utf-8"),
+            filename="hidden.txt",
+        )
+        set_report_acl(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=OWNER,
+            report_id=visible_report.report.id,
+            payload=ReportAclRequest(
+                subject="reader",
+                can_view=True,
+                can_review=False,
+                can_export=False,
+            ),
+        )
+        entity = self.db.scalar(
+            select(Entity).where(Entity.canonical_name == "东海舰队")
+        )
+        self.assertIsNotNone(entity)
+        visible_version_ids = set(
+            self.db.scalars(
+                select(ReportVersion.id).where(
+                    ReportVersion.report_id.in_(
+                        {visible_report.report.id}
+                    )
+                )
+            ).all()
+        )
+        hidden_version_ids = set(
+            self.db.scalars(
+                select(ReportVersion.id).where(
+                    ReportVersion.report_id == hidden_report.report.id
+                )
+            ).all()
+        )
+        self.assertTrue(visible_version_ids)
+        self.assertTrue(hidden_version_ids)
+        detail = entity_detail(
+            self.db,
+            space_id=SPACE_ID,
+            entity_id=entity.id,
+            viewer=Viewer(subject="reader"),
+        )
+        returned_ids = {item["id"] for item in detail["assertions"]}
+        visible_assertion_ids = set(
+            self.db.scalars(
+                select(Assertion.id).where(
+                    Assertion.report_version_id.in_(visible_version_ids),
+                    (
+                        (Assertion.subject_entity_id == entity.id)
+                        | (Assertion.object_entity_id == entity.id)
+                    ),
+                )
+            ).all()
+        )
+        hidden_assertion_ids = set(
+            self.db.scalars(
+                select(Assertion.id).where(
+                    Assertion.report_version_id.in_(hidden_version_ids),
+                    (
+                        (Assertion.subject_entity_id == entity.id)
+                        | (Assertion.object_entity_id == entity.id)
+                    ),
+                )
+            ).all()
+        )
+        self.assertTrue(hidden_assertion_ids)
+        self.assertEqual(returned_ids, visible_assertion_ids)
+        self.assertFalse(returned_ids & hidden_assertion_ids)
+
+        entry = next(
+            item
+            for item in list_entities(
+                self.db,
+                space_id=SPACE_ID,
+                viewer=Viewer(subject="reader"),
+                page=1,
+                page_size=100,
+            )["entries"]
+            if item["id"] == entity.id
+        )
+        self.assertEqual(
+            entry["relation_count"],
+            len(visible_assertion_ids),
+        )
 
     def test_hard_case_library_create_and_resolve(self) -> None:
         created, _ = self._ingest()
@@ -176,6 +406,29 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             hard_case_id=hard_case["id"],
         )
         self.assertEqual(resolved["status"], "resolved")
+
+    def test_hard_case_cannot_resolve_hidden_report(self) -> None:
+        created, _ = self._ingest()
+        entity = self.db.scalar(select(Entity).limit(1))
+        hard_case = create_hard_case(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=OWNER,
+            payload=HardCaseRequest(
+                report_id=created.report.id,
+                target_type="entity",
+                target_id=entity.id,
+                reason="受限报文困难样本",
+            ),
+        )
+        with self.assertRaises(HTTPException) as raised:
+            resolve_hard_case(
+                self.db,
+                space_id=SPACE_ID,
+                viewer=Viewer(subject="reader"),
+                hard_case_id=hard_case["id"],
+            )
+        self.assertEqual(raised.exception.status_code, 403)
 
     def test_periodic_review_correction_creates_term_history(self) -> None:
         _, _ = self._ingest()
@@ -532,6 +785,62 @@ class ReportGraphGovernanceTest(unittest.TestCase):
                 )
             )
         )
+
+    def test_entity_merge_rejects_hidden_target(self) -> None:
+        first, _ = self._ingest(
+            CONTENT,
+            filename="source.txt",
+        )
+        second, _ = self._ingest(
+            (
+                "今日上午，海军航空兵某部在东海机场执行侦察任务。"
+            ).encode("utf-8"),
+            filename="hidden-target.txt",
+        )
+        hidden_acl = self.db.scalar(
+            select(ReportAcl).where(
+                ReportAcl.report_id == second.report.id,
+                ReportAcl.subject == OWNER.subject,
+            )
+        )
+        self.assertIsNotNone(hidden_acl)
+        second_report = self.db.get(Report, second.report.id)
+        second_report.owner_subject = "other-owner"
+        hidden_acl.can_view = False
+        hidden_acl.can_review = False
+        self.db.commit()
+        source_entity = self.db.scalar(
+            select(Entity)
+            .join(EntityMention, EntityMention.entity_id == Entity.id)
+            .where(EntityMention.report_id == first.report.id)
+            .limit(1)
+        )
+        visible_entity_ids = select(EntityMention.entity_id).where(
+            EntityMention.report_id == first.report.id
+        )
+        target_entity = self.db.scalar(
+            select(Entity)
+            .join(EntityMention, EntityMention.entity_id == Entity.id)
+            .where(
+                EntityMention.report_id == second.report.id,
+                Entity.id.not_in(visible_entity_ids),
+            )
+            .limit(1)
+        )
+        self.assertIsNotNone(source_entity)
+        self.assertIsNotNone(target_entity)
+
+        with self.assertRaises(PermissionError):
+            merge_entities(
+                self.db,
+                space_id=SPACE_ID,
+                viewer=OWNER,
+                payload=EntityMergeRequest(
+                    source_entity_id=source_entity.id,
+                    target_entity_id=target_entity.id,
+                    reason="越权合并测试",
+                ),
+            )
 
     def test_event_alignment_links_same_event_across_reports(self) -> None:
         self._ingest(

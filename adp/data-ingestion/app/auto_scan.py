@@ -159,6 +159,16 @@ class AutoScanScheduler:
             db = None
             try:
                 db = session_for_space(space.id)
+                db.query(AutoScanRun).filter(
+                    AutoScanRun.status == "running"
+                ).update(
+                    {
+                        AutoScanRun.status: "failed",
+                        AutoScanRun.error_message: "服务重启导致扫描执行中断",
+                        AutoScanRun.finished_at: utc_now(),
+                    },
+                    synchronize_session=False,
+                )
                 db.query(AutoScanJob).filter(
                     AutoScanJob.status == "running"
                 ).update(
@@ -548,7 +558,25 @@ class AutoScanScheduler:
             source_object = str(resolved_path)
             active_source_objects.add(source_object)
             visited += 1
-            stat_before = resolved_path.stat()
+            try:
+                stat_before = resolved_path.stat()
+            except OSError as error:
+                attempted += 1
+                job.last_error = (
+                    f"{resolved_path.name}: {type(error).__name__}: {error}"
+                )
+                self._record_event(
+                    db,
+                    scan_run,
+                    item_type="file",
+                    item_name=resolved_path.name,
+                    source_identity=source_object,
+                    change_type="failed",
+                    status="failed",
+                    message=job.last_error,
+                )
+                db.commit()
+                continue
             metadata_unchanged = self._metadata_unchanged(
                 job,
                 item_key,
@@ -574,7 +602,26 @@ class AutoScanScheduler:
                     },
                 )
                 continue
-            if not self._file_is_stable(resolved_path):
+            try:
+                stable = self._file_is_stable(resolved_path)
+            except OSError as error:
+                attempted += 1
+                job.last_error = (
+                    f"{resolved_path.name}: {type(error).__name__}: {error}"
+                )
+                self._record_event(
+                    db,
+                    scan_run,
+                    item_type="file",
+                    item_name=resolved_path.name,
+                    source_identity=source_object,
+                    change_type="failed",
+                    status="failed",
+                    message=job.last_error,
+                )
+                db.commit()
+                continue
+            if not stable:
                 self._record_event(
                     db,
                     scan_run,
@@ -586,7 +633,25 @@ class AutoScanScheduler:
                     message="文件仍在写入，本轮跳过。",
                 )
                 continue
-            content = resolved_path.read_bytes()
+            try:
+                content = resolved_path.read_bytes()
+            except OSError as error:
+                attempted += 1
+                job.last_error = (
+                    f"{resolved_path.name}: {type(error).__name__}: {error}"
+                )
+                self._record_event(
+                    db,
+                    scan_run,
+                    item_type="file",
+                    item_name=resolved_path.name,
+                    source_identity=source_object,
+                    change_type="failed",
+                    status="failed",
+                    message=job.last_error,
+                )
+                db.commit()
+                continue
             digest = hashlib.sha256(content).hexdigest()
             if self._already_seen(job, item_key, digest):
                 self._mark_file_metadata(
@@ -769,8 +834,26 @@ class AutoScanScheduler:
                             status="skipped",
                         )
                         continue
-                    with client.open(full_path, "rb") as handle:
-                        content = handle.read()
+                    try:
+                        with client.open(full_path, "rb") as handle:
+                            content = handle.read()
+                    except Exception as error:
+                        attempted += 1
+                        job.last_error = (
+                            f"{filename}: {type(error).__name__}: {error}"
+                        )
+                        self._record_event(
+                            db,
+                            scan_run,
+                            item_type="file",
+                            item_name=filename,
+                            source_identity=full_path,
+                            change_type="failed",
+                            status="failed",
+                            message=job.last_error,
+                        )
+                        db.commit()
+                        continue
                     digest = hashlib.sha256(content).hexdigest()
                     if self._already_seen(job, item_key, digest):
                         self._mark_file_metadata(
@@ -931,9 +1014,27 @@ class AutoScanScheduler:
                             status="skipped",
                         )
                         continue
-                    buffer = io.BytesIO()
-                    ftp.retrbinary(f"RETR {full_path}", buffer.write)
-                    content = buffer.getvalue()
+                    try:
+                        buffer = io.BytesIO()
+                        ftp.retrbinary(f"RETR {full_path}", buffer.write)
+                        content = buffer.getvalue()
+                    except Exception as error:
+                        attempted += 1
+                        job.last_error = (
+                            f"{filename}: {type(error).__name__}: {error}"
+                        )
+                        self._record_event(
+                            db,
+                            scan_run,
+                            item_type="file",
+                            item_name=filename,
+                            source_identity=full_path,
+                            change_type="failed",
+                            status="failed",
+                            message=job.last_error,
+                        )
+                        db.commit()
+                        continue
                     digest = hashlib.sha256(content).hexdigest()
                     if self._already_seen(job, item_key, digest):
                         self._mark_file_metadata(

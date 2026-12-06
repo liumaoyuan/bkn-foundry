@@ -136,6 +136,98 @@ class CatalogReconciliationTest(unittest.IsolatedAsyncioTestCase):
             <= SPACE_TABLE_NAMES
         )
 
+    async def test_incomplete_discovery_does_not_disable_stale_resources(
+        self,
+    ) -> None:
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            path = request.url.path
+            if path.endswith("/catalogs") and request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={
+                        "entries": [
+                            {
+                                "id": "catalog-bkn",
+                                "connector_type": "mysql",
+                            }
+                        ]
+                    },
+                )
+            if path.endswith("/catalogs/catalog-bkn") and request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={
+                        "entries": [
+                            {
+                                "id": "catalog-bkn",
+                                "name": "bkn",
+                                "enabled": True,
+                                "update_time": 9,
+                                "connector_type": "mysql",
+                                "connector_config": {
+                                    "database": "bkn",
+                                    "host": "db.example.com",
+                                    "port": 3306,
+                                },
+                            }
+                        ]
+                    },
+                )
+            if path.endswith("/catalogs/catalog-bkn") and request.method == "PUT":
+                return httpx.Response(204)
+            if path.endswith("/catalogs/catalog-bkn/discover"):
+                return httpx.Response(200, json={"id": "task-failed"})
+            if path.endswith("/discover-tasks/task-failed"):
+                return httpx.Response(200, json={"entries": [{"status": "failed"}]})
+            if path.endswith("/resources") and request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={
+                        "entries": [
+                            {"id": "internal-1", "name": "datasets"},
+                            {"id": "stale-1", "name": "orders", "status": "stale"},
+                        ]
+                    },
+                )
+            if path.endswith("/disable"):
+                return httpx.Response(204)
+            return httpx.Response(404)
+
+        space = DataSpace(
+            id="space-1",
+            name="Default",
+            slug="default",
+            database_url_encrypted=encrypt_secret(
+                "mysql+pymysql://reader:secret@db.example.com:3306/bkn"
+            ),
+            database_label="mysql://db.example.com:3306/bkn",
+        )
+        result = await sync_space_catalog(
+            space,
+            access_token="token",
+            gateway_url="http://gateway.test",
+            transport=httpx.MockTransport(handler),
+        )
+
+        self.assertTrue(result["discovery_started"])
+        self.assertFalse(result["discovery_completed"])
+        self.assertEqual(result["disabled_internal"], 1)
+        self.assertEqual(result["disabled_stale"], 0)
+        disabled_paths = {
+            request.url.path
+            for request in requests
+            if request.url.path.endswith("/disable")
+        }
+        self.assertEqual(
+            disabled_paths,
+            {
+                "/api/vega-backend/v1/resources/internal-1/disable",
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,11 +34,15 @@ from .evaluation import (
 )
 from .graph_projection import (
     activate_projection_version,
+    active_projection_version,
     BKNRestGraphProjectionAdapter,
+    current_projection_version,
     GraphProjectionAdapter,
+    OutboxProcessResult,
     process_outbox,
     rebuild_projection,
     replay_dead_letter,
+    stage_projection_delta,
 )
 from .lexicon import PREDICATE_ALIASES, predicate_surfaces
 from .model_adapter import (
@@ -101,7 +105,11 @@ from .schemas import (
     HardCaseRequest,
     ReportIngestOptions,
 )
-from .security import audit, viewer_from_request
+from .security import (
+    audit,
+    can_export_report,
+    viewer_from_request,
+)
 from .rules import (
     activate_rule_profile,
     create_rule_profile,
@@ -122,8 +130,25 @@ from .template import PIPELINE_VERSION, REPORT_GRAPH_PIPELINE_TEMPLATE
 router = APIRouter(prefix="/api/report-graph", tags=["report-graph"])
 
 
-def _adapter() -> GraphProjectionAdapter:
-    return BKNRestGraphProjectionAdapter()
+def _adapter(
+    db: Session | None = None,
+    space_id: str = "",
+) -> GraphProjectionAdapter:
+    active = (
+        active_projection_version(db, space_id=space_id)
+        if db is not None and space_id
+        else None
+    )
+    if active is not None:
+        return BKNRestGraphProjectionAdapter(
+            space_id=space_id,
+            projection_version=active.version,
+            resource_id=active.resource_id,
+        )
+    return BKNRestGraphProjectionAdapter(
+        space_id=space_id,
+        projection_version="live",
+    )
 
 
 def _request_access_token(request: Request) -> str:
@@ -171,6 +196,10 @@ async def _read_upload(file: UploadFile) -> bytes:
 
 
 def _lookup_error(error: Exception) -> HTTPException:
+    if isinstance(error, HTTPException):
+        return error
+    if isinstance(error, FileNotFoundError):
+        return HTTPException(status_code=404, detail="原始报文不存在")
     if isinstance(error, LookupError):
         return HTTPException(status_code=404, detail=str(error))
     if isinstance(error, PermissionError):
@@ -710,7 +739,6 @@ def report_timeline(
             report_id=report_id,
             start_at=start_at,
             end_at=end_at,
-            graph_adapter=_adapter(),
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -723,12 +751,19 @@ def report_source(
     db: Session = Depends(get_db),
 ) -> Response:
     try:
+        viewer = viewer_from_request(request)
         report = get_report(
             db,
             space_id=current_space_id(request),
             report_id=report_id,
-            viewer=viewer_from_request(request),
+            viewer=viewer,
         )
+        if not can_export_report(
+            db,
+            report,
+            viewer,
+        ):
+            raise HTTPException(status_code=403, detail="无权导出该报文")
         version = db.get(ReportVersion, report.current_version_id)
         if version is None or not version.source_uri:
             raise LookupError("原始报文不存在")
@@ -901,6 +936,7 @@ def entity_subgraph(
             ],
             start_at=start_at,
             end_at=end_at,
+            graph_adapter=_adapter(db, current_space_id(request)),
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -1200,10 +1236,16 @@ def process_sync(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     viewer = viewer_from_request(request)
+    space_id = current_space_id(request)
+    projection_version = current_projection_version(
+        db,
+        space_id=space_id,
+    )
     result = process_outbox(
         db,
-        _adapter(),
-        space_id=current_space_id(request),
+        _adapter(db, space_id),
+        space_id=space_id,
+        projection_version=projection_version,
         limit=payload.limit,
         worker_id=payload.worker_id,
         max_attempts=payload.max_attempts,
@@ -1278,22 +1320,75 @@ def rebuild(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     space_id = current_space_id(request)
-    projection = rebuild_projection(
-        db,
-        space_id=space_id,
-        projection_version=payload.projection_version,
-    )
+    try:
+        projection = rebuild_projection(
+            db,
+            space_id=space_id,
+            projection_version=payload.projection_version,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
     process_result = process_outbox(
         db,
-        _adapter(),
+        BKNRestGraphProjectionAdapter(
+            space_id=space_id,
+            projection_version=projection.version,
+            resource_id=projection.resource_id,
+        ),
         space_id=space_id,
+        projection_version=projection.version,
         limit=100000,
         worker_id=f"rebuild:{projection.id}",
     )
-    if payload.activate:
-        projection.status = "active" if process_result.failed == 0 else "partial"
-        projection.activated_at = utc_now()
-        db.commit()
+    processed = process_result.processed
+    succeeded = process_result.succeeded
+    skipped = process_result.skipped
+    failed = process_result.failed
+    dead_lettered = process_result.dead_lettered
+    for _ in range(3):
+        staged = stage_projection_delta(
+            db,
+            space_id=space_id,
+            projection_version=projection.version,
+            since=projection.started_at,
+        )
+        if staged == 0:
+            break
+        delta_result = process_outbox(
+            db,
+            BKNRestGraphProjectionAdapter(
+                space_id=space_id,
+                projection_version=projection.version,
+                resource_id=projection.resource_id,
+            ),
+            space_id=space_id,
+            projection_version=projection.version,
+            limit=100000,
+            worker_id=f"rebuild:{projection.id}:catch-up",
+        )
+        processed += delta_result.processed
+        succeeded += delta_result.succeeded
+        skipped += delta_result.skipped
+        failed += delta_result.failed
+        dead_lettered += delta_result.dead_lettered
+    process_result = OutboxProcessResult(
+        processed=processed,
+        succeeded=succeeded,
+        skipped=skipped,
+        failed=failed,
+        dead_lettered=dead_lettered,
+    )
+    projection.status = (
+        "partial" if process_result.failed else "ready"
+    )
+    db.commit()
+    db.refresh(projection)
+    if payload.activate and process_result.failed == 0:
+        projection = activate_projection_version(
+            db,
+            space_id=space_id,
+            projection_id=projection.id,
+        )
     audit(
         db,
         space_id=space_id,
@@ -1311,6 +1406,7 @@ def rebuild(
         "projection_version": {
             "id": projection.id,
             "version": projection.version,
+            "resource_id": projection.resource_id,
             "status": projection.status,
             "summary": projection.summary or {},
         },
@@ -1325,14 +1421,76 @@ def activate_projection(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
+        space_id = current_space_id(request)
+        projection = db.get(GraphProjectionVersion, projection_id)
+        if projection is None or projection.space_id != space_id:
+            raise LookupError("投影版本不存在")
+        if projection.status == "active":
+            return {
+                "id": projection.id,
+                "version": projection.version,
+                "resource_id": projection.resource_id,
+                "status": projection.status,
+                "activated_at": (
+                    projection.activated_at.isoformat()
+                    if projection.activated_at
+                    else None
+                ),
+            }
+        if projection.status not in {
+            "ready",
+            "inactive",
+            "rolled_back",
+        }:
+            raise ValueError("投影版本尚未完成或当前不可切换")
+        target_adapter = BKNRestGraphProjectionAdapter(
+            space_id=space_id,
+            projection_version=projection.version,
+            resource_id=projection.resource_id,
+        )
+        initial_drain = process_outbox(
+            db,
+            target_adapter,
+            space_id=space_id,
+            projection_version=projection.version,
+            limit=100000,
+            worker_id=f"activate:{projection.id}",
+        )
+        if initial_drain.failed:
+            raise HTTPException(
+                status_code=409,
+                detail="投影仍有未同步事件，暂不能激活",
+            )
+        for _ in range(3):
+            staged = stage_projection_delta(
+                db,
+                space_id=space_id,
+                projection_version=projection.version,
+                since=projection.started_at,
+            )
+            if staged == 0:
+                break
+            catch_up = process_outbox(
+                db,
+                target_adapter,
+                space_id=space_id,
+                projection_version=projection.version,
+                limit=100000,
+                worker_id=f"activate:{projection.id}:catch-up",
+            )
+            if catch_up.failed:
+                raise HTTPException(
+                    status_code=409,
+                    detail="投影增量追平失败，暂不能激活",
+                )
         version = activate_projection_version(
             db,
-            space_id=current_space_id(request),
+            space_id=space_id,
             projection_id=projection_id,
         )
         audit(
             db,
-            space_id=current_space_id(request),
+            space_id=space_id,
             viewer=viewer_from_request(request),
             action="report.sync.activate_projection",
             target_type="projection",
@@ -1343,6 +1501,7 @@ def activate_projection(
         return {
             "id": version.id,
             "version": version.version,
+            "resource_id": version.resource_id,
             "status": version.status,
             "activated_at": version.activated_at.isoformat()
             if version.activated_at

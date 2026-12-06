@@ -950,6 +950,7 @@ class GraphOutbox(Base):
     __table_args__ = (
         UniqueConstraint(
             "space_id",
+            "projection_version",
             "aggregate_type",
             "aggregate_id",
             "version",
@@ -964,6 +965,12 @@ class GraphOutbox(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    projection_version: Mapped[str] = mapped_column(
+        String(64),
+        default="live",
+        nullable=False,
+        index=True,
+    )
     aggregate_type: Mapped[str] = mapped_column(String(32), nullable=False)
     aggregate_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     operation: Mapped[str] = mapped_column(String(24), nullable=False)
@@ -990,6 +997,7 @@ class GraphSyncState(Base):
     __table_args__ = (
         UniqueConstraint(
             "space_id",
+            "projection_version",
             "aggregate_type",
             "aggregate_id",
             name="uq_report_graph_sync_aggregate",
@@ -998,6 +1006,12 @@ class GraphSyncState(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    projection_version: Mapped[str] = mapped_column(
+        String(64),
+        default="live",
+        nullable=False,
+        index=True,
+    )
     aggregate_type: Mapped[str] = mapped_column(String(32), nullable=False)
     aggregate_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     synced_version: Mapped[int] = mapped_column(Integer, default=0)
@@ -1018,6 +1032,12 @@ class GraphDeadLetter(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    projection_version: Mapped[str] = mapped_column(
+        String(64),
+        default="live",
+        nullable=False,
+        index=True,
+    )
     outbox_id: Mapped[str] = mapped_column(
         ForeignKey("report_graph_outbox.id"),
         nullable=False,
@@ -1041,10 +1061,23 @@ class GraphDeadLetter(Base):
 
 class GraphProjectionVersion(Base):
     __tablename__ = "report_graph_projection_version"
+    __table_args__ = (
+        UniqueConstraint(
+            "space_id",
+            "version",
+            name="uq_report_graph_projection_space_version",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     version: Mapped[str] = mapped_column(String(64), nullable=False)
+    resource_id: Mapped[str] = mapped_column(
+        String(160),
+        default="",
+        nullable=False,
+        index=True,
+    )
     status: Mapped[str] = mapped_column(String(24), default="building", index=True)
     summary: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     error: Mapped[str] = mapped_column(Text, default="")

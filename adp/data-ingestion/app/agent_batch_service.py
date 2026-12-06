@@ -10,7 +10,11 @@ from sqlalchemy.orm import Session, selectinload
 
 from .config import AGENT_BATCH_CONCURRENCY
 from .data_source_service import public_source_config
-from .dataset_naming import data_type_for_group, data_type_group_for_file
+from .dataset_naming import (
+    data_type_for_group,
+    data_type_group_for_dataset,
+    data_type_group_for_file,
+)
 from .dataset_service import (
     create_dataset_record,
     prepare_excel_sheet_runs,
@@ -82,6 +86,24 @@ def _attachment_catalog(
                 continue
             result[attachment_id] = dict(attachment)
     return result
+
+
+def _normalize_dataset_create_spec(
+    data_type_group: str,
+    value: dict[str, Any] | None,
+) -> dict[str, Any]:
+    spec = dict(value or {})
+    requested_type = str(spec.get("data_type") or "").strip().lower()
+    requested_type = requested_type or data_type_for_group(data_type_group)
+    requested_group = data_type_group_for_dataset(requested_type)
+    if requested_group not in {"mixed_group", data_type_group}:
+        raise ValueError(
+            f"{data_type_group} 不能创建类型为 {requested_type} 的数据集"
+        )
+    spec["data_type"] = requested_type
+    if not isinstance(spec.get("upsert_keys"), list):
+        spec["upsert_keys"] = []
+    return spec
 
 
 def inspect_attachments(
@@ -226,13 +248,12 @@ def _resolve_target(
             raise ValueError(f"数据集名称匹配到多个候选，请明确选择：{names}")
         if dataset_action != "create_dataset" and dataset_action != "derive_excel_sheet_datasets":
             create_name = target_dataset_name.strip() or dataset_ref.strip()
-            spec = dict(dataset_create_spec or {})
+            spec = _normalize_dataset_create_spec(
+                data_type_group,
+                dataset_create_spec,
+            )
             if not str(spec.get("name") or "").strip():
                 spec["name"] = create_name
-            if not str(spec.get("data_type") or "").strip() or spec.get("data_type") == "mixed":
-                spec["data_type"] = data_type_for_group(data_type_group)
-            if not isinstance(spec.get("upsert_keys"), list):
-                spec["upsert_keys"] = []
             if not spec["name"]:
                 raise ValueError("目标数据集不存在，且未提供创建建议名称")
             return {
@@ -242,14 +263,13 @@ def _resolve_target(
                 "dataset_create_spec": spec,
                 "target_source": "create",
             }
-    spec = dict(dataset_create_spec or {})
+    spec = _normalize_dataset_create_spec(
+        data_type_group,
+        dataset_create_spec,
+    )
     if dataset_action in {"create_dataset", "derive_excel_sheet_datasets"}:
         if not str(spec.get("name") or "").strip():
             spec["name"] = target_dataset_name.strip() or reference
-        if not str(spec.get("data_type") or "").strip() or spec.get("data_type") == "mixed":
-            spec["data_type"] = data_type_for_group(data_type_group)
-        if not isinstance(spec.get("upsert_keys"), list):
-            spec["upsert_keys"] = []
         if not spec["name"]:
             raise ValueError("新建数据集必须明确提供名称")
         return {
@@ -260,6 +280,34 @@ def _resolve_target(
             "target_source": "create",
         }
     raise ValueError("每个数据类型分组都必须由用户明确指定目标数据集")
+
+
+def _dataset_type_warning(
+    db: Session,
+    *,
+    data_type_group: str,
+    target_dataset_id: str,
+) -> str:
+    if not target_dataset_id:
+        return ""
+    dataset = db.get(Dataset, target_dataset_id)
+    if dataset is None:
+        return ""
+    dataset_group = data_type_group_for_dataset(dataset.data_type)
+    if dataset_group in {"mixed_group", data_type_group}:
+        return ""
+    labels = {
+        "tabular_group": "表格",
+        "document_group": "文档",
+        "media_group": "媒体",
+        "mixed_group": "混合",
+    }
+    return (
+        f"{data_type_group} 的目标数据集“{dataset.name}”"
+        f"实际类型为{labels.get(dataset_group, dataset.data_type)}，"
+        f"与{labels.get(data_type_group, data_type_group)}文件可能不兼容，"
+        "请确认目标数据集。"
+    )
 
 
 def create_batch_plan(
@@ -366,6 +414,13 @@ def create_batch_plan(
             dataset_action=group.dataset_action,
             dataset_create_spec=group.dataset_create_spec,
         )
+        compatibility_warning = _dataset_type_warning(
+            db,
+            data_type_group=group.data_type_group,
+            target_dataset_id=target["target_dataset_id"],
+        )
+        if compatibility_warning:
+            warnings.append(compatibility_warning)
         if target["dataset_action"] != "skip":
             target_key = (
                 target["target_dataset_id"]
@@ -494,6 +549,16 @@ def update_batch_plan(
                 else group.dataset_create_spec
             ),
         )
+        compatibility_warning = _dataset_type_warning(
+            db,
+            data_type_group=group.data_type_group,
+            target_dataset_id=target["target_dataset_id"],
+        )
+        if compatibility_warning:
+            plan.warnings = [
+                *(plan.warnings or []),
+                compatibility_warning,
+            ]
         group.target_dataset_id = target["target_dataset_id"] or None
         group.target_dataset_name = target["target_dataset_name"]
         group.dataset_action = target["dataset_action"]
@@ -504,6 +569,7 @@ def update_batch_plan(
             item.target_source = target["target_source"]
             item.dataset_action = group.dataset_action
             item.dataset_create_spec = group.dataset_create_spec
+    plan.warnings = list(dict.fromkeys(plan.warnings or []))
     _refresh_plan_summary(plan)
     db.commit()
     return load_batch_plan(db, plan.id)

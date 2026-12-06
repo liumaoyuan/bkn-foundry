@@ -377,6 +377,7 @@ async def sync_space_catalog(
                 reconciliation = await _reconcile_catalog_resources(
                     client,
                     catalog_id,
+                    reconcile_stale=discovery_completed,
                 )
             except CatalogSyncError as error:
                 reconciliation_error = str(error)
@@ -471,6 +472,8 @@ async def _wait_for_discovery(
 async def _reconcile_catalog_resources(
     client: httpx.AsyncClient,
     catalog_id: str,
+    *,
+    reconcile_stale: bool,
 ) -> dict[str, int]:
     resources: list[dict[str, Any]] = []
     for offset in range(0, 10_000, 200):
@@ -506,7 +509,7 @@ async def _reconcile_catalog_resources(
             if "." in name
         )
         internal = bool(exact_names & SPACE_TABLE_NAMES)
-        stale = (
+        stale = reconcile_stale and (
             str(resource.get("status") or "") == "stale"
             or str(resource.get("last_discover_status") or "") == "missing"
         )

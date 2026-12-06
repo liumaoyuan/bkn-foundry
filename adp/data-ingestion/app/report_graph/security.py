@@ -87,6 +87,24 @@ def can_review_report(
     return bool(acl and acl.can_view and acl.can_review)
 
 
+def can_export_report(
+    db: Session,
+    report: Report,
+    viewer: Viewer,
+) -> bool:
+    if viewer.is_admin or report.owner_subject == viewer.subject:
+        return True
+    has_explicit_acl = db.scalar(
+        select(ReportAcl.id)
+        .where(ReportAcl.report_id == report.id)
+        .limit(1)
+    )
+    if has_explicit_acl is None:
+        return True
+    acl = _acl_for(db, report_id=report.id, subject=viewer.subject)
+    return bool(acl and acl.can_view and acl.can_export)
+
+
 def visible_report_ids(
     db: Session,
     *,
@@ -103,28 +121,23 @@ def visible_report_ids(
             )
         ).all()
     )
-    restricted = {
-        item.report_id
-        for item in db.scalars(
+    acl_entries = list(
+        db.scalars(
             select(ReportAcl).where(ReportAcl.space_id == space_id)
         ).all()
-    }
-    if not restricted:
+    )
+    if not acl_entries:
         return None
+    restricted = {item.report_id for item in acl_entries}
     allowed = {
         item.id
         for item in reports
-        if item.owner_subject == viewer.subject
+        if item.id not in restricted or item.owner_subject == viewer.subject
     }
     allowed.update(
         item.report_id
-        for item in db.scalars(
-            select(ReportAcl).where(
-                ReportAcl.space_id == space_id,
-                ReportAcl.subject == viewer.subject,
-                ReportAcl.can_view.is_(True),
-            )
-        ).all()
+        for item in acl_entries
+        if item.subject == viewer.subject and item.can_view
     )
     return allowed
 

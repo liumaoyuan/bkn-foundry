@@ -41,6 +41,7 @@ from .graph_projection import (
     alias_projection_payload,
     assertion_projection_payload,
     chunk_projection_payload,
+    current_projection_version,
     entity_projection_payload,
     evidence_projection_payload,
     outbox_event,
@@ -134,6 +135,7 @@ def _ensure_version(
 
 def _dedupe_key(
     *,
+    owner_subject: str,
     fingerprint: str,
     parser_version: str,
     model_version: str,
@@ -142,10 +144,15 @@ def _dedupe_key(
     ontology_version: str,
     rule_version: str,
     rule_checksum: str,
+    classification: str,
+    security_scope: str,
+    timezone: str,
+    issued_at: str,
 ) -> str:
     return sha256(
         "\0".join(
             (
+                owner_subject,
                 fingerprint,
                 parser_version,
                 PIPELINE_VERSION,
@@ -155,6 +162,10 @@ def _dedupe_key(
                 ontology_version,
                 rule_version,
                 rule_checksum,
+                classification,
+                security_scope,
+                timezone,
+                issued_at,
             )
         ).encode("utf-8")
     ).hexdigest()
@@ -193,6 +204,7 @@ def create_report_run(
     )
     fingerprint = sha256(content).hexdigest()
     dedupe_key = _dedupe_key(
+        owner_subject=viewer.subject,
         fingerprint=fingerprint,
         parser_version=REPORT_PARSER_VERSION,
         model_version=effective_model_version,
@@ -201,6 +213,14 @@ def create_report_run(
         ontology_version=options.ontology_version,
         rule_version=options.rule_version,
         rule_checksum=options.rule_checksum,
+        classification=options.classification,
+        security_scope=options.security_scope,
+        timezone=options.timezone,
+        issued_at=(
+            options.issued_at.isoformat()
+            if options.issued_at is not None
+            else ""
+        ),
     )
     existing_run = db.scalar(
         select(ExtractionRun).where(
@@ -224,6 +244,9 @@ def create_report_run(
         .where(
             Report.space_id == space_id,
             Report.file_fingerprint == fingerprint,
+            Report.owner_subject == viewer.subject,
+            Report.classification == options.classification,
+            Report.security_scope == options.security_scope,
             Report.deleted_at.is_(None),
         )
         .order_by(Report.created_at.desc())
@@ -632,6 +655,10 @@ def _persist_extraction(
     reranker: EntityReranker | None,
     timezone: str,
 ) -> tuple[dict[str, int], list[dict[str, Any]]]:
+    projection_version = current_projection_version(
+        db,
+        space_id=space_id,
+    )
     rule_profile = (run.stage_status or {}).get("rule_profile") or {}
     extraction_warnings: list[dict[str, Any]] = []
     fallback_reason = str(rule_profile.get("fallback_reason") or "").strip()
@@ -708,6 +735,7 @@ def _persist_extraction(
             db,
             outbox_event(
                 space_id=space_id,
+                projection_version=projection_version,
                 aggregate_type="report_chunk",
                 aggregate_id=row.id,
                 operation="upsert",
@@ -719,6 +747,7 @@ def _persist_extraction(
         db,
         outbox_event(
             space_id=space_id,
+            projection_version=projection_version,
             aggregate_type="report",
             aggregate_id=report.id,
             operation="upsert",
@@ -808,6 +837,7 @@ def _persist_extraction(
                 db,
                 outbox_event(
                     space_id=space_id,
+                    projection_version=projection_version,
                     aggregate_type="evidence",
                     aggregate_id=evidence.id,
                     operation="upsert",
@@ -898,7 +928,12 @@ def _persist_extraction(
                 and entity.status == "active"
                 and entity.review_status == "approved"
             ):
-                _queue_entity(db, entity, space_id=space_id)
+                _queue_entity(
+                    db,
+                    entity,
+                    space_id=space_id,
+                    projection_version=projection_version,
+                )
                 seen_entities.add(entity.id)
 
     _set_stage(run, "align_entities", "success", entities=len(seen_entities))
@@ -913,6 +948,7 @@ def _persist_extraction(
             db,
             outbox_event(
                 space_id=space_id,
+                projection_version=projection_version,
                 aggregate_type="alias",
                 aggregate_id=alias.id,
                 operation="upsert",
@@ -988,7 +1024,12 @@ def _persist_extraction(
                 attributes=event_candidate.attributes,
             )
             if aligned_event.event.review_status == "approved":
-                _queue_event(db, aligned_event.event, space_id=space_id)
+                _queue_event(
+                    db,
+                    aligned_event.event,
+                    space_id=space_id,
+                    projection_version=projection_version,
+                )
             if relation is not None:
                 event_by_relation[(chunk.chunk_index, relation.relation_id)] = (
                     aligned_event.event
@@ -1208,13 +1249,19 @@ def _persist_extraction(
                         )
                     )
             if assertion.status == "published" and assertion.id not in queued_assertions:
-                if _queue_assertion(db, assertion, space_id=space_id):
+                if _queue_assertion(
+                    db,
+                    assertion,
+                    space_id=space_id,
+                    projection_version=projection_version,
+                ):
                     queued_assertions.add(assertion.id)
             if assertion.status == "published":
                 assertion.graph_sync_status = "pending"
                 _queue_time_point(
                     db,
                     space_id=space_id,
+                    projection_version=projection_version,
                     value=time.occurred_at or time.valid_from,
                     granularity=time.granularity,
                 )
@@ -1301,10 +1348,21 @@ def _create_evidence(
     return evidence
 
 
-def _queue_entity(db: Session, entity: Entity, *, space_id: str) -> None:
+def _queue_entity(
+    db: Session,
+    entity: Entity,
+    *,
+    space_id: str,
+    projection_version: str = "",
+) -> None:
+    projection_version = projection_version or current_projection_version(
+        db,
+        space_id=space_id,
+    )
     existing = db.scalar(
         select(GraphOutbox.id).where(
             GraphOutbox.space_id == space_id,
+            GraphOutbox.projection_version == projection_version,
             GraphOutbox.aggregate_type == "entity",
             GraphOutbox.aggregate_id == entity.id,
             GraphOutbox.version == entity.version,
@@ -1315,6 +1373,7 @@ def _queue_entity(db: Session, entity: Entity, *, space_id: str) -> None:
     db.add(
         outbox_event(
             space_id=space_id,
+            projection_version=projection_version,
             aggregate_type="entity",
             aggregate_id=entity.id,
             operation="upsert",
@@ -1324,10 +1383,21 @@ def _queue_entity(db: Session, entity: Entity, *, space_id: str) -> None:
     )
 
 
-def _queue_event(db: Session, event: ReportEvent, *, space_id: str) -> None:
+def _queue_event(
+    db: Session,
+    event: ReportEvent,
+    *,
+    space_id: str,
+    projection_version: str = "",
+) -> None:
+    projection_version = projection_version or current_projection_version(
+        db,
+        space_id=space_id,
+    )
     existing = db.scalar(
         select(GraphOutbox.id).where(
             GraphOutbox.space_id == space_id,
+            GraphOutbox.projection_version == projection_version,
             GraphOutbox.aggregate_type == "event",
             GraphOutbox.aggregate_id == event.id,
             GraphOutbox.version == event.version,
@@ -1338,6 +1408,7 @@ def _queue_event(db: Session, event: ReportEvent, *, space_id: str) -> None:
     db.add(
         outbox_event(
             space_id=space_id,
+            projection_version=projection_version,
             aggregate_type="event",
             aggregate_id=event.id,
             operation="upsert",
@@ -1363,10 +1434,16 @@ def _queue_assertion(
     assertion: Assertion,
     *,
     space_id: str,
+    projection_version: str = "",
 ) -> bool:
+    projection_version = projection_version or current_projection_version(
+        db,
+        space_id=space_id,
+    )
     existing = db.scalar(
         select(GraphOutbox.id).where(
             GraphOutbox.space_id == space_id,
+            GraphOutbox.projection_version == projection_version,
             GraphOutbox.aggregate_type == "assertion",
             GraphOutbox.aggregate_id == assertion.id,
             GraphOutbox.version == assertion.version,
@@ -1377,6 +1454,7 @@ def _queue_assertion(
     db.add(
         outbox_event(
             space_id=space_id,
+            projection_version=projection_version,
             aggregate_type="assertion",
             aggregate_id=assertion.id,
             operation="upsert",
@@ -1398,11 +1476,16 @@ def _queue_time_point(
     db: Session,
     *,
     space_id: str,
+    projection_version: str = "",
     value: datetime | None,
     granularity: str,
 ) -> None:
     if value is None:
         return
+    projection_version = projection_version or current_projection_version(
+        db,
+        space_id=space_id,
+    )
     time_id = sha256(
         f"{space_id}:{value.isoformat()}:{granularity}".encode("utf-8")
     ).hexdigest()[:16]
@@ -1410,6 +1493,7 @@ def _queue_time_point(
         db,
         outbox_event(
             space_id=space_id,
+            projection_version=projection_version,
             aggregate_type="time_point",
             aggregate_id=time_id,
             operation="upsert",
@@ -1428,6 +1512,7 @@ def _queue_projection(db: Session, event: GraphOutbox) -> bool:
     existing = db.scalar(
         select(GraphOutbox.id).where(
             GraphOutbox.space_id == event.space_id,
+            GraphOutbox.projection_version == event.projection_version,
             GraphOutbox.aggregate_type == event.aggregate_type,
             GraphOutbox.aggregate_id == event.aggregate_id,
             GraphOutbox.version == event.version,

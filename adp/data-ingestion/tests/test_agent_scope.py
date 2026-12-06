@@ -12,7 +12,7 @@ from app.agent_api import create_agent_session
 from app.database import SessionLocal, init_database
 from app.models import AgentSession
 from app.agent_catalog import REPORT_AGENT_KEY
-from app.agent_runtime import _system_prompt
+from app.agent_runtime import _claim_agent_session, _system_prompt
 from app.schemas import AgentSessionCreate
 
 
@@ -130,5 +130,24 @@ class AgentScopeTest(unittest.TestCase):
             self.assertIn("报文抽取", prompt)
             for unrelated in ("GraphRAG", "全文检索", "社区发现", "全局摘要"):
                 self.assertNotIn(unrelated, prompt)
+        finally:
+            db.close()
+
+    def test_session_claim_is_atomic(self) -> None:
+        db = SessionLocal()
+        try:
+            session = AgentSession(
+                owner_id="alice",
+                title="Concurrent turn",
+                status="ready",
+            )
+            db.add(session)
+            db.commit()
+            db.refresh(session)
+
+            _claim_agent_session(db, session)
+            self.assertEqual(session.status, "running")
+            with self.assertRaisesRegex(RuntimeError, "正在执行"):
+                _claim_agent_session(db, session)
         finally:
             db.close()

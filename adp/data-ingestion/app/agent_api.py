@@ -17,6 +17,7 @@ from .agent_catalog import AGENT_PROFILES, REPORT_AGENT_KEY
 from .agent_runtime import (
     _authorize_tool_call,
     _approval_execution_arguments,
+    _claim_approval_decision,
     _execute_tool,
     _mcp_session,
     get_session_detail,
@@ -50,6 +51,7 @@ from .schemas import (
 router = APIRouter(prefix="/api/agent", tags=["agent"])
 SUPPORTED_AGENT_KEYS = set(AGENT_PROFILES)
 REPORT_AGENT_FILE_SUFFIXES = {".txt", ".md", ".docx", ".pdf"}
+REPORT_AGENT_FILE_TYPES = {"text", "pdf", "document"}
 
 STREAM_RESPONSES = {
     200: {
@@ -113,8 +115,11 @@ def validate_agent_attachments(
     invalid = [
         str(item.get("filename") or "")
         for item in attachments
-        if not str(item.get("filename") or "").lower().endswith(
-            tuple(REPORT_AGENT_FILE_SUFFIXES)
+        if (
+            not str(item.get("filename") or "").lower().endswith(
+                tuple(REPORT_AGENT_FILE_SUFFIXES)
+            )
+            or str(item.get("file_type") or "") not in REPORT_AGENT_FILE_TYPES
         )
     ]
     if invalid:
@@ -542,10 +547,15 @@ async def approve_agent_tool(
         await _authorize_tool_call(access_token, approval.tool_name)
     except PermissionError as error:
         raise HTTPException(status_code=403, detail=str(error)) from error
-    approval.status = "approved"
-    approval.reason = payload.reason
-    approval.resolved_at = utc_now()
-    db.commit()
+    try:
+        _claim_approval_decision(
+            db,
+            approval,
+            status="approved",
+            reason=payload.reason,
+        )
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
     try:
         async with _mcp_session(space_id, session_id) as mcp:
@@ -627,10 +637,16 @@ async def reject_agent_tool(
         raise HTTPException(status_code=404, detail="审批记录不存在")
     if approval.status != "pending":
         raise HTTPException(status_code=409, detail="该操作已经处理")
-    approval.status = "rejected"
-    approval.reason = payload.reason or "用户拒绝执行"
-    approval.resolved_at = utc_now()
     result = {"error": "用户拒绝执行该写入工具"}
+    try:
+        _claim_approval_decision(
+            db,
+            approval,
+            status="rejected",
+            reason=payload.reason or "用户拒绝执行",
+        )
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     approval.result = result
     db.add(
         AgentMessage(

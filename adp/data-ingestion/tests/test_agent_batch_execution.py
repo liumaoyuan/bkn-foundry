@@ -497,6 +497,106 @@ class AgentBatchExecutionTest(unittest.TestCase):
             any("指向同一数据集" in warning for warning in plan.warnings)
         )
 
+    def test_target_dataset_type_mismatch_is_warned(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            csv_path = Path(temporary) / "orders.csv"
+            csv_path.write_text("id,name\n1,alpha\n", encoding="utf-8")
+            attachment = {
+                "id": "type-mismatch",
+                "filename": csv_path.name,
+                "file_path": str(csv_path),
+                "file_type": "csv",
+            }
+            self.db.add(
+                AgentMessage(
+                    session_id=self.session.id,
+                    role="user",
+                    attachments=[attachment],
+                )
+            )
+            self.db.commit()
+            plan = create_batch_plan(
+                self.db,
+                session=self.session,
+                space_id="default",
+                payload=AgentBatchPlanCreate(
+                    attachment_ids=[attachment["id"]],
+                    groups=[
+                        BatchGroupSpec(
+                            data_type_group="tabular_group",
+                            template_code="tabular_standard",
+                            attachment_ids=[attachment["id"]],
+                            target_dataset_id=self.media_dataset.id,
+                        )
+                    ],
+                ),
+            )
+
+        self.assertTrue(
+            any(
+                "目标数据集" in warning and "可能不兼容" in warning
+                for warning in plan.warnings
+            )
+        )
+
+    def test_create_dataset_spec_preserves_mixed_and_rejects_incompatible_type(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            csv_path = Path(temporary) / "orders.csv"
+            csv_path.write_text("id,name\n1,alpha\n", encoding="utf-8")
+            attachment = {
+                "id": "create-spec-type",
+                "filename": csv_path.name,
+                "file_path": str(csv_path),
+                "file_type": "csv",
+            }
+            self.db.add(
+                AgentMessage(
+                    session_id=self.session.id,
+                    role="user",
+                    attachments=[attachment],
+                )
+            )
+            self.db.commit()
+
+            def payload(data_type: str) -> AgentBatchPlanCreate:
+                return AgentBatchPlanCreate(
+                    attachment_ids=[attachment["id"]],
+                    groups=[
+                        BatchGroupSpec(
+                            data_type_group="tabular_group",
+                            template_code="tabular_standard",
+                            attachment_ids=[attachment["id"]],
+                            target_dataset_name="新表格资料",
+                            dataset_action="create_dataset",
+                            dataset_create_spec={
+                                "name": "新表格资料",
+                                "data_type": data_type,
+                                "upsert_keys": [],
+                            },
+                        )
+                    ],
+                )
+
+            mixed = create_batch_plan(
+                self.db,
+                session=self.session,
+                space_id="default",
+                payload=payload("mixed"),
+            )
+            self.assertEqual(
+                mixed.groups[0].dataset_create_spec["data_type"],
+                "mixed",
+            )
+            with self.assertRaisesRegex(ValueError, "不能创建类型"):
+                create_batch_plan(
+                    self.db,
+                    session=self.session,
+                    space_id="default",
+                    payload=payload("media"),
+                )
+
     def test_dataset_creation_failure_marks_dependent_items_failed(self) -> None:
         plan = AgentBatchPlan(
             id=new_id(),

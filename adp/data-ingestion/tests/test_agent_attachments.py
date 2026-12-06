@@ -18,6 +18,7 @@ from app.agent_attachments import (
     store_agent_attachment,
     store_agent_attachments,
 )
+from app.agent_api import validate_agent_attachments
 from app.agent_runtime import (
     _approval_execution_arguments,
     _encrypted_tool_arguments,
@@ -108,6 +109,23 @@ class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
                         uploads=[upload],
                     )
         self.assertEqual(raised.exception.status_code, 422)
+
+    def test_report_agent_rejects_spoofed_file_extension(self) -> None:
+        session = AgentSession(
+            owner_id="alice",
+            agent_key="marine-message-graph-agent",
+        )
+        with self.assertRaises(HTTPException) as raised:
+            validate_agent_attachments(
+                session,
+                [
+                    {
+                        "filename": "spoofed.pdf",
+                        "file_type": "image",
+                    }
+                ],
+            )
+        self.assertEqual(raised.exception.status_code, 400)
 
 
 class AgentHistoryTest(unittest.TestCase):

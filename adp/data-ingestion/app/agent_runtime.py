@@ -11,7 +11,7 @@ from typing import Any
 
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, selectinload
 
 from .agent_catalog import REPORT_AGENT_KEY, get_skill_content, tool_allowed_for_profile
@@ -556,6 +556,59 @@ def _encrypted_tool_arguments(arguments: dict[str, Any]) -> str:
     )
 
 
+def _claim_agent_session(
+    db: Session,
+    session: AgentSession,
+    *,
+    allow_approval_resume: bool = False,
+) -> None:
+    disallowed = ["running"]
+    if not allow_approval_resume:
+        disallowed.append("awaiting_approval")
+    result = db.execute(
+        update(AgentSession)
+        .where(
+            AgentSession.id == session.id,
+            AgentSession.status.notin_(disallowed),
+        )
+        .values(
+            status="running",
+            updated_at=utc_now(),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    if result.rowcount != 1:
+        raise RuntimeError("会话正在执行或等待审批，请稍后再试")
+    db.refresh(session)
+
+
+def _claim_approval_decision(
+    db: Session,
+    approval: AgentApproval,
+    *,
+    status: str,
+    reason: str,
+) -> None:
+    result = db.execute(
+        update(AgentApproval)
+        .where(
+            AgentApproval.id == approval.id,
+            AgentApproval.status == "pending",
+        )
+        .values(
+            status=status,
+            reason=reason,
+            resolved_at=utc_now(),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    if result.rowcount != 1:
+        raise RuntimeError("该操作已经处理")
+    db.refresh(approval)
+
+
 async def run_agent_turn(
     session_id: str,
     access_token: str,
@@ -566,6 +619,7 @@ async def run_agent_turn(
     from .database import session_for_space
 
     db = session_for_space(space_id)
+    claimed = False
     try:
         session = db.get(AgentSession, session_id)
         if session is None:
@@ -574,6 +628,8 @@ async def run_agent_turn(
             raise RuntimeError("会话正在等待人工审批")
         if session.status == "running":
             raise RuntimeError("会话正在执行，请稍后再发送")
+        _claim_agent_session(db, session)
+        claimed = True
         if user_content or attachments:
             if session.title in {"新会话", "新报文抽取会话"}:
                 title_seed = (
@@ -592,8 +648,6 @@ async def run_agent_turn(
             )
             session.updated_at = utc_now()
             db.commit()
-        session.status = "running"
-        db.commit()
         requires_dataset_clarification = _requires_dataset_clarification(
             db,
             user_content or "",
@@ -607,6 +661,13 @@ async def run_agent_turn(
             space_id,
             requires_dataset_clarification=requires_dataset_clarification,
         )
+    except Exception:
+        db.rollback()
+        current = db.get(AgentSession, session_id)
+        if claimed and current is not None and current.status == "running":
+            current.status = "failed"
+            db.commit()
+        raise
     finally:
         db.close()
 
@@ -631,8 +692,11 @@ async def resume_after_approval(
         )
         if pending:
             return get_session_detail(db, session_id)
-        session.status = "running"
-        db.commit()
+        _claim_agent_session(
+            db,
+            session,
+            allow_approval_resume=True,
+        )
         return await _run_model_loop(db, session, access_token, space_id)
     finally:
         db.close()
@@ -1153,6 +1217,7 @@ async def stream_agent_turn(
 
     db = session_for_space(space_id)
     session = db.get(AgentSession, session_id)
+    claimed = False
     try:
         if session is None:
             raise LookupError("会话不存在")
@@ -1160,6 +1225,8 @@ async def stream_agent_turn(
             raise RuntimeError("会话正在等待人工审批")
         if session.status == "running":
             raise RuntimeError("会话正在执行，请稍后再发送")
+        _claim_agent_session(db, session)
+        claimed = True
         if user_content or attachments:
             if session.title in {"新会话", "新报文抽取会话"}:
                 title_seed = (
@@ -1184,7 +1251,6 @@ async def stream_agent_turn(
                 attachments=attachments or [],
             )
             db.add(message)
-            session.status = "running"
             session.updated_at = utc_now()
             db.commit()
             yield {
@@ -1210,7 +1276,7 @@ async def stream_agent_turn(
     except Exception as error:
         db.rollback()
         session = db.get(AgentSession, session_id)
-        if session:
+        if claimed and session and session.status == "running":
             session.status = "failed"
             db.add(
                 AgentMessage(
@@ -1243,6 +1309,8 @@ async def stream_approval_decision(
     db = session_for_space(space_id)
     session = db.get(AgentSession, session_id)
     approval = db.get(AgentApproval, approval_id)
+    approval_claimed = False
+    session_claimed = False
     try:
         if session is None or (owner_id and session.owner_id != owner_id):
             raise LookupError("会话不存在")
@@ -1254,14 +1322,18 @@ async def stream_approval_decision(
             await _authorize_tool_call(access_token, approval.tool_name)
 
         next_status = "approved" if approve else "rejected"
-        approval.status = next_status
-        approval.reason = (
+        claim_reason = (
             reason
             if approve
             else reason or "用户拒绝执行"
         )
-        approval.resolved_at = utc_now()
-        db.commit()
+        _claim_approval_decision(
+            db,
+            approval,
+            status=next_status,
+            reason=claim_reason,
+        )
+        approval_claimed = True
         yield {
             "type": "approval_resolved",
             "approval_id": approval.id,
@@ -1340,8 +1412,12 @@ async def stream_approval_decision(
             }
             return
 
-        session.status = "running"
-        db.commit()
+        _claim_agent_session(
+            db,
+            session,
+            allow_approval_resume=True,
+        )
+        session_claimed = True
         yield {"type": "status", "status": "running"}
         async for event in _stream_model_loop(
             db,
@@ -1353,7 +1429,14 @@ async def stream_approval_decision(
     except Exception as error:
         db.rollback()
         session = db.get(AgentSession, session_id)
-        if session:
+        should_fail_session = (
+            approval_claimed and not session_claimed
+        ) or (
+            session_claimed
+            and session is not None
+            and session.status == "running"
+        )
+        if session and should_fail_session:
             session.status = "failed"
             db.add(
                 AgentMessage(

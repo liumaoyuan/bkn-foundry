@@ -187,6 +187,18 @@ def parse_temporal_expression(
                     int(range_match.group("day")),
                 )
                 if end_day is not None:
+                    if end_day < first_day:
+                        return _result(
+                            raw_text=text,
+                            start=None,
+                            end=None,
+                            granularity="unknown",
+                            anchor=anchor_local,
+                            expression_type="unresolved",
+                            timezone=timezone,
+                            inferred_by="reversed_date_range",
+                            observed_at=observed_at,
+                        )
                     start = _day_start(first_day, zone)
                     end = _day_end(end_day, zone)
                     return _result(
@@ -323,12 +335,24 @@ def parse_temporal_expression(
 
     military_date = re.search(r"(?<!\d)(?P<month>0[1-9]|1[0-2])(?P<day>0[1-9]|[12]\d|3[01])(?!\d)", text)
     if military_date:
-        day = _safe_date(
-            anchor_local.year,
-            int(military_date.group("month")),
-            int(military_date.group("day")),
-        )
-        if day is not None:
+        month = int(military_date.group("month"))
+        day_value = int(military_date.group("day"))
+        candidates = [
+            candidate
+            for year in (
+                anchor_local.year - 1,
+                anchor_local.year,
+                anchor_local.year + 1,
+            )
+            if (candidate := _safe_date(year, month, day_value)) is not None
+        ]
+        if candidates:
+            day = min(
+                candidates,
+                key=lambda candidate: abs(
+                    (candidate - anchor_local.date()).days
+                ),
+            )
             start, end, granularity = _period_bounds(day, "", zone)
             return _result(
                 raw_text=text,
