@@ -65,7 +65,11 @@ from app.report_graph.repository import (
 from app.report_graph.router import _adapter, _report_extraction_guard, router
 from app.report_graph.schemas import ReportIngestOptions, ReviewRequest
 from app.report_graph.security import Viewer
-from app.report_graph.service import create_report_run, process_extraction_run
+from app.report_graph.service import (
+    create_report_run,
+    process_extraction_run,
+    recover_interrupted_extraction_runs,
+)
 from app.report_graph.service import _refresh_fact_conflict_counts
 from app.report_graph.temporal import parse_temporal_expression
 from app.storage import storage
@@ -1576,6 +1580,124 @@ class ReportGraphTest(unittest.TestCase):
             )
         self.assertTrue(reused.reused)
         self.assertEqual(reused.run.id, first.run.id)
+
+    def test_same_input_reuses_active_extraction_without_duplicate_insert(self) -> None:
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://{len(self.storage_values) + 1}"
+            self.storage_values[uri] = content
+            return uri
+
+        options = ReportIngestOptions(
+            title="active duplicate",
+            issued_at=ANCHOR,
+        )
+        with patch.object(storage, "save_bytes", side_effect=save_bytes):
+            first = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="report.txt",
+                content=SAMPLE_TEXT,
+                options=options,
+                viewer=VIEWER,
+            )
+        with patch.object(
+            storage,
+            "save_bytes",
+            side_effect=AssertionError("active run must be reused"),
+        ):
+            reused = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="report.txt",
+                content=SAMPLE_TEXT,
+                options=options,
+                viewer=VIEWER,
+            )
+        self.assertTrue(reused.reused)
+        self.assertEqual(reused.run.id, first.run.id)
+        self.assertEqual(reused.run.status, "queued")
+        self.assertEqual(
+            self.db.scalar(
+                select(func.count())
+                .select_from(ExtractionRun)
+                .where(ExtractionRun.dedupe_key == first.run.dedupe_key)
+            ),
+            1,
+        )
+
+    def test_same_input_requeues_failed_extraction_for_retry(self) -> None:
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://{len(self.storage_values) + 1}"
+            self.storage_values[uri] = content
+            return uri
+
+        options = ReportIngestOptions(
+            title="failed duplicate",
+            issued_at=ANCHOR,
+        )
+        with (
+            patch.object(storage, "save_bytes", side_effect=save_bytes),
+            patch.object(
+                storage,
+                "read_bytes",
+                side_effect=lambda uri: self.storage_values[uri],
+            ),
+        ):
+            first = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="broken.docx",
+                content=b"not-a-docx",
+                options=options,
+                viewer=VIEWER,
+            )
+            failed = process_extraction_run(
+                self.db,
+                run_id=first.run.id,
+                space_id=SPACE_ID,
+            )
+        self.assertEqual(failed.run.status, "failed")
+        requeued = create_report_run(
+            self.db,
+            space_id=SPACE_ID,
+            filename="broken.docx",
+            content=b"not-a-docx",
+            options=options,
+            viewer=VIEWER,
+        )
+        self.assertFalse(requeued.reused)
+        self.assertEqual(requeued.run.id, first.run.id)
+        self.assertEqual(requeued.run.status, "queued")
+        self.assertEqual(requeued.run.retry_count, 1)
+        self.assertEqual(requeued.report.parse_status, "queued")
+
+    def test_restart_recovery_marks_orphaned_extraction_runs_failed(self) -> None:
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://{len(self.storage_values) + 1}"
+            self.storage_values[uri] = content
+            return uri
+
+        with patch.object(storage, "save_bytes", side_effect=save_bytes):
+            created = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="report.txt",
+                content=SAMPLE_TEXT,
+                options=ReportIngestOptions(
+                    title="interrupted run",
+                    issued_at=ANCHOR,
+                ),
+                viewer=VIEWER,
+            )
+        self.assertEqual(
+            recover_interrupted_extraction_runs(self.db),
+            1,
+        )
+        self.db.refresh(created.run)
+        self.db.refresh(created.report)
+        self.assertEqual(created.run.status, "failed")
+        self.assertIn("服务重启", created.run.error_message)
+        self.assertEqual(created.report.parse_status, "failed")
 
     def test_different_security_context_does_not_reuse_extraction(self) -> None:
         first = self.ingest()

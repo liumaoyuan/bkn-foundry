@@ -279,13 +279,59 @@ def create_report_run(
         .where(
             ExtractionRun.space_id == space_id,
             ExtractionRun.dedupe_key == dedupe_key,
-            ExtractionRun.status.in_(("success", "success_with_warnings")),
         )
+        .order_by(ExtractionRun.created_at.desc())
         .limit(1)
     )
     if existing_run is not None:
         report = db.get(Report, existing_run.report_id)
         if report is not None:
+            if existing_run.status in {"queued", "running"}:
+                return ReportRunResult(
+                    report=report,
+                    run=existing_run,
+                    reused=True,
+                    counts=existing_run.counts or {},
+                )
+            if existing_run.status not in {"success", "success_with_warnings"}:
+                existing_run.status = "queued"
+                existing_run.current_stage = "queued"
+                existing_run.stage_status = {
+                    "rule_profile": {
+                        "source": options.rule_source,
+                        "profile_id": options.rule_profile_id,
+                        "version": options.rule_version,
+                        "checksum": options.rule_checksum,
+                        "fallback_reason": options.rule_fallback_reason,
+                    },
+                    **(
+                        {
+                            "model_resolution": {
+                                "model_id": options.model_id,
+                                "model_name": options.model_name,
+                                "resolution": options.model_resolution,
+                            }
+                        }
+                        if options.model_resolution != "rules"
+                        else {}
+                    ),
+                }
+                existing_run.model_version = effective_model_version
+                existing_run.error_message = ""
+                existing_run.retry_count += 1
+                existing_run.started_at = None
+                existing_run.finished_at = None
+                report.parse_status = "queued"
+                report.parse_error = ""
+                db.commit()
+                db.refresh(existing_run)
+                db.refresh(report)
+                return ReportRunResult(
+                    report=report,
+                    run=existing_run,
+                    reused=False,
+                    counts={},
+                )
             return ReportRunResult(
                 report=report,
                 run=existing_run,
@@ -767,6 +813,35 @@ def retry_extraction_run(
         reranker=reranker,
         timezone=timezone,
     )
+
+
+def recover_interrupted_extraction_runs(db: Session) -> int:
+    """Release extraction runs whose in-process workers were lost on restart."""
+    runs = db.scalars(
+        select(ExtractionRun).where(
+            ExtractionRun.status.in_(("queued", "running"))
+        )
+    ).all()
+    if not runs:
+        return 0
+    message = "服务重启导致报文抽取中断，可安全重试。"
+    finished_at = utc_now()
+    for run in runs:
+        run.status = "failed"
+        run.error_message = message
+        run.finished_at = finished_at
+        stage_status = dict(run.stage_status or {})
+        stage = dict(stage_status.get(run.current_stage) or {})
+        stage["status"] = "failed"
+        stage["error"] = message
+        stage_status[run.current_stage] = stage
+        run.stage_status = stage_status
+        report = db.get(Report, run.report_id)
+        if report is not None:
+            report.parse_status = "failed"
+            report.parse_error = message
+    db.commit()
+    return len(runs)
 
 
 def _persist_extraction(
