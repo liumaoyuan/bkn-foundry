@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from copy import deepcopy
@@ -82,6 +83,30 @@ WRITE_TOOLS = {
     "upload_report_rule_file",
     "activate_report_rule",
 }
+
+_CANCELLED_AGENT_SESSIONS: set[str] = set()
+_AGENT_SESSION_CANCELLATION_LOCK = threading.Lock()
+
+
+class AgentSessionCancelled(RuntimeError):
+    pass
+
+
+def request_agent_session_cancellation(session_id: str) -> None:
+    with _AGENT_SESSION_CANCELLATION_LOCK:
+        _CANCELLED_AGENT_SESSIONS.add(session_id)
+
+
+def _raise_if_agent_session_cancelled(session_id: str) -> None:
+    with _AGENT_SESSION_CANCELLATION_LOCK:
+        cancelled = session_id in _CANCELLED_AGENT_SESSIONS
+    if cancelled:
+        raise AgentSessionCancelled("会话已取消并删除")
+
+
+def clear_agent_session_cancellation(session_id: str) -> None:
+    with _AGENT_SESSION_CANCELLATION_LOCK:
+        _CANCELLED_AGENT_SESSIONS.discard(session_id)
 LOCAL_TOOL_NAMES = {"remember_memory", "recall_memory"}
 TOOL_PERMISSIONS = {
     "create_dataset": "create",
@@ -736,6 +761,7 @@ async def run_agent_turn(
         session = db.get(AgentSession, session_id)
         if session is None:
             raise LookupError("会话不存在")
+        clear_agent_session_cancellation(session.id)
         if session.status == "awaiting_approval":
             raise RuntimeError("会话正在等待人工审批")
         if session.status == "running":
@@ -800,6 +826,7 @@ async def resume_after_approval(
         session = db.get(AgentSession, session_id)
         if session is None:
             raise LookupError("会话不存在")
+        clear_agent_session_cancellation(session.id)
         pending = db.scalar(
             select(AgentApproval.id).where(
                 AgentApproval.session_id == session_id,
@@ -860,6 +887,7 @@ async def _run_model_loop(
             tools = await _model_tools(mcp, session.tool_profile)
             empty_response_retried = False
             for _round in range(AGENT_MAX_TOOL_ROUNDS):
+                _raise_if_agent_session_cancelled(session.id)
                 payload = {
                     "model": "",
                     "model_id": "",
@@ -870,6 +898,7 @@ async def _run_model_loop(
                     "max_tokens": AGENT_MAX_OUTPUT_TOKENS,
                 }
                 response = await post_chat_completion(access_token, payload)
+                _raise_if_agent_session_cancelled(session.id)
                 choice = (response.get("choices") or [{}])[0]
                 if choice.get("finish_reason") == "length":
                     raise RuntimeError(
@@ -1097,6 +1126,7 @@ async def _stream_model_loop(
             tools = await _model_tools(mcp, session.tool_profile)
             empty_response_retried = False
             for round_index in range(AGENT_MAX_TOOL_ROUNDS):
+                _raise_if_agent_session_cancelled(session.id)
                 payload = {
                     "model": "",
                     "model_id": "",
@@ -1142,6 +1172,7 @@ async def _stream_model_loop(
                         assistant.get("tool_calls") or []
                     )
                     tool_calls = _sanitized_tool_calls(raw_tool_calls)
+                    _raise_if_agent_session_cancelled(session.id)
                     finish_reason = str(choice.get("finish_reason") or "")
                     if finish_reason != "length":
                         break

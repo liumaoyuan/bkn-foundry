@@ -14,6 +14,7 @@ from starlette.requests import Request
 from app.agent_api import (
     approve_agent_tools_batch,
     create_agent_session,
+    delete_agent_session,
     list_agent_sessions,
 )
 from app.database import SessionLocal, init_database
@@ -264,6 +265,50 @@ class AgentScopeTest(unittest.TestCase):
             self.assertEqual(session.status, "running")
             with self.assertRaisesRegex(RuntimeError, "正在执行"):
                 _claim_agent_session(db, session)
+        finally:
+            db.close()
+
+    def test_running_session_requires_explicit_force_delete(self) -> None:
+        db = SessionLocal()
+        try:
+            session = AgentSession(
+                owner_id="force-delete-owner",
+                title="Stuck session",
+                status="running",
+            )
+            db.add(session)
+            db.commit()
+            db.refresh(session)
+            request = Request(
+                {
+                    "type": "http",
+                    "method": "DELETE",
+                    "path": f"/api/agent/sessions/{session.id}",
+                    "headers": [],
+                }
+            )
+            request.state.caller = SimpleNamespace(
+                subject="force-delete-owner",
+                access_token="token",
+            )
+
+            with self.assertRaises(HTTPException) as raised:
+                delete_agent_session(
+                    session.id,
+                    request=request,
+                    force=False,
+                    db=db,
+                )
+            self.assertEqual(raised.exception.status_code, 409)
+
+            result = delete_agent_session(
+                session.id,
+                request=request,
+                force=True,
+                db=db,
+            )
+            self.assertEqual(result, {"deleted": True})
+            self.assertIsNone(db.get(AgentSession, session.id))
         finally:
             db.close()
 

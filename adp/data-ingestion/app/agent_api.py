@@ -3,7 +3,16 @@ from __future__ import annotations
 import json
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -21,7 +30,9 @@ from .agent_runtime import (
     _execute_tool,
     _mcp_session,
     business_error_message,
+    clear_agent_session_cancellation,
     get_session_detail,
+    request_agent_session_cancellation,
     resume_after_approval,
     run_agent_turn,
     stream_agent_turn,
@@ -252,13 +263,10 @@ def read_agent_session(
 def delete_agent_session(
     session_id: str,
     request: Request,
+    force: Annotated[bool, Query()] = False,
     db: Session = Depends(get_db),
 ) -> dict[str, bool]:
     session = owned_session(db, session_id, current_owner(request))
-    if session.status in {"running", "awaiting_approval"}:
-        raise HTTPException(
-            status_code=409, detail="会话正在执行或等待审批，暂不能删除"
-        )
     running_batch = db.scalar(
         select(AgentBatchPlan.id)
         .where(
@@ -267,7 +275,7 @@ def delete_agent_session(
         )
         .limit(1)
     )
-    if not running_batch:
+    if running_batch is None:
         running_batch = db.scalar(
             select(AgentBatchItem.id)
             .join(
@@ -280,10 +288,14 @@ def delete_agent_session(
             )
             .limit(1)
         )
-    if running_batch:
+    needs_force = session.status == "running" or running_batch is not None
+    if needs_force and not force:
         raise HTTPException(
-            status_code=409, detail="会话仍有运行中的入库批次，暂不能删除"
+            status_code=409,
+            detail="会话仍在运行。如确认会话已卡死，可选择停止并删除。",
         )
+    if needs_force:
+        request_agent_session_cancellation(session.id)
     attachments = [
         attachment
         for message in session.messages
@@ -295,6 +307,22 @@ def delete_agent_session(
         )
     )
     if plan_ids:
+        if needs_force:
+            db.query(AgentBatchPlan).filter(
+                AgentBatchPlan.id.in_(plan_ids),
+                AgentBatchPlan.status.in_(["approved", "running"]),
+            ).update(
+                {"status": "cancelled", "updated_at": utc_now()},
+                synchronize_session=False,
+            )
+            db.query(AgentBatchItem).filter(
+                AgentBatchItem.plan_id.in_(plan_ids),
+                AgentBatchItem.status.in_(["queued", "running"]),
+            ).update(
+                {"status": "cancelled", "updated_at": utc_now()},
+                synchronize_session=False,
+            )
+            db.commit()
         item_ids = list(
             db.scalars(
                 select(AgentBatchItem.id).where(AgentBatchItem.plan_id.in_(plan_ids))
@@ -315,6 +343,7 @@ def delete_agent_session(
         )
     db.delete(session)
     db.commit()
+    clear_agent_session_cancellation(session.id)
     cleanup_agent_attachments(attachments)
     return {"deleted": True}
 
