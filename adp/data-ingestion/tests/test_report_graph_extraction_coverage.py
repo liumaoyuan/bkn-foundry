@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import io
+import shutil
 import unittest
 from datetime import datetime
 from unittest.mock import patch
@@ -13,7 +14,11 @@ from zoneinfo import ZoneInfo
 from pypdf import PdfWriter
 
 from app.pdf_ocr import PdfOcrResult
-from app.report_graph.document import ReportChunkData, parse_report_file
+from app.report_graph.document import (
+    ReportChunkData,
+    parse_report_file,
+    report_parser_cache_key,
+)
 from app.report_graph.extractor import (
     ExtractionBundle,
     ExtractionEvidence,
@@ -326,6 +331,82 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
         self.assertIn(
             "OCR",
             " ".join(item["message"] for item in parsed.warnings),
+        )
+
+    def test_pdf_body_honors_page_limit_and_ocr_cache_identity(self) -> None:
+        writer = PdfWriter()
+        for _ in range(3):
+            writer.add_blank_page(width=300, height=400)
+        buffer = io.BytesIO()
+        writer.write(buffer)
+
+        with (
+            patch(
+                "app.report_graph.document.MAX_DOCUMENT_PAGES",
+                1,
+            ),
+            patch(
+                "app.report_graph.document._pdf_tables",
+                return_value=([], [], []),
+            ),
+            patch(
+                "app.report_graph.document.ocr_pdf_pages",
+                return_value=PdfOcrResult(
+                    text_by_page={},
+                    metadata={
+                        "engine": "tesseract",
+                        "recognized_pages": [],
+                    },
+                ),
+            ) as ocr,
+        ):
+            parsed = parse_report_file("limited.pdf", buffer.getvalue())
+
+        self.assertEqual(parsed.page_count, 3)
+        self.assertEqual(parsed.metadata["processed_page_count"], 1)
+        self.assertEqual(ocr.call_args.args[1], [1])
+        self.assertIn(
+            "pdf_page_limit",
+            {item["code"] for item in parsed.warnings},
+        )
+
+        first_key = report_parser_cache_key(
+            filename="a.pdf",
+            file_fingerprint="hash",
+            parser_version="parser",
+        )
+        with (
+            patch("app.report_graph.document.PDF_OCR_DPI", 600),
+            patch("app.report_graph.document.PDF_OCR_LANGUAGE", "chi_sim+eng"),
+            patch("app.report_graph.document.MAX_DOCUMENT_OCR_PAGES", 10),
+        ):
+            second_key = report_parser_cache_key(
+                filename="a.pdf",
+                file_fingerprint="hash",
+                parser_version="parser",
+            )
+        self.assertNotEqual(first_key, second_key)
+
+    @unittest.skipUnless(
+        shutil.which("tesseract"),
+        "Tesseract executable is not available in this host",
+    )
+    def test_real_tesseract_ocr_extracts_scanned_image_pdf(self) -> None:
+        from PIL import Image, ImageDraw
+
+        image = Image.new("RGB", (1800, 600), "white")
+        draw = ImageDraw.Draw(image)
+        draw.text((90, 180), "HF-1 leaves port at 07:00", fill="black")
+        buffer = io.BytesIO()
+        image.save(buffer, format="PDF", resolution=200)
+
+        parsed = parse_report_file("scanned-real.pdf", buffer.getvalue())
+
+        self.assertTrue(parsed.metadata["ocr_used"])
+        self.assertIn("HF-1", parsed.text)
+        self.assertIn(
+            "ocr",
+            " ".join(item["code"] for item in parsed.warnings).lower(),
         )
 
 

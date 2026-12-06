@@ -717,6 +717,12 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
             "'default'",
         ),
         (
+            "report_graph_assertion",
+            "fact_key",
+            "VARCHAR(64) NOT NULL DEFAULT ''",
+            "''",
+        ),
+        (
             "report_graph_event_alignment",
             "graph_id",
             "VARCHAR(32) NOT NULL DEFAULT 'default'",
@@ -765,10 +771,22 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
             "'live'",
         ),
         (
+            "report_graph_outbox",
+            "graph_id",
+            "VARCHAR(32) NOT NULL DEFAULT 'default'",
+            "'default'",
+        ),
+        (
             "report_graph_sync_state",
             "projection_version",
             "VARCHAR(64) NOT NULL DEFAULT 'live'",
             "'live'",
+        ),
+        (
+            "report_graph_sync_state",
+            "graph_id",
+            "VARCHAR(32) NOT NULL DEFAULT 'default'",
+            "'default'",
         ),
         (
             "report_graph_dead_letter",
@@ -777,9 +795,27 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
             "'live'",
         ),
         (
+            "report_graph_dead_letter",
+            "graph_id",
+            "VARCHAR(32) NOT NULL DEFAULT 'default'",
+            "'default'",
+        ),
+        (
             "report_graph_projection_version",
             "resource_id",
             "VARCHAR(160) NOT NULL DEFAULT ''",
+            "''",
+        ),
+        (
+            "report_graph_projection_version",
+            "graph_id",
+            "VARCHAR(32) NOT NULL DEFAULT 'default'",
+            "'default'",
+        ),
+        (
+            "report_graph_projection_version",
+            "storage_version",
+            "VARCHAR(64) NOT NULL DEFAULT ''",
             "''",
         ),
     )
@@ -804,6 +840,44 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
                     f"WHERE {column_name} IS NULL"
                 )
             )
+        if inspector.has_table("report_graph_assertion"):
+            connection.execute(
+                text(
+                    "UPDATE report_graph_assertion SET fact_key = assertion_key "
+                    "WHERE fact_key IS NULL OR fact_key = ''"
+                )
+            )
+        if inspector.has_table("report_graph_projection_version"):
+            rows = connection.execute(
+                text(
+                    "SELECT id, graph_id, version "
+                    "FROM report_graph_projection_version "
+                    "WHERE storage_version IS NULL OR storage_version = ''"
+                )
+            ).all()
+            for projection_id, graph_id, version in rows:
+                storage_version = (
+                    "live"
+                    if (graph_id or "default") == "default"
+                    and (version or "live") == "live"
+                    else "pv-"
+                    + sha256(
+                        f"{graph_id or 'default'}\0{version or 'live'}".encode(
+                            "utf-8"
+                        )
+                    ).hexdigest()[:16]
+                )
+                connection.execute(
+                    text(
+                        "UPDATE report_graph_projection_version "
+                        "SET storage_version = :storage_version "
+                        "WHERE id = :projection_id"
+                    ),
+                    {
+                        "storage_version": storage_version,
+                        "projection_id": projection_id,
+                    },
+                )
         if inspector.has_table("report_graph_report") and inspector.has_table(
             "report_graph_collection"
         ):
@@ -888,12 +962,59 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
                 "aggregate_id",
             ),
         )
-        _ensure_versioned_unique_index(
+        _drop_unique_constraint_if_exists(
             connection,
             target_engine,
             table_name="report_graph_projection_version",
             constraint_name="uq_report_graph_projection_space_version",
-            columns=("space_id", "version"),
+        )
+        _ensure_versioned_unique_index(
+            connection,
+            target_engine,
+            table_name="report_graph_projection_version",
+            constraint_name="uq_report_graph_projection_space_graph_version",
+            columns=("space_id", "graph_id", "version"),
+        )
+        _ensure_versioned_unique_index(
+            connection,
+            target_engine,
+            table_name="report_graph_projection_version",
+            constraint_name="uq_report_graph_projection_storage_version",
+            columns=("space_id", "storage_version"),
+        )
+
+
+def _drop_unique_constraint_if_exists(
+    connection,
+    target_engine: Engine,
+    *,
+    table_name: str,
+    constraint_name: str,
+) -> None:
+    inspector = inspect(target_engine)
+    if not inspector.has_table(table_name):
+        return
+    names = {
+        str(item.get("name") or "")
+        for item in inspector.get_unique_constraints(table_name)
+    }
+    names.update(
+        str(item.get("name") or "")
+        for item in inspector.get_indexes(table_name)
+    )
+    if constraint_name not in names:
+        return
+    dialect = target_engine.dialect.name
+    if dialect in {"mysql", "mariadb"}:
+        connection.execute(
+            text(f"ALTER TABLE {table_name} DROP INDEX {constraint_name}")
+        )
+    elif dialect == "postgresql":
+        connection.execute(
+            text(
+                f"ALTER TABLE {table_name} "
+                f"DROP CONSTRAINT IF EXISTS {constraint_name}"
+            )
         )
 
 

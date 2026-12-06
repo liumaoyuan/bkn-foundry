@@ -686,6 +686,12 @@ class Assertion(Base, TimestampMixin):
             "space_id",
             "object_entity_id",
         ),
+        Index(
+            "ix_report_graph_assertion_fact_key",
+            "space_id",
+            "graph_id",
+            "fact_key",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
@@ -755,6 +761,11 @@ class Assertion(Base, TimestampMixin):
     support_count: Mapped[int] = mapped_column(Integer, default=0)
     contradict_count: Mapped[int] = mapped_column(Integer, default=0)
     assertion_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    fact_key: Mapped[str] = mapped_column(
+        String(64),
+        default="",
+        nullable=False,
+    )
     relation_role_digest: Mapped[str] = mapped_column(String(64), default="")
     version: Mapped[int] = mapped_column(Integer, default=1)
     graph_sync_status: Mapped[str] = mapped_column(
@@ -1059,6 +1070,12 @@ class GraphOutbox(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
     projection_version: Mapped[str] = mapped_column(
         String(64),
         default="live",
@@ -1100,6 +1117,12 @@ class GraphSyncState(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
     projection_version: Mapped[str] = mapped_column(
         String(64),
         default="live",
@@ -1126,6 +1149,12 @@ class GraphDeadLetter(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
     projection_version: Mapped[str] = mapped_column(
         String(64),
         default="live",
@@ -1158,14 +1187,32 @@ class GraphProjectionVersion(Base):
     __table_args__ = (
         UniqueConstraint(
             "space_id",
+            "graph_id",
             "version",
-            name="uq_report_graph_projection_space_version",
+            name="uq_report_graph_projection_space_graph_version",
+        ),
+        UniqueConstraint(
+            "space_id",
+            "storage_version",
+            name="uq_report_graph_projection_storage_version",
         ),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
     version: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_version: Mapped[str] = mapped_column(
+        String(64),
+        default=lambda: f"pv-{new_id()[:16]}",
+        nullable=False,
+        index=True,
+    )
     resource_id: Mapped[str] = mapped_column(
         String(160),
         default="",

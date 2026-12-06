@@ -21,12 +21,18 @@ from .alignment import (
     align_relation,
     ensure_alias,
 )
-from .cache import CHUNK_CACHE, DOCUMENT_CACHE, EXTRACTION_CACHE
+from .cache import (
+    CHUNK_CACHE,
+    DOCUMENT_CACHE,
+    EXTRACTION_CACHE,
+    TEMPORAL_CACHE,
+)
 from .document import (
     REPORT_PARSER_VERSION,
     ParsedDocument,
     ReportParseError,
     parse_report_file,
+    report_parser_cache_key,
     segment_document,
 )
 from .evaluation import ensure_quality_gate
@@ -114,6 +120,28 @@ def _media_type(filename: str) -> str:
     }.get(suffix, "application/octet-stream")
 
 
+def _parse_time_cached(
+    expression: str,
+    anchor: datetime | None,
+    *,
+    timezone: str,
+):
+    key = (
+        "temporal-v1",
+        expression,
+        anchor.isoformat() if anchor is not None else "",
+        timezone,
+    )
+    return TEMPORAL_CACHE.get_or_create(
+        key,
+        lambda: parse_temporal_expression(
+            expression,
+            anchor,
+            timezone=timezone,
+        ),
+    )
+
+
 def _ensure_version(
     db: Session,
     model,
@@ -197,7 +225,7 @@ def create_report_run(
     ensure_quality_gate(
         db,
         space_id=space_id,
-        model_version=options.model_version,
+        model_version=effective_model_version,
         prompt_version=options.prompt_version,
         lexicon_version=options.lexicon_version,
         ontology_version=options.ontology_version,
@@ -483,13 +511,12 @@ def process_extraction_run(
     try:
         content = storage.read_bytes(version.source_uri)
         filename = version.original_name or Path(version.source_uri).name
-        cache_versions = (
-            version.file_fingerprint,
-            version.parser_version,
-            PIPELINE_VERSION,
-        )
         parsed = DOCUMENT_CACHE.get_or_create(
-            ("document", filename, *cache_versions),
+            report_parser_cache_key(
+                filename=filename,
+                file_fingerprint=version.file_fingerprint,
+                parser_version=version.parser_version,
+            ),
             lambda: parse_report_file(filename, content),
         )
         assert isinstance(parsed, ParsedDocument)
@@ -506,6 +533,15 @@ def process_extraction_run(
             page_count=parsed.page_count,
             metadata=parsed.metadata,
         )
+        if not parsed.text.strip() and any(
+            item.get("code") == "ocr_required"
+            for item in parsed.warnings
+        ):
+            raise ReportParseError(
+                "OCR_REQUIRED",
+                "PDF 无可用文本层，OCR 未返回可抽取文字；"
+                "请检查 Tesseract 和语言包配置。",
+            )
         report.page_count = parsed.page_count
         version.parse_metadata = {
             **(version.parse_metadata or {}),
@@ -516,8 +552,14 @@ def process_extraction_run(
             (
                 "chunks",
                 version.file_fingerprint,
+                sha256(parsed.text.encode("utf-8")).hexdigest(),
                 version.parser_version,
                 PIPELINE_VERSION,
+                *report_parser_cache_key(
+                    filename=filename,
+                    file_fingerprint=version.file_fingerprint,
+                    parser_version=version.parser_version,
+                )[4:],
             ),
             lambda: segment_document(parsed),
         )
@@ -575,10 +617,11 @@ def process_extraction_run(
         report = db.get(Report, run.report_id) if run else None
         if run is None or report is None:
             raise
-        run.status = "failed"
+        terminal_status = "ocr_required" if error.code == "OCR_REQUIRED" else "failed"
+        run.status = terminal_status
         run.error_message = f"{error.code}: {error}"
         run.finished_at = utc_now()
-        report.parse_status = "failed"
+        report.parse_status = terminal_status
         report.parse_error = run.error_message
         _set_stage(run, run.current_stage or "parse", "failed", error=run.error_message)
         db.commit()
@@ -705,6 +748,7 @@ def _persist_extraction(
     projection_version = current_projection_version(
         db,
         space_id=space_id,
+        graph_id=report.graph_id,
     )
     rule_profile = (run.stage_status or {}).get("rule_profile") or {}
     extraction_warnings: list[dict[str, Any]] = []
@@ -783,7 +827,10 @@ def _persist_extraction(
                 aggregate_id=row.id,
                 operation="upsert",
                 version=1,
-                payload=chunk_projection_payload(row),
+                payload=chunk_projection_payload(
+                    row,
+                    graph_id=report.graph_id,
+                ),
             ),
         )
     _queue_projection(
@@ -810,16 +857,33 @@ def _persist_extraction(
                 version.lexicon_version,
                 version.ontology_version,
                 rule_extractor.version,
+                str(rule_profile.get("checksum") or ""),
+                str(rule_profile.get("version") or ""),
             ),
             lambda: rule_extractor.extract(chunk),
         )
         assert isinstance(bundle, ExtractionBundle)
         if model_extractor is not None:
             try:
-                bundle = combine_model_and_rules(
-                    bundle,
-                    model_extractor.extract(chunk),
+                rule_bundle = bundle
+                bundle = EXTRACTION_CACHE.get_or_create(
+                    (
+                        "model",
+                        chunk.text_hash,
+                        version.model_version,
+                        version.prompt_version,
+                        version.lexicon_version,
+                        version.ontology_version,
+                        rule_extractor.version,
+                        str(rule_profile.get("checksum") or ""),
+                        str(rule_profile.get("version") or ""),
+                    ),
+                    lambda: combine_model_and_rules(
+                        rule_bundle,
+                        model_extractor.extract(chunk),
+                    ),
                 )
+                assert isinstance(bundle, ExtractionBundle)
             except Exception as error:
                 extraction_warnings.append(
                     {
@@ -886,7 +950,10 @@ def _persist_extraction(
                     aggregate_id=evidence.id,
                     operation="upsert",
                     version=1,
-                    payload=evidence_projection_payload(evidence),
+                    payload=evidence_projection_payload(
+                        evidence,
+                        graph_id=report.graph_id,
+                    ),
                 ),
             )
             alignment_surface = str(
@@ -1015,7 +1082,7 @@ def _persist_extraction(
             participant_ids = event_candidate.participant_mention_ids
             if not participant_ids and not event_candidate.location_mention_id:
                 continue
-            time = parse_temporal_expression(
+            time = _parse_time_cached(
                 (
                     relation.time_expression
                     if relation is not None
@@ -1066,7 +1133,24 @@ def _persist_extraction(
                 evidence_id=evidence.id,
                 confidence=event_candidate.confidence,
                 attributes=event_candidate.attributes,
+                allow_auto_merge=all(
+                    item.review_status == "approved"
+                    for item in participant_entities
+                )
+                and (
+                    location_entity is None
+                    or location_entity.review_status == "approved"
+                ),
             )
+            if any(
+                item.review_status != "approved"
+                for item in participant_entities
+            ) or (
+                location_entity is not None
+                and location_entity.review_status != "approved"
+            ):
+                aligned_event.event.status = "review"
+                aligned_event.event.review_status = "pending"
             if aligned_event.event.review_status == "approved":
                 _queue_event(
                     db,
@@ -1143,7 +1227,7 @@ def _persist_extraction(
             if relation_alignment.predicate is None:
                 review_count += 1
                 continue
-            time = parse_temporal_expression(
+            time = _parse_time_cached(
                 relation.time_expression,
                 report.issued_at or report.received_at,
                 timezone=timezone,
@@ -1153,7 +1237,7 @@ def _persist_extraction(
             role_digest = sha256(
                 json.dumps(roles, sort_keys=True).encode("utf-8")
             ).hexdigest()
-            assertion_key = sha256(
+            fact_key = sha256(
                 "\0".join(
                     (
                         subject.id,
@@ -1164,10 +1248,17 @@ def _persist_extraction(
                         if time.normalized_start
                         else "",
                         time.normalized_end.isoformat() if time.normalized_end else "",
+                        role_digest,
+                    )
+                ).encode("utf-8")
+            ).hexdigest()
+            assertion_key = sha256(
+                "\0".join(
+                    (
+                        fact_key,
                         relation.modality,
                         relation.source_stance,
                         "",
-                        role_digest,
                     )
                 ).encode("utf-8")
             ).hexdigest()
@@ -1183,6 +1274,10 @@ def _persist_extraction(
             status = _assertion_status(
                 confidence=relation.confidence,
                 aligned=relation_alignment.status == "aligned",
+                entities_approved=(
+                    subject.review_status == "approved"
+                    and obj.review_status == "approved"
+                ),
             )
             if assertion is None:
                 assertion = Assertion(
@@ -1231,6 +1326,7 @@ def _persist_extraction(
                         else 0
                     ),
                     assertion_key=assertion_key,
+                    fact_key=fact_key,
                     relation_role_digest=role_digest,
                     version=1,
                     graph_sync_status="pending",
@@ -1300,6 +1396,24 @@ def _persist_extraction(
                             value={},
                         )
                     )
+            affected_assertions = _refresh_fact_conflict_counts(
+                db,
+                space_id=space_id,
+                graph_id=report.graph_id,
+                fact_key=fact_key,
+            )
+            for affected in affected_assertions:
+                if affected.status != "published":
+                    continue
+                affected.version += 1
+                affected.graph_sync_status = "pending"
+                if affected.id not in queued_assertions and _queue_assertion(
+                    db,
+                    affected,
+                    space_id=space_id,
+                    projection_version=projection_version,
+                ):
+                    queued_assertions.add(affected.id)
             if (
                 assertion.status == "published"
                 and assertion.id not in queued_assertions
@@ -1366,8 +1480,44 @@ def _persist_extraction(
     return counts, [*warnings, *extraction_warnings]
 
 
-def _assertion_status(*, confidence: float, aligned: bool) -> str:
-    if aligned and confidence >= 0.9:
+def _refresh_fact_conflict_counts(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    fact_key: str,
+) -> list[Assertion]:
+    if not fact_key:
+        return []
+    rows = list(
+        db.scalars(
+            select(Assertion).where(
+                Assertion.space_id == space_id,
+                Assertion.graph_id == graph_id,
+                Assertion.fact_key == fact_key,
+                Assertion.deleted_at.is_(None),
+            )
+        ).all()
+    )
+    if not rows:
+        return []
+    support = sum(max(0, item.support_count) for item in rows)
+    contradict = sum(max(0, item.contradict_count) for item in rows)
+    evidence_count = sum(max(0, item.evidence_count) for item in rows)
+    for item in rows:
+        item.support_count = support
+        item.contradict_count = contradict
+        item.evidence_count = evidence_count
+    return rows
+
+
+def _assertion_status(
+    *,
+    confidence: float,
+    aligned: bool,
+    entities_approved: bool,
+) -> str:
+    if aligned and entities_approved and confidence >= 0.9:
         return "published"
     if confidence >= 0.72:
         return "review"
@@ -1418,6 +1568,7 @@ def _queue_entity(
     projection_version = projection_version or current_projection_version(
         db,
         space_id=space_id,
+        graph_id=entity.graph_id,
     )
     existing = db.scalar(
         select(GraphOutbox.id)
@@ -1455,6 +1606,7 @@ def _queue_event(
     projection_version = projection_version or current_projection_version(
         db,
         space_id=space_id,
+        graph_id=event.graph_id,
     )
     existing = db.scalar(
         select(GraphOutbox.id)
@@ -1488,6 +1640,7 @@ def _queue_event(
                 "time_end": event.time_end,
                 "location_entity_id": event.location_entity_id,
                 "participant_entity_ids": event.participant_entity_ids or [],
+                "confidence": event.confidence,
                 "version": event.version,
             },
         )
@@ -1504,6 +1657,7 @@ def _queue_assertion(
     projection_version = projection_version or current_projection_version(
         db,
         space_id=space_id,
+        graph_id=assertion.graph_id,
     )
     existing = db.scalar(
         select(GraphOutbox.id)
@@ -1518,6 +1672,14 @@ def _queue_assertion(
     )
     if existing is not None:
         return False
+    report_version = db.get(ReportVersion, assertion.report_version_id)
+    evidence_ids = list(
+        db.scalars(
+            select(AssertionEvidence.evidence_id)
+            .where(AssertionEvidence.assertion_id == assertion.id)
+            .order_by(AssertionEvidence.evidence_id.asc())
+        ).all()
+    )
     db.add(
         outbox_event(
             space_id=space_id,
@@ -1533,6 +1695,8 @@ def _queue_assertion(
                     if db.get(Predicate, assertion.predicate_id)
                     else ""
                 ),
+                report_id=report_version.report_id if report_version else "",
+                evidence_ids=evidence_ids,
             ),
         )
     )
@@ -1553,6 +1717,7 @@ def _queue_time_point(
     projection_version = projection_version or current_projection_version(
         db,
         space_id=space_id,
+        graph_id=graph_id,
     )
     time_id = sha256(
         f"{space_id}:{graph_id}:{value.isoformat()}:{granularity}".encode("utf-8")

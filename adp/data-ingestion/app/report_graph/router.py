@@ -75,6 +75,8 @@ from .repository import (
     create_hard_case,
     create_graph_collection,
     decide_review,
+    decide_entity_alignment,
+    decide_event_alignment,
     delete_report,
     entity_detail,
     event_detail,
@@ -85,6 +87,8 @@ from .repository import (
     list_audit_logs,
     list_dead_letters,
     list_entities,
+    list_entity_alignments,
+    list_event_alignments,
     list_events,
     list_graph_collections,
     list_hard_cases,
@@ -93,7 +97,11 @@ from .repository import (
     merge_entities,
     reconcile_projection,
     report_acls,
+    report_assertions_page,
+    report_chunks_page,
     report_detail,
+    report_events_page,
+    report_mentions_page,
     resolve_hard_case,
     set_report_acl,
     split_entity,
@@ -104,8 +112,10 @@ from .repository import (
 )
 from .schemas import (
     ENTITY_TYPES,
+    EntityAlignmentDecisionRequest,
     EntityMergeRequest,
     EntitySplitRequest,
+    EventAlignmentDecisionRequest,
     EvaluationRunRequest,
     LexiconEntryInput,
     OutboxProcessRequest as OutboxRequest,
@@ -119,6 +129,7 @@ from .schemas import (
 )
 from .security import (
     audit,
+    can_view_audit,
     can_export_report,
     viewer_from_request,
 )
@@ -187,23 +198,39 @@ def _report_extraction_guard(
 def _adapter(
     db: Session | None = None,
     space_id: str = "",
+    graph_id: str = "default",
     access_token: str = "",
 ) -> GraphProjectionAdapter:
     active = (
-        active_projection_version(db, space_id=space_id)
+        active_projection_version(db, space_id=space_id, graph_id=graph_id)
         if db is not None and space_id
         else None
     )
     if active is not None:
         return BKNRestGraphProjectionAdapter(
             space_id=space_id,
-            projection_version=active.version,
+            graph_id=graph_id,
+            projection_version=(
+                active.storage_version
+                or current_projection_version(
+                    db,
+                    space_id=space_id,
+                    graph_id=graph_id,
+                )
+            ),
             resource_id=active.resource_id,
             access_token=access_token,
         )
     return BKNRestGraphProjectionAdapter(
         space_id=space_id,
-        projection_version="live",
+        graph_id=graph_id,
+        projection_version=current_projection_version(
+            db,
+            space_id=space_id,
+            graph_id=graph_id,
+        )
+        if db is not None
+        else "live",
         access_token=access_token,
     )
 
@@ -218,6 +245,22 @@ def current_graph_id(request: Request) -> str:
     if not value:
         value = request.headers.get("x-data-ingestion-graph", "").strip()
     return value or "default"
+
+
+def _report_in_current_graph(
+    request: Request,
+    db: Session,
+    report_id: str,
+) -> Report:
+    report = db.get(Report, report_id)
+    if (
+        report is None
+        or report.space_id != current_space_id(request)
+        or report.graph_id != current_graph_id(request)
+        or report.deleted_at is not None
+    ):
+        raise HTTPException(status_code=404, detail="报文不存在")
+    return report
 
 
 async def _resolve_model_or_error(
@@ -280,16 +323,18 @@ def _sync_projection_now(
     db: Session,
     *,
     space_id: str,
+    graph_id: str = "default",
     access_token: str,
     limit: int = 1000,
 ) -> OutboxProcessResult:
     projection_version = current_projection_version(
         db,
         space_id=space_id,
+        graph_id=graph_id,
     )
     return process_outbox(
         db,
-        _adapter(db, space_id, access_token),
+        _adapter(db, space_id, graph_id, access_token),
         space_id=space_id,
         projection_version=projection_version,
         limit=limit,
@@ -321,9 +366,12 @@ def _run_background(
                 reranker=reranker,
                 timezone=timezone,
             )
+        run = db.get(ExtractionRun, run_id)
+        report = db.get(Report, run.report_id) if run is not None else None
         _sync_projection_now(
             db,
             space_id=space_id,
+            graph_id=report.graph_id if report is not None else "default",
             access_token=access_token,
         )
     finally:
@@ -336,19 +384,24 @@ def status(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     space_id = current_space_id(request)
+    graph_id = current_graph_id(request)
     return {
         "pipeline_code": REPORT_PIPE_CODE,
         "pipeline_version": PIPELINE_VERSION,
         "entity_types": ENTITY_TYPES,
         "predicates": sorted(PREDICATE_ALIASES),
         "cache": all_stats(),
-        "report_count": db.query(Report).filter(Report.space_id == space_id).count(),
-        "entity_count": db.query(Entity).filter(Entity.space_id == space_id).count(),
+        "report_count": db.query(Report)
+        .filter(Report.space_id == space_id, Report.graph_id == graph_id)
+        .count(),
+        "entity_count": db.query(Entity)
+        .filter(Entity.space_id == space_id, Entity.graph_id == graph_id)
+        .count(),
         "assertion_count": db.query(Assertion)
-        .filter(Assertion.space_id == space_id)
+        .filter(Assertion.space_id == space_id, Assertion.graph_id == graph_id)
         .count(),
         "event_count": db.query(ReportEvent)
-        .filter(ReportEvent.space_id == space_id)
+        .filter(ReportEvent.space_id == space_id, ReportEvent.graph_id == graph_id)
         .count(),
         "time": utc_now().isoformat(),
     }
@@ -382,12 +435,6 @@ def capabilities(
             for item in predicates
         ],
         "predicate_surfaces": predicate_surfaces(),
-        "excluded": {
-            "graph_rag": True,
-            "opensearch": True,
-            "community_detection": True,
-            "global_summary": True,
-        },
         "rule_priority": ["user", "default", "builtin_fallback"],
     }
 
@@ -640,6 +687,7 @@ async def ingest_report(
         sync_result = _sync_projection_now(
             db,
             space_id=current_space_id(request),
+            graph_id=created.report.graph_id,
             access_token=access_token,
         )
         return {
@@ -668,6 +716,7 @@ async def ingest_report(
         sync_result = _sync_projection_now(
             db,
             space_id=current_space_id(request),
+            graph_id=created.report.graph_id,
             access_token=access_token,
         )
         return {
@@ -848,6 +897,7 @@ async def retry_run(
         sync_result = _sync_projection_now(
             db,
             space_id=current_space_id(request),
+            graph_id=result.report.graph_id,
             access_token=_request_access_token(request),
         )
         return {
@@ -875,14 +925,107 @@ async def retry_run(
 def report(
     report_id: str,
     request: Request,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    _report_in_current_graph(request, db, report_id)
     try:
         return report_detail(
             db,
             space_id=current_space_id(request),
             report_id=report_id,
             viewer=viewer_from_request(request),
+            page_size=page_size,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/reports/{report_id}/chunks")
+def report_chunks(
+    report_id: str,
+    request: Request,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _report_in_current_graph(request, db, report_id)
+    try:
+        return report_chunks_page(
+            db,
+            space_id=current_space_id(request),
+            report_id=report_id,
+            viewer=viewer_from_request(request),
+            page=page,
+            page_size=page_size,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/reports/{report_id}/mentions")
+def report_mentions(
+    report_id: str,
+    request: Request,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _report_in_current_graph(request, db, report_id)
+    try:
+        return report_mentions_page(
+            db,
+            space_id=current_space_id(request),
+            report_id=report_id,
+            viewer=viewer_from_request(request),
+            page=page,
+            page_size=page_size,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/reports/{report_id}/assertions")
+def report_assertions(
+    report_id: str,
+    request: Request,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    status: str = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _report_in_current_graph(request, db, report_id)
+    try:
+        return report_assertions_page(
+            db,
+            space_id=current_space_id(request),
+            report_id=report_id,
+            viewer=viewer_from_request(request),
+            page=page,
+            page_size=page_size,
+            status=status,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/reports/{report_id}/events")
+def report_events(
+    report_id: str,
+    request: Request,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _report_in_current_graph(request, db, report_id)
+    try:
+        return report_events_page(
+            db,
+            space_id=current_space_id(request),
+            report_id=report_id,
+            viewer=viewer_from_request(request),
+            page=page,
+            page_size=page_size,
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -895,6 +1038,14 @@ def remove_report(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     space_id = current_space_id(request)
+    target_report = db.get(Report, report_id)
+    if (
+        target_report is None
+        or target_report.space_id != space_id
+        or target_report.graph_id != current_graph_id(request)
+        or target_report.deleted_at is not None
+    ):
+        raise HTTPException(status_code=404, detail="报文不存在")
     try:
         result = delete_report(
             db,
@@ -909,6 +1060,7 @@ def remove_report(
         sync_result = _sync_projection_now(
             db,
             space_id=space_id,
+            graph_id=target_report.graph_id,
             access_token=_request_access_token(request),
         )
         result["sync"] = sync_result.__dict__
@@ -947,6 +1099,7 @@ def report_timeline(
     end_at: datetime | None = None,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    _report_in_current_graph(request, db, report_id)
     try:
         return timeline(
             db,
@@ -966,6 +1119,7 @@ def report_source(
     request: Request,
     db: Session = Depends(get_db),
 ) -> Response:
+    _report_in_current_graph(request, db, report_id)
     try:
         viewer = viewer_from_request(request)
         report = get_report(
@@ -1002,6 +1156,7 @@ def report_source_text(
     request: Request,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    _report_in_current_graph(request, db, report_id)
     try:
         report = get_report(
             db,
@@ -1013,7 +1168,10 @@ def report_source_text(
         chunks = list(
             db.scalars(
                 select(ReportChunk)
-                .where(ReportChunk.report_id == report.id)
+                .where(
+                    ReportChunk.report_id == report.id,
+                    ReportChunk.report_version_id == report.current_version_id,
+                )
                 .order_by(ReportChunk.chunk_index.asc())
             ).all()
         )
@@ -1060,6 +1218,7 @@ def compare_runs(
     request: Request,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    _report_in_current_graph(request, db, report_id)
     try:
         return compare_extraction_runs(
             db,
@@ -1079,6 +1238,7 @@ def get_report_acl(
     request: Request,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    _report_in_current_graph(request, db, report_id)
     try:
         entries = report_acls(
             db,
@@ -1098,6 +1258,7 @@ def put_report_acl(
     request: Request,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    _report_in_current_graph(request, db, report_id)
     try:
         return set_report_acl(
             db,
@@ -1179,6 +1340,51 @@ def entity(
         raise _lookup_error(error) from error
 
 
+@router.get("/entity-alignments")
+def entity_alignments(
+    request: Request,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return list_entity_alignments(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            graph_id=current_graph_id(request),
+            page=page,
+            page_size=page_size,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.post("/entity-alignments/review")
+def review_entity_alignment(
+    payload: EntityAlignmentDecisionRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        result = decide_entity_alignment(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            viewer=viewer_from_request(request),
+            payload=payload,
+        )
+        sync_result = _sync_projection_now(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            access_token=_request_access_token(request),
+        )
+        return {**result, "sync": sync_result.__dict__}
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
 @router.get("/entities/{entity_id}/subgraph")
 def entity_subgraph(
     entity_id: str,
@@ -1212,6 +1418,7 @@ def entity_subgraph(
             graph_adapter=_adapter(
                 db,
                 current_space_id(request),
+                graph_id or current_graph_id(request),
                 _request_access_token(request),
             ),
         )
@@ -1223,7 +1430,7 @@ def entity_subgraph(
 def graph_overview_route(
     request: Request,
     max_nodes: Annotated[int, Query(ge=1, le=500)] = 200,
-    include_unreviewed: bool = True,
+    include_unreviewed: bool = False,
     mode: Annotated[str, Query(pattern=r"^(canonical|evidence)$")] = "canonical",
     relation_types: Annotated[str, Query()] = "",
     graph_id: str = "",
@@ -1386,6 +1593,51 @@ def event(
         raise _lookup_error(error) from error
 
 
+@router.get("/event-alignments")
+def event_alignments(
+    request: Request,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return list_event_alignments(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            graph_id=current_graph_id(request),
+            page=page,
+            page_size=page_size,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.post("/event-alignments/review")
+def review_event_alignment(
+    payload: EventAlignmentDecisionRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        result = decide_event_alignment(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            viewer=viewer_from_request(request),
+            payload=payload,
+        )
+        sync_result = _sync_projection_now(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            access_token=_request_access_token(request),
+        )
+        return {**result, "sync": sync_result.__dict__}
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
 @router.get("/evidence/{evidence_id}")
 def evidence(
     evidence_id: str,
@@ -1421,6 +1673,7 @@ def review(
         sync_result = _sync_projection_now(
             db,
             space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
             access_token=_request_access_token(request),
         )
         return {
@@ -1462,6 +1715,7 @@ def batch_review(
         sync_result = _sync_projection_now(
             db,
             space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
             access_token=_request_access_token(request),
         )
         return {
@@ -1580,7 +1834,11 @@ def sync(
     request: Request,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    return sync_overview(db, space_id=current_space_id(request))
+    return sync_overview(
+        db,
+        space_id=current_space_id(request),
+        graph_id=current_graph_id(request),
+    )
 
 
 @router.get("/sync/dead-letters")
@@ -1593,6 +1851,7 @@ def dead_letters(
     return list_dead_letters(
         db,
         space_id=current_space_id(request),
+        graph_id=current_graph_id(request),
         page=page,
         page_size=page_size,
     )
@@ -1606,14 +1865,17 @@ def process_sync(
 ) -> dict[str, Any]:
     viewer = viewer_from_request(request)
     space_id = current_space_id(request)
+    graph_id = current_graph_id(request)
     projection_version = current_projection_version(
         db,
         space_id=space_id,
+        graph_id=graph_id,
     )
     db.execute(
         update(GraphOutbox)
         .where(
             GraphOutbox.space_id == space_id,
+            GraphOutbox.graph_id == graph_id,
             GraphOutbox.projection_version == projection_version,
             GraphOutbox.status == "failed",
         )
@@ -1626,6 +1888,7 @@ def process_sync(
         _adapter(
             db,
             space_id,
+            graph_id,
             _request_access_token(request),
         ),
         space_id=space_id,
@@ -1657,6 +1920,7 @@ def replay(
         event = replay_dead_letter(
             db,
             space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
             dead_letter_id=dead_letter_id,
         )
         audit(
@@ -1683,7 +1947,11 @@ def reconcile(
     request: Request,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    result = reconcile_projection(db, space_id=current_space_id(request))
+    result = reconcile_projection(
+        db,
+        space_id=current_space_id(request),
+        graph_id=current_graph_id(request),
+    )
     audit(
         db,
         space_id=current_space_id(request),
@@ -1704,10 +1972,12 @@ def rebuild(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     space_id = current_space_id(request)
+    graph_id = current_graph_id(request)
     try:
         projection = rebuild_projection(
             db,
             space_id=space_id,
+            graph_id=graph_id,
             projection_version=payload.projection_version,
         )
     except Exception as error:
@@ -1716,12 +1986,13 @@ def rebuild(
         db,
         BKNRestGraphProjectionAdapter(
             space_id=space_id,
-            projection_version=projection.version,
+            graph_id=graph_id,
+            projection_version=projection.storage_version,
             resource_id=projection.resource_id,
             access_token=_request_access_token(request),
         ),
         space_id=space_id,
-        projection_version=projection.version,
+        projection_version=projection.storage_version,
         limit=100000,
         worker_id=f"rebuild:{projection.id}",
     )
@@ -1734,7 +2005,8 @@ def rebuild(
         staged = stage_projection_delta(
             db,
             space_id=space_id,
-            projection_version=projection.version,
+            graph_id=graph_id,
+            projection_version=projection.storage_version,
             since=projection.started_at,
         )
         if staged == 0:
@@ -1743,12 +2015,13 @@ def rebuild(
             db,
             BKNRestGraphProjectionAdapter(
                 space_id=space_id,
-                projection_version=projection.version,
+                graph_id=graph_id,
+                projection_version=projection.storage_version,
                 resource_id=projection.resource_id,
                 access_token=_request_access_token(request),
             ),
             space_id=space_id,
-            projection_version=projection.version,
+            projection_version=projection.storage_version,
             limit=100000,
             worker_id=f"rebuild:{projection.id}:catch-up",
         )
@@ -1771,6 +2044,7 @@ def rebuild(
         projection = activate_projection_version(
             db,
             space_id=space_id,
+            graph_id=graph_id,
             projection_id=projection.id,
         )
     audit(
@@ -1782,6 +2056,8 @@ def rebuild(
         target_id=projection.id,
         detail={
             "version": projection.version,
+            "graph_id": projection.graph_id,
+            "storage_version": projection.storage_version,
             "sync": process_result.__dict__,
         },
     )
@@ -1806,13 +2082,20 @@ def activate_projection(
 ) -> dict[str, Any]:
     try:
         space_id = current_space_id(request)
+        graph_id = current_graph_id(request)
         projection = db.get(GraphProjectionVersion, projection_id)
-        if projection is None or projection.space_id != space_id:
+        if (
+            projection is None
+            or projection.space_id != space_id
+            or projection.graph_id != graph_id
+        ):
             raise LookupError("投影版本不存在")
         if projection.status == "active":
             return {
                 "id": projection.id,
                 "version": projection.version,
+                "graph_id": projection.graph_id,
+                "storage_version": projection.storage_version,
                 "resource_id": projection.resource_id,
                 "status": projection.status,
                 "activated_at": (
@@ -1829,7 +2112,8 @@ def activate_projection(
             raise ValueError("投影版本尚未完成或当前不可切换")
         target_adapter = BKNRestGraphProjectionAdapter(
             space_id=space_id,
-            projection_version=projection.version,
+            graph_id=graph_id,
+            projection_version=projection.storage_version,
             resource_id=projection.resource_id,
             access_token=_request_access_token(request),
         )
@@ -1837,7 +2121,7 @@ def activate_projection(
             db,
             target_adapter,
             space_id=space_id,
-            projection_version=projection.version,
+            projection_version=projection.storage_version,
             limit=100000,
             worker_id=f"activate:{projection.id}",
         )
@@ -1850,7 +2134,8 @@ def activate_projection(
             staged = stage_projection_delta(
                 db,
                 space_id=space_id,
-                projection_version=projection.version,
+                graph_id=graph_id,
+                projection_version=projection.storage_version,
                 since=projection.started_at,
             )
             if staged == 0:
@@ -1859,7 +2144,7 @@ def activate_projection(
                 db,
                 target_adapter,
                 space_id=space_id,
-                projection_version=projection.version,
+                projection_version=projection.storage_version,
                 limit=100000,
                 worker_id=f"activate:{projection.id}:catch-up",
             )
@@ -1872,6 +2157,7 @@ def activate_projection(
             db,
             space_id=space_id,
             projection_id=projection_id,
+            rollback=False,
         )
         audit(
             db,
@@ -1886,11 +2172,68 @@ def activate_projection(
         return {
             "id": version.id,
             "version": version.version,
+            "graph_id": version.graph_id,
+            "storage_version": version.storage_version,
             "resource_id": version.resource_id,
             "status": version.status,
             "activated_at": version.activated_at.isoformat()
             if version.activated_at
             else None,
+        }
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.post("/sync/projection-versions/{projection_id}/rollback")
+def rollback_projection(
+    projection_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        space_id = current_space_id(request)
+        graph_id = current_graph_id(request)
+        projection = db.get(GraphProjectionVersion, projection_id)
+        if (
+            projection is None
+            or projection.space_id != space_id
+            or projection.graph_id != graph_id
+        ):
+            raise LookupError("投影版本不存在")
+        if projection.status not in {"ready", "inactive", "rolled_back"}:
+            raise ValueError("投影版本尚未完成或当前不可回滚")
+        version = activate_projection_version(
+            db,
+            space_id=space_id,
+            projection_id=projection.id,
+            rollback=True,
+        )
+        audit(
+            db,
+            space_id=space_id,
+            viewer=viewer_from_request(request),
+            action="report.sync.rollback_projection",
+            target_type="projection",
+            target_id=version.id,
+            detail={
+                "graph_id": graph_id,
+                "version": version.version,
+                "storage_version": version.storage_version,
+            },
+        )
+        db.commit()
+        return {
+            "id": version.id,
+            "graph_id": version.graph_id,
+            "version": version.version,
+            "storage_version": version.storage_version,
+            "resource_id": version.resource_id,
+            "status": version.status,
+            "activated_at": (
+                version.activated_at.isoformat()
+                if version.activated_at
+                else None
+            ),
         }
     except Exception as error:
         raise _lookup_error(error) from error
@@ -1977,6 +2320,9 @@ def audit_logs(
     action: str = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    viewer = viewer_from_request(request)
+    if not can_view_audit(viewer):
+        raise HTTPException(status_code=403, detail="无权读取审计日志")
     return list_audit_logs(
         db,
         space_id=current_space_id(request),

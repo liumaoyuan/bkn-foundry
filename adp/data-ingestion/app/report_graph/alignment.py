@@ -14,6 +14,7 @@ from unicodedata import normalize as unicode_normalize
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .cache import VECTOR_CACHE
 from .models import (
     Entity,
     EntityAlias,
@@ -98,8 +99,15 @@ def _phonetic_key(value: str) -> str:
     return "".join(str(item).lower() for item in syllables)
 
 
-@lru_cache(maxsize=8192)
 def _hash_vector(value: str, dimensions: int = 256) -> tuple[float, ...]:
+    return VECTOR_CACHE.get_or_create(
+        ("char-ngram-v1", dimensions, value),
+        lambda: _build_hash_vector(value, dimensions),
+    )
+
+
+@lru_cache(maxsize=8192)
+def _build_hash_vector(value: str, dimensions: int = 256) -> tuple[float, ...]:
     normalized = normalize_entity(value)
     vector = [0.0] * dimensions
     grams = (
@@ -400,7 +408,15 @@ def align_entity(
             entity, "hybrid_auto", best_score, "auto_merge", len(ranked)
         )
 
-    status = "active" if extraction_confidence >= 0.9 else "candidate"
+    status = (
+        "review"
+        if best is not None and best_score >= MEDIUM_THRESHOLD
+        else "candidate"
+        if best is not None
+        else "active"
+        if extraction_confidence >= 0.9
+        else "candidate"
+    )
     review_status = "approved" if status == "active" else "pending"
     entity = Entity(
         space_id=space_id,
@@ -410,7 +426,7 @@ def align_entity(
         canonical_key=canonical_key,
         attributes_json={},
         status=status,
-        confidence=extraction_confidence,
+        confidence=best_score if best is not None else extraction_confidence,
         review_status=review_status,
     )
     db.add(entity)
@@ -592,6 +608,7 @@ def align_event(
     evidence_id: str,
     confidence: float,
     attributes: dict[str, Any] | None = None,
+    allow_auto_merge: bool = True,
 ) -> EventAlignmentResult:
     proposed = ReportEvent(
         space_id=space_id,
@@ -665,6 +682,39 @@ def align_event(
         )
 
     score, event, rationale = best
+    alignment = EventAlignment(
+        space_id=space_id,
+        graph_id=graph_id,
+        source_event_id=proposed.id,
+        target_event_id=event.id,
+        same_event=True,
+        method="hybrid",
+        score=score,
+        rationale=rationale,
+        review_status=(
+            "pending"
+            if score < 0.9 or not allow_auto_merge
+            else "approved"
+        ),
+    )
+    db.add(alignment)
+    db.flush()
+    db.add(
+        EventAlignmentEvidence(
+            alignment_id=alignment.id,
+            evidence_id=evidence_id,
+        )
+    )
+    if score < 0.9 or not allow_auto_merge:
+        proposed.status = "review"
+        proposed.review_status = "pending"
+        return EventAlignmentResult(
+            proposed,
+            alignment,
+            False,
+            rationale + "；候选对齐等待人工确认",
+        )
+
     participants_union = sorted(set(event.participant_entity_ids or []) | participants)
     event.participant_entity_ids = participants_union
     event.time_start = min(
@@ -679,25 +729,6 @@ def align_event(
         **(event.attributes_json or {}),
         **(attributes or {}),
     }
-    alignment = EventAlignment(
-        space_id=space_id,
-        graph_id=graph_id,
-        source_event_id=proposed.id,
-        target_event_id=event.id,
-        same_event=True,
-        method="hybrid",
-        score=score,
-        rationale=rationale,
-        review_status="pending" if score < 0.9 else "approved",
-    )
-    db.add(alignment)
-    db.flush()
-    db.add(
-        EventAlignmentEvidence(
-            alignment_id=alignment.id,
-            evidence_id=evidence_id,
-        )
-    )
     proposed.status = "merged"
-    proposed.review_status = "approved" if score >= 0.9 else "pending"
+    proposed.review_status = "approved"
     return EventAlignmentResult(event, alignment, True, rationale)

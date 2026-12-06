@@ -15,6 +15,8 @@ class Viewer:
     subject: str
     is_admin: bool = False
     trace_id: str = ""
+    roles: frozenset[str] = frozenset()
+    permissions: frozenset[str] = frozenset()
 
 
 def viewer_from_request(request: Request) -> Viewer:
@@ -24,6 +26,10 @@ def viewer_from_request(request: Request) -> Viewer:
         str(item).lower()
         for item in (getattr(caller, "roles", None) or [])
     }
+    permissions = {
+        str(item).lower()
+        for item in (getattr(caller, "permissions", None) or [])
+    }
     is_admin = bool(
         getattr(caller, "is_admin", False)
         or {"admin", "super_admin", "platform_admin"}.intersection(roles)
@@ -32,6 +38,29 @@ def viewer_from_request(request: Request) -> Viewer:
         subject=subject or "anonymous",
         is_admin=is_admin,
         trace_id=request.headers.get("x-trace-id", ""),
+        roles=frozenset(roles),
+        permissions=frozenset(permissions),
+    )
+
+
+def can_view_audit(viewer: Viewer) -> bool:
+    """Audit access is separate from report read/review permissions."""
+
+    audit_roles = {
+        "audit_reader",
+        "auditor",
+        "compliance",
+        "security_admin",
+    }
+    audit_permissions = {
+        "data_ingestion:audit",
+        "data_ingestion:audit_view",
+        "data_ingestion:audit:read",
+    }
+    return (
+        viewer.is_admin
+        or bool(viewer.roles.intersection(audit_roles))
+        or bool(viewer.permissions.intersection(audit_permissions))
     )
 
 

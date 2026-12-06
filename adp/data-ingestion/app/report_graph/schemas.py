@@ -262,6 +262,23 @@ class EntitySplitRequest(BaseModel):
         return value
 
 
+class EntityAlignmentDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_entity_id: str = Field(min_length=1, max_length=32)
+    candidate_entity_id: str = Field(min_length=1, max_length=32)
+    decision: Literal["approve", "reject"]
+    reason: str = Field(default="", max_length=4000)
+
+
+class EventAlignmentDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    alignment_id: str = Field(min_length=1, max_length=32)
+    decision: Literal["approve", "reject"]
+    reason: str = Field(default="", max_length=4000)
+
+
 class LexiconEntryInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -307,7 +324,7 @@ class EvaluationRunRequest(BaseModel):
 
     dataset_version: str = Field(min_length=1, max_length=64)
     thresholds: dict[str, float] = Field(default_factory=dict)
-    model_version: str = Field(default="rules-report-extractor-v1", max_length=120)
+    model_version: str = Field(default="rules-report-extractor-v3", max_length=120)
     prompt_version: str = Field(default="report-graph-prompt-v1", max_length=120)
     lexicon_version: str = Field(default="report-graph-lexicon-v1", max_length=120)
     ontology_version: str = Field(default="report-graph-ontology-v1", max_length=120)

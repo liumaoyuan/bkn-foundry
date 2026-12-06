@@ -70,6 +70,8 @@ class VersionedTTLCache(Generic[T]):
 DOCUMENT_CACHE: VersionedTTLCache[object] = VersionedTTLCache(max_entries=128)
 CHUNK_CACHE: VersionedTTLCache[object] = VersionedTTLCache(max_entries=256)
 EXTRACTION_CACHE: VersionedTTLCache[object] = VersionedTTLCache(max_entries=1024)
+TEMPORAL_CACHE: VersionedTTLCache[object] = VersionedTTLCache(max_entries=4096)
+VECTOR_CACHE: VersionedTTLCache[object] = VersionedTTLCache(max_entries=8192)
 
 
 def all_stats() -> dict[str, dict[str, int]]:
@@ -77,4 +79,6 @@ def all_stats() -> dict[str, dict[str, int]]:
         "documents": DOCUMENT_CACHE.stats().__dict__,
         "chunks": CHUNK_CACHE.stats().__dict__,
         "extractions": EXTRACTION_CACHE.stats().__dict__,
+        "temporal": TEMPORAL_CACHE.stats().__dict__,
+        "vectors": VECTOR_CACHE.stats().__dict__,
     }

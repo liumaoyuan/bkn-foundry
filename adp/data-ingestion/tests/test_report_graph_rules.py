@@ -17,6 +17,7 @@ from app.database import get_db
 from app.models import Base
 from app.report_graph import models as _report_graph_models  # noqa: F401
 from app.report_graph.router import router
+from app.report_graph.evaluation import run_evaluation
 from app.report_graph.schemas import ReportIngestOptions
 from app.report_graph.security import Viewer
 from app.report_graph.service import create_report_run, process_extraction_run
@@ -52,6 +53,17 @@ class ReportGraphRulesTest(unittest.TestCase):
         self.assertIn("MMSI", DEFAULT_EXTRACTION_RULES)
         self.assertIn("AIS 航迹", DEFAULT_EXTRACTION_RULES)
         self.assertIn("国家/所属力量冲突时禁止自动合并", DEFAULT_EXTRACTION_RULES)
+        for heading in (
+            "## 3. 实体",
+            "## 4. 事件",
+            "## 6. 关系",
+            "## 7. 关系消歧",
+            "## 8. AIS 航迹",
+            "## 9. 实体统一",
+            "## 10. 立场、可信度与审核",
+            "## 11. 证据和输出",
+        ):
+            self.assertIn(heading, DEFAULT_EXTRACTION_RULES)
 
     def test_user_rule_takes_precedence_and_can_be_reactivated(self) -> None:
         first = create_rule_profile(
@@ -161,6 +173,12 @@ class ReportGraphRulesTest(unittest.TestCase):
             created_by="analyst",
         )
         self.db.commit()
+        evaluation = run_evaluation(
+            self.db,
+            space_id=SPACE_ID,
+            model_version="model-id",
+        )
+        self.assertTrue(evaluation.gate_passed)
         values: dict[str, bytes] = {}
 
         def save_bytes(_kind, _run_id, _filename, content):

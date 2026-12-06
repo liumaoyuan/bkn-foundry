@@ -411,6 +411,7 @@ CREATE TABLE IF NOT EXISTS report_graph_assertion (
   support_count INTEGER NOT NULL,
   contradict_count INTEGER NOT NULL,
   assertion_key VARCHAR(64) NOT NULL,
+  fact_key VARCHAR(64) NOT NULL,
   relation_role_digest VARCHAR(64) NOT NULL,
   version INTEGER NOT NULL,
   graph_sync_status VARCHAR(24) NOT NULL,
@@ -615,6 +616,7 @@ CREATE TABLE IF NOT EXISTS report_graph_review_decision (
 CREATE TABLE IF NOT EXISTS report_graph_outbox (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
   projection_version VARCHAR(64) NOT NULL DEFAULT 'live',
   aggregate_type VARCHAR(32) NOT NULL,
   aggregate_id VARCHAR(32) NOT NULL,
@@ -638,6 +640,7 @@ CREATE TABLE IF NOT EXISTS report_graph_outbox (
 CREATE TABLE IF NOT EXISTS report_graph_sync_state (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
   projection_version VARCHAR(64) NOT NULL DEFAULT 'live',
   aggregate_type VARCHAR(32) NOT NULL,
   aggregate_id VARCHAR(32) NOT NULL,
@@ -655,6 +658,7 @@ CREATE TABLE IF NOT EXISTS report_graph_sync_state (
 CREATE TABLE IF NOT EXISTS report_graph_dead_letter (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
   projection_version VARCHAR(64) NOT NULL DEFAULT 'live',
   outbox_id VARCHAR(32) NOT NULL,
   aggregate_type VARCHAR(32) NOT NULL,
@@ -675,7 +679,9 @@ CREATE TABLE IF NOT EXISTS report_graph_dead_letter (
 CREATE TABLE IF NOT EXISTS report_graph_projection_version (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
   version VARCHAR(64) NOT NULL,
+  storage_version VARCHAR(64) NOT NULL,
   resource_id VARCHAR(160) NOT NULL,
   status VARCHAR(24) NOT NULL,
   summary JSON NOT NULL,
@@ -684,8 +690,10 @@ CREATE TABLE IF NOT EXISTS report_graph_projection_version (
   activated_at DATETIME NULL,
   finished_at DATETIME NULL,
   PRIMARY KEY (id),
-  CONSTRAINT uq_report_graph_projection_space_version
-    UNIQUE (space_id, version)
+  CONSTRAINT uq_report_graph_projection_space_graph_version
+    UNIQUE (space_id, graph_id, version),
+  CONSTRAINT uq_report_graph_projection_storage_version
+    UNIQUE (space_id, storage_version)
 );
 
 CREATE TABLE IF NOT EXISTS report_graph_term_lexicon (
@@ -837,6 +845,8 @@ CREATE INDEX IF NOT EXISTS ix_report_graph_assertion_subject
   ON report_graph_assertion (space_id, subject_entity_id);
 CREATE INDEX IF NOT EXISTS ix_report_graph_assertion_object
   ON report_graph_assertion (space_id, object_entity_id);
+CREATE INDEX IF NOT EXISTS ix_report_graph_assertion_fact_key
+  ON report_graph_assertion (space_id, graph_id, fact_key);
 CREATE INDEX IF NOT EXISTS ix_report_graph_event_space_time
   ON report_graph_event (space_id, time_start);
 CREATE INDEX IF NOT EXISTS ix_report_graph_outbox_due
