@@ -41,13 +41,14 @@ from .instance_mount_validation import (
     SourceRecordSnapshot,
     load_source_record_snapshot,
 )
+from .ingestion_service import media_validation_failed
 from .media_evidence_service import (
     MediaEvidenceSyncResult,
     delete_media_evidence,
     media_relation_type_id,
     sync_media_evidence,
 )
-from .models import Dataset, InstanceMount, utc_now
+from .models import DataAsset, Dataset, IngestionRun, InstanceMount, utc_now
 from .schemas import (
     InstanceDeleteOut,
     InstanceDeleteRequest,
@@ -142,6 +143,17 @@ def _source_file_size(source: SourceRecordSnapshot) -> int:
     return 0
 
 
+def _ensure_mountable_media(source: SourceRecordSnapshot) -> None:
+    if media_validation_failed(
+        data_type=source.data_type,
+        payload=source.payload,
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="媒体文件未通过真实格式或解码校验，禁止作为证据挂载",
+        )
+
+
 def _check_mount_target(
     mount: InstanceMount,
     request: Request,
@@ -225,21 +237,7 @@ def mount_instance(
                 status_code=400,
                 detail="数据记录不存在、已失效或不属于该数据集",
             )
-        source_metadata = (
-            source.payload.get("metadata")
-            if isinstance(source.payload.get("metadata"), dict)
-            else {}
-        )
-        validation_status = str(
-            source_metadata.get("validation_status")
-            or source.payload.get("validation_status")
-            or ""
-        ).strip().lower()
-        if source.data_type in {"image", "video"} and validation_status == "failed":
-            raise HTTPException(
-                status_code=409,
-                detail="媒体文件未通过真实格式或解码校验，禁止作为证据挂载",
-            )
+        _ensure_mountable_media(source)
         try:
             target_instance_key = (
                 canonical_instance_key(payload.target_instance_key)
@@ -902,6 +900,7 @@ def mount_instances_batch(
                 if source is None:
                     results[index].error = "数据记录不存在、已失效或不属于该数据集"
                     continue
+                _ensure_mountable_media(source)
                 if source.asset_path and not storage.exists(source.asset_path):
                     results[index].error = "源记录关联文件不存在"
                     continue
@@ -1101,4 +1100,89 @@ def preview_instance_mount_asset(mount_id: str) -> Response:
             headers={"Cache-Control": "private, max-age=3600"},
         )
     finally:
+        db.close()
+
+
+@router.get("/{mount_id}/asset/stream")
+def stream_instance_mount_video(mount_id: str) -> Response:
+    db = SessionLocal()
+    space_db = None
+    try:
+        mount = _mount_or_404(db, mount_id)
+        if not (
+            _resolved_media_type(
+                mount.source_title or mount.source_object,
+                mount.media_type,
+            ).startswith("video/")
+        ):
+            raise HTTPException(status_code=415, detail="当前挂载不是视频")
+        try:
+            space_db = session_for_space(mount.source_space_id)
+            run = (
+                space_db.get(IngestionRun, mount.run_id)
+                if mount.run_id
+                else None
+            )
+            asset = (
+                space_db.scalar(
+                    select(DataAsset)
+                    .where(DataAsset.run_id == mount.run_id)
+                    .order_by(DataAsset.created_at.desc())
+                    .limit(1)
+                )
+                if mount.run_id
+                else None
+            )
+        except Exception as error:
+            raise HTTPException(status_code=503, detail="数据空间不可用") from error
+        metadata = (
+            (run.quality_metadata or {}).get("metadata")
+            if run is not None and isinstance(run.quality_metadata, dict)
+            else {}
+        )
+        if (
+            isinstance(metadata, dict)
+            and str(metadata.get("validation_status") or "").lower() == "failed"
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="视频未通过真实解码校验，禁止预览",
+            )
+        if (
+            asset is not None
+            and asset.preview_path
+            and storage.exists(asset.preview_path)
+        ):
+            return Response(
+                content=storage.read_bytes(asset.preview_path),
+                media_type="video/mp4",
+                headers={"Cache-Control": "private, max-age=3600"},
+            )
+        content = _read_mount_asset(mount)
+        if isinstance(metadata, dict) and metadata.get(
+            "browser_preview_supported"
+        ):
+            media_type = mount.media_type or "video/mp4"
+        else:
+            from .media_inspection import video_browser_preview
+
+            try:
+                content = video_browser_preview(content)
+                media_type = "video/mp4"
+            except Exception as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "浏览器兼容预览生成失败："
+                        f"{type(error).__name__}: {error}"
+                    ),
+                ) from error
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
+    finally:
+        if space_db is not None:
+            space_db.close()
         db.close()

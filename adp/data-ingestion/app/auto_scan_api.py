@@ -18,7 +18,12 @@ from .models import (
     Dataset,
     utc_now,
 )
-from .schemas import AutoScanJobCreate, AutoScanJobUpdate
+from .schemas import (
+    AutoScanConcurrencyUpdate,
+    AutoScanJobCreate,
+    AutoScanJobUpdate,
+    AutoScanRetryRequest,
+)
 from .source_connectors import configured_table_names
 
 
@@ -54,6 +59,10 @@ def serialize_job(job: AutoScanJob) -> dict[str, Any]:
         "last_run_id": job.last_run_id,
         "last_scan_run_id": (job.scan_state or {}).get("last_scan_run_id"),
         "processed_count": job.processed_count,
+        "pending_confirmation_count": len(
+            dict((job.scan_state or {}).get("pending_confirmations") or {})
+        ),
+        "queue": dict((job.scan_state or {}).get("queue") or {}),
         "scan_state": job.scan_state,
         "created_at": job.created_at.isoformat(),
         "updated_at": job.updated_at.isoformat(),
@@ -92,22 +101,27 @@ def serialize_scan_run(
     }
     if include_events:
         result["events"] = [
-            {
-                "id": event.id,
-                "item_type": event.item_type,
-                "item_name": event.item_name,
-                "source_identity": event.source_identity,
-                "previous_source_identity": event.previous_source_identity,
-                "change_type": event.change_type,
-                "status": event.status,
-                "ingestion_run_id": event.ingestion_run_id,
-                "message": event.message,
-                "details": event.details,
-                "created_at": event.created_at.isoformat(),
-            }
+            serialize_scan_event(event)
             for event in scan_run.events
         ]
     return result
+
+
+def serialize_scan_event(event: AutoScanEvent) -> dict[str, Any]:
+    return {
+        "id": event.id,
+        "scan_run_id": event.scan_run_id,
+        "item_type": event.item_type,
+        "item_name": event.item_name,
+        "source_identity": event.source_identity,
+        "previous_source_identity": event.previous_source_identity,
+        "change_type": event.change_type,
+        "status": event.status,
+        "ingestion_run_id": event.ingestion_run_id,
+        "message": event.message,
+        "details": event.details,
+        "created_at": event.created_at.isoformat(),
+    }
 
 
 def load_job(db: Session, job_id: str) -> AutoScanJob:
@@ -175,6 +189,7 @@ def scheduler_status(db: Session = Depends(get_db)) -> dict[str, Any]:
             )
         ),
         "has_enabled_jobs": enabled is not None,
+        **auto_scan_scheduler.concurrency_status(),
     }
 
 
@@ -229,6 +244,14 @@ def get_scan_run(
 @router.get("/jobs/{job_id}")
 def get_job(job_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
     return serialize_job(load_job(db, job_id))
+
+
+@router.put("/concurrency")
+def update_concurrency(
+    payload: AutoScanConcurrencyUpdate,
+) -> dict[str, int]:
+    value = auto_scan_scheduler.set_max_concurrency(payload.max_concurrency)
+    return auto_scan_scheduler.concurrency_status()
 
 
 @router.post("/jobs")
@@ -381,6 +404,11 @@ async def run_job_now(
                 raise HTTPException(status_code=404, detail="扫描任务不存在")
             if job.status in {"queued", "running"}:
                 raise HTTPException(status_code=409, detail="扫描任务正在运行")
+            if job.status == "paused":
+                raise HTTPException(
+                    status_code=409,
+                    detail="扫描任务已暂停，请先恢复",
+                )
             job.status = "queued"
             job.last_error = ""
             job.updated_at = utc_now()
@@ -411,3 +439,39 @@ async def run_job_now(
         return serialize_job(load_job(db, job_id))
     finally:
         db.close()
+
+
+@router.post("/jobs/{job_id}/pause")
+async def pause_job(job_id: str) -> dict[str, Any]:
+    if not await auto_scan_scheduler.pause_job(job_id):
+        raise HTTPException(status_code=404, detail="扫描任务不存在")
+    return {"id": job_id, "status": "paused"}
+
+
+@router.post("/jobs/{job_id}/resume")
+async def resume_job(job_id: str) -> dict[str, Any]:
+    if not await auto_scan_scheduler.resume_job(job_id):
+        raise HTTPException(status_code=404, detail="扫描任务不存在")
+    return {"id": job_id, "status": "ready", "next_scan_at": utc_now().isoformat()}
+
+
+@router.post("/runs/{scan_run_id}/events/{event_id}/retry")
+async def retry_scan_event(
+    scan_run_id: str,
+    event_id: str,
+    payload: AutoScanRetryRequest,
+    request: Request,
+) -> dict[str, Any]:
+    try:
+        result = await auto_scan_scheduler.retry_event(
+            scan_run_id,
+            event_id,
+            current_space_id(request),
+            parse_plan=payload.parse_plan,
+            sheet_plans=payload.sheet_plans,
+        )
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except (ValueError, PermissionError) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return result

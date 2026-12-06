@@ -58,6 +58,7 @@ auth:
 scheduler:
   enabled: true
   tickSeconds: 5
+  concurrency: 3
   maxFilesPerRun: 20
 
 persistence:

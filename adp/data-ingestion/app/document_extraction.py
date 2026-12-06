@@ -9,8 +9,9 @@ import logging
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
+from .errors import IngestionCancelled
 from .config import (
     MAX_DOCUMENT_FAILED_PAGES,
     MAX_DOCUMENT_PAGES,
@@ -130,7 +131,11 @@ def _table_block(table: dict[str, Any]) -> str:
     )
 
 
-def _extract_docx(content: bytes) -> ExtractedDocument:
+def _extract_docx(
+    content: bytes,
+    *,
+    cancel_check: Callable[[], None] | None = None,
+) -> ExtractedDocument:
     from docx import Document
     from docx.table import Table
     from docx.text.paragraph import Paragraph
@@ -145,6 +150,8 @@ def _extract_docx(content: bytes) -> ExtractedDocument:
     section_count = 0
 
     for child in document.element.body.iterchildren():
+        if cancel_check is not None:
+            cancel_check()
         if child.tag.endswith("}p"):
             paragraph = Paragraph(child, document)
             value = " ".join(paragraph.text.split())
@@ -279,6 +286,7 @@ def _pdf_tables(
     *,
     page_limit: int,
     deadline: float,
+    cancel_check: Callable[[], None] | None = None,
 ) -> tuple[list[dict[str, Any]], list[int], list[str]]:
     import pdfplumber
 
@@ -287,6 +295,8 @@ def _pdf_tables(
     warnings: list[str] = []
     with pdfplumber.open(io.BytesIO(content)) as pdf:
         for page_number, page in enumerate(pdf.pages[:page_limit], start=1):
+            if cancel_check is not None:
+                cancel_check()
             if time.monotonic() >= deadline:
                 warnings.append("PDF 表格处理达到时间上限，剩余页未处理。")
                 break
@@ -321,7 +331,11 @@ def _pdf_tables(
     return tables, failed_pages, warnings
 
 
-def _extract_pdf(content: bytes) -> ExtractedDocument:
+def _extract_pdf(
+    content: bytes,
+    *,
+    cancel_check: Callable[[], None] | None = None,
+) -> ExtractedDocument:
     from pypdf import PdfReader
 
     started = time.monotonic()
@@ -353,8 +367,11 @@ def _extract_pdf(content: bytes) -> ExtractedDocument:
             content,
             page_limit=selected_pages,
             deadline=deadline,
+            cancel_check=cancel_check,
         )
         warnings.extend(table_warnings)
+    except IngestionCancelled:
+        raise
     except Exception as error:
         logger.exception("PDF table extraction failed; continuing with text")
         tables = []
@@ -371,6 +388,8 @@ def _extract_pdf(content: bytes) -> ExtractedDocument:
     ocr_pending_pages: list[int] = []
     ocr_metadata: dict[str, Any] = {}
     for page_number, page in enumerate(reader.pages[:selected_pages], start=1):
+        if cancel_check is not None:
+            cancel_check()
         if time.monotonic() >= deadline:
             warnings.append("PDF 正文处理达到时间上限，剩余页未处理。")
             break
@@ -402,6 +421,8 @@ def _extract_pdf(content: bytes) -> ExtractedDocument:
             _table_block(table) for table in page_tables
         )
     if ocr_pending_pages:
+        if cancel_check is not None:
+            cancel_check()
         try:
             ocr_result = ocr_pdf_pages(
                 content,
@@ -494,13 +515,18 @@ def _extract_pdf(content: bytes) -> ExtractedDocument:
     )
 
 
-def extract_document_content(file_type: str, content: bytes) -> ExtractedDocument:
+def extract_document_content(
+    file_type: str,
+    content: bytes,
+    *,
+    cancel_check: Callable[[], None] | None = None,
+) -> ExtractedDocument:
     started = time.monotonic()
     try:
         extracted = (
-            _extract_pdf(content)
+            _extract_pdf(content, cancel_check=cancel_check)
             if file_type == "pdf"
-            else _extract_docx(content)
+            else _extract_docx(content, cancel_check=cancel_check)
             if file_type == "document"
             else None
         )

@@ -168,6 +168,7 @@ AUTO_SCAN_ENABLED = os.getenv("AUTO_SCAN_ENABLED", "true").lower() in {
     "yes",
 }
 AUTO_SCAN_TICK_SECONDS = int(os.getenv("AUTO_SCAN_TICK_SECONDS", "5"))
+AUTO_SCAN_CONCURRENCY = int(os.getenv("AUTO_SCAN_CONCURRENCY", "3"))
 AUTO_SCAN_MAX_FILES_PER_RUN = int(
     os.getenv("AUTO_SCAN_MAX_FILES_PER_RUN", "20"),
 )

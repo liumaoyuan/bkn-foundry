@@ -22,6 +22,7 @@ from .ingestion_service import (
     content_fingerprint,
     create_ingestion_run,
     find_duplicate_ingestion_run,
+    ingestion_dedupe_fingerprint,
 )
 from .models import Dataset, IngestionRun
 from .record_storage import (
@@ -538,10 +539,16 @@ def prepare_excel_sheet_runs(
             )
             dataset.source_metadata = sheet_metadata
             dataset = lock_dataset_for_write(db, dataset.id) or dataset
+            dedupe_fingerprint = ingestion_dedupe_fingerprint(
+                content,
+                parse_plans=parse_plan.as_dict(),
+                source_identity=source_object or f"{filename} / {sheet_name}",
+            )
             duplicate = find_duplicate_ingestion_run(
                 db,
                 dataset_id=dataset.id,
                 fingerprint=fingerprint,
+                dedupe_fingerprint=dedupe_fingerprint,
                 source_id=source_id,
                 source_object=source_object or f"{filename} / {sheet_name}",
             )
@@ -592,8 +599,9 @@ def prepare_excel_sheet_runs(
                 space_id=space_id,
                 source_object=source_object or f"{filename} / {sheet_name}",
                 source_context=context,
-            inspection_override=inspection,
+                inspection_override=inspection,
                 source_path_override=shared_source_path,
+                dedupe_fingerprint=dedupe_fingerprint,
             )
             plans.append(
                 ExcelSheetRun(

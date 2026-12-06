@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from app.main import preview_source_asset
+from app.main import preview_source_asset, stream_source_video
 
 
 class FakeDb:
@@ -20,6 +20,9 @@ class FakeDb:
 
     def get(self, _model: object, _run_id: str) -> SimpleNamespace:
         return self.run
+
+    def scalar(self, _statement):
+        return getattr(self, "asset", None)
 
 
 class AssetPreviewTest(unittest.TestCase):
@@ -58,6 +61,36 @@ class AssetPreviewTest(unittest.TestCase):
             preview_source_asset("run-2", FakeDb(run))
 
         self.assertEqual(raised.exception.status_code, 415)
+
+    def test_video_stream_uses_generated_browser_compatible_preview(self) -> None:
+        run = SimpleNamespace(
+            id="run-video",
+            file_type="video",
+            media_type="video/quicktime",
+            original_name="sample.mov",
+            source_path="raw/run-video/sample.mov",
+            quality_metadata={
+                "metadata": {
+                    "validation_status": "valid",
+                    "browser_preview_supported": False,
+                }
+            },
+        )
+        db = FakeDb(run)
+        db.asset = SimpleNamespace(
+            preview_path="artifacts/run-video/browser-preview.mp4",
+            thumbnail_path="",
+        )
+
+        with (
+            patch("app.main.storage.exists", return_value=True),
+            patch("app.main.storage.read_bytes", return_value=b"mp4-preview"),
+        ):
+            response = stream_source_video("run-video", db)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.media_type, "video/mp4")
+        self.assertEqual(response.body, b"mp4-preview")
 
 
 if __name__ == "__main__":

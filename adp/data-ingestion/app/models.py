@@ -381,6 +381,7 @@ class IngestionRun(Base):
     quality_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     incremental_cursor_before: Mapped[str] = mapped_column(String(255), default="")
     incremental_cursor_after: Mapped[str] = mapped_column(String(255), default="")
+    cancel_requested: Mapped[bool] = mapped_column(default=False, index=True)
     error_message: Mapped[str] = mapped_column(Text, default="")
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
@@ -614,8 +615,16 @@ class DataAsset(Base):
     size: Mapped[int] = mapped_column(BigInteger, default=0)
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     kind: Mapped[str] = mapped_column(String(32), default="source")
-    thumbnail_path: Mapped[str] = mapped_column(Text, default="")
-    preview_path: Mapped[str] = mapped_column(Text, default="")
+    thumbnail_path: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        default="",
+    )
+    preview_path: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        default="",
+    )
     asset_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(),

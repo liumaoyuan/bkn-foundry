@@ -1181,6 +1181,7 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
             "extraction_status": "VARCHAR(24) NOT NULL DEFAULT ''",
             "quality_metadata": f"{json_type} NULL",
             "dedupe_fingerprint": "VARCHAR(64) NOT NULL DEFAULT ''",
+            "cancel_requested": "BOOLEAN NOT NULL DEFAULT FALSE",
         },
         "dataset_records": {
             "record_key": "VARCHAR(96) NOT NULL DEFAULT ''",

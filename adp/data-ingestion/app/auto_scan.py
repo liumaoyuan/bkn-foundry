@@ -21,6 +21,7 @@ from croniter import croniter
 from sqlalchemy import create_engine, func, inspect as sqlalchemy_inspect, or_, select, text
 
 from .config import (
+    AUTO_SCAN_CONCURRENCY,
     AUTO_SCAN_DATABASE_FULL_SNAPSHOT_INTERVAL_SECONDS,
     AUTO_SCAN_FILE_STABILITY_SECONDS,
     AUTO_SCAN_FULL_HASH_INTERVAL_SECONDS,
@@ -44,6 +45,7 @@ from .ingestion_service import (
     content_fingerprint,
     create_ingestion_run,
     find_duplicate_ingestion_run,
+    ingestion_dedupe_fingerprint,
 )
 from .instance_mount_service import mark_source_object_mounts_stale
 from .models import (
@@ -76,6 +78,13 @@ from .source_routing import route_scan_file
 
 
 logger = logging.getLogger(__name__)
+READ_CHUNK_BYTES = 1024 * 1024
+
+
+class SourceSizeLimitExceeded(ValueError):
+    pass
+
+
 SUPPORTED_SUFFIXES = {
     ".csv",
     ".xlsx",
@@ -144,9 +153,12 @@ class AutoScanScheduler:
     def __init__(self) -> None:
         self.task: asyncio.Task[None] | None = None
         self.running = False
+        self.max_concurrency = max(1, AUTO_SCAN_CONCURRENCY)
+        self.active_jobs = 0
         self._job_events: dict[str, tuple[threading.Event, threading.Event]] = {}
         self._cancel_requested: set[str] = set()
         self._event_lock = threading.Lock()
+        self._concurrency_lock = asyncio.Lock()
 
     async def start(self) -> None:
         if not AUTO_SCAN_ENABLED or self.task:
@@ -221,9 +233,27 @@ class AutoScanScheduler:
                 )
             except Exception:
                 logger.exception("Unable to scan data space %s", space.id)
-        for space_id, job_id in job_refs:
-            await asyncio.to_thread(self._scan_job_sync, job_id, space_id)
+        if job_refs:
+            await asyncio.gather(
+                *(
+                    self._run_job_limited(job_id, space_id)
+                    for space_id, job_id in job_refs
+                )
+            )
         return len(job_refs)
+
+    async def _run_job_limited(self, job_id: str, space_id: str) -> None:
+        while True:
+            async with self._concurrency_lock:
+                if self.active_jobs < max(1, self.max_concurrency):
+                    self.active_jobs += 1
+                    break
+            await asyncio.sleep(0.1)
+        try:
+            await asyncio.to_thread(self._scan_job_sync, job_id, space_id)
+        finally:
+            async with self._concurrency_lock:
+                self.active_jobs = max(0, self.active_jobs - 1)
 
     def _claim_due_jobs(self, space_id: str) -> list[str]:
         db = session_for_space(space_id)
@@ -234,6 +264,7 @@ class AutoScanScheduler:
                 .where(
                     AutoScanJob.enabled.is_(True),
                     AutoScanJob.status != "running",
+                    AutoScanJob.status != "paused",
                     or_(
                         AutoScanJob.next_scan_at.is_(None),
                         AutoScanJob.next_scan_at <= now,
@@ -272,13 +303,15 @@ class AutoScanScheduler:
                     raise LookupError("扫描任务不存在")
                 if job.status == "running":
                     raise RuntimeError("扫描任务正在运行")
+                if job.status == "paused":
+                    raise RuntimeError("扫描任务已暂停，请先恢复")
                 job.status = "running"
                 job.last_scan_at = utc_now()
                 job.next_scan_at = next_scan_at(job, utc_now())
                 db.commit()
             finally:
                 db.close()
-            await asyncio.to_thread(self._scan_job_sync, job_id, space_id)
+            await self._run_job_limited(job_id, space_id)
             if not drain:
                 break
             db = session_for_space(space_id)
@@ -305,11 +338,59 @@ class AutoScanScheduler:
             if events:
                 events[0].set()
         if not events:
+            with self._event_lock:
+                self._cancel_requested.discard(job_id)
             return True
         finished = await asyncio.to_thread(events[1].wait, timeout)
         with self._event_lock:
             self._cancel_requested.discard(job_id)
         return bool(finished)
+
+    async def pause_job(self, job_id: str, timeout: float = 30.0) -> bool:
+        stopped = await self.cancel_job(job_id, timeout=timeout)
+        if not stopped:
+            return False
+        for space in list_data_spaces():
+            db = session_for_space(space.id)
+            try:
+                job = db.get(AutoScanJob, job_id)
+                if job is None:
+                    continue
+                job.status = "paused"
+                job.next_scan_at = None
+                job.updated_at = utc_now()
+                db.commit()
+                return True
+            finally:
+                db.close()
+        return False
+
+    async def resume_job(self, job_id: str) -> bool:
+        for space in list_data_spaces():
+            db = session_for_space(space.id)
+            try:
+                job = db.get(AutoScanJob, job_id)
+                if job is None:
+                    continue
+                job.status = "ready"
+                job.next_scan_at = utc_now()
+                job.last_error = ""
+                job.updated_at = utc_now()
+                db.commit()
+                return True
+            finally:
+                db.close()
+        return False
+
+    def set_max_concurrency(self, value: int) -> int:
+        self.max_concurrency = max(1, min(int(value), 32))
+        return self.max_concurrency
+
+    def concurrency_status(self) -> dict[str, int]:
+        return {
+            "max_concurrency": self.max_concurrency,
+            "active_jobs": self.active_jobs,
+        }
 
     def _is_cancelled(self, job_id: str) -> bool:
         with self._event_lock:
@@ -470,7 +551,19 @@ class AutoScanScheduler:
                 self._scan_api(db, job, source, space_id, scan_run=scan_run)
             else:
                 raise ValueError(f"不支持的扫描类型：{job.scan_type}")
-            job.status = "ready"
+            if hasattr(db, "refresh"):
+                db.refresh(job)
+            pending_confirmations = dict(
+                (job.scan_state or {}).get("pending_confirmations") or {}
+            )
+            if pending_confirmations:
+                job.status = "paused"
+                job.next_scan_at = None
+                job.last_error = job.last_error or (
+                    "存在需要人工确认表头的文件，自动扫描已暂停。"
+                )
+            elif job.status != "paused":
+                job.status = "ready"
             job.updated_at = utc_now()
             db.commit()
             self._finish_scan_run(
@@ -479,6 +572,8 @@ class AutoScanScheduler:
                 status=(
                     "cancelled"
                     if self._is_cancelled(job_id)
+                    else "paused"
+                    if pending_confirmations
                     else "warning"
                     if scan_run is not None and scan_run.failed_count
                     else "success"
@@ -653,12 +748,16 @@ class AutoScanScheduler:
                 db.commit()
                 continue
             try:
-                content = resolved_path.read_bytes()
-            except OSError as error:
-                attempted += 1
-                job.last_error = (
-                    f"{resolved_path.name}: {type(error).__name__}: {error}"
+                content = self._read_local_file(
+                    resolved_path,
+                    filename=resolved_path.name,
                 )
+            except (OSError, SourceSizeLimitExceeded) as error:
+                attempted += 1
+                job.last_error = str(error) if isinstance(
+                    error,
+                    SourceSizeLimitExceeded,
+                ) else f"{resolved_path.name}: {type(error).__name__}: {error}"
                 self._record_event(
                     db,
                     scan_run,
@@ -713,6 +812,10 @@ class AutoScanScheduler:
             )
             attempted += 1
             run_id = job.last_run_id
+            confirmation_pending = self._header_confirmation_pending(
+                job,
+                source_object,
+            )
             self._record_event(
                 db,
                 scan_run,
@@ -722,8 +825,18 @@ class AutoScanScheduler:
                 previous_source_identity=previous_identity[
                     len("local:"):
                 ],
-                change_type=change_type if succeeded else "failed",
-                status="succeeded" if succeeded else "failed",
+                change_type=(
+                    change_type
+                    if succeeded or confirmation_pending
+                    else "failed"
+                ),
+                status=(
+                    "succeeded"
+                    if succeeded
+                    else "requires_confirmation"
+                    if confirmation_pending
+                    else "failed"
+                ),
                 ingestion_run_id=run_id,
                 message=job.last_error if not succeeded else "",
                 details={"digest": digest},
@@ -870,12 +983,16 @@ class AutoScanScheduler:
                         continue
                     try:
                         with client.open(full_path, "rb") as handle:
-                            content = handle.read()
+                            content = self._read_limited_stream(
+                                handle,
+                                filename=filename,
+                            )
                     except Exception as error:
                         attempted += 1
-                        job.last_error = (
-                            f"{filename}: {type(error).__name__}: {error}"
-                        )
+                        job.last_error = str(error) if isinstance(
+                            error,
+                            SourceSizeLimitExceeded,
+                        ) else f"{filename}: {type(error).__name__}: {error}"
                         self._record_event(
                             db,
                             scan_run,
@@ -920,6 +1037,10 @@ class AutoScanScheduler:
                         source_context={"kind": "sftp", "path": full_path},
                     )
                     attempted += 1
+                    confirmation_pending = self._header_confirmation_pending(
+                        job,
+                        full_path,
+                    )
                     self._record_event(
                         db,
                         scan_run,
@@ -931,8 +1052,18 @@ class AutoScanScheduler:
                         )[-1]
                         if previous_identity
                         else "",
-                        change_type=change_type if succeeded else "failed",
-                        status="succeeded" if succeeded else "failed",
+                        change_type=(
+                            change_type
+                            if succeeded or confirmation_pending
+                            else "failed"
+                        ),
+                        status=(
+                            "succeeded"
+                            if succeeded
+                            else "requires_confirmation"
+                            if confirmation_pending
+                            else "failed"
+                        ),
                         ingestion_run_id=job.last_run_id,
                         message=job.last_error if not succeeded else "",
                         details={"digest": digest},
@@ -1064,14 +1195,17 @@ class AutoScanScheduler:
                         )
                         continue
                     try:
-                        buffer = io.BytesIO()
-                        ftp.retrbinary(f"RETR {full_path}", buffer.write)
-                        content = buffer.getvalue()
+                        content = self._read_limited_ftp(
+                            ftp,
+                            full_path,
+                            filename=filename,
+                        )
                     except Exception as error:
                         attempted += 1
-                        job.last_error = (
-                            f"{filename}: {type(error).__name__}: {error}"
-                        )
+                        job.last_error = str(error) if isinstance(
+                            error,
+                            SourceSizeLimitExceeded,
+                        ) else f"{filename}: {type(error).__name__}: {error}"
                         self._record_event(
                             db,
                             scan_run,
@@ -1116,6 +1250,10 @@ class AutoScanScheduler:
                         source_context={"kind": "ftp", "path": full_path},
                     )
                     attempted += 1
+                    confirmation_pending = self._header_confirmation_pending(
+                        job,
+                        full_path,
+                    )
                     self._record_event(
                         db,
                         scan_run,
@@ -1127,8 +1265,18 @@ class AutoScanScheduler:
                         )[-1]
                         if previous_identity
                         else "",
-                        change_type=change_type if succeeded else "failed",
-                        status="succeeded" if succeeded else "failed",
+                        change_type=(
+                            change_type
+                            if succeeded or confirmation_pending
+                            else "failed"
+                        ),
+                        status=(
+                            "succeeded"
+                            if succeeded
+                            else "requires_confirmation"
+                            if confirmation_pending
+                            else "failed"
+                        ),
                         ingestion_run_id=job.last_run_id,
                         message=job.last_error if not succeeded else "",
                         details={"digest": digest},
@@ -1786,14 +1934,26 @@ class AutoScanScheduler:
             source_object=source_object,
             source_context={"kind": "api", "url": str(config.get("url") or "")},
         )
+        confirmation_pending = self._header_confirmation_pending(
+            job,
+            source_object,
+        )
         self._record_event(
             db,
             scan_run,
             item_type="api",
             item_name=source.name,
             source_identity=source_object,
-            change_type="modified" if succeeded else "failed",
-            status="succeeded" if succeeded else "failed",
+            change_type=(
+                "modified" if succeeded or confirmation_pending else "failed"
+            ),
+            status=(
+                "succeeded"
+                if succeeded
+                else "requires_confirmation"
+                if confirmation_pending
+                else "failed"
+            ),
             ingestion_run_id=job.last_run_id,
             message=job.last_error if not succeeded else "",
             details=response_metadata,
@@ -1817,6 +1977,216 @@ class AutoScanScheduler:
             job.scan_state = state
             db.commit()
 
+    async def retry_event(
+        self,
+        scan_run_id: str,
+        event_id: str,
+        space_id: str,
+        *,
+        parse_plan: dict[str, Any] | None = None,
+        sheet_plans: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self._retry_event_sync,
+            scan_run_id,
+            event_id,
+            space_id,
+            parse_plan,
+            sheet_plans,
+        )
+
+    def _retry_event_sync(
+        self,
+        scan_run_id: str,
+        event_id: str,
+        space_id: str,
+        parse_plan: dict[str, Any] | None,
+        sheet_plans: dict[str, dict[str, Any]] | list[dict[str, Any]] | None,
+    ) -> dict[str, Any]:
+        db = session_for_space(space_id)
+        try:
+            event = db.get(AutoScanEvent, event_id)
+            scan_run = db.get(AutoScanRun, scan_run_id)
+            if (
+                event is None
+                or scan_run is None
+                or event.scan_run_id != scan_run.id
+            ):
+                raise LookupError("扫描事件不存在")
+            if event.item_type != "file":
+                raise ValueError("单项重试目前只支持文件扫描项")
+            if event.status not in {
+                "failed",
+                "requires_confirmation",
+                "retry_queued",
+            }:
+                raise ValueError("只有失败或等待确认的扫描项可以重试")
+            job = db.get(AutoScanJob, scan_run.job_id)
+            source = db.get(DataSource, scan_run.source_id)
+            if job is None or source is None:
+                raise LookupError("扫描任务或数据源不存在")
+            filename = Path(event.item_name).name
+            source_identity = event.source_identity
+            content = b""
+            source_context: dict[str, Any] = {}
+            size: int | None = None
+            modified_ns: int | None = None
+            if job.scan_type == "local":
+                allowed_roots = [
+                    Path(item).expanduser().resolve()
+                    for item in MCP_ALLOWED_ROOTS
+                    if item
+                ]
+                path = Path(source_identity).expanduser().resolve()
+                if not any(path.is_relative_to(root) for root in allowed_roots):
+                    raise PermissionError("重试文件不在允许扫描范围内")
+                if not path.is_file():
+                    raise FileNotFoundError("源文件已不存在")
+                if not self._file_is_stable(path):
+                    raise ValueError("源文件仍在写入，请稍后重试")
+                stat = path.stat()
+                size = stat.st_size
+                modified_ns = stat.st_mtime_ns
+                content = self._read_local_file(path, filename=filename)
+                source_context = {"kind": "file", "path": str(path)}
+            elif job.scan_type == "sftp":
+                import paramiko
+
+                config = resolved_source_config(source)
+                transport = paramiko.Transport(
+                    (
+                        str(config.get("host") or ""),
+                        int(config.get("port") or 22),
+                    )
+                )
+                private_key = str(config.get("private_key") or "")
+                transport.connect(
+                    username=str(config.get("username") or ""),
+                    password=(
+                        None
+                        if private_key
+                        else str(config.get("password") or "")
+                    ),
+                    pkey=load_sftp_private_key(private_key) if private_key else None,
+                )
+                client = paramiko.SFTPClient.from_transport(transport)
+                try:
+                    attr = client.stat(source_identity)
+                    size = int(getattr(attr, "st_size", 0) or 0)
+                    if size > MAX_UPLOAD_BYTES:
+                        raise SourceSizeLimitExceeded(
+                            self._oversized_file_error(filename, size)
+                        )
+                    modified_ns = int(
+                        float(getattr(attr, "st_mtime", 0) or 0)
+                        * 1_000_000_000
+                    )
+                    with client.open(source_identity, "rb") as handle:
+                        content = self._read_limited_stream(
+                            handle,
+                            filename=filename,
+                        )
+                finally:
+                    client.close()
+                    transport.close()
+                source_context = {"kind": "sftp", "path": source_identity}
+            elif job.scan_type == "ftp":
+                config = resolved_source_config(source)
+                ftp = FTP_TLS() if config.get("use_tls") else FTP()
+                ftp.connect(
+                    str(config.get("host") or ""),
+                    int(config.get("port") or 21),
+                    timeout=30,
+                )
+                ftp.login(
+                    str(config.get("username") or "anonymous"),
+                    str(config.get("password") or ""),
+                )
+                if isinstance(ftp, FTP_TLS):
+                    ftp.prot_p()
+                try:
+                    content = self._read_limited_ftp(
+                        ftp,
+                        source_identity,
+                        filename=filename,
+                    )
+                finally:
+                    ftp.quit()
+                size = len(content)
+                source_context = {"kind": "ftp", "path": source_identity}
+            else:
+                raise ValueError("该数据源不支持单项文件重试")
+
+            succeeded = self._ingest_file(
+                db,
+                job,
+                filename=filename,
+                content=content,
+                space_id=space_id,
+                source_object=source_identity,
+                source_context=source_context,
+                parse_plan=parse_plan,
+                sheet_plans=sheet_plans,
+            )
+            retry_count = int((event.details or {}).get("retry_count") or 0) + 1
+            event.details = {
+                **(event.details or {}),
+                "retry_count": retry_count,
+                "retried_at": utc_now().isoformat(),
+            }
+            event.ingestion_run_id = job.last_run_id
+            pending = self._header_confirmation_pending(job, source_identity)
+            if succeeded:
+                event.status = "succeeded"
+                event.message = ""
+                item_key = (
+                    f"local:{source_identity}"
+                    if job.scan_type == "local"
+                    else f"{job.scan_type}:{resolved_source_config(source).get('host')}:{source_identity}"
+                )
+                digest = hashlib.sha256(content).hexdigest()
+                self._mark_seen(job, item_key, digest)
+                if size is not None and modified_ns is not None:
+                    self._mark_file_metadata(
+                        job,
+                        item_key,
+                        size=size,
+                        modified_ns=modified_ns,
+                        digest=digest,
+                    )
+            elif pending:
+                event.status = "requires_confirmation"
+                event.message = job.last_error
+            else:
+                event.status = "failed"
+                event.message = job.last_error
+            if not self._has_pending_confirmations(job) and succeeded:
+                job.last_error = ""
+                if job.status == "paused":
+                    job.status = "ready"
+                    job.next_scan_at = utc_now()
+            job.updated_at = utc_now()
+            db.commit()
+            return {
+                "event": {
+                    "id": event.id,
+                    "status": event.status,
+                    "message": event.message,
+                    "ingestion_run_id": event.ingestion_run_id,
+                    "details": event.details,
+                },
+                "job_status": job.status,
+                "scan_state": job.scan_state,
+            }
+        finally:
+            db.close()
+
+    @staticmethod
+    def _has_pending_confirmations(job: AutoScanJob) -> bool:
+        return bool(
+            dict((job.scan_state or {}).get("pending_confirmations") or {})
+        )
+
     def _ingest(
         self,
         db,
@@ -1839,14 +2209,32 @@ class AutoScanScheduler:
             "dedupe_scope",
             source_object or filename,
         )
-        inspection = inspect_file(filename, content)
+        sheet_plans = source_context.get("sheet_plans")
+        inspection = inspect_file(
+            filename,
+            content,
+            sheet_plans=sheet_plans,
+        )
         if template_code == "auto":
             template_code = inspection["recommended_pipeline"]
+        plan_value = (
+            source_context.get("parse_plan")
+            if isinstance(source_context.get("parse_plan"), dict)
+            else inspection.get("parse_plan")
+            if isinstance(inspection.get("parse_plan"), dict)
+            else None
+        )
+        dedupe_fingerprint = ingestion_dedupe_fingerprint(
+            content,
+            parse_plans=plan_value,
+            source_identity=source_object or filename,
+        )
         duplicate = (
             find_duplicate_ingestion_run(
                 db,
                 dataset_id=dataset_id,
                 fingerprint=content_fingerprint(content),
+                dedupe_fingerprint=dedupe_fingerprint,
                 source_id=job.source_id,
                 source_object=source_object,
             )
@@ -1872,6 +2260,7 @@ class AutoScanScheduler:
             source_object=source_object,
             source_context=source_context,
             inspection_override=inspection,
+            dedupe_fingerprint=dedupe_fingerprint,
         )
         snapshot_fingerprints = run_pipeline(run.id, space_id)
         db.refresh(run)
@@ -1904,6 +2293,8 @@ class AutoScanScheduler:
         source_context: dict[str, Any] | None = None,
         replace_source_object: bool = True,
         dedupe_existing_file: bool = True,
+        parse_plan: dict[str, Any] | None = None,
+        sheet_plans: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None,
     ) -> bool:
         if len(content) > MAX_UPLOAD_BYTES:
             job.last_error = self._oversized_file_error(filename, len(content))
@@ -1913,14 +2304,46 @@ class AutoScanScheduler:
             "dedupe_scope",
             source_object or filename,
         )
-        inspection = inspect_file(filename, content)
-        if inspection.get("requires_header_confirmation"):
+        if parse_plan is not None:
+            source_context["parse_plan"] = dict(parse_plan)
+            sheet_name = str(parse_plan.get("sheet_name") or filename)
+            sheet_plans = {**dict(sheet_plans or {}), sheet_name: parse_plan}
+        if sheet_plans is not None:
+            source_context["sheet_plans"] = (
+                dict(sheet_plans)
+                if isinstance(sheet_plans, dict)
+                else [dict(item) for item in sheet_plans]
+            )
+        inspection = inspect_file(
+            filename,
+            content,
+            sheet_plans=sheet_plans,
+        )
+        requires_header_confirmation = bool(
+            inspection.get("requires_header_confirmation")
+            or any(
+                isinstance(sheet, dict)
+                and bool(sheet.get("requires_header_confirmation"))
+                for sheet in inspection.get("sheets", [])
+            )
+        )
+        if requires_header_confirmation:
             job.last_error = (
                 f"{filename}: 表头识别不可靠，自动扫描已暂停该文件。"
                 "请先人工确认表头解析方案后再入库。"
             )
+            self._mark_header_confirmation(
+                job,
+                source_object=source_object or filename,
+                filename=filename,
+                inspection=inspection,
+            )
             db.commit()
             return False
+        self._clear_header_confirmation(
+            job,
+            source_object=source_object or filename,
+        )
         dataset_id, template_code = route_scan_file(
             db,
             job=job,
@@ -2011,6 +2434,102 @@ class AutoScanScheduler:
         )
 
     @staticmethod
+    def _read_local_file(path: Path, *, filename: str = "") -> bytes:
+        size = path.stat().st_size
+        if size > MAX_UPLOAD_BYTES:
+            raise SourceSizeLimitExceeded(
+                AutoScanScheduler._oversized_file_error(
+                    filename or path.name,
+                    size,
+                )
+            )
+        chunks: list[bytes] = []
+        total = 0
+        with path.open("rb") as handle:
+            while chunk := handle.read(READ_CHUNK_BYTES):
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise SourceSizeLimitExceeded(
+                        AutoScanScheduler._oversized_file_error(
+                            filename or path.name,
+                            total,
+                        )
+                    )
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    @staticmethod
+    def _read_limited_stream(handle, *, filename: str) -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+        while chunk := handle.read(READ_CHUNK_BYTES):
+            total += len(chunk)
+            if total > MAX_UPLOAD_BYTES:
+                raise SourceSizeLimitExceeded(
+                    AutoScanScheduler._oversized_file_error(filename, total)
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    @staticmethod
+    def _read_limited_ftp(
+        ftp: FTP | FTP_TLS,
+        path: str,
+        *,
+        filename: str,
+    ) -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+
+        def collect(chunk: bytes) -> None:
+            nonlocal total
+            total += len(chunk)
+            if total > MAX_UPLOAD_BYTES:
+                raise SourceSizeLimitExceeded(
+                    AutoScanScheduler._oversized_file_error(filename, total)
+                )
+            chunks.append(chunk)
+
+        ftp.retrbinary(f"RETR {path}", collect)
+        return b"".join(chunks)
+
+    @staticmethod
+    def _mark_header_confirmation(
+        job: AutoScanJob,
+        *,
+        source_object: str,
+        filename: str,
+        inspection: dict[str, Any],
+    ) -> None:
+        state = dict(job.scan_state or {})
+        pending = dict(state.get("pending_confirmations") or {})
+        pending[source_object] = {
+            "filename": filename,
+            "header_candidates": inspection.get("header_candidates") or [],
+            "recommended_header_row": inspection.get("recommended_header_row"),
+            "header_confidence": inspection.get("header_confidence"),
+            "warnings": inspection.get("warnings") or [],
+        }
+        state["pending_confirmations"] = pending
+        job.scan_state = state
+
+    @staticmethod
+    def _clear_header_confirmation(job: AutoScanJob, *, source_object: str) -> None:
+        state = dict(job.scan_state or {})
+        pending = dict(state.get("pending_confirmations") or {})
+        if source_object not in pending:
+            return
+        pending.pop(source_object, None)
+        state["pending_confirmations"] = pending
+        job.scan_state = state
+
+    @staticmethod
+    def _header_confirmation_pending(job: AutoScanJob, source_object: str) -> bool:
+        return source_object in dict(
+            (job.scan_state or {}).get("pending_confirmations") or {}
+        )
+
+    @staticmethod
     def _refresh_dataset_record_count(db, dataset: Dataset) -> None:
         if dataset.physical_table:
             dataset.record_count = count_dedicated_records(
@@ -2086,6 +2605,9 @@ class AutoScanScheduler:
             if str(item)
         }
         missing_counts = dict(state.get("missing_objects") or {})
+        pending_confirmations = dict(
+            state.get("pending_confirmations") or {}
+        )
         missing = sorted((tracked | active_source_objects) - active_source_objects)
         for source_object in active_source_objects:
             missing_counts.pop(source_object, None)
@@ -2110,6 +2632,7 @@ class AutoScanScheduler:
                 source_object=source_object,
                 space_id=space_id,
             )
+            pending_confirmations.pop(source_object, None)
             missing_counts.pop(source_object, None)
             tracked.discard(source_object)
             self._record_event(
@@ -2125,6 +2648,7 @@ class AutoScanScheduler:
         tracked_by_type[item_type] = sorted(tracked | active_source_objects)
         state["tracked_objects"] = tracked_by_type
         state["missing_objects"] = missing_counts
+        state["pending_confirmations"] = pending_confirmations
         job.scan_state = state
         db.commit()
 

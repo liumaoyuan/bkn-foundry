@@ -103,6 +103,8 @@ spec:
               value: {{ .Values.scheduler.enabled | quote }}
             - name: AUTO_SCAN_TICK_SECONDS
               value: {{ .Values.scheduler.tickSeconds | quote }}
+            - name: AUTO_SCAN_CONCURRENCY
+              value: {{ .Values.scheduler.concurrency | quote }}
             - name: AUTO_SCAN_MAX_FILES_PER_RUN
               value: {{ .Values.scheduler.maxFilesPerRun | quote }}
           readinessProbe:

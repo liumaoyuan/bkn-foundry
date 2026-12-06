@@ -33,6 +33,26 @@
 独立数据库数据空间的配置和路由方式见
 [`docs/data-spaces.md`](docs/data-spaces.md)。
 
+## 数据目录基线与受控清理
+
+修改数据目录资源前，先使用 `scripts/catalog_reliability_audit.py` 生成快照与 dry-run：
+
+```bash
+python scripts/catalog_reliability_audit.py snapshot \
+  --database-url "$DATA_SPACE_DATABASE_URL" \
+  --database-name bkn \
+  --output artifacts/catalog-snapshot.json
+
+python scripts/catalog_reliability_audit.py dry-run \
+  --snapshot artifacts/catalog-snapshot.json \
+  --resources artifacts/vega-resources.json \
+  --output artifacts/catalog-dry-run.json
+```
+
+报告会区分内部表、失效资源、正常用户资源和未确定资源。清理只禁用报告中明确列出的资源 ID；
+不传 `--apply` 时只输出待处理资源，不执行修改。该脚本不会删除 MySQL 用户表，扫描不完整时也不会
+判定资源失效。
+
 ## 本地运行
 
 ```bash

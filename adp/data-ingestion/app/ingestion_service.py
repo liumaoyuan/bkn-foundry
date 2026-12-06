@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,64 @@ from .storage import storage
 
 def content_fingerprint(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def ingestion_dedupe_fingerprint(
+    content: bytes,
+    *,
+    parse_plans: list[dict[str, Any]] | dict[str, Any] | None = None,
+    source_identity: str = "",
+) -> str:
+    """Return an identity that changes with content, parse plan, and source scope."""
+    normalized_plans: list[dict[str, Any]] = []
+    if isinstance(parse_plans, dict):
+        normalized_plans = [parse_plans]
+    elif isinstance(parse_plans, list):
+        normalized_plans = [
+            item for item in parse_plans if isinstance(item, dict)
+        ]
+    normalized_plans.sort(
+        key=lambda item: json.dumps(
+            item,
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+    )
+    payload = {
+        "content_sha256": content_fingerprint(content),
+        "parse_plans": normalized_plans,
+        "source_identity": source_identity.strip(),
+    }
+    return hashlib.sha256(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def media_validation_failed(
+    *,
+    data_type: str,
+    payload: dict[str, Any],
+) -> bool:
+    if data_type not in {"image", "video"}:
+        return False
+    metadata = (
+        payload.get("metadata")
+        if isinstance(payload.get("metadata"), dict)
+        else {}
+    )
+    status = str(
+        metadata.get("validation_status")
+        or payload.get("validation_status")
+        or ""
+    ).strip().lower()
+    return status in {"failed", "invalid"}
 
 
 def find_duplicate_ingestion_run(

@@ -6,6 +6,7 @@ from __future__ import annotations
 import unittest
 import sqlite3
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -31,6 +32,11 @@ from app.source_connectors import (
     database_incremental_query,
     request_api_source,
 )
+
+
+@contextmanager
+def stream_response(response: httpx.Response):
+    yield response
 
 
 class SourceConnectorTest(unittest.TestCase):
@@ -69,7 +75,10 @@ class SourceConnectorTest(unittest.TestCase):
             headers={"content-type": "application/json"},
             json={"data": {"items": [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]}},
         )
-        with patch("app.source_connectors.httpx.request", return_value=response):
+        with patch(
+            "app.source_connectors.httpx.stream",
+            return_value=stream_response(response),
+        ):
             filename, content, count = request_api_source(
                 {
                     "url": "https://api.example.test/items",
@@ -85,21 +94,23 @@ class SourceConnectorTest(unittest.TestCase):
         self.assertEqual(count, 2)
 
     def test_api_page_pagination_collects_all_pages(self) -> None:
-        def request(_method: str, _url: str, **kwargs):
+        def stream(_method: str, _url: str, **kwargs):
             page = kwargs["params"]["page"]
             payload = (
                 {"data": [{"id": 1}, {"id": 2}]}
                 if page == 1
                 else {"data": [{"id": 3}]}
             )
-            return httpx.Response(
-                200,
-                request=httpx.Request("GET", _url),
-                headers={"content-type": "application/json"},
-                json=payload,
+            return stream_response(
+                httpx.Response(
+                    200,
+                    request=httpx.Request("GET", _url),
+                    headers={"content-type": "application/json"},
+                    json=payload,
+                )
             )
 
-        with patch("app.source_connectors.httpx.request", side_effect=request):
+        with patch("app.source_connectors.httpx.stream", side_effect=stream):
             _, content, count = request_api_source(
                 {
                     "url": "https://api.example.test/items",
@@ -119,16 +130,18 @@ class SourceConnectorTest(unittest.TestCase):
             [{"name": "beta", "id": 2}, {"name": "alpha", "id": 1}],
         ]
 
-        def request(_method: str, _url: str, **_kwargs):
+        def stream(_method: str, _url: str, **_kwargs):
             payload = responses.pop(0)
-            return httpx.Response(
-                200,
-                request=httpx.Request("GET", _url),
-                headers={"content-type": "application/json"},
-                json={"data": payload},
+            return stream_response(
+                httpx.Response(
+                    200,
+                    request=httpx.Request("GET", _url),
+                    headers={"content-type": "application/json"},
+                    json={"data": payload},
+                )
             )
 
-        with patch("app.source_connectors.httpx.request", side_effect=request):
+        with patch("app.source_connectors.httpx.stream", side_effect=stream):
             _, first, _ = request_api_source(
                 {
                     "url": "https://api.example.test/items",
@@ -157,7 +170,10 @@ class SourceConnectorTest(unittest.TestCase):
             json={"data": [{"id": 1, "name": "alpha"}]},
         )
         metadata: dict[str, object] = {}
-        with patch("app.source_connectors.httpx.request", return_value=response):
+        with patch(
+            "app.source_connectors.httpx.stream",
+            return_value=stream_response(response),
+        ):
             request_api_source(
                 {
                     "url": "https://api.example.test/items",
@@ -176,7 +192,10 @@ class SourceConnectorTest(unittest.TestCase):
             headers={"etag": '"v1"'},
         )
         metadata = {}
-        with patch("app.source_connectors.httpx.request", return_value=not_modified):
+        with patch(
+            "app.source_connectors.httpx.stream",
+            return_value=stream_response(not_modified),
+        ):
             _, content, row_count = request_api_source(
                 {"url": "https://api.example.test/items"},
                 response_metadata=metadata,

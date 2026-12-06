@@ -126,6 +126,7 @@ from .ingestion_service import (
     content_fingerprint,
     create_ingestion_run,
     find_duplicate_ingestion_run,
+    ingestion_dedupe_fingerprint,
 )
 from .data_source_service import (
     prepare_source_config,
@@ -323,6 +324,12 @@ def serialize_quality_check(check: DataQualityCheck) -> dict[str, Any]:
 
 
 async def read_upload_bytes(file: UploadFile) -> bytes:
+    declared_size = getattr(file, "size", None)
+    if isinstance(declared_size, int) and declared_size > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"文件大小 {declared_size} 字节超过上限 {MAX_UPLOAD_BYTES} 字节",
+        )
     chunks: list[bytes] = []
     total = 0
     while chunk := await file.read(1024 * 1024):
@@ -1685,15 +1692,9 @@ async def create_run(
         )
     except (TypeError, ValueError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
-    dedupe_fingerprint = content_fingerprint(
-        content
-        + b"\0"
-        + json.dumps(
-            resolved_plan.as_dict(),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
+    dedupe_fingerprint = ingestion_dedupe_fingerprint(
+        content,
+        parse_plans=resolved_plan.as_dict(),
     )
     if lock_dataset_for_write(db, dataset_id) is None:
         raise HTTPException(status_code=404, detail="目标数据集不存在")
@@ -1904,6 +1905,34 @@ def retry_run(
     return serialize_run(new_run)
 
 
+@app.post("/api/runs/{run_id}/cancel")
+def cancel_run(
+    run_id: str,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    run = db.get(IngestionRun, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="入库任务不存在")
+    if run.status not in {"queued", "running"}:
+        raise HTTPException(
+            status_code=409,
+            detail="只有排队中或运行中的入库任务可以取消",
+        )
+    run.cancel_requested = True
+    if run.status == "queued":
+        run.status = "cancelled"
+        run.finished_at = utc_now()
+        run.error_message = "入库任务已取消"
+        for stage in run.stages:
+            if stage.status in {"pending", "running"}:
+                stage.status = "cancelled"
+                stage.finished_at = utc_now()
+                stage.summary = {"error": "入库任务在开始执行前已取消"}
+    db.commit()
+    db.refresh(run)
+    return serialize_run(run)
+
+
 @app.get("/api/datasets/{dataset_id}/records")
 def dataset_records(
     dataset_id: str,
@@ -2052,5 +2081,59 @@ def preview_source_asset(run_id: str, db: Session = Depends(get_db)) -> Response
     return Response(
         content=output.getvalue(),
         media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@app.get("/api/runs/{run_id}/asset/stream")
+def stream_source_video(run_id: str, db: Session = Depends(get_db)) -> Response:
+    run = db.get(IngestionRun, run_id)
+    if run is None or not run.source_path:
+        raise HTTPException(status_code=404, detail="原始文件不存在")
+    if run.file_type != "video":
+        raise HTTPException(status_code=415, detail="当前资源不是视频")
+    quality = run.quality_metadata or {}
+    metadata = (
+        quality.get("metadata")
+        if isinstance(quality.get("metadata"), dict)
+        else {}
+    )
+    if str(metadata.get("validation_status") or "").lower() == "failed":
+        raise HTTPException(status_code=409, detail="视频未通过真实解码校验，禁止预览")
+    asset = db.scalar(
+        select(DataAsset)
+        .where(DataAsset.run_id == run.id)
+        .order_by(DataAsset.created_at.desc())
+        .limit(1)
+    )
+    if (
+        asset is not None
+        and asset.preview_path
+        and storage.exists(asset.preview_path)
+    ):
+        return Response(
+            content=storage.read_bytes(asset.preview_path),
+            media_type="video/mp4",
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
+    if not storage.exists(run.source_path):
+        raise HTTPException(status_code=404, detail="原始文件已丢失")
+    content = storage.read_bytes(run.source_path)
+    if bool(metadata.get("browser_preview_supported")):
+        media_type = run.media_type or "video/mp4"
+    else:
+        try:
+            from .media_inspection import video_browser_preview
+
+            content = video_browser_preview(content)
+            media_type = "video/mp4"
+        except Exception as error:
+            raise HTTPException(
+                status_code=422,
+                detail=f"浏览器兼容预览生成失败：{type(error).__name__}: {error}",
+            ) from error
+    return Response(
+        content=content,
+        media_type=media_type,
         headers={"Cache-Control": "private, max-age=3600"},
     )
