@@ -982,6 +982,13 @@ def run_pipeline(
             include_sheet_markers=not selected_sheet_names,
             cancel_check=lambda: _raise_if_cancelled(db, run),
         )
+        if file_type in {"image", "video"}:
+            inspection_metadata = (
+                inspection.get("metadata")
+                if isinstance(inspection.get("metadata"), dict)
+                else {}
+            )
+            metadata = {**inspection_metadata, **metadata}
         extraction_status = str(
             metadata.get("extraction_status")
             or inspection.get("metadata", {}).get("extraction_status")
@@ -1002,7 +1009,10 @@ def run_pipeline(
             len(rows)
             if rows
             else (
-                1 if extracted_text.strip() or file_type in {"pdf", "document"} else 0
+                1
+                if extracted_text.strip()
+                or file_type in {"pdf", "document", "image", "video"}
+                else 0
             )
         )
         run.fetched_count = extracted_count
@@ -1096,7 +1106,11 @@ def run_pipeline(
                 output_count=(
                     len(normalized_rows)
                     if normalized_rows
-                    else (1 if normalized_text else 0)
+                    else (
+                        1
+                        if normalized_text or file_type in {"image", "video"}
+                        else 0
+                    )
                 ),
                 summary={
                     "removed_empty_rows": max(0, len(rows) - len(normalized_rows)),

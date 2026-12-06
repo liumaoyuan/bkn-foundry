@@ -19,10 +19,12 @@ from .dataset_naming import (
 )
 from .file_inspector import inspect_file
 from .ingestion_service import (
+    IngestionValidationError,
     content_fingerprint,
     create_ingestion_run,
     find_duplicate_ingestion_run,
     ingestion_dedupe_fingerprint,
+    validate_dataset_file_type,
 )
 from .models import Dataset, IngestionRun
 from .record_storage import (
@@ -245,6 +247,10 @@ def ensure_excel_sheet_dataset(
     sheet_row_count: int,
     sheet_column_count: int,
 ) -> Dataset:
+    current_base = db.get(Dataset, base_dataset.id)
+    if current_base is None:
+        raise IngestionValidationError(404, "Excel Sheet 的父数据集不存在")
+    validate_dataset_file_type(current_base, "excel")
     for candidate in db.scalars(select(Dataset).order_by(Dataset.created_at.asc())):
         metadata = candidate.source_metadata or {}
         if (
@@ -468,6 +474,10 @@ def prepare_excel_sheet_runs(
     inspection: dict[str, Any] | None = None,
     sheet_plans: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None,
 ) -> list[ExcelSheetRun]:
+    current_base = db.get(Dataset, base_dataset.id)
+    if current_base is None:
+        raise IngestionValidationError(404, "Excel Sheet 的父数据集不存在")
+    validate_dataset_file_type(current_base, "excel")
     inspection = inspection or inspect_file(
         filename,
         content,

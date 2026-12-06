@@ -14,6 +14,23 @@ from .models import Dataset, IngestionRun, StageRun
 from .storage import storage
 
 
+DATASET_TYPE_BY_FILE_TYPE = {
+    "csv": "tabular",
+    "excel": "tabular",
+    "pdf": "document",
+    "document": "document",
+    "txt": "document",
+    "image": "media",
+    "video": "media",
+}
+DATASET_TYPE_LABELS = {
+    "mixed": "混合数据",
+    "tabular": "结构化数据",
+    "document": "文档数据",
+    "media": "媒体资产",
+}
+
+
 def content_fingerprint(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
@@ -121,6 +138,29 @@ class IngestionValidationError(RuntimeError):
         self.status_code = status_code
 
 
+def required_dataset_type(file_type: str) -> str:
+    return DATASET_TYPE_BY_FILE_TYPE.get(file_type, "mixed")
+
+
+def dataset_type_is_compatible(dataset: Dataset, file_type: str) -> bool:
+    if dataset.data_type in {"", "mixed"}:
+        return True
+    return dataset.data_type == required_dataset_type(file_type)
+
+
+def validate_dataset_file_type(dataset: Dataset, file_type: str) -> None:
+    if dataset_type_is_compatible(dataset, file_type):
+        return
+    required = required_dataset_type(file_type)
+    raise IngestionValidationError(
+        400,
+        f"目标数据集“{dataset.name}”的类型为"
+        f"{DATASET_TYPE_LABELS.get(dataset.data_type, dataset.data_type)}，"
+        f"不能接收 {file_type} 数据；请改用"
+        f"{DATASET_TYPE_LABELS.get(required, required)}数据集或 mixed 数据集。",
+    )
+
+
 def create_ingestion_run(
     db: Session,
     *,
@@ -152,6 +192,7 @@ def create_ingestion_run(
                 f"文件无法识别：{type(error).__name__}: {error}",
             ) from error
 
+    validate_dataset_file_type(dataset, str(inspection["file_type"]))
     template = load_pipeline_template(template_code, enabled_only=True)
     if template is None:
         raise IngestionValidationError(404, "入库管线不存在或已停用")
@@ -159,6 +200,7 @@ def create_ingestion_run(
         labels = {
             "csv": "CSV",
             "excel": "Excel",
+            "txt": "TXT/MD",
             "pdf": "PDF",
             "document": "DOCX",
             "image": "图片",
