@@ -51,7 +51,7 @@ from .schemas import (
 router = APIRouter(prefix="/api/agent", tags=["agent"])
 SUPPORTED_AGENT_KEYS = set(AGENT_PROFILES)
 REPORT_AGENT_FILE_SUFFIXES = {".txt", ".md", ".docx", ".pdf"}
-REPORT_AGENT_FILE_TYPES = {"text", "pdf", "document"}
+REPORT_AGENT_FILE_TYPES = {"txt", "pdf", "document"}
 
 STREAM_RESPONSES = {
     200: {

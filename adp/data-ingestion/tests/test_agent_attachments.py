@@ -127,6 +127,21 @@ class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(raised.exception.status_code, 400)
 
+    def test_report_agent_accepts_all_supported_detected_types(self) -> None:
+        session = AgentSession(
+            owner_id="alice",
+            agent_key="marine-message-graph-agent",
+        )
+        validate_agent_attachments(
+            session,
+            [
+                {"filename": "report.txt", "file_type": "txt"},
+                {"filename": "report.md", "file_type": "txt"},
+                {"filename": "report.pdf", "file_type": "pdf"},
+                {"filename": "report.docx", "file_type": "document"},
+            ],
+        )
+
 
 class AgentHistoryTest(unittest.TestCase):
     def setUp(self) -> None:
