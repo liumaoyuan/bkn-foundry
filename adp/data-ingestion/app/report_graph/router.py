@@ -1951,11 +1951,6 @@ def reconcile(
         db,
         space_id=current_space_id(request),
         graph_id=current_graph_id(request),
-        projection_version=current_projection_version(
-            db,
-            space_id=current_space_id(request),
-            graph_id=current_graph_id(request),
-        ),
     )
     audit(
         db,

@@ -380,6 +380,28 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertGreater(response.json()["total"], 0)
 
+    def test_reconcile_route_uses_current_graph_projection(self) -> None:
+        self.ingest()
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=False,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        response = TestClient(app).post("/api/report-graph/sync/reconcile")
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertIn("consistent", payload)
+        self.assertIn("drift_count", payload)
+
     def test_report_source_text_route_reconstructs_full_parsed_text(self) -> None:
         result = self.ingest()
         app = FastAPI()

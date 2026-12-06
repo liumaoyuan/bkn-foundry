@@ -269,6 +269,11 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             ).encode("utf-8"),
             filename="counts.txt",
         )
+        self.assertIn(
+            result.run.status,
+            {"success", "success_with_warnings"},
+            result.run.error_message,
+        )
         self.assertGreater(result.counts["entities"], 0)
         listing = list_reports(
             self.db,
@@ -1112,7 +1117,10 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             filename="source.txt",
         )
         second, _ = self._ingest(
-            ("今日上午，海军航空兵某部在东海机场执行侦察任务。").encode("utf-8"),
+            (
+                "2026年12月4日，日本海上自卫队“出云号”驱逐舰"
+                "从佐世保港出发，驶往东海。"
+            ).encode("utf-8"),
             filename="hidden-target.txt",
         )
         hidden_acl = self.db.scalar(

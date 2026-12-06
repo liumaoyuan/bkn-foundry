@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..models import utc_now
@@ -1505,13 +1505,28 @@ def _persist_extraction(
         assertions=assertion_count,
     )
     _set_stage(run, "validate_facts", "success", review=review_count)
+    persisted_event_count = int(
+        db.scalar(
+            select(func.count(func.distinct(ReportEvent.id)))
+            .select_from(ReportEvent)
+            .join(Assertion, Assertion.event_id == ReportEvent.id)
+            .where(
+                Assertion.space_id == space_id,
+                Assertion.graph_id == report.graph_id,
+                Assertion.deleted_at.is_(None),
+                Assertion.report_version_id == report.current_version_id,
+                ReportEvent.deleted_at.is_(None),
+            )
+        )
+        or 0
+    )
     counts = {
         "chunks": len(chunks),
         "entity_mentions": len(mention_map),
         "entities": len(aligned_entity_ids),
         "relations": relation_count,
         "assertions": assertion_count,
-        "events": len(aligned_event_ids),
+        "events": persisted_event_count,
         "evidence": evidence_count,
         "review_items": review_count,
         "candidates": candidate_count,
