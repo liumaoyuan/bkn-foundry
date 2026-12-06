@@ -23,6 +23,7 @@ from app.agent_attachments import (
     store_agent_attachments,
 )
 from app.agent_api import (
+    cleanup_attachments_after_failed_turn,
     router,
     stream_agent_turn_with_attachment_lifecycle,
     validate_agent_attachments,
@@ -207,6 +208,42 @@ class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
                 ]
                 self.assertTrue(Path(persisted_attachment["file_path"]).exists())
                 cleanup_agent_attachments([persisted_attachment])
+
+    async def test_non_stream_cleanup_respects_persisted_message(self) -> None:
+        with TemporaryDirectory() as temporary:
+            with patch("app.agent_attachments.MCP_ALLOWED_ROOTS", [temporary]):
+                upload = UploadFile(
+                    file=io.BytesIO(b"name,amount\nbooks,20\n"),
+                    filename="persisted.csv",
+                )
+                persisted = await store_agent_attachment(
+                    owner_id="alice",
+                    session_id="session-persisted",
+                    upload=upload,
+                )
+                persisted_error = RuntimeError("model failed")
+                setattr(persisted_error, "attachments_persisted", True)
+                cleanup_attachments_after_failed_turn(
+                    persisted_error,
+                    [persisted],
+                )
+                self.assertTrue(Path(persisted["file_path"]).exists())
+                cleanup_agent_attachments([persisted])
+
+                failed_upload = UploadFile(
+                    file=io.BytesIO(b"name,amount\nbooks,20\n"),
+                    filename="failed.csv",
+                )
+                failed = await store_agent_attachment(
+                    owner_id="alice",
+                    session_id="session-failed",
+                    upload=failed_upload,
+                )
+                cleanup_attachments_after_failed_turn(
+                    RuntimeError("claim failed"),
+                    [failed],
+                )
+                self.assertFalse(Path(failed["file_path"]).exists())
 
     async def test_report_stream_route_accepts_the_seven_supported_samples(
         self,

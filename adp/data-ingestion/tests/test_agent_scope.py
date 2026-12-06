@@ -17,6 +17,7 @@ from app.agent_runtime import (
     _claim_agent_session,
     _system_prompt,
     resume_after_approval,
+    run_agent_turn,
 )
 from app.schemas import AgentSessionCreate
 
@@ -200,3 +201,54 @@ class AgentScopeTest(unittest.TestCase):
             self.assertEqual(session.status, "failed")
         finally:
             verify.close()
+
+    def test_turn_failure_marks_persisted_attachment_message(self) -> None:
+        db = SessionLocal()
+        session_id = ""
+        try:
+            session = AgentSession(
+                owner_id="alice",
+                title="Attachment persistence failure",
+                status="ready",
+            )
+            db.add(session)
+            db.commit()
+            db.refresh(session)
+            session_id = session.id
+            with (
+                patch(
+                    "app.database.session_for_space",
+                    return_value=db,
+                ),
+                patch(
+                    "app.agent_runtime._run_model_loop",
+                    side_effect=RuntimeError("model unavailable"),
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError, "model unavailable"
+                ) as raised:
+                    asyncio.run(
+                        run_agent_turn(
+                            session_id,
+                            access_token="token",
+                            user_content="导入附件",
+                            space_id="default",
+                            attachments=[
+                                {
+                                    "id": "attachment-1",
+                                    "filename": "data.csv",
+                                    "file_path": "/tmp/data.csv",
+                                }
+                            ],
+                        )
+                    )
+            self.assertTrue(
+                getattr(
+                    raised.exception,
+                    "attachments_persisted",
+                    False,
+                )
+            )
+        finally:
+            db.close()

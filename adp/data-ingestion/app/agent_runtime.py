@@ -615,6 +615,7 @@ async def run_agent_turn(
 
     db = session_for_space(space_id)
     claimed = False
+    message_persisted = False
     try:
         session = db.get(AgentSession, session_id)
         if session is None:
@@ -643,6 +644,7 @@ async def run_agent_turn(
             )
             session.updated_at = utc_now()
             db.commit()
+            message_persisted = True
         requires_dataset_clarification = _requires_dataset_clarification(
             db,
             user_content or "",
@@ -656,12 +658,14 @@ async def run_agent_turn(
             space_id,
             requires_dataset_clarification=requires_dataset_clarification,
         )
-    except Exception:
+    except Exception as error:
         db.rollback()
         current = db.get(AgentSession, session_id)
         if claimed and current is not None and current.status == "running":
             current.status = "failed"
             db.commit()
+        if message_persisted:
+            setattr(error, "attachments_persisted", True)
         raise
     finally:
         db.close()

@@ -92,6 +92,14 @@ async def stream_agent_turn_with_attachment_lifecycle(
             cleanup_agent_attachments(attachments)
 
 
+def cleanup_attachments_after_failed_turn(
+    error: Exception,
+    attachments: list[dict[str, Any]],
+) -> None:
+    if not getattr(error, "attachments_persisted", False):
+        cleanup_agent_attachments(attachments)
+
+
 def current_owner(request: Request) -> str:
     caller = getattr(request.state, "caller", None)
     owner_id = str(getattr(caller, "subject", "") or "").strip()
@@ -385,8 +393,11 @@ async def send_agent_message_with_attachment(
                 space_id,
                 attachments=[attachment],
             )
-        except Exception:
-            cleanup_agent_attachments([attachment])
+        except Exception as error:
+            cleanup_attachments_after_failed_turn(
+                error,
+                [attachment],
+            )
             raise
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
@@ -430,8 +441,11 @@ async def send_agent_message_with_attachments(
                 current_space_id(request),
                 attachments=attachments,
             )
-        except Exception:
-            cleanup_agent_attachments(attachments)
+        except Exception as error:
+            cleanup_attachments_after_failed_turn(
+                error,
+                attachments,
+            )
             raise
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
@@ -479,8 +493,11 @@ async def send_agent_message_with_attachment_stream(
                     [attachment],
                 )
             )
-        except Exception:
-            cleanup_agent_attachments([attachment])
+        except Exception as error:
+            cleanup_attachments_after_failed_turn(
+                error,
+                [attachment],
+            )
             raise
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
@@ -533,8 +550,11 @@ async def send_agent_message_with_attachments_stream(
                     attachments,
                 )
             )
-        except Exception:
-            cleanup_agent_attachments(attachments)
+        except Exception as error:
+            cleanup_attachments_after_failed_turn(
+                error,
+                attachments,
+            )
             raise
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
