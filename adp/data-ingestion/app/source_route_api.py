@@ -14,6 +14,7 @@ from .source_routing import (
     create_source_routes,
     inspect_source_catalog,
     plan_source_routes,
+    route_template_details,
     source_routes,
 )
 
@@ -126,6 +127,26 @@ def plan_source_ingestion(
     routes = source_routes(db, source_id)
     if not routes:
         raise HTTPException(status_code=409, detail="请先为用户配置数据源路由")
+    invalid_routes = []
+    for route in routes:
+        details = route_template_details(
+            route.template_code,
+            file_type=str((route.match or {}).get("file_type") or ""),
+            dataset=route.dataset,
+        )
+        if details["compatibility_status"] in {
+            "missing",
+            "disabled",
+            "incompatible",
+        }:
+            invalid_routes.append(
+                f"{route.signature}: {details['compatibility_message']}"
+            )
+    if invalid_routes:
+        raise HTTPException(
+            status_code=400,
+            detail="数据源路由校验失败：" + "；".join(invalid_routes),
+        )
     scan_type = {
         "upload": "local",
         "local_dir": "local",

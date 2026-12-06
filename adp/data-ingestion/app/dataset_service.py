@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import re
+import threading
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -12,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .dataset_naming import (
-    dataset_slug,
+    dataset_storage_values,
     excel_sheet_dataset_values,
     normalize_dataset_name,
 )
@@ -30,6 +31,24 @@ from .record_storage import (
 )
 from .storage import storage
 from .tabular_plan import SheetParsePlan
+
+
+_dataset_create_locks_guard = threading.Lock()
+_dataset_create_locks: dict[str, threading.Lock] = {}
+
+
+def _dataset_create_lock(normalized_name: str) -> threading.Lock:
+    """Serialize same-name creation inside one process.
+
+    The database unique constraint remains the cross-process source of truth.
+    This lock also avoids racing dedicated-table DDL in the common single
+    service deployment.
+    """
+    with _dataset_create_locks_guard:
+        return _dataset_create_locks.setdefault(
+            normalized_name,
+            threading.Lock(),
+        )
 
 
 def dataset_name_conflict(
@@ -123,53 +142,94 @@ def create_dataset_record(
     normalized_name = str(name).strip()
     if not normalized_name:
         raise ValueError("数据集名称不能为空")
-    if dataset_name_conflict(db, normalized_name) is not None:
-        raise ValueError("同一数据空间内已存在规范化名称相同的数据集")
-    logical_slug = slug.strip() or dataset_slug(normalized_name)
-    if db.scalar(select(Dataset.id).where(Dataset.slug == logical_slug)):
-        raise ValueError("同名数据集已存在")
-    dataset = Dataset(
-        id=uuid4().hex,
-        name=normalized_name[:120],
-        name_normalized=normalize_dataset_name(normalized_name),
-        slug=logical_slug,
-        description=description,
-        data_type=data_type,
-        target_table=(logical_slug.replace("-", "_"))[:120],
-        storage_mode="dedicated",
-        upsert_keys=list(upsert_keys or []),
-        source_metadata=dict(source_metadata or {}),
-        physical_table=physical_table,
-    )
-    table_created = False
-    try:
-        dataset.physical_table = ensure_dataset_table(db.get_bind(), dataset)
-        table_created = True
-        dataset.partition_mode = (
-            "month"
-            if db.get_bind().dialect.name in {"mysql", "mariadb"}
-            else ""
+    normalized_name_value = normalize_dataset_name(normalized_name)
+    with _dataset_create_lock(normalized_name_value):
+        if dataset_name_conflict(db, normalized_name) is not None:
+            raise ValueError("同一数据空间内已存在规范化名称相同的数据集")
+        storage_values = dataset_storage_values(normalized_name)
+        logical_slug = slug.strip() or storage_values["slug"]
+        if db.scalar(select(Dataset.id).where(Dataset.slug == logical_slug)):
+            raise ValueError("同名数据集已存在")
+        dataset_id = uuid4().hex
+        dataset = Dataset(
+            id=dataset_id,
+            name=normalized_name[:120],
+            name_normalized=normalized_name_value,
+            slug=logical_slug,
+            description=description,
+            data_type=data_type,
+            target_table=storage_values["target_table"],
+            storage_mode="dedicated",
+            upsert_keys=list(upsert_keys or []),
+            source_metadata={
+                **dict(source_metadata or {}),
+                "allow_mixed_data_types": bool(
+                    dict(source_metadata or {}).get(
+                        "allow_mixed_data_types",
+                        data_type == "mixed",
+                    )
+                ),
+            },
+            physical_table=(
+                physical_table
+                or storage_values["physical_table"]
+            ),
         )
-        db.add(dataset)
-        db.commit()
-        db.refresh(dataset)
-        return dataset
-    except IntegrityError as error:
-        db.rollback()
-        if table_created:
-            try:
-                drop_dedicated_table(db.get_bind(), dataset.physical_table)
-            except Exception:
-                pass
-        raise ValueError("同一数据空间内已存在规范化名称相同的数据集") from error
-    except Exception:
-        db.rollback()
-        if table_created:
-            try:
-                drop_dedicated_table(db.get_bind(), dataset.physical_table)
-            except Exception:
-                pass
-        raise
+        table_created = False
+        try:
+            existing_table = dataset.physical_table in set(
+                db.get_bind().dialect.get_table_names(
+                    db.connection()
+                )
+            )
+            dataset.physical_table = ensure_dataset_table(
+                db.get_bind(),
+                dataset,
+            )
+            table_created = not existing_table
+            dataset.partition_mode = (
+                "month"
+                if db.get_bind().dialect.name in {"mysql", "mariadb"}
+                else ""
+            )
+            db.add(dataset)
+            db.commit()
+            db.refresh(dataset)
+            return dataset
+        except IntegrityError as error:
+            db.rollback()
+            owner = db.scalar(
+                select(Dataset.id).where(
+                    Dataset.physical_table == dataset.physical_table
+                )
+            )
+            if table_created and owner is None:
+                try:
+                    drop_dedicated_table(
+                        db.get_bind(),
+                        dataset.physical_table,
+                    )
+                except Exception:
+                    pass
+            raise ValueError(
+                "同一数据空间内已存在规范化名称相同的数据集"
+            ) from error
+        except Exception:
+            db.rollback()
+            owner = db.scalar(
+                select(Dataset.id).where(
+                    Dataset.physical_table == dataset.physical_table
+                )
+            )
+            if table_created and owner is None:
+                try:
+                    drop_dedicated_table(
+                        db.get_bind(),
+                        dataset.physical_table,
+                    )
+                except Exception:
+                    pass
+            raise
 
 
 def ensure_excel_sheet_dataset(

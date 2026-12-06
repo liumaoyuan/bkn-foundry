@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from starlette.requests import Request
 
-from app.agent_api import create_agent_session
+from app.agent_api import create_agent_session, list_agent_sessions
 from app.database import SessionLocal, init_database
 from app.models import AgentMessage, AgentSession
 from app.agent_catalog import REPORT_AGENT_KEY
@@ -47,6 +47,54 @@ class AgentScopeTest(unittest.TestCase):
             )
         finally:
             db.close()
+
+    def test_agent_history_is_persisted_and_filtered_by_agent_key(self) -> None:
+        db = SessionLocal()
+        try:
+            ingestion = AgentSession(
+                owner_id="history-owner",
+                agent_key="marine-data-ingestion-agent",
+                title="入库历史会话",
+            )
+            report = AgentSession(
+                owner_id="history-owner",
+                agent_key=REPORT_AGENT_KEY,
+                title="报图历史会话",
+            )
+            other_owner = AgentSession(
+                owner_id="someone-else",
+                agent_key="marine-data-ingestion-agent",
+                title="其他用户会话",
+            )
+            db.add_all([ingestion, report, other_owner])
+            db.commit()
+            request = Request(
+                {
+                    "type": "http",
+                    "method": "GET",
+                    "path": "/api/agent/sessions",
+                    "headers": [],
+                }
+            )
+            request.state.caller = SimpleNamespace(
+                subject="history-owner",
+                access_token="token",
+            )
+            sessions = list_agent_sessions(
+                request,
+                agent_key="marine-data-ingestion-agent",
+                db=db,
+            )
+        finally:
+            db.close()
+        self.assertEqual(
+            [item["title"] for item in sessions],
+            ["入库历史会话"],
+        )
+        self.assertEqual(
+            sessions[0]["agent_key"],
+            "marine-data-ingestion-agent",
+        )
 
     def test_report_graph_session_uses_isolated_profile(self) -> None:
         db = SessionLocal()

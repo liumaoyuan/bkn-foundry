@@ -52,6 +52,11 @@ STANDARD_TEMPLATE_SUPPORT = {
     "document_standard": {"pdf", "document"},
     "media_standard": {"image", "video"},
 }
+STANDARD_TEMPLATE_NAMES = {
+    "tabular_standard": "结构化表格入库",
+    "document_standard": "文档正文与表格入库",
+    "media_standard": "影像资产入库",
+}
 
 
 def route_signature(match: dict[str, Any]) -> str:
@@ -132,6 +137,91 @@ def _resolve_route_template(
     return requested
 
 
+def route_template_details(
+    template_code: str,
+    *,
+    file_type: str = "",
+    dataset: Dataset | None = None,
+) -> dict[str, Any]:
+    """Describe a route pipeline without mutating or executing it."""
+    requested = str(template_code or "").strip() or "auto"
+    resolved = (
+        AUTO_TEMPLATE_BY_FILE_TYPE.get(file_type, "auto")
+        if requested == "auto"
+        else requested
+    )
+    status = "unknown"
+    message = ""
+    name = resolved
+    supported_types: set[str] = set()
+    if resolved == "auto":
+        message = "设置文件类型后才能判断自动管线的兼容性"
+    else:
+        standard_types = STANDARD_TEMPLATE_SUPPORT.get(resolved)
+        if standard_types is not None:
+            supported_types = set(standard_types)
+            name = STANDARD_TEMPLATE_NAMES[resolved]
+        else:
+            template = load_pipeline_template(resolved, enabled_only=False)
+            if template is None:
+                status = "missing"
+                message = f"入库管线不存在：{resolved}"
+            elif not template.enabled:
+                status = "disabled"
+                message = f"入库管线已停用：{template.name}"
+            else:
+                name = template.name
+                supported_types = set(template.supported_types)
+                status = "compatible"
+    if resolved != "auto" and status not in {"missing", "disabled"}:
+        status = "compatible"
+        if file_type:
+            allowed = (
+                {"csv", "excel"}
+                if file_type == "tabular_group"
+                else {"pdf", "document"}
+                if file_type == "document_group"
+                else {"image", "video"}
+                if file_type == "media_group"
+                else {file_type}
+            )
+            if not allowed.intersection(supported_types):
+                status = "incompatible"
+                supported = "、".join(
+                    FILE_TYPE_LABELS.get(item, item)
+                    for item in sorted(supported_types)
+                )
+                message = (
+                    f"路由文件类型 {FILE_TYPE_LABELS.get(file_type, file_type)} "
+                    f"不能使用 {name}，该管线支持 {supported}"
+                )
+    dataset_status = "not_checked"
+    dataset_message = ""
+    if dataset is not None and file_type and resolved != "auto":
+        file_group = data_type_group_for_file(file_type)
+        dataset_group = data_type_group_for_dataset(dataset.data_type)
+        if dataset_group == "mixed_group":
+            dataset_status = "mixed"
+            dataset_message = f"目标数据集 {dataset.name} 接受混合数据类型"
+        elif file_group in {dataset_group, "unknown"}:
+            dataset_status = "compatible"
+        else:
+            dataset_status = "warning"
+            dataset_message = (
+                f"路由文件类型与数据集 {dataset.name} "
+                f"({dataset.data_type}) 可能不兼容"
+            )
+    return {
+        "template_code": resolved,
+        "template_name": name,
+        "supported_types": sorted(supported_types),
+        "compatibility_status": status,
+        "compatibility_message": message,
+        "dataset_compatibility_status": dataset_status,
+        "dataset_compatibility_message": dataset_message,
+    }
+
+
 def plan_source_routes(
     db: Session,
     *,
@@ -174,6 +264,17 @@ def plan_source_routes(
                 f"{signature} 的文件类型与数据集 {dataset.name} "
                 f"({dataset.data_type}) 可能不兼容"
             )
+        template_details = route_template_details(
+            route.template_code,
+            file_type=str(match.get("file_type") or ""),
+            dataset=dataset,
+        )
+        if template_details["compatibility_status"] in {
+            "missing",
+            "disabled",
+            "incompatible",
+        }:
+            raise ValueError(template_details["compatibility_message"])
         planned.append(
             {
                 "source_id": source.id,
@@ -181,10 +282,8 @@ def plan_source_routes(
                 "signature": signature,
                 "target_dataset_id": dataset.id,
                 "target_dataset_name": dataset.name,
-                "template_code": _resolve_route_template(
-                    route.template_code,
-                    file_type=str(match.get("file_type") or ""),
-                ),
+                "target_dataset_type": dataset.data_type,
+                **template_details,
                 "enabled": bool(route.enabled),
             }
         )

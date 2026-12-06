@@ -20,6 +20,7 @@ from app.agent_batch_service import (
     create_batch_plan,
     create_plan_datasets,
     inspect_attachments,
+    recover_interrupted_batch_plans,
     retry_batch_items,
 )
 from app.dataset_service import resolve_dataset_reference
@@ -74,12 +75,20 @@ class AgentBatchExecutionTest(unittest.TestCase):
             slug="batch-document-test",
             data_type="document",
         )
+        self.mixed_dataset = Dataset(
+            id="dataset-mixed-batch",
+            name="批量混合资料",
+            slug="batch-mixed-test",
+            data_type="mixed",
+            source_metadata={"allow_mixed_data_types": True},
+        )
         self.db.add_all(
             [
                 self.session,
                 self.dataset,
                 self.media_dataset,
                 self.document_dataset,
+                self.mixed_dataset,
             ]
         )
         self.db.commit()
@@ -482,20 +491,124 @@ class AgentBatchExecutionTest(unittest.TestCase):
                             data_type_group="tabular_group",
                             template_code="tabular_standard",
                             attachment_ids=["same-target-csv"],
-                            target_dataset_id=self.dataset.id,
+                            target_dataset_id=self.mixed_dataset.id,
                         ),
                         BatchGroupSpec(
                             data_type_group="media_group",
                             template_code="media_standard",
                             attachment_ids=["same-target-image"],
-                            target_dataset_id=self.dataset.id,
+                            target_dataset_id=self.mixed_dataset.id,
+                            dataset_action="use_existing",
                         ),
                     ],
                 ),
             )
         self.assertTrue(
-            any("指向同一数据集" in warning for warning in plan.warnings)
+            any(
+                "指向同一数据集" in warning
+                and "允许混合" in warning
+                for warning in plan.warnings
+            )
         )
+
+    def test_mixed_categories_reject_single_type_dataset(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as temporary:
+            csv_path = Path(temporary) / "table.csv"
+            image_path = Path(temporary) / "image.png"
+            csv_path.write_text("id,name\n1,alpha\n", encoding="utf-8")
+            Image.new("RGB", (8, 8), color="red").save(image_path)
+            attachments = [
+                {
+                    "id": "single-type-csv",
+                    "filename": csv_path.name,
+                    "file_path": str(csv_path),
+                    "file_type": "csv",
+                },
+                {
+                    "id": "single-type-image",
+                    "filename": image_path.name,
+                    "file_path": str(image_path),
+                    "file_type": "image",
+                },
+            ]
+            self.db.add(
+                AgentMessage(
+                    session_id=self.session.id,
+                    role="user",
+                    attachments=attachments,
+                )
+            )
+            self.db.commit()
+            with self.assertRaisesRegex(ValueError, "未允许混合"):
+                create_batch_plan(
+                    self.db,
+                    session=self.session,
+                    space_id="default",
+                    payload=AgentBatchPlanCreate(
+                        attachment_ids=[
+                            "single-type-csv",
+                            "single-type-image",
+                        ],
+                        groups=[
+                            BatchGroupSpec(
+                                data_type_group="tabular_group",
+                                template_code="tabular_standard",
+                                attachment_ids=["single-type-csv"],
+                                target_dataset_id=self.dataset.id,
+                            ),
+                            BatchGroupSpec(
+                                data_type_group="media_group",
+                                template_code="media_standard",
+                                attachment_ids=["single-type-image"],
+                                target_dataset_id=self.dataset.id,
+                            ),
+                        ],
+                    ),
+                )
+
+    def test_create_spec_disallowing_mixed_types_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            csv_path = Path(temporary) / "orders.csv"
+            csv_path.write_text("id,name\n1,alpha\n", encoding="utf-8")
+            attachment = {
+                "id": "disallow-mixed",
+                "filename": csv_path.name,
+                "file_path": str(csv_path),
+                "file_type": "csv",
+            }
+            self.db.add(
+                AgentMessage(
+                    session_id=self.session.id,
+                    role="user",
+                    attachments=[attachment],
+                )
+            )
+            self.db.commit()
+            with self.assertRaisesRegex(ValueError, "不允许混合"):
+                create_batch_plan(
+                    self.db,
+                    session=self.session,
+                    space_id="default",
+                    payload=AgentBatchPlanCreate(
+                        attachment_ids=[attachment["id"]],
+                        groups=[
+                            BatchGroupSpec(
+                                data_type_group="tabular_group",
+                                template_code="tabular_standard",
+                                attachment_ids=[attachment["id"]],
+                                target_dataset_name="混合但禁止",
+                                dataset_action="create_dataset",
+                                dataset_create_spec={
+                                    "name": "混合但禁止",
+                                    "data_type": "mixed",
+                                    "allow_mixed_data_types": False,
+                                },
+                            )
+                        ],
+                    ),
+                )
 
     def test_target_dataset_type_mismatch_is_warned(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -588,6 +701,16 @@ class AgentBatchExecutionTest(unittest.TestCase):
             self.assertEqual(
                 mixed.groups[0].dataset_create_spec["data_type"],
                 "mixed",
+            )
+            self.assertTrue(
+                mixed.groups[0].dataset_create_spec[
+                    "allow_mixed_data_types"
+                ]
+            )
+            self.assertTrue(
+                mixed.groups[0].dataset_create_spec[
+                    "planned_physical_table"
+                ].startswith("di_records_")
             )
             with self.assertRaisesRegex(ValueError, "不能创建类型"):
                 create_batch_plan(
@@ -769,6 +892,60 @@ class AgentBatchExecutionTest(unittest.TestCase):
             ):
                 good_status = _execute_item(good.id, "default")
         self.assertEqual(good_status, "completed")
+
+    def test_restart_recovery_recomputes_summary_and_allows_retry(self) -> None:
+        completed = self._plan(
+            {
+                "id": "restart-completed",
+                "sha256": "1",
+                "file_path": "/missing/completed.csv",
+            },
+            file_type="csv",
+            filename="completed.csv",
+        )
+        plan = self.db.get(AgentBatchPlan, completed.plan_id)
+        interrupted = AgentBatchItem(
+            id=new_id(),
+            plan_id=plan.id,
+            group_id=completed.group_id,
+            attachment_id="restart-interrupted",
+            file_path="/missing/interrupted.csv",
+            filename="interrupted.csv",
+            file_type="csv",
+            template_code="tabular_standard",
+            target_dataset_id=self.dataset.id,
+            target_dataset_name=self.dataset.name,
+            status="running",
+        )
+        completed.status = "completed"
+        plan.status = "running"
+        plan.summary = {"failed": 0, "running": 1}
+        self.db.add(interrupted)
+        self.db.commit()
+
+        self.assertEqual(recover_interrupted_batch_plans(self.db), 1)
+
+        self.db.expire_all()
+        recovered = self.db.get(AgentBatchPlan, plan.id)
+        self.assertEqual(recovered.status, "failed")
+        self.assertEqual(
+            self.db.get(AgentBatchItem, interrupted.id).status,
+            "failed",
+        )
+        self.assertEqual(recovered.summary["failed"], 1)
+        self.assertEqual(recovered.summary["completed"], 1)
+        self.assertEqual(recovered.summary["running"], 0)
+        self.assertEqual(recovered.summary["remaining"], 0)
+
+        with patch(
+            "app.agent_batch_service.execute_batch_plan",
+            side_effect=lambda _db, target: target,
+        ):
+            retry_batch_items(self.db, recovered, [interrupted.id])
+        self.assertEqual(
+            self.db.get(AgentBatchItem, interrupted.id).status,
+            "queued",
+        )
 
     def test_cancel_only_cancels_queued_items(self) -> None:
         first = self._plan(
