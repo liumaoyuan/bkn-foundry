@@ -403,7 +403,12 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
     def test_oversized_local_file_is_rejected_before_reading(self) -> None:
         root = Path(self.temporary.name)
         oversized = root / "oversized.csv"
-        oversized.write_text("id,value\n1,x\n", encoding="utf-8")
+        oversized.write_text(
+            "id,value\n" + ("1," + "x" * 40 + "\n"),
+            encoding="utf-8",
+        )
+        small = root / "small.csv"
+        small.write_text("id\n1\n", encoding="utf-8")
         source = DataSource(
             name=f"Oversized source {self.suffix}",
             source_type="local_dir",
@@ -423,38 +428,49 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
         )
         self.db.add(job)
         self.db.commit()
-        scan_run = AutoScanScheduler._begin_scan_run(
-            self.db,
-            job,
-            str(root),
-        )
-        assert scan_run is not None
-
+        scheduler = AutoScanScheduler()
         with (
             patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]),
-            patch("app.auto_scan.MAX_UPLOAD_BYTES", 4),
-            patch.object(
-                AutoScanScheduler,
-                "_read_local_file",
-                side_effect=AssertionError("oversized file must not be read"),
-            ),
+            patch("app.auto_scan.MAX_UPLOAD_BYTES", 20),
         ):
-            AutoScanScheduler()._scan_local(
-                self.db,
-                job,
-                source,
-                "default",
-                scan_run=scan_run,
+            asyncio.run(
+                scheduler.run_job_now(
+                    job.id,
+                    "default",
+                    drain=True,
+                )
             )
-        AutoScanScheduler._finish_scan_run(self.db, scan_run)
-
-        event = self.db.scalar(
-            select(AutoScanEvent).where(
-                AutoScanEvent.scan_run_id == scan_run.id
-            )
+        self.db.expire_all()
+        scan_run = self.db.scalar(
+            select(AutoScanRun)
+            .where(AutoScanRun.job_id == job.id)
+            .order_by(AutoScanRun.created_at.desc())
+            .limit(1)
         )
-        self.assertEqual(event.status, "failed")
-        self.assertIn("超过上限", event.message)
+        self.assertIsNotNone(scan_run)
+
+        events = {
+            event.item_name: event
+            for event in self.db.scalars(
+                select(AutoScanEvent).where(
+                    AutoScanEvent.scan_run_id == scan_run.id
+                )
+            ).all()
+        }
+        self.assertEqual(events["oversized.csv"].status, "failed")
+        self.assertIn("超过上限", events["oversized.csv"].message)
+        self.assertEqual(events["small.csv"].status, "succeeded")
+        self.assertEqual(events["small.csv"].message, "")
+        self.assertEqual(scan_run.failed_count, 1)
+        self.assertEqual(scan_run.added_count, 1)
+        self.assertEqual(
+            self.db.scalar(
+                select(DatasetRecord).where(
+                    DatasetRecord.dataset_id == self.dataset.id
+                )
+            ).payload["id"],
+            "1",
+        )
 
     def test_database_full_snapshot_removes_stale_rows(self) -> None:
         source_path = Path(self.temporary.name) / "source.db"

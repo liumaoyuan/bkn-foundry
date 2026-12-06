@@ -468,6 +468,12 @@ class AutoScanScheduler:
             details=details or {},
         )
         db.add(event)
+        if (
+            message
+            and status in {"failed", "retry", "requires_confirmation"}
+            and not scan_run.error_message
+        ):
+            scan_run.error_message = message[:4000]
         counter_by_type = {
             "added": "added_count",
             "modified": "modified_count",
@@ -501,7 +507,8 @@ class AutoScanScheduler:
         if scan_run is None:
             return
         scan_run.status = status
-        scan_run.error_message = error[:4000]
+        if error:
+            scan_run.error_message = error[:4000]
         scan_run.finished_at = utc_now()
         db.commit()
 
@@ -562,8 +569,13 @@ class AutoScanScheduler:
                 job.last_error = job.last_error or (
                     "存在需要人工确认表头的文件，自动扫描已暂停。"
                 )
-            elif job.status != "paused":
-                job.status = "ready"
+            else:
+                if scan_run is not None and scan_run.failed_count:
+                    job.last_error = scan_run.error_message or job.last_error
+                else:
+                    job.last_error = ""
+                if job.status != "paused":
+                    job.status = "ready"
             job.updated_at = utc_now()
             db.commit()
             self._finish_scan_run(
