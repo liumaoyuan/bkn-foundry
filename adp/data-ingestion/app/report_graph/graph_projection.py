@@ -1650,10 +1650,15 @@ def activate_projection_version(
     *,
     space_id: str,
     projection_id: str,
+    graph_id: str = "",
     rollback: bool = False,
 ) -> GraphProjectionVersion:
     target = db.get(GraphProjectionVersion, projection_id)
-    if target is None or target.space_id != space_id:
+    if (
+        target is None
+        or target.space_id != space_id
+        or (graph_id and target.graph_id != graph_id)
+    ):
         raise LookupError("投影版本不存在")
     if target.status not in {"ready", "inactive", "rolled_back"}:
         raise ValueError("投影版本尚未完成或当前不可切换")
@@ -1682,6 +1687,7 @@ def activate_projection_version(
         update(GraphOutbox)
         .where(
             GraphOutbox.space_id == space_id,
+            GraphOutbox.graph_id == target.graph_id,
             GraphOutbox.projection_version != target.storage_version,
             GraphOutbox.status.in_(("pending", "processing", "failed")),
         )

@@ -2027,3 +2027,29 @@ class ReportGraphTest(unittest.TestCase):
             _adapter(self.db, SPACE_ID).resource_id,
             first.resource_id,
         )
+
+    def test_projection_activation_rejects_a_different_graph(self) -> None:
+        projection = rebuild_projection(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="graph-a",
+            projection_version="scoped-activation",
+        )
+        projection.status = "ready"
+        self.db.commit()
+
+        with self.assertRaisesRegex(LookupError, "投影版本不存在"):
+            activate_projection_version(
+                self.db,
+                space_id=SPACE_ID,
+                graph_id="graph-b",
+                projection_id=projection.id,
+            )
+
+        activated = activate_projection_version(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="graph-a",
+            projection_id=projection.id,
+        )
+        self.assertEqual(activated.id, projection.id)
