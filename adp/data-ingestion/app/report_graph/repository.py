@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from hashlib import sha256
 from typing import Any, Iterable
 
 import httpx
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy.orm import Session
 
 from ..models import utc_now
 from .alignment import canonical_entity_key
@@ -33,13 +32,11 @@ from .models import (
     EntityMergeHistory,
     EntityResolutionDecision,
     EntitySplitHistory,
-    EventAlignment,
     Evidence,
     ExtractionRun,
     GraphDeadLetter,
     GraphOutbox,
     GraphProjectionVersion,
-    GraphSyncState,
     HardCase,
     Predicate,
     RelationLexicon,
@@ -48,6 +45,7 @@ from .models import (
     ReportAcl,
     ReportChunk,
     ReportEvent,
+    ReportGraphCollection,
     ReportVersion,
     ReviewDecision,
     TermLexicon,
@@ -233,6 +231,163 @@ def compare_extraction_runs(
     }
 
 
+DEFAULT_GRAPH_ID = "default"
+
+
+def ensure_default_graph_collection(
+    db: Session,
+    *,
+    space_id: str,
+) -> ReportGraphCollection:
+    collection = db.scalar(
+        select(ReportGraphCollection)
+        .where(
+            ReportGraphCollection.space_id == space_id,
+            ReportGraphCollection.id == DEFAULT_GRAPH_ID,
+        )
+        .limit(1)
+    )
+    if collection is not None:
+        return collection
+    collection = ReportGraphCollection(
+        id=DEFAULT_GRAPH_ID,
+        space_id=space_id,
+        name="默认图谱",
+        description="系统默认图谱库",
+        status="active",
+        is_default=not bool(
+            db.scalar(
+                select(func.count(ReportGraphCollection.id)).where(
+                    ReportGraphCollection.space_id == space_id,
+                    ReportGraphCollection.status == "active",
+                )
+            )
+            or 0
+        ),
+        created_by="system",
+    )
+    db.add(collection)
+    db.commit()
+    db.refresh(collection)
+    return collection
+
+
+def list_graph_collections(
+    db: Session,
+    *,
+    space_id: str,
+) -> list[dict[str, Any]]:
+    ensure_default_graph_collection(db, space_id=space_id)
+    collections = list(
+        db.scalars(
+            select(ReportGraphCollection)
+            .where(ReportGraphCollection.space_id == space_id)
+            .order_by(
+                ReportGraphCollection.is_default.desc(),
+                ReportGraphCollection.created_at.asc(),
+            )
+        ).all()
+    )
+    counts = dict(
+        db.execute(
+            select(Report.graph_id, func.count(Report.id))
+            .where(
+                Report.space_id == space_id,
+                Report.deleted_at.is_(None),
+            )
+            .group_by(Report.graph_id)
+        ).all()
+    )
+    return [
+        {
+            "id": collection.id,
+            "space_id": collection.space_id,
+            "name": collection.name,
+            "description": collection.description,
+            "status": collection.status,
+            "is_default": collection.is_default,
+            "report_count": int(counts.get(collection.id, 0)),
+            "created_by": collection.created_by,
+            "created_at": _dt(collection.created_at),
+            "updated_at": _dt(collection.updated_at),
+        }
+        for collection in collections
+    ]
+
+
+def create_graph_collection(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    name: str,
+    description: str = "",
+) -> dict[str, Any]:
+    normalized = name.strip()
+    if not normalized:
+        raise ValueError("图谱库名称不能为空")
+    existing = db.scalar(
+        select(ReportGraphCollection.id)
+        .where(
+            ReportGraphCollection.space_id == space_id,
+            ReportGraphCollection.name == normalized,
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        raise ValueError("图谱库名称已存在")
+    collection = ReportGraphCollection(
+        space_id=space_id,
+        name=normalized,
+        description=description.strip(),
+        status="active",
+        is_default=False,
+        created_by=viewer.subject,
+    )
+    db.add(collection)
+    db.flush()
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.graph_collection.create",
+        target_type="graph_collection",
+        target_id=collection.id,
+        detail={"name": collection.name},
+    )
+    db.commit()
+    db.refresh(collection)
+    return {
+        "id": collection.id,
+        "space_id": collection.space_id,
+        "name": collection.name,
+        "description": collection.description,
+        "status": collection.status,
+        "is_default": collection.is_default,
+        "report_count": 0,
+        "created_by": collection.created_by,
+        "created_at": _dt(collection.created_at),
+        "updated_at": _dt(collection.updated_at),
+    }
+
+
+def _graph_report_ids(
+    db: Session,
+    *,
+    space_id: str,
+    viewer: Viewer,
+    graph_id: str,
+) -> set[str]:
+    statement = select(Report.id).where(
+        Report.space_id == space_id,
+        Report.graph_id == graph_id,
+        Report.deleted_at.is_(None),
+    )
+    visible = visible_report_ids(db, space_id=space_id, viewer=viewer)
+    graph_ids = set(db.scalars(statement).all())
+    return graph_ids if visible is None else graph_ids & visible
+
+
 def list_reports(
     db: Session,
     *,
@@ -243,6 +398,7 @@ def list_reports(
     q: str = "",
     status: str = "",
     report_type: str = "",
+    graph_id: str = DEFAULT_GRAPH_ID,
 ) -> dict[str, Any]:
     filters = [
         Report.space_id == space_id,
@@ -268,6 +424,8 @@ def list_reports(
         filters.append(Report.parse_status == status)
     if report_type:
         filters.append(Report.report_type == report_type)
+    if graph_id:
+        filters.append(Report.graph_id == graph_id)
     total = db.scalar(select(func.count(Report.id)).where(*filters)) or 0
     reports = list(
         db.scalars(
@@ -294,6 +452,7 @@ def list_reports(
         entries.append(
             {
                 "id": report.id,
+                "graph_id": report.graph_id,
                 "title": report.title,
                 "report_type": report.report_type,
                 "issuer": report.issuer,
@@ -313,9 +472,7 @@ def list_reports(
                 "event_count": run.counts.get("events", 0) if run else 0,
                 "time_count": run.counts.get("relations", 0) if run else 0,
                 "graph_sync_status": (
-                    report_sync.status
-                    if report_sync is not None
-                    else "not_started"
+                    report_sync.status if report_sync is not None else "not_started"
                 ),
             }
         )
@@ -418,6 +575,7 @@ def report_detail(
     )
     return {
         "id": report.id,
+        "graph_id": report.graph_id,
         "title": report.title,
         "report_type": report.report_type,
         "issuer": report.issuer,
@@ -527,7 +685,11 @@ def _serialize_evidence(evidence: Evidence | None) -> dict[str, Any] | None:
 
 def _serialize_assertion(db: Session, assertion: Assertion) -> dict[str, Any]:
     subject = db.get(Entity, assertion.subject_entity_id)
-    obj = db.get(Entity, assertion.object_entity_id) if assertion.object_entity_id else None
+    obj = (
+        db.get(Entity, assertion.object_entity_id)
+        if assertion.object_entity_id
+        else None
+    )
     predicate = db.get(Predicate, assertion.predicate_id)
     event = db.get(ReportEvent, assertion.event_id) if assertion.event_id else None
     evidence_ids = list(
@@ -553,9 +715,7 @@ def _serialize_assertion(db: Session, assertion: Assertion) -> dict[str, Any]:
             "value": item.value or {},
         }
         for item in db.scalars(
-            select(AssertionRole).where(
-                AssertionRole.assertion_id == assertion.id
-            )
+            select(AssertionRole).where(AssertionRole.assertion_id == assertion.id)
         ).all()
     ]
     return {
@@ -598,13 +758,10 @@ def _serialize_assertion(db: Session, assertion: Assertion) -> dict[str, Any]:
 
 def _serialize_event(db: Session, event: ReportEvent) -> dict[str, Any]:
     location = (
-        db.get(Entity, event.location_entity_id)
-        if event.location_entity_id
-        else None
+        db.get(Entity, event.location_entity_id) if event.location_entity_id else None
     )
     participants = [
-        db.get(Entity, entity_id)
-        for entity_id in event.participant_entity_ids or []
+        db.get(Entity, entity_id) for entity_id in event.participant_entity_ids or []
     ]
     return {
         "id": event.id,
@@ -643,6 +800,7 @@ def list_entities(
     entity_type: str = "",
     status: str = "",
     report_id: str = "",
+    graph_id: str = "",
     include_attributes: bool = False,
 ) -> dict[str, Any]:
     visible = _report_ids_from_clause(
@@ -650,6 +808,13 @@ def list_entities(
         space_id=space_id,
         viewer=viewer,
     )
+    if graph_id:
+        visible = _graph_report_ids(
+            db,
+            space_id=space_id,
+            viewer=viewer,
+            graph_id=graph_id,
+        )
     statement = select(Entity).where(
         Entity.space_id == space_id,
         Entity.deleted_at.is_(None),
@@ -723,39 +888,39 @@ def list_entities(
             ),
         ]
         if visible is not None:
-            mention_count_filters.append(
-                EntityMention.report_id.in_(visible)
-            )
+            mention_count_filters.append(EntityMention.report_id.in_(visible))
             relation_count_filters.append(
                 Assertion.report_version_id.in_(
-                    select(ReportVersion.id).where(
-                        ReportVersion.report_id.in_(visible)
-                    )
+                    select(ReportVersion.id).where(ReportVersion.report_id.in_(visible))
                 )
             )
-        source_report_count = db.scalar(
-            select(func.count(func.distinct(EntityMention.report_id))).where(
-                *mention_count_filters
+        source_report_count = (
+            db.scalar(
+                select(func.count(func.distinct(EntityMention.report_id))).where(
+                    *mention_count_filters
+                )
             )
-        ) or 0
-        relation_count = db.scalar(
-            select(func.count(Assertion.id)).where(*relation_count_filters)
-        ) or 0
+            or 0
+        )
+        relation_count = (
+            db.scalar(select(func.count(Assertion.id)).where(*relation_count_filters))
+            or 0
+        )
         entry = {
-                "id": entity.id,
-                "entity_type": entity.entity_type,
-                "canonical_name": entity.canonical_name,
-                "canonical_key": entity.canonical_key,
-                "aliases": aliases,
-                "status": entity.status,
-                "review_status": entity.review_status,
-                "confidence": entity.confidence,
-                "source_report_count": source_report_count,
-                "relation_count": relation_count,
-                "graph_sync_status": entity.graph_sync_status,
-                "version": entity.version,
-                "updated_at": _dt(entity.updated_at),
-            }
+            "id": entity.id,
+            "entity_type": entity.entity_type,
+            "canonical_name": entity.canonical_name,
+            "canonical_key": entity.canonical_key,
+            "aliases": aliases,
+            "status": entity.status,
+            "review_status": entity.review_status,
+            "confidence": entity.confidence,
+            "source_report_count": source_report_count,
+            "relation_count": relation_count,
+            "graph_sync_status": entity.graph_sync_status,
+            "version": entity.version,
+            "updated_at": _dt(entity.updated_at),
+        }
         if include_attributes:
             entry["attributes"] = entity.attributes_json or {}
         entries.append(entry)
@@ -773,11 +938,19 @@ def entity_detail(
     space_id: str,
     entity_id: str,
     viewer: Viewer,
+    graph_id: str = "",
 ) -> dict[str, Any]:
     entity = db.get(Entity, entity_id)
     if entity is None or entity.space_id != space_id or entity.deleted_at is not None:
         raise LookupError("实体不存在")
     visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
+    if graph_id:
+        visible = _graph_report_ids(
+            db,
+            space_id=space_id,
+            viewer=viewer,
+            graph_id=graph_id,
+        )
     mention_filters = [
         EntityMention.space_id == space_id,
         EntityMention.entity_id == entity.id,
@@ -804,9 +977,7 @@ def entity_detail(
     if visible is not None:
         assertion_filters.append(
             Assertion.report_version_id.in_(
-                select(ReportVersion.id).where(
-                    ReportVersion.report_id.in_(visible)
-                )
+                select(ReportVersion.id).where(ReportVersion.report_id.in_(visible))
             )
         )
     assertions = list(
@@ -835,10 +1006,7 @@ def entity_detail(
     report_ids = {item.report_id for item in mentions}
     classifications = {
         item.classification
-        for item in (
-            db.get(Report, report_id)
-            for report_id in report_ids
-        )
+        for item in (db.get(Report, report_id) for report_id in report_ids)
         if item is not None
     }
     classification = (
@@ -918,17 +1086,23 @@ def list_assertions(
     object_entity_id: str = "",
     status: str = "",
     q: str = "",
+    graph_id: str = "",
     start_at: datetime | None = None,
     end_at: datetime | None = None,
 ) -> dict[str, Any]:
     statement = select(Assertion).where(Assertion.space_id == space_id)
     visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
+    if graph_id:
+        visible = _graph_report_ids(
+            db,
+            space_id=space_id,
+            viewer=viewer,
+            graph_id=graph_id,
+        )
     if visible is not None:
         statement = statement.where(
             Assertion.report_version_id.in_(
-                select(ReportVersion.id).where(
-                    ReportVersion.report_id.in_(visible)
-                )
+                select(ReportVersion.id).where(ReportVersion.report_id.in_(visible))
             )
         )
     if predicate:
@@ -937,13 +1111,9 @@ def list_assertions(
             Predicate.id == Assertion.predicate_id,
         ).where(Predicate.canonical_name == predicate)
     if subject_entity_id:
-        statement = statement.where(
-            Assertion.subject_entity_id == subject_entity_id
-        )
+        statement = statement.where(Assertion.subject_entity_id == subject_entity_id)
     if object_entity_id:
-        statement = statement.where(
-            Assertion.object_entity_id == object_entity_id
-        )
+        statement = statement.where(Assertion.object_entity_id == object_entity_id)
     if status:
         statement = statement.where(Assertion.status == status)
     if start_at:
@@ -993,6 +1163,7 @@ def assertion_detail(
     space_id: str,
     viewer: Viewer,
     assertion_id: str,
+    graph_id: str = "",
 ) -> dict[str, Any]:
     assertion = db.get(Assertion, assertion_id)
     if assertion is None or assertion.space_id != space_id:
@@ -1001,6 +1172,8 @@ def assertion_detail(
     report = db.get(Report, version.report_id) if version else None
     if report is None:
         raise LookupError("关系事实来源报文不存在")
+    if graph_id and report.graph_id != graph_id:
+        raise LookupError("关系事实不属于当前图谱库")
     ensure_report_visible(db, report, viewer)
     return _serialize_assertion(db, assertion)
 
@@ -1014,6 +1187,7 @@ def list_events(
     page_size: int,
     q: str = "",
     status: str = "",
+    graph_id: str = "",
     start_at: datetime | None = None,
     end_at: datetime | None = None,
 ) -> dict[str, Any]:
@@ -1022,6 +1196,13 @@ def list_events(
         ReportEvent.deleted_at.is_(None),
     )
     visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
+    if graph_id:
+        visible = _graph_report_ids(
+            db,
+            space_id=space_id,
+            viewer=viewer,
+            graph_id=graph_id,
+        )
     if visible is not None:
         statement = statement.where(
             ReportEvent.id.in_(
@@ -1037,9 +1218,7 @@ def list_events(
             )
         )
     if q.strip():
-        statement = statement.where(
-            ReportEvent.title.ilike(f"%{q.strip()}%")
-        )
+        statement = statement.where(ReportEvent.title.ilike(f"%{q.strip()}%"))
     if status:
         statement = statement.where(ReportEvent.review_status == status)
     if start_at:
@@ -1071,6 +1250,7 @@ def event_detail(
     space_id: str,
     viewer: Viewer,
     event_id: str,
+    graph_id: str = "",
 ) -> dict[str, Any]:
     event = db.get(ReportEvent, event_id)
     if event is None or event.space_id != space_id:
@@ -1080,6 +1260,13 @@ def event_detail(
         space_id=space_id,
         viewer=viewer,
     )
+    if graph_id:
+        visible = _graph_report_ids(
+            db,
+            space_id=space_id,
+            viewer=viewer,
+            graph_id=graph_id,
+        )
     assertion_filters = [
         Assertion.space_id == space_id,
         Assertion.event_id == event.id,
@@ -1087,15 +1274,15 @@ def event_detail(
     if visible is not None:
         assertion_filters.append(
             Assertion.report_version_id.in_(
-                select(ReportVersion.id).where(
-                    ReportVersion.report_id.in_(visible)
-                )
+                select(ReportVersion.id).where(ReportVersion.report_id.in_(visible))
             )
         )
     assertion = db.scalar(
-        select(Assertion).where(
+        select(Assertion)
+        .where(
             *assertion_filters,
-        ).limit(1)
+        )
+        .limit(1)
     )
     if visible is not None and assertion is None:
         raise LookupError("事件不存在")
@@ -1116,6 +1303,7 @@ def timeline(
     space_id: str,
     viewer: Viewer,
     report_id: str = "",
+    graph_id: str = "",
     start_at: datetime | None = None,
     end_at: datetime | None = None,
 ) -> dict[str, Any]:
@@ -1129,29 +1317,28 @@ def timeline(
         )
         assertion_statement = assertion_statement.where(
             Assertion.report_version_id.in_(
-                select(ReportVersion.id).where(
-                    ReportVersion.report_id == report.id
-                )
+                select(ReportVersion.id).where(ReportVersion.report_id == report.id)
             )
         )
     else:
         visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
+        if graph_id:
+            visible = _graph_report_ids(
+                db,
+                space_id=space_id,
+                viewer=viewer,
+                graph_id=graph_id,
+            )
         if visible is not None:
             assertion_statement = assertion_statement.where(
                 Assertion.report_version_id.in_(
-                    select(ReportVersion.id).where(
-                        ReportVersion.report_id.in_(visible)
-                    )
+                    select(ReportVersion.id).where(ReportVersion.report_id.in_(visible))
                 )
             )
     if start_at:
-        assertion_statement = assertion_statement.where(
-            Assertion.valid_to >= start_at
-        )
+        assertion_statement = assertion_statement.where(Assertion.valid_to >= start_at)
     if end_at:
-        assertion_statement = assertion_statement.where(
-            Assertion.valid_from <= end_at
-        )
+        assertion_statement = assertion_statement.where(Assertion.valid_from <= end_at)
     assertions = list(
         db.scalars(
             assertion_statement.order_by(Assertion.occurred_at.asc()).limit(1000)
@@ -1203,7 +1390,11 @@ def timeline(
 
 def _assertion_title(db: Session, assertion: Assertion) -> str:
     subject = db.get(Entity, assertion.subject_entity_id)
-    obj = db.get(Entity, assertion.object_entity_id) if assertion.object_entity_id else None
+    obj = (
+        db.get(Entity, assertion.object_entity_id)
+        if assertion.object_entity_id
+        else None
+    )
     predicate = db.get(Predicate, assertion.predicate_id)
     return (
         f"{subject.canonical_name if subject else assertion.subject_entity_id} "
@@ -1218,6 +1409,7 @@ def evidence_detail(
     space_id: str,
     evidence_id: str,
     viewer: Viewer,
+    graph_id: str = "",
 ) -> dict[str, Any]:
     evidence = db.get(Evidence, evidence_id)
     if evidence is None or evidence.space_id != space_id:
@@ -1228,6 +1420,8 @@ def evidence_detail(
         report_id=evidence.report_id,
         viewer=viewer,
     )
+    if graph_id and report.graph_id != graph_id:
+        raise LookupError("证据不属于当前图谱库")
     chunk = db.get(ReportChunk, evidence.chunk_id)
     return {
         "evidence": _serialize_evidence(evidence),
@@ -1263,6 +1457,7 @@ def subgraph(
     include_unreviewed: bool = False,
     mode: str = "canonical",
     relation_types: Iterable[str] = (),
+    graph_id: str = "",
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     graph_adapter: GraphProjectionAdapter | None = None,
@@ -1271,7 +1466,19 @@ def subgraph(
     if entity is None or entity.space_id != space_id or entity.deleted_at is not None:
         raise LookupError("实体不存在")
     visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
-    if graph_adapter is not None and mode == "canonical" and visible is None:
+    if graph_id:
+        visible = _graph_report_ids(
+            db,
+            space_id=space_id,
+            viewer=viewer,
+            graph_id=graph_id,
+        )
+    if (
+        graph_adapter is not None
+        and mode == "canonical"
+        and visible is None
+        and not graph_id
+    ):
         try:
             projected = graph_adapter.query_subgraph(
                 space_id=space_id,
@@ -1310,14 +1517,10 @@ def subgraph(
         ):
             pass
     allowed_statuses = (
-        {"published", "review", "candidate"}
-        if include_unreviewed
-        else {"published"}
+        {"published", "review", "candidate"} if include_unreviewed else {"published"}
     )
     allowed_entity_statuses = (
-        {"active", "candidate"}
-        if include_unreviewed
-        else {"active"}
+        {"active", "candidate"} if include_unreviewed else {"active"}
     )
     relation_type_set = set(relation_types)
     node_ids = {entity.id}
@@ -1353,9 +1556,7 @@ def subgraph(
         if visible is not None:
             edge_filters.append(
                 Assertion.report_version_id.in_(
-                    select(ReportVersion.id).where(
-                        ReportVersion.report_id.in_(visible)
-                    )
+                    select(ReportVersion.id).where(ReportVersion.report_id.in_(visible))
                 )
             )
         edges = list(
@@ -1528,7 +1729,9 @@ def subgraph(
                         "id": f"{assertion.id}:object:{assertion.object_entity_id or assertion.event_id}",
                         "source": assertion.id,
                         "target": assertion.object_entity_id or assertion.event_id,
-                        "label": "OBJECT" if assertion.object_entity_id else "REFERS_TO_EVENT",
+                        "label": "OBJECT"
+                        if assertion.object_entity_id
+                        else "REFERS_TO_EVENT",
                         "predicate_id": assertion.predicate_id,
                         "assertion_id": assertion.id,
                         "event_id": assertion.event_id,
@@ -1633,29 +1836,21 @@ def _find_report_for_target(
     elif target_type in {"assertion", "time"}:
         assertion = db.get(Assertion, target_id)
         version = (
-            db.get(ReportVersion, assertion.report_version_id)
-            if assertion
-            else None
+            db.get(ReportVersion, assertion.report_version_id) if assertion else None
         )
         report_id = version.report_id if version else ""
     elif target_type == "event":
         assertion = db.scalar(
-            select(Assertion)
-            .where(Assertion.event_id == target_id)
-            .limit(1)
+            select(Assertion).where(Assertion.event_id == target_id).limit(1)
         )
         version = (
-            db.get(ReportVersion, assertion.report_version_id)
-            if assertion
-            else None
+            db.get(ReportVersion, assertion.report_version_id) if assertion else None
         )
         report_id = version.report_id if version else ""
     elif target_type == "publish":
         assertion = db.get(Assertion, target_id)
         version = (
-            db.get(ReportVersion, assertion.report_version_id)
-            if assertion
-            else None
+            db.get(ReportVersion, assertion.report_version_id) if assertion else None
         )
         report_id = version.report_id if version else ""
     else:
@@ -1775,9 +1970,7 @@ def decide_review(
             raise LookupError("发布目标不存在")
         previous_status = target.status
         target.status = (
-            "published"
-            if payload.decision in {"approve", "publish"}
-            else "withdrawn"
+            "published" if payload.decision in {"approve", "publish"} else "withdrawn"
         )
         new_status = target.status
         target.version += 1
@@ -1852,10 +2045,12 @@ def _apply_assertion_correction(
     predicate_name = str(correction.get("predicate") or "").strip()
     if predicate_name:
         predicate = db.scalar(
-            select(Predicate).where(
+            select(Predicate)
+            .where(
                 Predicate.space_id == assertion.space_id,
                 Predicate.canonical_name == predicate_name,
-            ).limit(1)
+            )
+            .limit(1)
         )
         if predicate:
             assertion.predicate_id = predicate.id
@@ -1863,23 +2058,24 @@ def _apply_assertion_correction(
             if raw and raw not in (predicate.examples or []):
                 predicate.examples = [*(predicate.examples or []), raw]
                 predicate.version += 1
-                previous_version = db.scalar(
-                    select(func.max(RelationLexicon.version)).where(
-                        RelationLexicon.space_id == assertion.space_id,
-                        RelationLexicon.surface_form == raw,
-                        RelationLexicon.scope == "default",
+                previous_version = (
+                    db.scalar(
+                        select(func.max(RelationLexicon.version)).where(
+                            RelationLexicon.space_id == assertion.space_id,
+                            RelationLexicon.surface_form == raw,
+                            RelationLexicon.scope == "default",
+                        )
                     )
-                ) or 0
+                    or 0
+                )
                 db.add(
                     RelationLexicon(
                         space_id=assertion.space_id,
                         surface_form=raw,
                         canonical_predicate_name=predicate.canonical_name,
                         inverse_predicate_id=predicate.inverse_predicate_id,
-                        source_type_constraint=predicate.source_type_constraint
-                        or [],
-                        target_type_constraint=predicate.target_type_constraint
-                        or [],
+                        source_type_constraint=predicate.source_type_constraint or [],
+                        target_type_constraint=predicate.target_type_constraint or [],
                         scope="default",
                         examples=[raw],
                         negative_examples=[],
@@ -1923,12 +2119,14 @@ def _apply_entity_correction(
         raise ValueError(f"不支持的实体类型：{new_type}")
     new_key = canonical_entity_key(new_type, new_name)
     duplicate = db.scalar(
-        select(Entity.id).where(
+        select(Entity.id)
+        .where(
             Entity.space_id == entity.space_id,
             Entity.entity_type == new_type,
             Entity.canonical_key == new_key,
             Entity.id != entity.id,
-        ).limit(1)
+        )
+        .limit(1)
     )
     if duplicate:
         raise ValueError("修正后的实体与现有实体重复，请先执行合并")
@@ -1943,10 +2141,12 @@ def _apply_entity_correction(
         }
     if old_name != new_name:
         existing = db.scalar(
-            select(EntityAlias.id).where(
+            select(EntityAlias.id)
+            .where(
                 EntityAlias.entity_id == entity.id,
                 EntityAlias.alias == old_name,
-            ).limit(1)
+            )
+            .limit(1)
         )
         if existing is None:
             db.add(
@@ -1999,13 +2199,16 @@ def _append_lexicon_feedback(
     meaning: str,
     entity_type: str,
 ) -> None:
-    previous_version = db.scalar(
-        select(func.max(TermLexicon.version)).where(
-            TermLexicon.space_id == space_id,
-            TermLexicon.surface_form == surface,
-            TermLexicon.scope == "default",
+    previous_version = (
+        db.scalar(
+            select(func.max(TermLexicon.version)).where(
+                TermLexicon.space_id == space_id,
+                TermLexicon.surface_form == surface,
+                TermLexicon.scope == "default",
+            )
         )
-    ) or 0
+        or 0
+    )
     normalized_surface = normalize_term(surface)
     latest = db.scalar(
         select(TermLexicon)
@@ -2175,16 +2378,19 @@ def merge_entities(
             )
         ).all()
     )
-    relation_count = db.scalar(
-        select(func.count(Assertion.id)).where(
-            Assertion.space_id == space_id,
-            or_(
-                Assertion.subject_entity_id == source.id,
-                Assertion.object_entity_id == source.id,
-                Assertion.speaker_entity_id == source.id,
-            ),
+    relation_count = (
+        db.scalar(
+            select(func.count(Assertion.id)).where(
+                Assertion.space_id == space_id,
+                or_(
+                    Assertion.subject_entity_id == source.id,
+                    Assertion.object_entity_id == source.id,
+                    Assertion.speaker_entity_id == source.id,
+                ),
+            )
         )
-    ) or 0
+        or 0
+    )
     before = {
         "source_name": source.canonical_name,
         "target_name": target.canonical_name,
@@ -2218,10 +2424,12 @@ def merge_entities(
         role.entity_id = target.id
     old_alias = payload.redirection_alias.strip() or source.canonical_name
     if not db.scalar(
-        select(EntityAlias.id).where(
+        select(EntityAlias.id)
+        .where(
             EntityAlias.entity_id == target.id,
             EntityAlias.alias == old_alias,
-        ).limit(1)
+        )
+        .limit(1)
     ):
         db.add(
             EntityAlias(
@@ -2433,9 +2641,7 @@ def list_terms(
                 TermLexicon.canonical_meaning.ilike(pattern),
             )
         )
-    total = db.scalar(
-        select(func.count(TermLexicon.id)).where(*filters)
-    ) or 0
+    total = db.scalar(select(func.count(TermLexicon.id)).where(*filters)) or 0
     terms = list(
         db.scalars(
             select(TermLexicon)
@@ -2484,13 +2690,16 @@ def create_term(
     viewer: Viewer,
     payload: LexiconEntryInput,
 ) -> dict[str, Any]:
-    previous_version = db.scalar(
-        select(func.max(TermLexicon.version)).where(
-            TermLexicon.space_id == space_id,
-            TermLexicon.surface_form == payload.surface_form,
-            TermLexicon.scope == payload.scope,
+    previous_version = (
+        db.scalar(
+            select(func.max(TermLexicon.version)).where(
+                TermLexicon.space_id == space_id,
+                TermLexicon.surface_form == payload.surface_form,
+                TermLexicon.scope == payload.scope,
+            )
         )
-    ) or 0
+        or 0
+    )
     term = TermLexicon(
         space_id=space_id,
         surface_form=payload.surface_form,
@@ -2592,12 +2801,8 @@ def list_dead_letters(
         GraphDeadLetter.replayed.is_(False),
     ]
     if projection_version:
-        filters.append(
-            GraphDeadLetter.projection_version == projection_version
-        )
-    total = db.scalar(
-        select(func.count(GraphDeadLetter.id)).where(*filters)
-    ) or 0
+        filters.append(GraphDeadLetter.projection_version == projection_version)
+    total = db.scalar(select(func.count(GraphDeadLetter.id)).where(*filters)) or 0
     entries = [
         {
             "id": item.id,
@@ -2690,10 +2895,12 @@ def set_report_acl(
     if not viewer.is_admin and report.owner_subject != viewer.subject:
         raise PermissionError("只有报文所有者或管理员可以配置访问权限")
     acl = db.scalar(
-        select(ReportAcl).where(
+        select(ReportAcl)
+        .where(
             ReportAcl.report_id == report_id,
             ReportAcl.subject == payload.subject,
-        ).limit(1)
+        )
+        .limit(1)
     )
     if acl is None:
         acl = ReportAcl(
@@ -2864,11 +3071,7 @@ def resolve_hard_case(
     hard_case = db.get(HardCase, hard_case_id)
     if hard_case is None or hard_case.space_id != space_id:
         raise LookupError("困难样本不存在")
-    report = (
-        db.get(Report, hard_case.report_id)
-        if hard_case.report_id
-        else None
-    )
+    report = db.get(Report, hard_case.report_id) if hard_case.report_id else None
     if report is None:
         try:
             report = _find_report_for_target(

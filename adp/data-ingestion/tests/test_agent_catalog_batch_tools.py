@@ -35,6 +35,7 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
                 os.environ,
                 {
                     "DATA_INGESTION_SPACE_ID": "space-1",
+                    "DATA_INGESTION_GRAPH_ID": "graph-1",
                     "DATA_INGESTION_AGENT_SESSION_ID": "session-1",
                     "DATA_INGESTION_ACTOR_SUBJECT": "alice",
                     "DATA_INGESTION_ACTOR_ACCESS_TOKEN": "user-token",
@@ -53,6 +54,7 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
             "user-token",
         )
         self.assertEqual(headers["x-data-ingestion-space"], "space-1")
+        self.assertEqual(headers["x-data-ingestion-graph"], "graph-1")
         self.assertEqual(
             headers["x-data-ingestion-agent-session-id"],
             "session-1",

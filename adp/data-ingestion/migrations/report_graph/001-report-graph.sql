@@ -57,9 +57,24 @@ CREATE TABLE IF NOT EXISTS report_graph_ontology_version (
   UNIQUE (version)
 );
 
+CREATE TABLE IF NOT EXISTS report_graph_collection (
+  id VARCHAR(32) NOT NULL,
+  space_id VARCHAR(64) NOT NULL,
+  name VARCHAR(160) NOT NULL,
+  description TEXT NOT NULL,
+  status VARCHAR(24) NOT NULL,
+  is_default BOOLEAN NOT NULL DEFAULT FALSE,
+  created_by VARCHAR(128) NOT NULL,
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  PRIMARY KEY (id),
+  CONSTRAINT uq_report_graph_collection_name UNIQUE (space_id, name)
+);
+
 CREATE TABLE IF NOT EXISTS report_graph_report (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
   current_version_id VARCHAR(32) NOT NULL,
   title VARCHAR(500) NOT NULL,
   report_type VARCHAR(64) NOT NULL,
@@ -786,6 +801,12 @@ CREATE INDEX IF NOT EXISTS ix_report_graph_report_space_status
   ON report_graph_report (space_id, parse_status);
 CREATE INDEX IF NOT EXISTS ix_report_graph_report_space_issued
   ON report_graph_report (space_id, issued_at);
+
+CREATE INDEX IF NOT EXISTS ix_report_graph_collection_space_status
+  ON report_graph_collection (space_id, status);
+
+CREATE INDEX IF NOT EXISTS ix_report_graph_report_graph_id
+  ON report_graph_report (graph_id);
 CREATE INDEX IF NOT EXISTS ix_report_graph_run_space_status
   ON report_graph_extraction_run (space_id, status);
 CREATE INDEX IF NOT EXISTS ix_report_graph_chunk_hash

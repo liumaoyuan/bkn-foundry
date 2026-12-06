@@ -162,6 +162,7 @@ class ReportIngestOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(default="", max_length=500)
+    graph_id: str = Field(default="default", min_length=1, max_length=32)
     report_type: str = Field(default="report", max_length=64)
     issuer: str = Field(default="", max_length=255)
     receiver: str = Field(default="", max_length=255)
@@ -226,6 +227,13 @@ class ReviewBatchRequest(BaseModel):
     items: list[ReviewBatchItem] = Field(min_length=1, max_length=200)
     decision: Literal["approve", "reject", "publish"]
     reason: str = Field(default="", max_length=4000)
+
+
+class ReportGraphCollectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=160)
+    description: str = Field(default="", max_length=4000)
 
 
 class EntityMergeRequest(BaseModel):

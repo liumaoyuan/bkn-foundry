@@ -121,6 +121,7 @@ LOCAL_TOOL_DEFINITIONS = [
 
 def _mcp_environment(
     space_id: str = "default",
+    graph_id: str = "default",
     session_id: str = "",
     actor_subject: str = "",
     actor_access_token: str = "",
@@ -132,6 +133,7 @@ def _mcp_environment(
         "PYTHONPATH": str(BACKEND_DIR),
         "PYTHONUTF8": "1",
         "DATA_INGESTION_SPACE_ID": space_id,
+        "DATA_INGESTION_GRAPH_ID": graph_id,
         "DATA_INGESTION_AGENT_SESSION_ID": session_id,
         "DATA_INGESTION_ACTOR_SUBJECT": actor_subject,
         "DATA_INGESTION_ACTOR_ACCESS_TOKEN": actor_access_token,
@@ -141,12 +143,14 @@ def _mcp_environment(
 @asynccontextmanager
 async def _mcp_session(
     space_id: str = "default",
+    graph_id: str = "default",
     session_id: str = "",
     actor_subject: str = "",
     actor_access_token: str = "",
 ):
     environment = _mcp_environment(
         space_id,
+        graph_id,
         session_id,
         actor_subject,
         actor_access_token,
@@ -757,6 +761,7 @@ async def _run_model_loop(
     try:
         async with _mcp_session(
             space_id,
+            session.graph_id,
             session.id,
             session.owner_id,
             access_token,
@@ -968,6 +973,7 @@ async def _stream_model_loop(
     try:
         async with _mcp_session(
             space_id,
+            session.graph_id,
             session.id,
             session.owner_id,
             access_token,
@@ -1370,6 +1376,7 @@ async def stream_approval_decision(
             try:
                 async with _mcp_session(
                     space_id,
+                    session.graph_id,
                     session_id,
                     session.owner_id,
                     access_token,
@@ -1493,6 +1500,7 @@ def get_session_detail(db: Session, session_id: str) -> dict[str, Any]:
     return {
         "id": session.id,
         "agent_key": session.agent_key,
+        "graph_id": session.graph_id,
         "agent_type": session.agent_type,
         "tool_profile": session.tool_profile,
         "approval_profile": session.approval_profile,

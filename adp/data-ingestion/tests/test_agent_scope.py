@@ -61,6 +61,7 @@ class AgentScopeTest(unittest.TestCase):
                 subject="alice",
                 access_token="token",
             )
+            request.state.data_graph_id = "graph-1"
             result = create_agent_session(
                 AgentSessionCreate(
                     agent_key="marine-message-graph-agent",
@@ -70,6 +71,7 @@ class AgentScopeTest(unittest.TestCase):
                 db,
             )
             self.assertEqual(result["agent_key"], "marine-message-graph-agent")
+            self.assertEqual(result["graph_id"], "graph-1")
             self.assertEqual(result["agent_type"], "message-graph")
             self.assertEqual(result["tool_profile"], "message-graph-extraction")
             self.assertEqual(result["approval_profile"], "message-graph-writes")
@@ -256,12 +258,14 @@ class AgentScopeTest(unittest.TestCase):
 
     def test_mcp_environment_carries_space_session_and_owner(self) -> None:
         environment = _mcp_environment(
-            "space-1",
-            "session-1",
-            "alice",
-            "user-token",
+            space_id="space-1",
+            graph_id="graph-1",
+            session_id="session-1",
+            actor_subject="alice",
+            actor_access_token="user-token",
         )
         self.assertEqual(environment["DATA_INGESTION_SPACE_ID"], "space-1")
+        self.assertEqual(environment["DATA_INGESTION_GRAPH_ID"], "graph-1")
         self.assertEqual(
             environment["DATA_INGESTION_AGENT_SESSION_ID"],
             "session-1",

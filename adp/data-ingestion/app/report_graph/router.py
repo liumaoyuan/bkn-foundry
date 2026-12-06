@@ -68,6 +68,7 @@ from .repository import (
     compare_extraction_runs,
     assertion_detail,
     create_hard_case,
+    create_graph_collection,
     decide_review,
     entity_detail,
     event_detail,
@@ -78,6 +79,7 @@ from .repository import (
     list_dead_letters,
     list_entities,
     list_events,
+    list_graph_collections,
     list_hard_cases,
     list_reports,
     list_terms,
@@ -102,6 +104,7 @@ from .schemas import (
     OutboxProcessRequest as OutboxRequest,
     RebuildRequest,
     ReportAclRequest,
+    ReportGraphCollectionRequest,
     ReviewBatchRequest,
     ReviewRequest,
     HardCaseRequest,
@@ -159,6 +162,13 @@ def _adapter(
 def _request_access_token(request: Request) -> str:
     caller = getattr(request.state, "caller", None)
     return str(getattr(caller, "access_token", "") or "")
+
+
+def current_graph_id(request: Request) -> str:
+    value = str(getattr(request.state, "data_graph_id", "")).strip()
+    if not value:
+        value = request.headers.get("x-data-ingestion-graph", "").strip()
+    return value or "default"
 
 
 async def _resolve_model_or_error(
@@ -451,6 +461,7 @@ async def ingest_report(
     background_tasks: BackgroundTasks,
     file: Annotated[UploadFile, File()],
     title: Annotated[str, Form()] = "",
+    graph_id: Annotated[str, Form()] = "",
     report_type: Annotated[str, Form()] = "report",
     issuer: Annotated[str, Form()] = "",
     receiver: Annotated[str, Form()] = "",
@@ -473,6 +484,16 @@ async def ingest_report(
     filename = Path(file.filename or "unnamed").name
     content = await _read_upload(file)
     viewer = viewer_from_request(request)
+    target_graph_id = graph_id.strip() or current_graph_id(request)
+    available_graphs = list_graph_collections(
+        db,
+        space_id=current_space_id(request),
+    )
+    if not any(
+        item["id"] == target_graph_id and item["status"] == "active"
+        for item in available_graphs
+    ):
+        raise HTTPException(status_code=404, detail="目标图谱库不存在")
     try:
         rule_selection = resolve_rule_profile(
             db,
@@ -483,6 +504,7 @@ async def ingest_report(
         raise _lookup_error(error) from error
     options = ReportIngestOptions(
         title=title,
+        graph_id=target_graph_id,
         report_type=report_type,
         issuer=issuer,
         receiver=receiver,
@@ -633,6 +655,35 @@ async def ingest_report(
     }
 
 
+@router.get("/graph-collections")
+def graph_collections(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    return list_graph_collections(
+        db,
+        space_id=current_space_id(request),
+    )
+
+
+@router.post("/graph-collections", status_code=201)
+def create_graph_collection_route(
+    payload: ReportGraphCollectionRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return create_graph_collection(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            name=payload.name,
+            description=payload.description,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
 @router.get("/reports")
 def reports(
     request: Request,
@@ -641,6 +692,7 @@ def reports(
     q: str = "",
     status: str = "",
     report_type: str = "",
+    graph_id: str = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     return list_reports(
@@ -652,6 +704,7 @@ def reports(
         q=q,
         status=status,
         report_type=report_type,
+        graph_id=graph_id or current_graph_id(request),
     )
 
 
@@ -903,6 +956,7 @@ def global_timeline(
             db,
             space_id=current_space_id(request),
             viewer=viewer_from_request(request),
+            graph_id=current_graph_id(request),
             start_at=start_at,
             end_at=end_at,
         )
@@ -919,6 +973,7 @@ def entities(
     entity_type: str = "",
     status: str = "",
     report_id: str = "",
+    graph_id: str = "",
     include_attributes: bool = False,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -933,6 +988,7 @@ def entities(
             entity_type=entity_type,
             status=status,
             report_id=report_id,
+            graph_id=graph_id or current_graph_id(request),
             include_attributes=include_attributes,
         )
     except Exception as error:
@@ -951,6 +1007,7 @@ def entity(
             space_id=current_space_id(request),
             entity_id=entity_id,
             viewer=viewer_from_request(request),
+            graph_id=current_graph_id(request),
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -965,6 +1022,7 @@ def entity_subgraph(
     include_unreviewed: bool = False,
     mode: Annotated[str, Query(pattern=r"^(canonical|evidence)$")] = "canonical",
     relation_types: Annotated[str, Query()] = "",
+    graph_id: str = "",
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     db: Session = Depends(get_db),
@@ -982,6 +1040,7 @@ def entity_subgraph(
             relation_types=[
                 item.strip() for item in relation_types.split(",") if item.strip()
             ],
+            graph_id=graph_id or current_graph_id(request),
             start_at=start_at,
             end_at=end_at,
             graph_adapter=_adapter(
@@ -1038,6 +1097,7 @@ def assertions(
     object_entity_id: str = "",
     status: str = "",
     q: str = "",
+    graph_id: str = "",
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     db: Session = Depends(get_db),
@@ -1054,6 +1114,7 @@ def assertions(
             object_entity_id=object_entity_id,
             status=status,
             q=q,
+            graph_id=graph_id or current_graph_id(request),
             start_at=start_at,
             end_at=end_at,
         )
@@ -1073,6 +1134,7 @@ def assertion(
             space_id=current_space_id(request),
             viewer=viewer_from_request(request),
             assertion_id=assertion_id,
+            graph_id=current_graph_id(request),
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -1085,6 +1147,7 @@ def events(
     page_size: Annotated[int, Query(ge=1, le=200)] = 20,
     q: str = "",
     status: str = "",
+    graph_id: str = "",
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     db: Session = Depends(get_db),
@@ -1098,6 +1161,7 @@ def events(
             page_size=page_size,
             q=q,
             status=status,
+            graph_id=graph_id or current_graph_id(request),
             start_at=start_at,
             end_at=end_at,
         )
@@ -1117,6 +1181,7 @@ def event(
             space_id=current_space_id(request),
             viewer=viewer_from_request(request),
             event_id=event_id,
+            graph_id=current_graph_id(request),
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -1134,6 +1199,7 @@ def evidence(
             space_id=current_space_id(request),
             evidence_id=evidence_id,
             viewer=viewer_from_request(request),
+            graph_id=current_graph_id(request),
         )
     except Exception as error:
         raise _lookup_error(error) from error

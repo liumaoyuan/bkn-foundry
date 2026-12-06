@@ -147,6 +147,7 @@ def _dedupe_key(
     security_scope: str,
     timezone: str,
     issued_at: str,
+    graph_id: str,
 ) -> str:
     return sha256(
         "\0".join(
@@ -165,6 +166,7 @@ def _dedupe_key(
                 security_scope,
                 timezone,
                 issued_at,
+                graph_id,
             )
         ).encode("utf-8")
     ).hexdigest()
@@ -218,6 +220,7 @@ def create_report_run(
         issued_at=(
             options.issued_at.isoformat() if options.issued_at is not None else ""
         ),
+        graph_id=options.graph_id,
     )
     existing_run = db.scalar(
         select(ExtractionRun)
@@ -242,6 +245,7 @@ def create_report_run(
         select(Report)
         .where(
             Report.space_id == space_id,
+            Report.graph_id == options.graph_id,
             Report.file_fingerprint == fingerprint,
             Report.owner_subject == viewer.subject,
             Report.classification == options.classification,
@@ -254,6 +258,7 @@ def create_report_run(
     if report is None:
         report = Report(
             space_id=space_id,
+            graph_id=options.graph_id,
             title=options.title.strip() or Path(filename).stem,
             report_type=options.report_type,
             issuer=options.issuer,

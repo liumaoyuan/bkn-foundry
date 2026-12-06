@@ -6,7 +6,6 @@ from datetime import UTC, datetime
 from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import threading
 from typing import Any
 
@@ -91,9 +90,7 @@ def control_database_status() -> ControlDatabaseStatus:
         initialized=_control_database_initialized,
         source=_control_database_source,
         database_label=(
-            database_label(_control_database_url)
-            if _control_database_url
-            else ""
+            database_label(_control_database_url) if _control_database_url else ""
         ),
         error=_control_database_error,
     )
@@ -594,7 +591,9 @@ def resolve_data_space(space_reference: str | None) -> DataSpace:
     try:
         space = db.get(DataSpace, reference)
         if space is None:
-            space = db.query(DataSpace).filter(DataSpace.slug == reference).one_or_none()
+            space = (
+                db.query(DataSpace).filter(DataSpace.slug == reference).one_or_none()
+            )
         if space is None:
             raise LookupError("数据空间不存在")
         return space
@@ -652,8 +651,7 @@ def _ensure_auto_scan_columns(target_engine: Engine) -> None:
     if "auto_scan_jobs" not in inspector.get_table_names():
         return
     columns = {
-        column["name"]: column
-        for column in inspector.get_columns("auto_scan_jobs")
+        column["name"]: column for column in inspector.get_columns("auto_scan_jobs")
     }
     existing = set(columns)
     dialect = target_engine.dialect.name
@@ -670,9 +668,7 @@ def _ensure_auto_scan_columns(target_engine: Engine) -> None:
         for column, definition in definitions.items():
             if column not in existing:
                 connection.execute(
-                    text(
-                        f"ALTER TABLE auto_scan_jobs ADD COLUMN {column} {definition}"
-                    )
+                    text(f"ALTER TABLE auto_scan_jobs ADD COLUMN {column} {definition}")
                 )
         connection.execute(
             text(
@@ -686,10 +682,10 @@ def _ensure_auto_scan_columns(target_engine: Engine) -> None:
             )
         )
         dataset_column = columns.get("dataset_id") or {}
-        if (
-            dataset_column.get("nullable") is False
-            and target_engine.dialect.name in {"mysql", "mariadb"}
-        ):
+        if dataset_column.get("nullable") is False and target_engine.dialect.name in {
+            "mysql",
+            "mariadb",
+        }:
             connection.execute(
                 text(
                     "ALTER TABLE auto_scan_jobs "
@@ -701,10 +697,7 @@ def _ensure_auto_scan_columns(target_engine: Engine) -> None:
             and target_engine.dialect.name == "postgresql"
         ):
             connection.execute(
-                text(
-                    "ALTER TABLE auto_scan_jobs "
-                    "ALTER COLUMN dataset_id DROP NOT NULL"
-                )
+                text("ALTER TABLE auto_scan_jobs ALTER COLUMN dataset_id DROP NOT NULL")
             )
 
 
@@ -712,6 +705,16 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
     """Add report-graph columns introduced after the initial schema."""
     inspector = inspect(target_engine)
     additions = {
+        "report_graph_collection": (
+            "is_default",
+            "BOOLEAN NOT NULL DEFAULT FALSE",
+            "FALSE",
+        ),
+        "report_graph_report": (
+            "graph_id",
+            "VARCHAR(32) NOT NULL DEFAULT 'default'",
+            "'default'",
+        ),
         "report_graph_entity_mention": (
             "attributes_json",
             "JSON NULL",
@@ -751,17 +754,11 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
         ) in additions.items():
             if not inspector.has_table(table_name):
                 continue
-            columns = {
-                column["name"]
-                for column in inspector.get_columns(table_name)
-            }
+            columns = {column["name"] for column in inspector.get_columns(table_name)}
             if column_name in columns:
                 continue
             connection.execute(
-                text(
-                    f"ALTER TABLE {table_name} "
-                    f"ADD COLUMN {column_name} {column_type}"
-                )
+                text(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
             )
             connection.execute(
                 text(
@@ -769,6 +766,46 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
                     f"WHERE {column_name} IS NULL"
                 )
             )
+        if inspector.has_table("report_graph_report") and inspector.has_table(
+            "report_graph_collection"
+        ):
+            now = datetime.now(UTC).replace(tzinfo=None)
+            space_ids = [
+                str(row[0])
+                for row in connection.execute(
+                    text("SELECT DISTINCT space_id FROM report_graph_report")
+                ).all()
+                if row[0]
+            ]
+            for space_id in space_ids:
+                connection.execute(
+                    text(
+                        "INSERT INTO report_graph_collection "
+                        "(id, space_id, name, description, status, is_default, created_by, "
+                        "created_at, updated_at) "
+                        "SELECT :id, :space_id, :name, :description, 'active', TRUE, "
+                        "'system', :created_at, :updated_at "
+                        "WHERE NOT EXISTS ("
+                        "SELECT 1 FROM report_graph_collection WHERE space_id = :space_id"
+                        ")"
+                    ),
+                    {
+                        "id": "default",
+                        "space_id": space_id,
+                        "name": "默认图谱",
+                        "description": "升级前已有报文所属的默认图谱库",
+                        "created_at": now,
+                        "updated_at": now,
+                    },
+                )
+                connection.execute(
+                    text(
+                        "UPDATE report_graph_report SET graph_id = 'default' "
+                        "WHERE space_id = :space_id "
+                        "AND (graph_id IS NULL OR graph_id = '')"
+                    ),
+                    {"space_id": space_id},
+                )
         _ensure_versioned_unique_index(
             connection,
             target_engine,
@@ -832,20 +869,13 @@ def _ensure_versioned_unique_index(
     if existing_columns:
         if target_engine.dialect.name in {"mysql", "mariadb"}:
             connection.execute(
-                text(
-                    f"ALTER TABLE {table_name} "
-                    f"DROP INDEX {constraint_name}"
-                )
+                text(f"ALTER TABLE {table_name} DROP INDEX {constraint_name}")
             )
         elif (
-            target_engine.dialect.name == "postgresql"
-            and existing_kind == "constraint"
+            target_engine.dialect.name == "postgresql" and existing_kind == "constraint"
         ):
             connection.execute(
-                text(
-                    f"ALTER TABLE {table_name} "
-                    f"DROP CONSTRAINT {constraint_name}"
-                )
+                text(f"ALTER TABLE {table_name} DROP CONSTRAINT {constraint_name}")
             )
         elif target_engine.dialect.name == "postgresql":
             connection.execute(text(f"DROP INDEX {constraint_name}"))
@@ -863,29 +893,20 @@ def _ensure_agent_session_columns(target_engine: Engine) -> None:
     inspector = inspect(target_engine)
     if "agent_sessions" not in inspector.get_table_names():
         return
-    existing = {
-        column["name"]
-        for column in inspector.get_columns("agent_sessions")
-    }
+    existing = {column["name"] for column in inspector.get_columns("agent_sessions")}
     definitions = {
         "owner_id": "VARCHAR(128) NOT NULL DEFAULT ''",
-        "agent_key": (
-            "VARCHAR(80) NOT NULL DEFAULT 'marine-data-ingestion-agent'"
-        ),
+        "graph_id": "VARCHAR(32) NOT NULL DEFAULT 'default'",
+        "agent_key": ("VARCHAR(80) NOT NULL DEFAULT 'marine-data-ingestion-agent'"),
         "agent_type": "VARCHAR(80) NOT NULL DEFAULT 'ingestion'",
         "tool_profile": "VARCHAR(80) NOT NULL DEFAULT 'data-ingestion'",
-        "approval_profile": (
-            "VARCHAR(80) NOT NULL DEFAULT 'data-ingestion-writes'"
-        ),
+        "approval_profile": ("VARCHAR(80) NOT NULL DEFAULT 'data-ingestion-writes'"),
     }
     with target_engine.begin() as connection:
         for column, definition in definitions.items():
             if column not in existing:
                 connection.execute(
-                    text(
-                        f"ALTER TABLE agent_sessions "
-                        f"ADD COLUMN {column} {definition}"
-                    )
+                    text(f"ALTER TABLE agent_sessions ADD COLUMN {column} {definition}")
                 )
         indexes = {
             item["name"]
@@ -905,25 +926,26 @@ def _ensure_agent_session_columns(target_engine: Engine) -> None:
                     "ON agent_sessions (agent_key)"
                 )
             )
+        if "ix_agent_sessions_graph_id" not in indexes:
+            connection.execute(
+                text(
+                    "CREATE INDEX ix_agent_sessions_graph_id "
+                    "ON agent_sessions (graph_id)"
+                )
+            )
 
 
 def _ensure_agent_message_columns(target_engine: Engine) -> None:
     inspector = inspect(target_engine)
     if "agent_messages" not in inspector.get_table_names():
         return
-    existing = {
-        column["name"]
-        for column in inspector.get_columns("agent_messages")
-    }
+    existing = {column["name"] for column in inspector.get_columns("agent_messages")}
     if "attachments" in existing:
         return
     json_type = "JSON" if target_engine.dialect.name != "sqlite" else "TEXT"
     with target_engine.begin() as connection:
         connection.execute(
-            text(
-                "ALTER TABLE agent_messages "
-                f"ADD COLUMN attachments {json_type} NULL"
-            )
+            text(f"ALTER TABLE agent_messages ADD COLUMN attachments {json_type} NULL")
         )
 
 
@@ -931,10 +953,7 @@ def _ensure_agent_approval_columns(target_engine: Engine) -> None:
     inspector = inspect(target_engine)
     if "agent_approvals" not in inspector.get_table_names():
         return
-    existing = {
-        column["name"]
-        for column in inspector.get_columns("agent_approvals")
-    }
+    existing = {column["name"] for column in inspector.get_columns("agent_approvals")}
     if "arguments_encrypted" in existing:
         return
     with target_engine.begin() as connection:
@@ -971,10 +990,7 @@ def _ensure_dataset_storage_columns(target_engine: Engine) -> None:
     inspector = inspect(target_engine)
     if "datasets" not in inspector.get_table_names():
         return
-    existing = {
-        column["name"]
-        for column in inspector.get_columns("datasets")
-    }
+    existing = {column["name"] for column in inspector.get_columns("datasets")}
     additions = {
         "name_normalized": "VARCHAR(160) NOT NULL DEFAULT ''",
         "storage_mode": "VARCHAR(24) NOT NULL DEFAULT 'auto'",
@@ -982,27 +998,27 @@ def _ensure_dataset_storage_columns(target_engine: Engine) -> None:
         "partition_mode": "VARCHAR(24) NOT NULL DEFAULT ''",
         "upsert_keys": "VARCHAR(1000) NOT NULL DEFAULT '[]'",
         "source_metadata": (
-            "JSON NULL"
-            if target_engine.dialect.name != "sqlite"
-            else "TEXT NULL"
+            "JSON NULL" if target_engine.dialect.name != "sqlite" else "TEXT NULL"
         ),
     }
     with target_engine.begin() as connection:
         for column, definition in additions.items():
             if column not in existing:
                 connection.execute(
-                    text(
-                        f"ALTER TABLE datasets ADD COLUMN {column} {definition}"
-                    )
+                    text(f"ALTER TABLE datasets ADD COLUMN {column} {definition}")
                 )
         from .dataset_naming import normalize_dataset_name
 
-        rows = connection.execute(
-            text(
-                "SELECT id, name FROM datasets "
-                "WHERE name_normalized IS NULL OR name_normalized = ''"
+        rows = (
+            connection.execute(
+                text(
+                    "SELECT id, name FROM datasets "
+                    "WHERE name_normalized IS NULL OR name_normalized = ''"
+                )
             )
-        ).mappings().all()
+            .mappings()
+            .all()
+        )
         for row in rows:
             connection.execute(
                 text(
@@ -1056,10 +1072,7 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
         for table_name, columns in additions.items():
             if table_name not in tables:
                 continue
-            existing = {
-                column["name"]
-                for column in inspector.get_columns(table_name)
-            }
+            existing = {column["name"] for column in inspector.get_columns(table_name)}
             for column, definition in columns.items():
                 if column not in existing:
                     connection.execute(
@@ -1073,10 +1086,7 @@ def _ensure_instance_mount_columns(target_engine: Engine) -> None:
     inspector = inspect(target_engine)
     if "instance_mounts" not in inspector.get_table_names():
         return
-    existing = {
-        column["name"]
-        for column in inspector.get_columns("instance_mounts")
-    }
+    existing = {column["name"] for column in inspector.get_columns("instance_mounts")}
     columns = {
         "content_fingerprint": "VARCHAR(96) NOT NULL DEFAULT ''",
         "target_scope": "VARCHAR(24) NOT NULL DEFAULT 'instance'",
@@ -1092,8 +1102,7 @@ def _ensure_instance_mount_columns(target_engine: Engine) -> None:
             if column not in existing:
                 connection.execute(
                     text(
-                        f"ALTER TABLE instance_mounts "
-                        f"ADD COLUMN {column} {definition}"
+                        f"ALTER TABLE instance_mounts ADD COLUMN {column} {definition}"
                     )
                 )
         connection.execute(
@@ -1137,12 +1146,14 @@ def _ensure_instance_mount_content_target_unique(target_engine: Engine) -> None:
         for mount in legacy_mounts:
             if mount["content_fingerprint"]:
                 continue
-            fingerprint = "legacy:" + sha256(
-                (
-                    f"{mount['source_space_id']}:"
-                    f"{mount['stable_record_id']}"
-                ).encode("utf-8")
-            ).hexdigest()
+            fingerprint = (
+                "legacy:"
+                + sha256(
+                    (f"{mount['source_space_id']}:{mount['stable_record_id']}").encode(
+                        "utf-8"
+                    )
+                ).hexdigest()
+            )
             connection.execute(
                 text(
                     "UPDATE instance_mounts SET content_fingerprint = :fingerprint "
@@ -1241,11 +1252,7 @@ def _backfill_instance_mount_content_fingerprints() -> None:
         )
         for mount in mounts:
             source_link = next(
-                (
-                    source
-                    for source in mount.sources
-                    if source.status == "active"
-                ),
+                (source for source in mount.sources if source.status == "active"),
                 None,
             )
             if source_link is None:
@@ -1278,6 +1285,11 @@ def _backfill_instance_mount_content_fingerprints() -> None:
 
 def get_db(request: Request) -> Generator[Session, None, None]:
     require_initialized_control_database()
+    request.state.data_graph_id = (
+        request.headers.get("x-data-ingestion-graph")
+        or request.query_params.get("graph_id")
+        or "default"
+    ).strip() or "default"
     space_reference = (
         request.headers.get("x-data-ingestion-space")
         or request.query_params.get("space_id")

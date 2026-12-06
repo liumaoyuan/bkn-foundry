@@ -177,6 +177,7 @@ def list_agent_sessions(
         {
             "id": item.id,
             "agent_key": item.agent_key,
+            "graph_id": item.graph_id,
             "agent_type": item.agent_type,
             "tool_profile": item.tool_profile,
             "approval_profile": item.approval_profile,
@@ -201,6 +202,7 @@ def create_agent_session(
     profile = AGENT_PROFILES[agent_key]
     session = AgentSession(
         owner_id=current_owner(request),
+        graph_id=str(getattr(request.state, "data_graph_id", "") or "default"),
         agent_key=agent_key,
         agent_type=str(profile["agent_type"]),
         tool_profile=str(profile["tool_profile"]),
@@ -220,6 +222,7 @@ def create_agent_session(
     return {
         "id": session.id,
         "agent_key": session.agent_key,
+        "graph_id": session.graph_id,
         "agent_type": session.agent_type,
         "tool_profile": session.tool_profile,
         "approval_profile": session.approval_profile,
@@ -595,6 +598,7 @@ async def approve_agent_tool(
     try:
         async with _mcp_session(
             space_id,
+            session.graph_id,
             session_id,
             session.owner_id,
             access_token,

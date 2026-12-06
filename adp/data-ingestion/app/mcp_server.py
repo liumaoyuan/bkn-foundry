@@ -100,6 +100,10 @@ def _request(
             "DATA_INGESTION_SPACE_ID",
             "default",
         )
+        headers["x-data-ingestion-graph"] = os.getenv(
+            "DATA_INGESTION_GRAPH_ID",
+            "default",
+        )
         session_id = os.getenv("DATA_INGESTION_AGENT_SESSION_ID", "").strip()
         if session_id:
             headers["x-data-ingestion-agent-session-id"] = session_id

@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from sqlalchemy import create_engine, func, inspect, select
+from sqlalchemy import create_engine, func, inspect, select, text
 
 from app.control_database_bootstrap import (
     ControlDatabaseAlreadyInitialized,
@@ -20,6 +20,7 @@ from app.control_database_bootstrap import (
 from app.database import (
     SessionLocal,
     _ensure_agent_approval_columns,
+    _ensure_report_graph_columns,
     configure_control_database,
     control_database_status,
     control_database_url,
@@ -77,7 +78,9 @@ class ControlDatabaseBootstrapTest(unittest.TestCase):
         self.assertEqual(len(statements), 3)
         self.assertIn("ADD COLUMN arguments_encrypted LONGTEXT NULL", statements[0])
         self.assertIn("SET arguments_encrypted = ''", statements[1])
-        self.assertIn("MODIFY COLUMN arguments_encrypted LONGTEXT NOT NULL", statements[2])
+        self.assertIn(
+            "MODIFY COLUMN arguments_encrypted LONGTEXT NOT NULL", statements[2]
+        )
         self.assertFalse(any("TEXT NOT NULL DEFAULT" in item for item in statements))
 
     def setUp(self) -> None:
@@ -135,15 +138,9 @@ class ControlDatabaseBootstrapTest(unittest.TestCase):
                 self.assertNotIn("instance_mounts", space_tables)
                 self.assertNotIn("instance_mount_sources", space_tables)
                 self.assertTrue(REPORT_GRAPH_TABLE_NAMES)
-                self.assertTrue(
-                    REPORT_GRAPH_TABLE_NAMES.issubset(space_tables)
-                )
-                self.assertTrue(
-                    REPORT_GRAPH_TABLE_NAMES.isdisjoint(control_tables)
-                )
-                self.assertTrue(
-                    REPORT_GRAPH_TABLE_NAMES.issubset(SPACE_TABLE_NAMES)
-                )
+                self.assertTrue(REPORT_GRAPH_TABLE_NAMES.issubset(space_tables))
+                self.assertTrue(REPORT_GRAPH_TABLE_NAMES.isdisjoint(control_tables))
+                self.assertTrue(REPORT_GRAPH_TABLE_NAMES.issubset(SPACE_TABLE_NAMES))
                 self.assertTrue(
                     REPORT_GRAPH_TABLE_NAMES.isdisjoint(CONTROL_TABLE_NAMES)
                 )
@@ -165,12 +162,8 @@ class ControlDatabaseBootstrapTest(unittest.TestCase):
 
                 create_space_schema(space_engine)
 
-                upgraded_tables = set(
-                    inspect(space_engine).get_table_names()
-                )
-                self.assertTrue(
-                    REPORT_GRAPH_TABLE_NAMES.issubset(upgraded_tables)
-                )
+                upgraded_tables = set(inspect(space_engine).get_table_names())
+                self.assertTrue(REPORT_GRAPH_TABLE_NAMES.issubset(upgraded_tables))
                 self.assertIn("datasets", upgraded_tables)
             finally:
                 space_engine.dispose()
@@ -181,8 +174,7 @@ class ControlDatabaseBootstrapTest(unittest.TestCase):
             database_path = root / "control.db"
             config_path = root / "control-database.json"
             database_url = (
-                f"sqlite+pysqlite:///{database_path.as_posix()}"
-                "?check_same_thread=false"
+                f"sqlite+pysqlite:///{database_path.as_posix()}?check_same_thread=false"
             )
             with patch(
                 "app.database.CONTROL_DATABASE_CONFIG_PATH",
@@ -194,18 +186,65 @@ class ControlDatabaseBootstrapTest(unittest.TestCase):
                 )
             verification_engine = create_engine(database_url)
             try:
-                initialized_tables = set(
-                    inspect(verification_engine).get_table_names()
-                )
-                self.assertTrue(
-                    REPORT_GRAPH_TABLE_NAMES.issubset(initialized_tables)
-                )
-                self.assertTrue(
-                    set(CONTROL_TABLE_NAMES).issubset(initialized_tables)
-                )
+                initialized_tables = set(inspect(verification_engine).get_table_names())
+                self.assertTrue(REPORT_GRAPH_TABLE_NAMES.issubset(initialized_tables))
+                self.assertTrue(set(CONTROL_TABLE_NAMES).issubset(initialized_tables))
             finally:
                 verification_engine.dispose()
                 reset_control_database()
+
+    def test_existing_report_rows_are_assigned_to_default_graph_collection(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            engine = create_engine(
+                f"sqlite+pysqlite:///{(Path(temporary) / 'space.db').as_posix()}"
+            )
+            try:
+                Base.metadata.tables["report_graph_collection"].create(engine)
+                with engine.begin() as connection:
+                    connection.execute(
+                        text(
+                            "CREATE TABLE report_graph_report "
+                            "(id VARCHAR(32) PRIMARY KEY, space_id VARCHAR(64) NOT NULL)"
+                        )
+                    )
+                    connection.execute(
+                        text(
+                            "INSERT INTO report_graph_report (id, space_id) "
+                            "VALUES ('report-1', 'space-1')"
+                        )
+                    )
+
+                _ensure_report_graph_columns(engine)
+
+                columns = {
+                    item["name"]
+                    for item in inspect(engine).get_columns("report_graph_report")
+                }
+                self.assertIn("graph_id", columns)
+                with engine.connect() as connection:
+                    self.assertEqual(
+                        connection.execute(
+                            text(
+                                "SELECT graph_id FROM report_graph_report "
+                                "WHERE id = 'report-1'"
+                            )
+                        ).scalar_one(),
+                        "default",
+                    )
+                    self.assertEqual(
+                        connection.execute(
+                            text(
+                                "SELECT name, is_default "
+                                "FROM report_graph_collection "
+                                "WHERE space_id = 'space-1'"
+                            )
+                        ).one(),
+                        ("默认图谱", 1),
+                    )
+            finally:
+                engine.dispose()
 
     def test_user_initialization_creates_schema_and_encrypted_config(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -213,8 +252,7 @@ class ControlDatabaseBootstrapTest(unittest.TestCase):
             database_path = root / "control.db"
             config_path = root / "control-database.json"
             database_url = (
-                f"sqlite+pysqlite:///{database_path.as_posix()}"
-                "?check_same_thread=false"
+                f"sqlite+pysqlite:///{database_path.as_posix()}?check_same_thread=false"
             )
 
             with patch(

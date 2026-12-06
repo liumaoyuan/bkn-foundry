@@ -45,6 +45,7 @@ from app.report_graph.models import (
     GraphProjectionVersion,
     GraphSyncState,
     RelationMention,
+    Report,
     ReportChunk,
     ReportEvent,
 )
@@ -797,6 +798,84 @@ class ReportGraphTest(unittest.TestCase):
         for assertion in assertions:
             self.assertEqual(self.db.get(Assertion, assertion.id).status, "published")
 
+    def test_graph_collections_scope_reports_and_share_storage(self) -> None:
+        default_result = self.ingest()
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=False,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        client = TestClient(app)
+        collections = client.get("/api/report-graph/graph-collections")
+        self.assertEqual(collections.status_code, 200, collections.text)
+        self.assertTrue(collections.json()[0]["is_default"])
+
+        created = client.post(
+            "/api/report-graph/graph-collections",
+            json={
+                "name": "台湾周边海上态势",
+                "description": "独立领域图谱",
+            },
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        graph_id = created.json()["id"]
+
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://graph-{len(self.storage_values) + 1}"
+            self.storage_values[uri] = content
+            return uri
+
+        with (
+            patch.object(storage, "save_bytes", side_effect=save_bytes),
+            patch.object(
+                storage,
+                "read_bytes",
+                side_effect=lambda uri: self.storage_values[uri],
+            ),
+        ):
+            scoped = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="scoped-report.txt",
+                content=SAMPLE_TEXT + "\n同一数据库中的另一领域.".encode("utf-8"),
+                options=ReportIngestOptions(
+                    title="领域图谱报文",
+                    graph_id=graph_id,
+                    issued_at=ANCHOR,
+                    received_at=ANCHOR,
+                ),
+                viewer=VIEWER,
+            )
+
+        self.assertEqual(scoped.report.graph_id, graph_id)
+        self.assertEqual(
+            self.db.get(Report, default_result.report.id).graph_id,
+            "default",
+        )
+        default_reports = client.get(
+            "/api/report-graph/reports",
+            headers={"x-data-ingestion-graph": "default"},
+        )
+        scoped_reports = client.get(
+            "/api/report-graph/reports",
+            headers={"x-data-ingestion-graph": graph_id},
+        )
+        self.assertEqual(default_reports.json()["total"], 1)
+        self.assertEqual(scoped_reports.json()["total"], 1)
+        self.assertEqual(
+            scoped_reports.json()["entries"][0]["id"],
+            scoped.report.id,
+        )
+
     def test_quality_evaluation_meets_built_in_gate(self) -> None:
         run = run_evaluation(self.db, space_id=SPACE_ID)
         self.assertTrue(run.gate_passed, run.metrics)
@@ -810,6 +889,7 @@ class ReportGraphTest(unittest.TestCase):
         self.assertIn("/api/report-graph/sync/rebuild", paths)
         self.assertIn("/api/report-graph/reviews", paths)
         self.assertIn("/api/report-graph/reviews/batch", paths)
+        self.assertIn("/api/report-graph/graph-collections", paths)
         sql_path = (
             Path(__file__).resolve().parents[1]
             / "migrations"

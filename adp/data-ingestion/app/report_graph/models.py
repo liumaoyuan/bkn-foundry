@@ -72,6 +72,30 @@ class OntologyVersion(Base, VersionRecordMixin):
     __tablename__ = "report_graph_ontology_version"
 
 
+class ReportGraphCollection(Base, TimestampMixin):
+    __tablename__ = "report_graph_collection"
+    __table_args__ = (
+        UniqueConstraint(
+            "space_id",
+            "name",
+            name="uq_report_graph_collection_name",
+        ),
+        Index(
+            "ix_report_graph_collection_space_status",
+            "space_id",
+            "status",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    created_by: Mapped[str] = mapped_column(String(128), default="")
+
+
 class Report(Base, TimestampMixin):
     __tablename__ = "report_graph_report"
     __table_args__ = (
@@ -95,6 +119,12 @@ class Report(Base, TimestampMixin):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
     current_version_id: Mapped[str] = mapped_column(String(32), default="", index=True)
     title: Mapped[str] = mapped_column(String(500), nullable=False)
     report_type: Mapped[str] = mapped_column(String(64), default="report", index=True)
@@ -150,7 +180,9 @@ class ReportVersion(Base):
     version_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     original_name: Mapped[str] = mapped_column(String(255), default="")
     source_uri: Mapped[str] = mapped_column(Text, default="")
-    file_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    file_fingerprint: Mapped[str] = mapped_column(
+        String(64), nullable=False, index=True
+    )
     media_type: Mapped[str] = mapped_column(String(120), default="")
     file_size: Mapped[int] = mapped_column(Integer, default=0)
     parser_version: Mapped[str] = mapped_column(String(120), default="report-parser-v1")
@@ -911,8 +943,12 @@ class EntityMergeHistory(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-    source_entity_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
-    target_entity_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    source_entity_id: Mapped[str] = mapped_column(
+        String(32), nullable=False, index=True
+    )
+    target_entity_id: Mapped[str] = mapped_column(
+        String(32), nullable=False, index=True
+    )
     reason: Mapped[str] = mapped_column(Text, default="")
     operator: Mapped[str] = mapped_column(String(128), default="")
     affected_relation_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -930,7 +966,9 @@ class EntitySplitHistory(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-    source_entity_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    source_entity_id: Mapped[str] = mapped_column(
+        String(32), nullable=False, index=True
+    )
     new_entity_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     mention_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
     reason: Mapped[str] = mapped_column(Text, default="")

@@ -404,9 +404,7 @@ class IngestionRun(Base):
 
 class StageRun(Base):
     __tablename__ = "stage_runs"
-    __table_args__ = (
-        UniqueConstraint("run_id", "stage_key", name="uq_run_stage_key"),
-    )
+    __table_args__ = (UniqueConstraint("run_id", "stage_key", name="uq_run_stage_key"),)
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     run_id: Mapped[str] = mapped_column(
@@ -601,9 +599,7 @@ class InstanceMountSource(Base):
 
 class DataAsset(Base):
     __tablename__ = "data_assets"
-    __table_args__ = (
-        UniqueConstraint("run_id", "sha256", name="uq_run_asset_sha256"),
-    )
+    __table_args__ = (UniqueConstraint("run_id", "sha256", name="uq_run_asset_sha256"),)
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     run_id: Mapped[str] = mapped_column(
@@ -705,6 +701,7 @@ class AgentSession(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     owner_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    graph_id: Mapped[str] = mapped_column(String(32), default="default", index=True)
     agent_key: Mapped[str] = mapped_column(
         String(80),
         default="marine-data-ingestion-agent",
@@ -1008,9 +1005,7 @@ CONTROL_TABLE_NAMES = frozenset(
 )
 SPACE_TABLE_NAMES = frozenset(Base.metadata.tables) - CONTROL_TABLE_NAMES
 CONTROL_TABLES = tuple(
-    table
-    for table in Base.metadata.sorted_tables
-    if table.name in CONTROL_TABLE_NAMES
+    table for table in Base.metadata.sorted_tables if table.name in CONTROL_TABLE_NAMES
 )
 SPACE_TABLES = tuple(
     table
