@@ -26,7 +26,14 @@ from app.models import utc_now
 from app.report_graph import models as _report_graph_models  # noqa: F401
 from app.report_graph.document import ParsedDocument, parse_report_file, segment_document
 from app.report_graph.evaluation import run_evaluation
-from app.report_graph.extractor import StructuredModelExtractor, _repair_model_payload
+from app.report_graph.extractor import (
+    ExtractionBundle,
+    ExtractionEvidence,
+    ExtractionMention,
+    StructuredModelExtractor,
+    _canonicalize_bundle,
+    _repair_model_payload,
+)
 from app.report_graph.graph_projection import (
     BKNRestGraphProjectionAdapter,
     InMemoryGraphProjectionAdapter,
@@ -290,6 +297,75 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(repaired["mentions"][0]["evidence"]["char_end"], 4)
         self.assertEqual(repaired["events"][0]["relation_ids"], ["r1"])
         self.assertEqual(repaired["events"][0]["participant_mention_ids"], ["m1"])
+
+    def test_non_canonical_entities_are_filtered_before_persistence(self) -> None:
+        evidence = ExtractionEvidence(
+            quote="海锋一号",
+            char_start=0,
+            char_end=4,
+            page_number=1,
+            paragraph_number=1,
+        )
+        bundle = ExtractionBundle(
+            mentions=[
+                ExtractionMention(
+                    mention_id="m1",
+                    surface="海锋一号",
+                    candidate_type="Equipment",
+                    candidate_types=("Equipment",),
+                    attributes={},
+                    evidence=evidence,
+                    confidence=0.95,
+                ),
+                ExtractionMention(
+                    mention_id="m2",
+                    surface="12月4日18:20",
+                    candidate_type="Other",
+                    candidate_types=("Other",),
+                    attributes={},
+                    evidence=ExtractionEvidence(
+                        quote="12月4日18:20",
+                        char_start=5,
+                        char_end=16,
+                        page_number=1,
+                        paragraph_number=1,
+                    ),
+                    confidence=0.99,
+                ),
+                ExtractionMention(
+                    mention_id="m3",
+                    surface="该锚地",
+                    candidate_type="Facility",
+                    candidate_types=("Facility",),
+                    attributes={},
+                    evidence=ExtractionEvidence(
+                        quote="该锚地",
+                        char_start=17,
+                        char_end=20,
+                        page_number=1,
+                        paragraph_number=1,
+                    ),
+                    confidence=0.99,
+                ),
+            ]
+        )
+
+        filtered, dropped = _canonicalize_bundle(bundle)
+
+        self.assertEqual(dropped, 2)
+        self.assertEqual(
+            [item.surface for item in filtered.mentions],
+            ["海锋一号"],
+        )
+        attached = filtered.mentions[0].attributes["extracted_attributes"]
+        self.assertEqual(
+            attached["time_reference"][0]["value"],
+            "12月4日18:20",
+        )
+        self.assertEqual(
+            attached["location_reference"][0]["value"],
+            "该锚地",
+        )
 
     def test_model_event_without_relation_uses_chunk_evidence(self) -> None:
         text = "2026年12月6日，海锋一号巡逻。"
@@ -703,6 +779,16 @@ class ReportGraphTest(unittest.TestCase):
         self.assertGreater(len(overview["nodes"]), 1)
         self.assertGreater(len(overview["edges"]), 0)
         self.assertEqual(overview["root_entity_id"], "")
+        connected_ids = {
+            value
+            for edge in overview["edges"]
+            for value in (edge["source"], edge["target"])
+            if value
+        }
+        self.assertEqual(
+            {item["id"] for item in overview["nodes"]},
+            connected_ids,
+        )
 
         empty = graph_overview(
             self.db,
@@ -714,6 +800,53 @@ class ReportGraphTest(unittest.TestCase):
         )
         self.assertEqual(empty["nodes"], [])
         self.assertEqual(empty["edges"], [])
+
+    def test_graph_overview_omits_non_canonical_and_generic_entities(self) -> None:
+        self.ingest()
+        assertion = self.db.scalar(select(Assertion).limit(1))
+        self.assertIsNotNone(assertion)
+        entity = self.db.get(Entity, assertion.subject_entity_id)
+        self.assertIsNotNone(entity)
+        entity.entity_type = "Other"
+        entity.canonical_name = "12月4日18:20"
+        generic = Entity(
+            space_id=SPACE_ID,
+            graph_id="default",
+            entity_type="Facility",
+            canonical_name="该锚地",
+            canonical_key="facility:该锚地",
+            status="active",
+            review_status="approved",
+            confidence=0.99,
+        )
+        self.db.add(generic)
+        self.db.commit()
+
+        overview = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            max_nodes=200,
+        )
+        visible_ids = {item["id"] for item in overview["nodes"]}
+        self.assertNotIn(entity.id, visible_ids)
+        self.assertNotIn(generic.id, visible_ids)
+        self.assertTrue(
+            all(
+                item["entity_type"]
+                in {
+                    "Person",
+                    "Organization",
+                    "Country",
+                    "Location",
+                    "Facility",
+                    "Equipment",
+                    "Event",
+                }
+                for item in overview["nodes"]
+            )
+        )
 
     def test_report_graph_read_routes_smoke(self) -> None:
         result = self.ingest()
@@ -789,7 +922,7 @@ class ReportGraphTest(unittest.TestCase):
         result.run.stage_status = {
             "rule_profile": {
                 "source": "default",
-                "version": "report-graph-default-rules-v2",
+                "version": "report-graph-default-rules-v3",
                 "fallback_reason": "平台默认模型不可用，本次已回退到内置规则抽取",
             }
         }

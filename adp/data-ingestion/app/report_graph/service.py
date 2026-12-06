@@ -41,6 +41,7 @@ from .extractor import (
     RuleBasedExtractor,
     StructuredModelExtractor,
     StructuredModelRunner,
+    _canonicalize_bundle,
     combine_model_and_rules,
 )
 from .graph_projection import (
@@ -1016,6 +1017,19 @@ def _persist_extraction(
                         ),
                     }
                 )
+        bundle, dropped_non_entities = _canonicalize_bundle(bundle)
+        if dropped_non_entities:
+            extraction_warnings.append(
+                {
+                    "code": "non_canonical_entities_filtered",
+                    "chunk_index": chunk.chunk_index,
+                    "count": dropped_non_entities,
+                    "message": (
+                        "已过滤时间、航速、方位、原文短语等非规范实体；"
+                        "这些内容继续作为事实属性或证据保留。"
+                    ),
+                }
+            )
         issues = validate_bundle(bundle)
         errors = [item for item in issues if item.severity == "error"]
         if errors:
@@ -1107,10 +1121,39 @@ def _persist_extraction(
                 }
             }
             if public_attributes:
-                entity.attributes_json = {
-                    **(entity.attributes_json or {}),
-                    **public_attributes,
-                }
+                merged_attributes = dict(entity.attributes_json or {})
+                for key, value in public_attributes.items():
+                    if (
+                        key == "extracted_attributes"
+                        and isinstance(value, dict)
+                    ):
+                        extracted = dict(
+                            merged_attributes.get(key) or {}
+                        )
+                        for attribute_key, entries in value.items():
+                            existing = extracted.get(attribute_key)
+                            current_entries = (
+                                list(existing)
+                                if isinstance(existing, list)
+                                else [existing]
+                                if existing
+                                else []
+                            )
+                            incoming_entries = (
+                                entries
+                                if isinstance(entries, list)
+                                else [entries]
+                                if entries
+                                else []
+                            )
+                            for entry in incoming_entries:
+                                if entry not in current_entries:
+                                    current_entries.append(entry)
+                            extracted[attribute_key] = current_entries
+                        merged_attributes[key] = extracted
+                    else:
+                        merged_attributes[key] = value
+                entity.attributes_json = merged_attributes
             ensure_alias(
                 db,
                 space_id=space_id,

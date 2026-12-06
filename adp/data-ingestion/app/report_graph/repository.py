@@ -58,6 +58,7 @@ from .models import (
     TermLexicon,
 )
 from .schemas import (
+    CANONICAL_ENTITY_TYPES,
     ENTITY_TYPES,
     EntityAlignmentDecisionRequest,
     EntityMergeRequest,
@@ -75,6 +76,17 @@ from .security import (
     ensure_report_visible,
     redact,
     visible_report_ids,
+)
+
+GRAPH_ENTITY_TYPES = CANONICAL_ENTITY_TYPES
+GENERIC_GRAPH_ENTITY_LABELS = (
+    "锚地",
+    "该锚地",
+    "观察区",
+    "模拟区",
+    "目标群",
+    "地区A",
+    "地区B",
 )
 
 
@@ -2745,6 +2757,8 @@ def subgraph(
         or entity.space_id != space_id
         or entity.deleted_at is not None
         or (graph_id and entity.graph_id != graph_id)
+        or entity.entity_type not in GRAPH_ENTITY_TYPES
+        or entity.canonical_name in GENERIC_GRAPH_ENTITY_LABELS
     ):
         raise LookupError("实体不存在")
     visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
@@ -2860,6 +2874,9 @@ def subgraph(
                         boundary
                         and boundary.graph_id == entity.graph_id
                         and boundary.status in allowed_entity_statuses
+                        and boundary.entity_type in GRAPH_ENTITY_TYPES
+                        and boundary.canonical_name
+                        not in GENERIC_GRAPH_ENTITY_LABELS
                         and (
                             include_unreviewed
                             or boundary.review_status == "approved"
@@ -3170,6 +3187,8 @@ def graph_overview(
             Entity.graph_id == graph_id,
             Entity.deleted_at.is_(None),
             Entity.status.in_(allowed_entity_statuses),
+            Entity.entity_type.in_(GRAPH_ENTITY_TYPES),
+            Entity.canonical_name.notin_(GENERIC_GRAPH_ENTITY_LABELS),
             Entity.id.in_(entity_mentions),
         )
         .order_by(Entity.confidence.desc(), Entity.updated_at.desc())
@@ -3280,6 +3299,18 @@ def graph_overview(
                 "status": assertion.status,
             }
         )
+
+    connected_ids = {
+        value
+        for edge in edges
+        for value in (edge["source"], edge["target"])
+        if value
+    }
+    nodes_by_id = {
+        node_id: node
+        for node_id, node in nodes_by_id.items()
+        if node_id in connected_ids
+    }
 
     if mode == "evidence":
         evidence_ids = {

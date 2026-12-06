@@ -6,13 +6,16 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
-ENTITY_TYPES = (
+CANONICAL_ENTITY_TYPES = (
     "Person",
     "Organization",
     "Country",
     "Location",
     "Facility",
     "Equipment",
+)
+ENTITY_TYPES = (
+    *CANONICAL_ENTITY_TYPES,
     "Event",
     "Report",
     "Role",
@@ -182,7 +185,7 @@ class ReportIngestOptions(BaseModel):
     rule_profile_id: str = Field(default="", max_length=32)
     rule_source: Literal["user", "default"] = "default"
     rule_version: str = Field(
-        default="report-graph-default-rules-v2",
+        default="report-graph-default-rules-v3",
         max_length=160,
     )
     rule_checksum: str = Field(default="", max_length=64)

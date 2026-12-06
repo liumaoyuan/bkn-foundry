@@ -15,7 +15,7 @@ from .lexicon import (
     predicate_surfaces,
     surface_forms,
 )
-from .schemas import ExtractionEnvelope
+from .schemas import CANONICAL_ENTITY_TYPES, ExtractionEnvelope
 
 
 @dataclass(frozen=True)
@@ -83,6 +83,192 @@ class StructuredModelRunner(Protocol):
 
 class ExtractionContractError(ValueError):
     pass
+
+
+GENERIC_ENTITY_SURFACES = {
+    "锚地",
+    "该锚地",
+    "观察区",
+    "模拟区",
+    "目标群",
+    "地区A",
+    "地区B",
+}
+EXTRACTION_ENTITY_TYPES = (*CANONICAL_ENTITY_TYPES, "Event")
+NON_ENTITY_SURFACE_PATTERNS = (
+    re.compile(r"(?:MMSI|IMO|呼号)\s*[:：]?\s*[A-Z0-9-]+", re.IGNORECASE),
+    re.compile(
+        r"(?:19|20)\d{2}\s*[年./-]\s*\d{1,2}\s*[月./-]\s*\d{1,2}"
+        r"(?:\s*日)?(?:\s*(?:凌晨|上午|中午|下午|傍晚|晚间|晚上))?"
+        r"(?:\s*\d{1,2}:\d{2})?"
+    ),
+    re.compile(
+        r"\d{1,2}\s*月\s*\d{1,2}\s*日?"
+        r"(?:\s*(?:凌晨|上午|中午|下午|傍晚|晚间|晚上))?"
+        r"(?:\s*\d{1,2}:\d{2})?"
+    ),
+    re.compile(r"\d{1,2}[:：]\d{2}(?::\d{2})?"),
+    re.compile(r"\d+(?:\.\d+)?\s*(?:节|度|海裡|海里|公里/小时|km/h|m/s)", re.I),
+    re.compile(r"(?:约)?\d+(?:\.\d+)?\s*(?:小时|钟头|分钟|天|日)"),
+)
+
+
+def _canonicalize_bundle(
+    bundle: ExtractionBundle,
+) -> tuple[ExtractionBundle, int]:
+    mentions: list[ExtractionMention] = []
+    attributes_to_attach: list[ExtractionMention] = []
+    dropped = 0
+    for mention in bundle.mentions:
+        canonical_type = (
+            mention.candidate_type
+            if mention.candidate_type in EXTRACTION_ENTITY_TYPES
+            else next(
+                (
+                    item
+                    for item in mention.candidate_types
+                    if item in EXTRACTION_ENTITY_TYPES
+                ),
+                "",
+            )
+        )
+        surface = mention.surface.strip()
+        if (
+            not canonical_type
+            or not surface
+            or len(surface) > 80
+            or surface in GENERIC_ENTITY_SURFACES
+            or any(
+                pattern.fullmatch(surface)
+                for pattern in NON_ENTITY_SURFACE_PATTERNS
+            )
+        ):
+            dropped += 1
+            attributes_to_attach.append(mention)
+            continue
+        if canonical_type == mention.candidate_type:
+            mentions.append(mention)
+            continue
+        mentions.append(
+            replace(
+                mention,
+                candidate_type=canonical_type,
+                candidate_types=tuple(
+                    dict.fromkeys(
+                        [canonical_type, *mention.candidate_types]
+                    )
+                ),
+            )
+        )
+    mention_by_id = {item.mention_id: item for item in mentions}
+    for attribute_mention in attributes_to_attach:
+        candidate_owners = list(mention_by_id.values())
+        if not candidate_owners:
+            break
+        owner = min(
+            candidate_owners,
+            key=lambda item: max(
+                0,
+                max(
+                    item.evidence.char_start,
+                    attribute_mention.evidence.char_start,
+                )
+                - min(
+                    item.evidence.char_end,
+                    attribute_mention.evidence.char_end,
+                ),
+            ),
+        )
+        distance = max(
+            0,
+            max(owner.evidence.char_start, attribute_mention.evidence.char_start)
+            - min(owner.evidence.char_end, attribute_mention.evidence.char_end),
+        )
+        if distance > 240:
+            continue
+        surface = attribute_mention.surface.strip()
+        attribute_key = _non_entity_attribute_key(surface)
+        extracted_attributes = dict(
+            owner.attributes.get("extracted_attributes") or {}
+        )
+        evidence_values = list(extracted_attributes.get(attribute_key) or [])
+        evidence_values.append(
+            {
+                "value": surface,
+                "quote": attribute_mention.evidence.quote,
+                "char_start": attribute_mention.evidence.char_start,
+                "char_end": attribute_mention.evidence.char_end,
+            }
+        )
+        extracted_attributes[attribute_key] = evidence_values
+        mention_by_id[owner.mention_id] = replace(
+            owner,
+            attributes={
+                **owner.attributes,
+                "extracted_attributes": extracted_attributes,
+            },
+        )
+    mentions = list(mention_by_id.values())
+    mention_ids = {item.mention_id for item in mentions}
+    relations = [
+        item
+        for item in bundle.relations
+        if item.subject_mention_id in mention_ids
+        and item.object_mention_id in mention_ids
+    ]
+    relation_ids = {item.relation_id for item in relations}
+    events = [
+        replace(
+            item,
+            location_mention_id=(
+                item.location_mention_id
+                if item.location_mention_id in mention_ids
+                else None
+            ),
+            participant_mention_ids=tuple(
+                value
+                for value in item.participant_mention_ids
+                if value in mention_ids
+            ),
+            relation_ids=tuple(
+                value
+                for value in item.relation_ids
+                if value in relation_ids
+            ),
+        )
+        for item in bundle.events
+    ]
+    return replace(
+        bundle,
+        mentions=mentions,
+        relations=relations,
+        events=events,
+    ), dropped
+
+
+def _non_entity_attribute_key(surface: str) -> str:
+    if re.fullmatch(
+        r"(?:MMSI|IMO|呼号)\s*[:：]?\s*[A-Z0-9-]+",
+        surface,
+        flags=re.IGNORECASE,
+    ):
+        return "identifier"
+    if re.fullmatch(
+        r"\d+(?:\.\d+)?\s*(?:节|海裡|海里|公里/小时|km/h|m/s)",
+        surface,
+        flags=re.IGNORECASE,
+    ):
+        return "speed"
+    if re.fullmatch(r"\d+(?:\.\d+)?\s*度", surface):
+        return "heading"
+    if surface in GENERIC_ENTITY_SURFACES:
+        return "location_reference"
+    if any(
+        pattern.fullmatch(surface)
+        for pattern in NON_ENTITY_SURFACE_PATTERNS[1:6]
+    ):
+        return "time_reference"
+    return "context_note"
 
 
 def _sentence_span(text: str, start: int, end: int) -> tuple[int, int]:

@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from .models import ExtractionRuleProfile
 
 
-DEFAULT_RULE_VERSION = "report-graph-default-rules-v2"
+DEFAULT_RULE_VERSION = "report-graph-default-rules-v3"
 MAX_RULE_CONTENT_CHARS = 120_000
 
 DEFAULT_EXTRACTION_RULES = """# 海空情报文默认抽取方案
@@ -39,6 +39,8 @@ DEFAULT_EXTRACTION_RULES = """# 海空情报文默认抽取方案
 - Location：国家、海域、岛礁、港口、城市、坐标区域。
 - Event：移动、航渡、巡逻、演习、部署、抵离港、侦察、跟踪、拦截、交火等。
 - Person：只抽取有明确姓名或明确职务身份的人物。
+- 时间、航速、航向、方位、经纬度、MMSI、IMO、呼号和说明性原文短语应写入相关实体或关系属性，不得创建为独立实体。
+- 不创建 Other、Report、Role、unknown 类型的图谱实体；无法归入上述实体类型的文本只保留为证据或属性。
 
 ## 4. 事件
 

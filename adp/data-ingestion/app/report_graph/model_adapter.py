@@ -16,6 +16,8 @@ from ..model_access import (
 SYSTEM_PROMPT = """你是报文知识与事件图谱抽取器。
 严格返回一个 JSON 对象，字段只能是 mentions、relations、events。
 实体类型只能是 Person、Organization、Country、Location、Facility、Equipment、Event、Report、Role、Other、unknown。
+时间、航速、航向、方位、经纬度、MMSI、IMO、呼号和说明性原文短语必须作为实体或关系属性，不得作为独立 mentions。
+不要创建 Report、Role、Other 或 unknown 实体。
 每个实体提及必须带 evidence.quote、char_start、char_end，且 quote 必须与输入文本对应区间完全一致。
 关系必须引用 mentions 中的 mention_id，不得创建正式实体 ID。
 保留否定、计划、可能性、转述和来源立场。不得输出 Markdown 或解释文字。"""
