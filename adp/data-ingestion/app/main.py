@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import threading
+import weakref
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -129,6 +132,7 @@ from .ingestion_service import (
     create_ingestion_run,
     find_duplicate_ingestion_run,
     ingestion_dedupe_fingerprint,
+    validate_dataset_file_type,
 )
 from .data_source_service import (
     prepare_source_config,
@@ -145,6 +149,63 @@ from .catalog_sync import (
 )
 
 logger = logging.getLogger(__name__)
+_publication_locks_guard = threading.Lock()
+_publication_locks: weakref.WeakKeyDictionary[
+    Any,
+    dict[str, asyncio.Lock],
+] = weakref.WeakKeyDictionary()
+
+
+def _publication_lock(space_id: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    with _publication_locks_guard:
+        space_locks = _publication_locks.setdefault(loop, {})
+        return space_locks.setdefault(space_id, asyncio.Lock())
+
+
+def _catalog_conflict(error: Exception) -> bool:
+    message = str(error).casefold()
+    return any(
+        marker in message
+        for marker in (
+            "目录配置在读取后已被更新",
+            "conflict",
+            "冲突",
+            "并发",
+        )
+    )
+
+
+async def sync_catalog_serialized(
+    space: Any,
+    *,
+    access_token: str,
+    resource_name: str,
+) -> dict[str, Any]:
+    async with _publication_lock(space.id):
+        for attempt in range(4):
+            try:
+                return await sync_space_catalog(
+                    space,
+                    access_token=access_token,
+                    resource_name=resource_name,
+                )
+            except CatalogSyncError as error:
+                if attempt >= 3 or not _catalog_conflict(error):
+                    raise
+                await asyncio.sleep(0.15 * (2**attempt))
+    raise CatalogSyncError("Vega 发布重试未完成")
+
+
+def is_orphan_excel_sheet(
+    dataset: Dataset,
+    dataset_ids: set[str],
+) -> bool:
+    metadata = dataset.source_metadata or {}
+    return (
+        metadata.get("kind") == "excel_sheet"
+        and metadata.get("base_dataset_id") not in dataset_ids
+    )
 
 
 def dataset_sample_payloads(
@@ -508,8 +569,30 @@ def agent_skill(
 
 @app.get("/api/overview")
 def overview(db: Session = Depends(get_db)) -> dict[str, Any]:
-    dataset_count = db.scalar(select(func.count(Dataset.id))) or 0
-    record_count = db.scalar(select(func.count(DatasetRecord.id))) or 0
+    all_datasets = list(db.scalars(select(Dataset)).all())
+    all_dataset_ids = {dataset.id for dataset in all_datasets}
+    visible_datasets = [
+        dataset
+        for dataset in all_datasets
+        if not is_orphan_excel_sheet(dataset, all_dataset_ids)
+    ]
+    dataset_count = len(visible_datasets)
+    record_count = 0
+    for dataset in visible_datasets:
+        if dataset.physical_table:
+            record_count += count_dedicated_records(
+                db.get_bind(),
+                dataset.physical_table,
+            )
+        else:
+            record_count += (
+                db.scalar(
+                    select(func.count(DatasetRecord.id)).where(
+                        DatasetRecord.dataset_id == dataset.id
+                    )
+                )
+                or 0
+            )
     run_count = db.scalar(select(func.count(IngestionRun.id))) or 0
     success_count = db.scalar(
         select(func.count(IngestionRun.id)).where(
@@ -557,7 +640,13 @@ def datasets(
         statement = statement.where(
             or_(Dataset.name.like(like), Dataset.description.like(like))
         )
-    return list(db.scalars(statement).all())
+    rows = list(db.scalars(statement).all())
+    dataset_ids = {dataset.id for dataset in rows}
+    return [
+        dataset
+        for dataset in rows
+        if not is_orphan_excel_sheet(dataset, dataset_ids)
+    ]
 
 
 @app.get("/api/datasets/resolve", response_model=DatasetResolveOut)
@@ -804,13 +893,18 @@ def delete_dataset(
                 stored_paths.add(source_path)
             if artifact_path:
                 stored_paths.add(artifact_path)
-        stored_paths.update(
-            path
-            for path in db.scalars(
-                select(DataAsset.stored_path).where(DataAsset.run_id.in_(run_ids))
-            ).all()
-            if path
-        )
+        for stored_path, thumbnail_path, preview_path in db.execute(
+            select(
+                DataAsset.stored_path,
+                DataAsset.thumbnail_path,
+                DataAsset.preview_path,
+            ).where(DataAsset.run_id.in_(run_ids))
+        ):
+            stored_paths.update(
+                path
+                for path in (stored_path, thumbnail_path, preview_path)
+                if path
+            )
     try:
         db.query(DataSourceRoute).filter(
             DataSourceRoute.target_dataset_id.in_(dataset_ids)
@@ -885,13 +979,25 @@ def delete_dataset(
             )
         finally:
             mount_db.close()
-        referenced_paths = set(
-            db.scalars(
-                select(IngestionRun.source_path).where(
-                    IngestionRun.source_path.in_(stored_paths),
-                )
-            ).all()
-        ) if stored_paths else set()
+        referenced_paths: set[str] = set()
+        for source_path, artifact_path in db.execute(
+            select(IngestionRun.source_path, IngestionRun.artifact_path)
+        ):
+            referenced_paths.update(
+                path for path in (source_path, artifact_path) if path
+            )
+        for stored_path, thumbnail_path, preview_path in db.execute(
+            select(
+                DataAsset.stored_path,
+                DataAsset.thumbnail_path,
+                DataAsset.preview_path,
+            )
+        ):
+            referenced_paths.update(
+                path
+                for path in (stored_path, thumbnail_path, preview_path)
+                if path
+            )
         for stored_path in stored_paths:
             if stored_path in referenced_paths:
                 continue
@@ -1133,7 +1239,7 @@ async def publish_dataset(
         publication = DatasetPublication(dataset_id=dataset_id)
         db.add(publication)
     try:
-        result = await sync_space_catalog(
+        result = await sync_catalog_serialized(
             space,
             access_token=access_token,
             resource_name=dataset.physical_table or "dataset_records",
@@ -1613,6 +1719,18 @@ def delete_run(
     artifact_path = run.artifact_path
     dataset_id = run.dataset_id
     dataset = db.get(Dataset, dataset_id)
+    asset_paths = {
+        path
+        for stored_path, thumbnail_path, preview_path in db.execute(
+            select(
+                DataAsset.stored_path,
+                DataAsset.thumbnail_path,
+                DataAsset.preview_path,
+            ).where(DataAsset.run_id == run_id)
+        )
+        for path in (stored_path, thumbnail_path, preview_path)
+        if path
+    }
     try:
         db.query(DataAsset).filter(DataAsset.run_id == run_id).delete(
             synchronize_session=False
@@ -1675,7 +1793,7 @@ def delete_run(
             )
         finally:
             mount_db.close()
-        for uri in {source_path, artifact_path}:
+        for uri in {source_path, artifact_path, *asset_paths}:
             if uri and not (
                 uri == source_path and source_path_still_referenced
             ):
@@ -1741,8 +1859,33 @@ async def create_run(
         content,
         parse_plans=resolved_plan.as_dict(),
     )
-    if lock_dataset_for_write(db, dataset_id) is None:
+    target_dataset = lock_dataset_for_write(db, dataset_id)
+    if target_dataset is None:
         raise HTTPException(status_code=404, detail="目标数据集不存在")
+    try:
+        inspection = inspect_file(
+            filename,
+            content,
+            sheet_plans=(
+                {resolved_plan.sheet_name or filename: resolved_plan.as_dict()}
+                if parsed_plan is not None
+                else None
+            ),
+        )
+        validate_dataset_file_type(
+            target_dataset,
+            str(inspection["file_type"]),
+        )
+    except IngestionValidationError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail=str(error),
+        ) from error
+    except Exception as error:
+        raise HTTPException(
+            status_code=422,
+            detail=f"文件无法识别：{type(error).__name__}: {error}",
+        ) from error
     duplicate = find_duplicate_ingestion_run(
         db,
         dataset_id=dataset_id,
@@ -1756,15 +1899,6 @@ async def create_run(
         }
 
     try:
-        inspection = inspect_file(
-            filename,
-            content,
-            sheet_plans=(
-                {resolved_plan.sheet_name or filename: resolved_plan.as_dict()}
-                if parsed_plan is not None
-                else None
-            ),
-        )
         run = create_ingestion_run(
             db,
             filename=filename,
@@ -1811,6 +1945,13 @@ async def create_excel_sheet_runs(
     base_dataset = db.get(Dataset, dataset_id)
     if base_dataset is None:
         raise HTTPException(status_code=404, detail="命名基准数据集不存在")
+    try:
+        validate_dataset_file_type(base_dataset, "excel")
+    except IngestionValidationError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail=str(error),
+        ) from error
     try:
         try:
             parsed_sheet_names = json.loads(sheet_names)
@@ -1906,6 +2047,16 @@ def retry_run(
     previous = db.get(IngestionRun, run_id)
     if previous is None:
         raise HTTPException(status_code=404, detail="原任务不存在")
+    dataset = db.get(Dataset, previous.dataset_id)
+    if dataset is None:
+        raise HTTPException(status_code=409, detail="原任务目标数据集不存在")
+    try:
+        validate_dataset_file_type(dataset, previous.file_type)
+    except IngestionValidationError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail=str(error),
+        ) from error
     if not previous.source_path or not storage.exists(previous.source_path):
         raise HTTPException(status_code=409, detail="原始文件已丢失，无法重试")
     template = control_db.scalar(
@@ -2080,6 +2231,17 @@ def preview_source_asset(run_id: str, db: Session = Depends(get_db)) -> Response
         raise HTTPException(status_code=404, detail="原始文件不存在")
     if run.file_type not in {"image", "video"}:
         raise HTTPException(status_code=415, detail="当前资源不是可预览图片或视频")
+    quality = getattr(run, "quality_metadata", {}) or {}
+    metadata = (
+        quality.get("metadata")
+        if isinstance(quality.get("metadata"), dict)
+        else {}
+    )
+    if str(metadata.get("validation_status") or "").lower() in {
+        "failed",
+        "invalid",
+    }:
+        raise HTTPException(status_code=409, detail="媒体未通过解码校验，禁止预览")
     if not storage.exists(run.source_path):
         raise HTTPException(status_code=404, detail="原始文件已丢失")
     try:
@@ -2122,7 +2284,11 @@ def preview_source_asset(run_id: str, db: Session = Depends(get_db)) -> Response
     except Exception as error:
         if isinstance(error, HTTPException):
             raise
-        raise HTTPException(status_code=422, detail="图片预览生成失败") from error
+        media_label = "视频" if run.file_type == "video" else "图片"
+        raise HTTPException(
+            status_code=422,
+            detail=f"{media_label}预览生成失败：{type(error).__name__}",
+        ) from error
     return Response(
         content=output.getvalue(),
         media_type="image/jpeg",

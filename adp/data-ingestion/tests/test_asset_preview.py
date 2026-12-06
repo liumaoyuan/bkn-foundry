@@ -62,6 +62,22 @@ class AssetPreviewTest(unittest.TestCase):
 
         self.assertEqual(raised.exception.status_code, 415)
 
+    def test_invalid_media_never_reads_or_generates_preview(self) -> None:
+        run = SimpleNamespace(
+            file_type="image",
+            media_type="image/png",
+            original_name="broken.png",
+            source_path="raw/run-broken/broken.png",
+            quality_metadata={
+                "metadata": {"validation_status": "failed"},
+            },
+        )
+        with patch("app.main.storage.read_bytes") as read_bytes:
+            with self.assertRaises(Exception) as raised:
+                preview_source_asset("run-broken", FakeDb(run))
+        self.assertEqual(raised.exception.status_code, 409)
+        read_bytes.assert_not_called()
+
     def test_video_stream_uses_generated_browser_compatible_preview(self) -> None:
         run = SimpleNamespace(
             id="run-video",
