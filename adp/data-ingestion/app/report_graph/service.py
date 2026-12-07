@@ -42,6 +42,7 @@ from .extractor import (
     StructuredModelExtractor,
     StructuredModelRunner,
     _canonicalize_bundle,
+    _find_time_text,
     combine_model_and_rules,
 )
 from .graph_projection import (
@@ -142,6 +143,21 @@ def _parse_time_cached(
             timezone=timezone,
         ),
     )
+
+
+def _relation_time_expression(
+    relation: Any,
+    chunk_text: str,
+) -> str:
+    explicit = str(getattr(relation, "time_expression", "") or "").strip()
+    if explicit:
+        return explicit
+    evidence = getattr(relation, "evidence", None)
+    if evidence is None:
+        return ""
+    start = max(0, int(evidence.char_start) - 160)
+    end = min(len(chunk_text), int(evidence.char_end) + 160)
+    return _find_time_text(chunk_text[start:end])
 
 
 def _ensure_version(
@@ -1254,10 +1270,9 @@ def _persist_extraction(
             if not participant_ids and not event_candidate.location_mention_id:
                 continue
             time = _parse_time_cached(
-                (
-                    relation.time_expression
-                    if relation is not None
-                    else event_candidate.time_expression
+                _relation_time_expression(
+                    relation if relation is not None else event_candidate,
+                    chunk.text,
                 ),
                 report.issued_at or report.received_at,
                 timezone=timezone,
@@ -1373,6 +1388,10 @@ def _persist_extraction(
             else:
                 subject_mention, subject, evidence = subject_lookup
                 object_mention, obj, object_evidence = object_lookup
+            time_expression = _relation_time_expression(
+                relation,
+                chunk.text,
+            )
             relation_status = (
                 "aligned" if relation_alignment.status == "aligned" else "review"
             )
@@ -1385,7 +1404,7 @@ def _persist_extraction(
                 canonical_predicate=relation_alignment.canonical_name,
                 inverse_applied=relation_alignment.inverse_applied,
                 object_mention_id=raw_object_mention.id,
-                time_expression=relation.time_expression,
+                time_expression=time_expression,
                 modality=relation.modality,
                 confidence=relation.confidence,
                 evidence_id=evidence.id,
@@ -1404,7 +1423,7 @@ def _persist_extraction(
                 review_count += 1
                 continue
             time = _parse_time_cached(
-                relation.time_expression,
+                time_expression,
                 report.issued_at or report.received_at,
                 timezone=timezone,
             )

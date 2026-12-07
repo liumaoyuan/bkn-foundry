@@ -2603,7 +2603,11 @@ def timeline(
     start_at: datetime | None = None,
     end_at: datetime | None = None,
 ) -> dict[str, Any]:
-    assertion_statement = select(Assertion).where(Assertion.space_id == space_id)
+    assertion_statement = select(Assertion).where(
+        Assertion.space_id == space_id,
+        Assertion.status == "published",
+        Assertion.deleted_at.is_(None),
+    )
     if graph_id:
         assertion_statement = assertion_statement.where(Assertion.graph_id == graph_id)
     if report_id:
@@ -2645,43 +2649,53 @@ def timeline(
     items = []
     seen_events: set[str] = set()
     for assertion in assertions:
+        assertion_start = assertion.occurred_at or assertion.valid_from
+        assertion_end = assertion.valid_to or assertion.occurred_at
         if assertion.event_id and assertion.event_id not in seen_events:
             seen_events.add(assertion.event_id)
             event = db.get(ReportEvent, assertion.event_id)
             if event:
-                items.append(
-                    {
-                        "kind": "event",
-                        "id": event.id,
-                        "title": event.title,
-                        "start": _dt(event.time_start),
-                        "end": _dt(event.time_end),
-                        "granularity": event.time_granularity,
-                        "confidence": event.confidence,
-                        "status": event.review_status,
-                    }
-                )
-        items.append(
-            {
-                "kind": "assertion",
-                "id": assertion.id,
-                "title": _assertion_title(db, assertion),
-                "start": _dt(assertion.occurred_at or assertion.valid_from),
-                "end": _dt(assertion.valid_to or assertion.occurred_at),
-                "occurred_at": _dt(assertion.occurred_at),
-                "observed_at": _dt(assertion.observed_at),
-                "reported_at": _dt(assertion.reported_at),
-                "processed_at": _dt(assertion.processed_at),
-                "lower_bound": _dt(assertion.lower_bound),
-                "upper_bound": _dt(assertion.upper_bound),
-                "granularity": assertion.time_granularity,
-                "time_raw_text": assertion.time_raw_text,
-                "modality": assertion.modality,
-                "source_stance": assertion.source_stance,
-                "confidence": assertion.confidence,
-                "status": assertion.status,
-            }
-        )
+                event_start = event.time_start or assertion_start
+                event_end = event.time_end or assertion_end
+                if event_start is not None or event_end is not None:
+                    items.append(
+                        {
+                            "kind": "event",
+                            "id": event.id,
+                            "title": event.title,
+                            "start": _dt(event_start),
+                            "end": _dt(event_end),
+                            "granularity": (
+                                event.time_granularity
+                                if event.time_start is not None
+                                else assertion.time_granularity
+                            ),
+                            "confidence": event.confidence,
+                            "status": event.review_status,
+                        }
+                    )
+        if assertion_start is not None or assertion_end is not None:
+            items.append(
+                {
+                    "kind": "assertion",
+                    "id": assertion.id,
+                    "title": _assertion_title(db, assertion),
+                    "start": _dt(assertion_start),
+                    "end": _dt(assertion_end),
+                    "occurred_at": _dt(assertion.occurred_at),
+                    "observed_at": _dt(assertion.observed_at),
+                    "reported_at": _dt(assertion.reported_at),
+                    "processed_at": _dt(assertion.processed_at),
+                    "lower_bound": _dt(assertion.lower_bound),
+                    "upper_bound": _dt(assertion.upper_bound),
+                    "granularity": assertion.time_granularity,
+                    "time_raw_text": assertion.time_raw_text,
+                    "modality": assertion.modality,
+                    "source_stance": assertion.source_stance,
+                    "confidence": assertion.confidence,
+                    "status": assertion.status,
+                }
+            )
     items.sort(key=lambda item: item.get("start") or "")
     return {"entries": items, "total": len(items), "next_cursor": None}
 

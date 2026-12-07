@@ -72,6 +72,7 @@ from app.report_graph.repository import (
     list_entities,
     list_events,
     purge_orphan_graph_records,
+    timeline,
 )
 from app.report_graph.router import _adapter, _report_extraction_guard, router
 from app.report_graph.schemas import ReportIngestOptions, ReviewRequest
@@ -1150,6 +1151,27 @@ class ReportGraphTest(unittest.TestCase):
         outbox = list(self.db.scalars(select(GraphOutbox)).all())
         self.assertTrue(outbox)
         self.assertTrue(any(item.aggregate_type == "assertion" for item in outbox))
+
+    def test_timeline_only_returns_published_items_with_time(self) -> None:
+        self.ingest()
+
+        result = timeline(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+        )
+
+        self.assertGreater(result["total"], 0)
+        self.assertTrue(
+            all(item["start"] is not None for item in result["entries"])
+        )
+        self.assertTrue(
+            all(
+                item["status"] in {"published", "approved"}
+                for item in result["entries"]
+            )
+        )
 
     def test_outbox_is_idempotent_and_projection_can_be_rebuilt_and_reconciled(
         self,
