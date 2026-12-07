@@ -143,6 +143,13 @@ class DatasetOut(ORMModel):
     physical_table: str
     partition_mode: str
     record_count: int
+
+
+class DatasetPageOut(BaseModel):
+    items: list[DatasetOut]
+    total: int
+    page: int
+    page_size: int
     publication_status: str = "not_published"
     last_ingested_at: datetime | None
     created_at: datetime

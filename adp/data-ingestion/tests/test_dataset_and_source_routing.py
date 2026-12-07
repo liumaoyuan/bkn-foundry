@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -26,7 +26,8 @@ from app.dataset_service import (
     resolve_dataset_reference,
 )
 from app.auto_scan import AutoScanScheduler
-from app.models import AutoScanJob, Base, DataSource, Dataset
+from app.main import dataset_records, datasets_page
+from app.models import AutoScanJob, Base, DataSource, Dataset, DatasetRecord
 from app.schemas import SourceRouteSpec
 from app.source_routing import (
     create_source_routes,
@@ -187,6 +188,80 @@ class DatasetNamingTest(unittest.TestCase):
         self.assertTrue(
             any("规范化名称" in result[1] for result in results)
         )
+
+    def test_dataset_list_is_paginated_for_large_metadata_sets(self) -> None:
+        rows = [
+            {
+                "id": f"bulk-dataset-{index:04d}",
+                "name": f"批量数据集 {index:04d}",
+                "name_normalized": f"批量数据集 {index:04d}",
+                "slug": f"bulk-dataset-{index:04d}",
+                "data_type": "tabular",
+                "source_metadata": {},
+                "record_count": 0,
+            }
+            for index in range(250)
+        ]
+        self.db.execute(insert(Dataset), rows)
+        self.db.commit()
+
+        page = datasets_page(
+            q=None,
+            targetable=False,
+            page=3,
+            page_size=20,
+            db=self.db,
+        )
+
+        self.assertEqual(page["page"], 3)
+        self.assertEqual(page["page_size"], 20)
+        self.assertGreaterEqual(page["total"], 250)
+        self.assertEqual(len(page["items"]), 20)
+
+    def test_record_list_returns_bounded_page_for_5000_rows(self) -> None:
+        dataset = Dataset(
+            id="large-record-dataset",
+            name="大量记录数据集",
+            name_normalized="大量记录数据集",
+            slug="large-record-dataset",
+            data_type="tabular",
+            physical_table="",
+        )
+        self.db.add(dataset)
+        self.db.flush()
+        self.db.execute(
+            insert(DatasetRecord),
+            [
+                {
+                    "id": f"record-{index:05d}",
+                    "dataset_id": dataset.id,
+                    "run_id": "large-run",
+                    "fingerprint": f"fingerprint-{index}",
+                    "record_key": str(index),
+                    "data_type": "tabular",
+                    "payload": {"id": index, "name": f"row-{index}"},
+                    "asset_path": "",
+                    "source_id": None,
+                    "source_object": "",
+                    "source_locator": {},
+                }
+                for index in range(5000)
+            ],
+        )
+        self.db.commit()
+
+        page = dataset_records(
+            dataset_id=dataset.id,
+            page=200,
+            page_size=20,
+            q=None,
+            run_id=None,
+            db=self.db,
+        )
+
+        self.assertEqual(page["total"], 5000)
+        self.assertEqual(page["page"], 200)
+        self.assertEqual(len(page["items"]), 20)
 
 
 class SourceRoutingTest(unittest.TestCase):

@@ -102,6 +102,7 @@ from .schemas import (
     DataSourceCreate,
     DataSourceUpdate,
     DatasetOut,
+    DatasetPageOut,
     DatasetNameValidationOut,
     DatasetResolveOut,
     DatasetUpdate,
@@ -583,22 +584,9 @@ def overview(db: Session = Depends(get_db)) -> dict[str, Any]:
         if not is_orphan_excel_sheet(dataset, all_dataset_ids)
     ]
     dataset_count = len(visible_datasets)
-    record_count = 0
-    for dataset in visible_datasets:
-        if dataset.physical_table:
-            record_count += count_dedicated_records(
-                db.get_bind(),
-                dataset.physical_table,
-            )
-        else:
-            record_count += (
-                db.scalar(
-                    select(func.count(DatasetRecord.id)).where(
-                        DatasetRecord.dataset_id == dataset.id
-                    )
-                )
-                or 0
-            )
+    # record_count is maintained by the ingestion write path. Summing it avoids
+    # issuing one COUNT(*) against every dataset table whenever the overview loads.
+    record_count = sum(max(0, int(dataset.record_count or 0)) for dataset in visible_datasets)
     run_count = db.scalar(select(func.count(IngestionRun.id))) or 0
     success_count = db.scalar(
         select(func.count(IngestionRun.id)).where(
@@ -662,6 +650,48 @@ def datasets(
         for dataset in visible
         if dataset_is_targetable(dataset, allowed_ids)
     ]
+
+
+@app.get("/api/datasets/page", response_model=DatasetPageOut)
+def datasets_page(
+    q: Annotated[str | None, Query()] = None,
+    targetable: Annotated[bool, Query()] = False,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    statement = (
+        select(Dataset)
+        .options(selectinload(Dataset.publication))
+        .order_by(Dataset.created_at.asc())
+    )
+    if q:
+        like = f"%{q}%"
+        statement = statement.where(
+            or_(Dataset.name.like(like), Dataset.description.like(like))
+        )
+    rows = list(db.scalars(statement).all())
+    dataset_ids = set(db.scalars(select(Dataset.id)).all())
+    visible = [
+        dataset
+        for dataset in rows
+        if not is_orphan_excel_sheet(dataset, dataset_ids)
+    ]
+    if targetable:
+        allowed_ids = targetable_dataset_ids(db)
+        visible = [
+            dataset
+            for dataset in visible
+            if dataset_is_targetable(dataset, allowed_ids)
+        ]
+    total = len(visible)
+    offset = (page - 1) * page_size
+    return {
+        "items": visible[offset : offset + page_size],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
 
 
 @app.get("/api/datasets/resolve", response_model=DatasetResolveOut)

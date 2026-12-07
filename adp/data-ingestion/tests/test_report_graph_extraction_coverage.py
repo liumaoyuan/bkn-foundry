@@ -14,6 +14,11 @@ from zoneinfo import ZoneInfo
 from pypdf import PdfWriter
 
 from app.pdf_ocr import PdfOcrResult
+from app.document_extraction import (
+    MAX_TABLE_PREVIEW_ROWS,
+    MAX_TABLE_PREVIEWS,
+    _table_metadata,
+)
 from app.report_graph.document import (
     ReportChunkData,
     _table_is_redundant,
@@ -149,6 +154,31 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
         self.assertEqual(
             first_track.attributes["points"][-1]["heading"],
             "175",
+        )
+
+    def test_large_table_metadata_keeps_bounded_previews(self) -> None:
+        tables = [
+            {
+                "index": index,
+                "row_count": 500,
+                "column_count": 3,
+                "rows": [["header-a", "header-b", "header-c"]]
+                + [[str(row), "b", "c"] for row in range(499)],
+            }
+            for index in range(1, 21)
+        ]
+
+        metadata = _table_metadata(tables)
+
+        self.assertEqual(metadata["table_count"], 20)
+        self.assertEqual(metadata["table_row_count"], 10000)
+        self.assertEqual(len(metadata["tables"]), MAX_TABLE_PREVIEWS)
+        self.assertTrue(metadata["table_preview_truncated"])
+        self.assertTrue(
+            all(
+                len(table["rows"]) <= MAX_TABLE_PREVIEW_ROWS
+                for table in metadata["tables"]
+            )
         )
 
     def test_taiwan_01_to_05_regression_extracts_auditable_facts(self) -> None:
