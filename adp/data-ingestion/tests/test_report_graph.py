@@ -1590,6 +1590,61 @@ class ReportGraphTest(unittest.TestCase):
         for assertion in assertions:
             self.assertEqual(self.db.get(Assertion, assertion.id).status, "published")
 
+    def test_batch_review_continues_after_an_invalid_item(self) -> None:
+        self.ingest()
+        assertion = self.db.scalar(select(Assertion).limit(1))
+        self.assertIsNotNone(assertion)
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=False,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        with patch(
+            "app.report_graph.router._sync_projection_now",
+            return_value=SimpleNamespace(
+                processed=1,
+                succeeded=1,
+                skipped=0,
+                failed=0,
+                dead_lettered=0,
+            ),
+        ):
+            response = TestClient(app).post(
+                "/api/report-graph/reviews/batch",
+                json={
+                    "items": [
+                        {
+                            "target_type": "entity",
+                            "target_id": "missing-entity",
+                        },
+                        {
+                            "target_type": "assertion",
+                            "target_id": assertion.id,
+                        },
+                    ],
+                    "decision": "publish",
+                    "reason": "批量确认",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["processed"], 1)
+        self.assertEqual(response.json()["failed"], 1)
+        self.db.expire_all()
+        self.assertEqual(
+            self.db.get(Assertion, assertion.id).status,
+            "published",
+        )
+
     def test_graph_collections_scope_reports_and_share_storage(self) -> None:
         default_result = self.ingest()
         app = FastAPI()

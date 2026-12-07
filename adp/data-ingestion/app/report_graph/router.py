@@ -1692,26 +1692,72 @@ def batch_review(
 ) -> dict[str, Any]:
     try:
         results: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
         seen: set[tuple[str, str]] = set()
         for item in payload.items:
             key = (item.target_type, item.target_id)
             if key in seen:
                 continue
             seen.add(key)
-            results.append(
-                decide_review(
-                    db,
-                    space_id=current_space_id(request),
-                    graph_id=current_graph_id(request),
-                    viewer=viewer_from_request(request),
-                    payload=ReviewRequest(
-                        target_type=item.target_type,
-                        target_id=item.target_id,
-                        decision=payload.decision,
-                        reason=payload.reason,
-                    ),
+            try:
+                if item.target_type == "entity_alignment":
+                    if not item.candidate_id:
+                        raise ValueError("实体对齐批量审核缺少候选实体")
+                    result = decide_entity_alignment(
+                        db,
+                        space_id=current_space_id(request),
+                        graph_id=current_graph_id(request),
+                        viewer=viewer_from_request(request),
+                        payload=EntityAlignmentDecisionRequest(
+                            source_entity_id=item.target_id,
+                            candidate_entity_id=item.candidate_id,
+                            decision=(
+                                "reject"
+                                if payload.decision == "reject"
+                                else "approve"
+                            ),
+                            reason=payload.reason,
+                        ),
+                    )
+                elif item.target_type == "event_alignment":
+                    result = decide_event_alignment(
+                        db,
+                        space_id=current_space_id(request),
+                        graph_id=current_graph_id(request),
+                        viewer=viewer_from_request(request),
+                        payload=EventAlignmentDecisionRequest(
+                            alignment_id=item.target_id,
+                            decision=(
+                                "reject"
+                                if payload.decision == "reject"
+                                else "approve"
+                            ),
+                            reason=payload.reason,
+                        ),
+                    )
+                else:
+                    result = decide_review(
+                        db,
+                        space_id=current_space_id(request),
+                        graph_id=current_graph_id(request),
+                        viewer=viewer_from_request(request),
+                        payload=ReviewRequest(
+                            target_type=item.target_type,
+                            target_id=item.target_id,
+                            decision=payload.decision,
+                            reason=payload.reason,
+                        ),
+                    )
+                results.append(result)
+            except Exception as error:
+                db.rollback()
+                errors.append(
+                    {
+                        "target_type": item.target_type,
+                        "target_id": item.target_id,
+                        "error": str(error),
+                    }
                 )
-            )
         sync_result = _sync_projection_now(
             db,
             space_id=current_space_id(request),
@@ -1720,6 +1766,8 @@ def batch_review(
         )
         return {
             "processed": len(results),
+            "failed": len(errors),
+            "errors": errors,
             "results": results,
             "sync": sync_result.__dict__,
         }

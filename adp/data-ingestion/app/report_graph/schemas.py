@@ -220,14 +220,21 @@ class ReviewRequest(BaseModel):
 class ReviewBatchItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    target_type: Literal["entity", "assertion", "event"]
+    target_type: Literal[
+        "entity",
+        "assertion",
+        "event",
+        "entity_alignment",
+        "event_alignment",
+    ]
     target_id: str = Field(min_length=1, max_length=32)
+    candidate_id: str = Field(default="", max_length=32)
 
 
 class ReviewBatchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    items: list[ReviewBatchItem] = Field(min_length=1, max_length=200)
+    items: list[ReviewBatchItem] = Field(min_length=1, max_length=5000)
     decision: Literal["approve", "reject", "publish"]
     reason: str = Field(default="", max_length=4000)
 
