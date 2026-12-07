@@ -1094,6 +1094,33 @@ class ReportGraphTest(unittest.TestCase):
                 200,
                 f"{url}: {response.text}",
             )
+        canonical_graph = client.get(
+            f"/api/report-graph/entities/{entity.id}/subgraph",
+            params={"hops": 1, "max_nodes": 250, "mode": "canonical"},
+        )
+        evidence_graph = client.get(
+            f"/api/report-graph/entities/{entity.id}/subgraph",
+            params={"hops": 2, "max_nodes": 250, "mode": "evidence"},
+        )
+        three_hop_graph = client.get(
+            f"/api/report-graph/entities/{entity.id}/subgraph",
+            params={"hops": 3, "max_nodes": 250, "mode": "canonical"},
+        )
+        self.assertEqual(canonical_graph.status_code, 200, canonical_graph.text)
+        self.assertEqual(evidence_graph.status_code, 200, evidence_graph.text)
+        self.assertEqual(three_hop_graph.status_code, 200, three_hop_graph.text)
+        self.assertNotIn(
+            "evidence",
+            {item["kind"] for item in canonical_graph.json()["nodes"]},
+        )
+        self.assertIn(
+            "evidence",
+            {item["kind"] for item in evidence_graph.json()["nodes"]},
+        )
+        self.assertGreaterEqual(
+            len(three_hop_graph.json()["nodes"]),
+            len(canonical_graph.json()["nodes"]),
+        )
         entity_detail = client.get(
             f"/api/report-graph/entities/{entity.id}"
         ).json()
