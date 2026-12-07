@@ -988,6 +988,17 @@ class ReportGraphTest(unittest.TestCase):
             all(isinstance(alias, str) for alias in entity_detail["aliases"])
         )
         self.assertIn("alias_records", entity_detail)
+        self.assertTrue(entity_detail["mentions"])
+        self.assertTrue(
+            all(item["report_title"] for item in entity_detail["mentions"])
+        )
+        self.assertTrue(
+            all(
+                item["extraction_run_id"] == result.run.id
+                for item in entity_detail["mentions"]
+            )
+        )
+        self.assertLessEqual(len(entity_detail["resolution_decisions"]), 1)
         self.assertEqual(
             client.get("/api/report-graph/audit").status_code,
             403,

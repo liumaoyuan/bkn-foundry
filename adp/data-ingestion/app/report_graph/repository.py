@@ -1851,6 +1851,7 @@ def purge_orphan_graph_records(
 def _serialize_mention(db: Session, mention: EntityMention) -> dict[str, Any]:
     entity = db.get(Entity, mention.entity_id) if mention.entity_id else None
     evidence = db.get(Evidence, mention.evidence_id)
+    report = db.get(Report, mention.report_id)
     return {
         "id": mention.id,
         "surface_form": mention.surface_form,
@@ -1863,6 +1864,10 @@ def _serialize_mention(db: Session, mention: EntityMention) -> dict[str, Any]:
         "alignment_confidence": mention.alignment_confidence,
         "confidence": mention.confidence,
         "status": mention.status,
+        "report_id": mention.report_id,
+        "report_title": report.title if report else "",
+        "report_version_id": mention.report_version_id,
+        "extraction_run_id": mention.extraction_run_id,
         "evidence": _serialize_evidence(evidence),
     }
 
@@ -2182,6 +2187,29 @@ def entity_detail(
     mention_filters = [
         EntityMention.space_id == space_id,
         EntityMention.entity_id == entity.id,
+        EntityMention.report_version_id
+        == (
+            select(Report.current_version_id)
+            .where(Report.id == EntityMention.report_id)
+            .correlate(EntityMention)
+            .scalar_subquery()
+        ),
+        EntityMention.extraction_run_id
+        == (
+            select(ExtractionRun.id)
+            .where(
+                ExtractionRun.space_id == space_id,
+                ExtractionRun.report_version_id == EntityMention.report_version_id,
+                ExtractionRun.status.in_(("success", "success_with_warnings")),
+            )
+            .order_by(
+                ExtractionRun.created_at.desc(),
+                ExtractionRun.id.desc(),
+            )
+            .limit(1)
+            .correlate(EntityMention)
+            .scalar_subquery()
+        ),
     ]
     if visible is not None:
         mention_filters.append(EntityMention.report_id.in_(visible))
@@ -2235,10 +2263,10 @@ def entity_detail(
                 EntityResolutionDecision.graph_id == entity.graph_id,
             )
             .order_by(EntityResolutionDecision.created_at.desc())
-            .limit(20)
+            .limit(1)
         ).all()
     )
-    resolution_candidates = list(
+    candidate_rows = list(
         db.scalars(
             select(EntityResolutionCandidate)
             .where(
@@ -2247,12 +2275,20 @@ def entity_detail(
                 EntityResolutionCandidate.source_entity_id == entity.id,
             )
             .order_by(
+                EntityResolutionCandidate.created_at.desc(),
                 EntityResolutionCandidate.rank.asc(),
                 EntityResolutionCandidate.total_score.desc(),
             )
-            .limit(20)
+            .limit(200)
         ).all()
     )
+    latest_candidates: dict[str, EntityResolutionCandidate] = {}
+    for candidate in candidate_rows:
+        latest_candidates.setdefault(candidate.candidate_entity_id, candidate)
+    resolution_candidates = sorted(
+        latest_candidates.values(),
+        key=lambda item: (item.rank, -item.total_score),
+    )[:20]
     report_ids = {item.report_id for item in mentions}
     classifications = {
         item.classification
