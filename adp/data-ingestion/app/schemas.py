@@ -150,9 +150,6 @@ class DatasetPageOut(BaseModel):
     total: int
     page: int
     page_size: int
-    publication_status: str = "not_published"
-    last_ingested_at: datetime | None
-    created_at: datetime
 
 
 class DatasetUpdate(BaseModel):

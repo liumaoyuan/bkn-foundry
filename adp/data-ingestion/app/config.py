@@ -163,6 +163,18 @@ AGENT_MAX_ATTACHMENT_TOTAL_BYTES = int(
     )
 )
 AGENT_BATCH_CONCURRENCY = int(os.getenv("AGENT_BATCH_CONCURRENCY", "3"))
+INGESTION_UPLOAD_WORKERS = max(
+    1,
+    int(os.getenv("INGESTION_UPLOAD_WORKERS", "2")),
+)
+INGESTION_PIPELINE_WORKERS = max(
+    1,
+    int(os.getenv("INGESTION_PIPELINE_WORKERS", "2")),
+)
+REPORT_EXTRACTION_TASK_WORKERS = max(
+    1,
+    int(os.getenv("REPORT_EXTRACTION_TASK_WORKERS", "2")),
+)
 AUTO_SCAN_ENABLED = os.getenv("AUTO_SCAN_ENABLED", "true").lower() in {
     "1",
     "true",

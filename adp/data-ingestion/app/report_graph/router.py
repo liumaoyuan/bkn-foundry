@@ -147,6 +147,7 @@ from .service import (
     retry_extraction_run,
 )
 from .template import PIPELINE_VERSION, REPORT_GRAPH_PIPELINE_TEMPLATE
+from ..task_executors import run_report_task, run_upload_parse, submit_report_extraction
 
 
 router = APIRouter(prefix="/api/report-graph", tags=["report-graph"])
@@ -461,7 +462,7 @@ async def upload_rule(
         )
     content = await _read_upload(file)
     try:
-        parsed = parse_report_file(filename, content)
+        parsed = await run_upload_parse(parse_report_file, filename, content)
         profile = create_rule_profile(
             db,
             space_id=current_space_id(request),
@@ -636,7 +637,8 @@ async def ingest_report(
         )
     access_token = _request_access_token(request)
     try:
-        created = create_report_run(
+        created = await run_upload_parse(
+            create_report_run,
             db,
             space_id=current_space_id(request),
             filename=filename,
@@ -708,6 +710,7 @@ async def ingest_report(
             },
         }
     background_tasks.add_task(
+        submit_report_extraction,
         _run_background,
         space_id=current_space_id(request),
         run_id=created.run.id,
@@ -858,24 +861,28 @@ async def retry_run(
             rules=rule_selection.content,
         )
     try:
-        with _report_extraction_guard(
-            db,
-            space_id=current_space_id(request),
-            run_id=run_id,
-        ):
-            result = retry_extraction_run(
+        def execute_retry():
+            with _report_extraction_guard(
                 db,
-                run_id=run_id,
                 space_id=current_space_id(request),
-                model_runner=runner,
-                reranker=reranker,
+                run_id=run_id,
+            ):
+                retry_result = retry_extraction_run(
+                    db,
+                    run_id=run_id,
+                    space_id=current_space_id(request),
+                    model_runner=runner,
+                    reranker=reranker,
+                )
+            retry_sync = _sync_projection_now(
+                db,
+                space_id=current_space_id(request),
+                graph_id=retry_result.report.graph_id,
+                access_token=_request_access_token(request),
             )
-        sync_result = _sync_projection_now(
-            db,
-            space_id=current_space_id(request),
-            graph_id=result.report.graph_id,
-            access_token=_request_access_token(request),
-        )
+            return retry_result, retry_sync
+
+        result, sync_result = await run_report_task(execute_retry)
         return {
             "report_id": result.report.id,
             "run_id": result.run.id,
@@ -2318,17 +2325,20 @@ async def run_quality_evaluation(
             model_name=selection.model_name,
         )
         evaluation_model_version = selection.model_id
-    run = run_evaluation(
-        db,
-        space_id=current_space_id(request),
-        dataset_version=payload.dataset_version,
-        thresholds=payload.thresholds,
-        model_runner=runner,
-        model_version=evaluation_model_version,
-        prompt_version=payload.prompt_version,
-        lexicon_version=payload.lexicon_version,
-        ontology_version=payload.ontology_version,
-    )
+    def evaluate():
+        return run_evaluation(
+            db,
+            space_id=current_space_id(request),
+            dataset_version=payload.dataset_version,
+            thresholds=payload.thresholds,
+            model_runner=runner,
+            model_version=evaluation_model_version,
+            prompt_version=payload.prompt_version,
+            lexicon_version=payload.lexicon_version,
+            ontology_version=payload.ontology_version,
+        )
+
+    run = await run_report_task(evaluate)
     return {
         "id": run.id,
         "status": run.status,

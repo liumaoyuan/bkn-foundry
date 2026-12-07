@@ -116,6 +116,7 @@ from .schemas import (
 )
 from .seed import TEMPLATES, seed_database
 from .storage import storage
+from .task_executors import run_upload_parse, submit_pipeline_task
 from .agent_catalog import AGENT_PROFILES, get_agent_manifest, get_skill_content
 from .agent_api import router as agent_router
 from .agent_batch_api import router as agent_batch_router
@@ -1123,6 +1124,7 @@ def create_full_quality_check(
     db.commit()
     db.refresh(check)
     background_tasks.add_task(
+        submit_pipeline_task,
         run_full_quality_check,
         check.id,
         dataset_id,
@@ -1339,25 +1341,34 @@ async def dataset_contract(
     dataset = db.get(Dataset, dataset_id)
     if dataset is None:
         raise HTTPException(status_code=404, detail="数据集不存在")
-    total, records = dataset_sample_payloads(dataset, db, sample_size=sample_size)
-    schema = infer_dataset_schema(
-        records,
-        total_records=total,
-        primary_key_fields=dataset.upsert_keys or [],
-    )
-    latest_run = db.scalar(
-        select(IngestionRun)
-        .where(IngestionRun.dataset_id == dataset_id)
-        .order_by(IngestionRun.created_at.desc())
-        .limit(1)
-    )
-    quality = build_quality_report(
-        records,
-        total_records=total,
-        primary_key_fields=dataset.upsert_keys or [],
-        duplicate_count=latest_run.duplicate_count if latest_run else 0,
-        error_count=latest_run.error_count if latest_run else 0,
-    )
+
+    def build_contract():
+        total, records = dataset_sample_payloads(
+            dataset,
+            db,
+            sample_size=sample_size,
+        )
+        contract_schema = infer_dataset_schema(
+            records,
+            total_records=total,
+            primary_key_fields=dataset.upsert_keys or [],
+        )
+        latest_run = db.scalar(
+            select(IngestionRun)
+            .where(IngestionRun.dataset_id == dataset_id)
+            .order_by(IngestionRun.created_at.desc())
+            .limit(1)
+        )
+        contract_quality = build_quality_report(
+            records,
+            total_records=total,
+            primary_key_fields=dataset.upsert_keys or [],
+            duplicate_count=latest_run.duplicate_count if latest_run else 0,
+            error_count=latest_run.error_count if latest_run else 0,
+        )
+        return contract_schema, contract_quality
+
+    schema, quality = await run_upload_parse(build_contract)
     publication = db.get(DatasetPublication, dataset_id)
     publication = await refresh_dataset_publication(
         request,
@@ -1876,7 +1887,12 @@ async def inspect_upload(
         )
         if parsed_plans is not None and not isinstance(parsed_plans, (dict, list)):
             raise ValueError("sheet_plans 必须是对象或数组")
-        return inspect_file(filename, content, sheet_plans=parsed_plans)
+        return await run_upload_parse(
+            inspect_file,
+            filename,
+            content,
+            sheet_plans=parsed_plans,
+        )
     except Exception as error:
         raise HTTPException(
             status_code=422,
@@ -1919,7 +1935,8 @@ async def create_run(
     if target_dataset is None:
         raise HTTPException(status_code=404, detail="目标数据集不存在")
     try:
-        inspection = inspect_file(
+        inspection = await run_upload_parse(
+            inspect_file,
             filename,
             content,
             sheet_plans=(
@@ -1982,7 +1999,12 @@ async def create_run(
             status_code=error.status_code,
             detail=str(error),
         ) from error
-    background_tasks.add_task(run_pipeline, run.id, current_space_id(request))
+    background_tasks.add_task(
+        submit_pipeline_task,
+        run_pipeline,
+        run.id,
+        current_space_id(request),
+    )
     return serialize_run(run)
 
 
@@ -2033,32 +2055,35 @@ async def create_excel_sheet_runs(
             (dict, list),
         ):
             raise ValueError("sheet_plans 必须是对象或数组")
-        inspection = inspect_file(
-            filename,
-            content,
-            sheet_plans=parsed_sheet_plans,
-        )
-        if inspection["file_type"] != "excel":
-            raise ValueError("当前文件不是 Excel 工作簿")
-        source = db.get(DataSource, source_id) if source_id else None
-        plans = prepare_excel_sheet_runs(
-            db,
-            base_dataset=base_dataset,
-            filename=filename,
-            content=content,
-            template_code=template_code,
-            source_id=source_id,
-            space_id=current_space_id(request),
-            source_object=source.name if source is not None else filename,
-            sheet_names=requested_names,
-            source_context={
-                "kind": "file",
-                "filename": filename,
-                "source_id": source_id,
-            },
-            inspection=inspection,
-            sheet_plans=parsed_sheet_plans,
-        )
+        def prepare_sheet_runs():
+            inspection = inspect_file(
+                filename,
+                content,
+                sheet_plans=parsed_sheet_plans,
+            )
+            if inspection["file_type"] != "excel":
+                raise ValueError("当前文件不是 Excel 工作簿")
+            source = db.get(DataSource, source_id) if source_id else None
+            return prepare_excel_sheet_runs(
+                db,
+                base_dataset=base_dataset,
+                filename=filename,
+                content=content,
+                template_code=template_code,
+                source_id=source_id,
+                space_id=current_space_id(request),
+                source_object=source.name if source is not None else filename,
+                sheet_names=requested_names,
+                source_context={
+                    "kind": "file",
+                    "filename": filename,
+                    "source_id": source_id,
+                },
+                inspection=inspection,
+                sheet_plans=parsed_sheet_plans,
+            )
+
+        plans = await run_upload_parse(prepare_sheet_runs)
     except IngestionValidationError as error:
         raise HTTPException(
             status_code=error.status_code,
@@ -2075,6 +2100,7 @@ async def create_excel_sheet_runs(
     for plan in plans:
         if not plan.duplicate:
             background_tasks.add_task(
+                submit_pipeline_task,
                 run_pipeline,
                 plan.run.id,
                 current_space_id(request),
@@ -2154,7 +2180,12 @@ def retry_run(
     )
     add_stages(db, new_run, template.steps)
     db.commit()
-    background_tasks.add_task(run_pipeline, new_run.id, current_space_id(request))
+    background_tasks.add_task(
+        submit_pipeline_task,
+        run_pipeline,
+        new_run.id,
+        current_space_id(request),
+    )
     db.refresh(new_run)
     return serialize_run(new_run)
 

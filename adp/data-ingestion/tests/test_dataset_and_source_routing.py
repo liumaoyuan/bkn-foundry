@@ -28,7 +28,7 @@ from app.dataset_service import (
 from app.auto_scan import AutoScanScheduler
 from app.main import dataset_records, datasets_page
 from app.models import AutoScanJob, Base, DataSource, Dataset, DatasetRecord
-from app.schemas import SourceRouteSpec
+from app.schemas import DatasetPageOut, SourceRouteSpec
 from app.source_routing import (
     create_source_routes,
     inspect_source_catalog,
@@ -213,10 +213,11 @@ class DatasetNamingTest(unittest.TestCase):
             db=self.db,
         )
 
-        self.assertEqual(page["page"], 3)
-        self.assertEqual(page["page_size"], 20)
-        self.assertGreaterEqual(page["total"], 250)
-        self.assertEqual(len(page["items"]), 20)
+        validated = DatasetPageOut.model_validate(page)
+        self.assertEqual(validated.page, 3)
+        self.assertEqual(validated.page_size, 20)
+        self.assertGreaterEqual(validated.total, 250)
+        self.assertEqual(len(validated.items), 20)
 
     def test_record_list_returns_bounded_page_for_5000_rows(self) -> None:
         dataset = Dataset(
