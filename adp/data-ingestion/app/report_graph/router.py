@@ -1424,6 +1424,8 @@ def entity_subgraph(
 def graph_overview_route(
     request: Request,
     max_nodes: Annotated[int, Query(ge=1, le=500)] = 200,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=500)] | None = None,
     include_unreviewed: bool = False,
     mode: Annotated[str, Query(pattern=r"^(canonical|evidence)$")] = "canonical",
     relation_types: Annotated[str, Query()] = "",
@@ -1439,6 +1441,8 @@ def graph_overview_route(
             viewer=viewer_from_request(request),
             graph_id=graph_id or current_graph_id(request),
             max_nodes=max_nodes,
+            page=page,
+            page_size=page_size,
             include_unreviewed=include_unreviewed,
             mode=mode,
             relation_types=[

@@ -3275,12 +3275,16 @@ def graph_overview(
     viewer: Viewer,
     graph_id: str,
     max_nodes: int = 200,
+    page: int = 1,
+    page_size: int | None = None,
     include_unreviewed: bool = False,
     mode: str = "canonical",
     relation_types: Iterable[str] = (),
     start_at: datetime | None = None,
     end_at: datetime | None = None,
 ) -> dict[str, Any]:
+    resolved_page = max(1, page)
+    resolved_page_size = max(1, min(500, page_size or max_nodes))
     report_ids = _graph_report_ids(
         db,
         space_id=space_id,
@@ -3302,6 +3306,12 @@ def graph_overview(
             "nodes": [],
             "edges": [],
             "truncated": False,
+            "page": resolved_page,
+            "page_size": resolved_page_size,
+            "total_nodes": 0,
+            "total_pages": 0,
+            "has_previous": False,
+            "has_next": False,
             "mode": mode,
             "projection": {
                 "lag_seconds": sync.lag_seconds,
@@ -3332,7 +3342,6 @@ def graph_overview(
             Entity.id.in_(entity_mentions),
         )
         .order_by(Entity.confidence.desc(), Entity.updated_at.desc())
-        .limit(max_nodes)
     )
     if not include_unreviewed:
         entity_statement = entity_statement.where(
@@ -3370,7 +3379,6 @@ def graph_overview(
             select(Assertion)
             .where(*assertion_filters)
             .order_by(Assertion.confidence.desc(), Assertion.created_at.desc())
-            .limit(max_nodes * 4)
         ).all()
     )
 
@@ -3609,21 +3617,40 @@ def graph_overview(
                     }
                 )
 
-    nodes = list(nodes_by_id.values())
-    if len(nodes) > max_nodes:
-        nodes = nodes[:max_nodes]
-        allowed_ids = {node["id"] for node in nodes}
-        edges = [
-            edge
-            for edge in edges
-            if edge["source"] in allowed_ids
-            and (not edge["target"] or edge["target"] in allowed_ids)
-        ]
+    nodes = sorted(
+        nodes_by_id.values(),
+        key=lambda node: (
+            1 if node["kind"] == "event" else 0,
+            -float(node["confidence"] or 0),
+            str(node["id"]),
+        ),
+    )
+    total_nodes = len(nodes)
+    total_pages = (
+        (total_nodes + resolved_page_size - 1) // resolved_page_size
+        if total_nodes
+        else 0
+    )
+    offset = (resolved_page - 1) * resolved_page_size
+    nodes = nodes[offset : offset + resolved_page_size]
+    allowed_ids = {node["id"] for node in nodes}
+    edges = [
+        edge
+        for edge in edges
+        if edge["source"] in allowed_ids
+        and (not edge["target"] or edge["target"] in allowed_ids)
+    ]
     return {
         "root_entity_id": "",
         "nodes": nodes,
         "edges": edges,
-        "truncated": len(nodes) >= max_nodes,
+        "truncated": False,
+        "page": resolved_page,
+        "page_size": resolved_page_size,
+        "total_nodes": total_nodes,
+        "total_pages": total_pages,
+        "has_previous": resolved_page > 1,
+        "has_next": resolved_page < total_pages,
         "mode": mode,
         "projection": {
             "lag_seconds": sync.lag_seconds,

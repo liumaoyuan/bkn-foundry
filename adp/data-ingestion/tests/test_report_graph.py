@@ -867,6 +867,110 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(empty["nodes"], [])
         self.assertEqual(empty["edges"], [])
 
+    def test_graph_overview_paginates_fixed_node_pages(self) -> None:
+        created = self.ingest()
+        source_assertion = self.db.scalar(select(Assertion).limit(1))
+        self.assertIsNotNone(source_assertion)
+        source_mention = self.db.scalar(
+            select(EntityMention).where(
+                EntityMention.report_id == created.report.id,
+                EntityMention.entity_id.is_not(None),
+            )
+        )
+        self.assertIsNotNone(source_mention)
+        anchor_id = source_assertion.subject_entity_id
+        self.db.add_all(
+            [
+                Entity(
+                    space_id=SPACE_ID,
+                    graph_id="default",
+                    entity_type="Equipment",
+                    canonical_name=f"分页测试实体{i:03d}",
+                    canonical_key=f"pagination-entity-{i:03d}",
+                    status="active",
+                    review_status="approved",
+                    confidence=0.9 - i * 0.001,
+                )
+                for i in range(60)
+            ]
+        )
+        self.db.flush()
+        entities = list(
+            self.db.scalars(
+                select(Entity)
+                .where(Entity.canonical_key.like("pagination-entity-%"))
+                .order_by(Entity.canonical_key.asc())
+            ).all()
+        )
+        for index, entity in enumerate(entities):
+            self.db.add(
+                EntityMention(
+                    space_id=SPACE_ID,
+                    report_id=source_mention.report_id,
+                    report_version_id=source_mention.report_version_id,
+                    extraction_run_id=source_mention.extraction_run_id,
+                    chunk_id=source_mention.chunk_id,
+                    surface_form=entity.canonical_name,
+                    candidate_types=["Equipment"],
+                    normalized_form=entity.canonical_name,
+                    entity_id=entity.id,
+                    evidence_id=source_mention.evidence_id,
+                    status="active",
+                )
+            )
+            self.db.add(
+                Assertion(
+                    space_id=SPACE_ID,
+                    graph_id="default",
+                    subject_entity_id=anchor_id,
+                    predicate_id=source_assertion.predicate_id,
+                    object_entity_id=entity.id,
+                    extraction_run_id=source_assertion.extraction_run_id,
+                    report_version_id=source_assertion.report_version_id,
+                    confidence=0.9,
+                    status="published",
+                    assertion_key=f"pagination-{index:03d}",
+                    fact_key=f"pagination-fact-{index:03d}",
+                )
+            )
+        self.db.commit()
+
+        first_page = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            page=1,
+            page_size=50,
+            include_unreviewed=True,
+        )
+        pages = [
+            graph_overview(
+                self.db,
+                space_id=SPACE_ID,
+                viewer=VIEWER,
+                graph_id="default",
+                page=page,
+                page_size=50,
+                include_unreviewed=True,
+            )
+            for page in range(1, first_page["total_pages"] + 1)
+        ]
+        self.assertEqual(len(first_page["nodes"]), 50)
+        self.assertTrue(first_page["has_next"])
+        self.assertEqual(len(pages), first_page["total_pages"])
+        self.assertFalse(pages[-1]["has_next"])
+        page_node_ids = [
+            node["id"]
+            for page in pages
+            for node in page["nodes"]
+        ]
+        self.assertEqual(len(page_node_ids), len(set(page_node_ids)))
+        self.assertEqual(
+            sum(len(page["nodes"]) for page in pages),
+            pages[0]["total_nodes"],
+        )
+
     def test_graph_overview_omits_non_canonical_and_generic_entities(self) -> None:
         self.ingest()
         assertion = self.db.scalar(select(Assertion).limit(1))
