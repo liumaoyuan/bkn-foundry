@@ -479,6 +479,9 @@ def list_reports(
                     Entity.space_id == space_id,
                     Entity.graph_id == report.graph_id,
                     Entity.deleted_at.is_(None),
+                    Entity.status.in_(("review", "candidate")),
+                    Entity.entity_type.in_(CANONICAL_ENTITY_TYPES),
+                    Entity.canonical_name.notin_(GENERIC_GRAPH_ENTITY_LABELS),
                     Entity.review_status == "pending",
                     EntityMention.report_id == report.id,
                 )
@@ -731,6 +734,9 @@ def report_detail(
                 Entity.space_id == space_id,
                 Entity.graph_id == report.graph_id,
                 Entity.deleted_at.is_(None),
+                Entity.status.in_(("review", "candidate")),
+                Entity.entity_type.in_(CANONICAL_ENTITY_TYPES),
+                Entity.canonical_name.notin_(GENERIC_GRAPH_ENTITY_LABELS),
                 Entity.review_status == "pending",
                 EntityMention.report_id == report.id,
             )

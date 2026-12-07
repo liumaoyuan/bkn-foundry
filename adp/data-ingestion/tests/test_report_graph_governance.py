@@ -298,6 +298,67 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             detail["section_totals"]["review_items"],
             detail["pending_review_count"],
         )
+        baseline_pending = detail["pending_review_count"]
+        source_mention = self.db.scalar(
+            select(EntityMention).where(
+                EntityMention.report_id == created.report.id,
+            )
+        )
+        self.assertIsNotNone(source_mention)
+        event_only_entity = Entity(
+            space_id=SPACE_ID,
+            graph_id=created.report.graph_id,
+            entity_type="Event",
+            canonical_name="仅事件候选",
+            canonical_key=f"event-only-{created.report.id}",
+            status="candidate",
+            review_status="pending",
+            confidence=0.5,
+        )
+        self.db.add(event_only_entity)
+        self.db.flush()
+        self.db.add(
+            EntityMention(
+                space_id=SPACE_ID,
+                report_id=source_mention.report_id,
+                report_version_id=source_mention.report_version_id,
+                extraction_run_id=source_mention.extraction_run_id,
+                chunk_id=source_mention.chunk_id,
+                surface_form="仅事件候选",
+                candidate_types=["Event"],
+                normalized_form="仅事件候选",
+                entity_id=event_only_entity.id,
+                evidence_id=source_mention.evidence_id,
+                status="candidate",
+            )
+        )
+        self.db.commit()
+
+        refreshed = list_reports(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=OWNER,
+            page=1,
+            page_size=20,
+            graph_id=created.report.graph_id,
+        )
+        self.assertEqual(
+            refreshed["entries"][0]["pending_review_count"],
+            baseline_pending,
+        )
+        review_entities = list_entities(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=OWNER,
+            page=1,
+            page_size=200,
+            status="review",
+            graph_id=created.report.graph_id,
+        )
+        self.assertNotIn(
+            event_only_entity.id,
+            {item["id"] for item in review_entities["entries"]},
+        )
 
     def test_missing_stored_source_maps_to_not_found(self) -> None:
         error = _lookup_error(FileNotFoundError("missing"))
