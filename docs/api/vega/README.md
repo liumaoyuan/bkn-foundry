@@ -16,7 +16,7 @@
 | [discover-schedule.yaml](discover-schedule.yaml) | DiscoverSchedule | `GET/POST /discover-schedules`, `GET/PUT/DELETE /discover-schedules/{id}`, `POST .../enable`, `POST .../disable` |
 | [health.yaml](health.yaml) | Health | `GET /api/vega-backend/v1/health`, returning the platform version |
 | [resource.yaml](resource.yaml) | Resource | `GET/POST /resources`, `GET/PUT/DELETE /resources/{id(s)}` |
-| [resource-data.yaml](resource-data.yaml) | ResourceData | `POST/PUT /resources/{id}/data`, `GET/PUT/DELETE /resources/{id}/data/{doc_id(s)}` |
+| [resource-data.yaml](resource-data.yaml) | ResourceData | `POST/PUT /resources/{id}/data`, `GET/PUT/DELETE /resources/{id}/data/{doc_id(s)}`, `POST/PATCH/DELETE /resources/{id}/rows` |
 | [proxy-resource-read.yaml](proxy-resource-read.yaml) | ProxyResourceRead | Cluster-internal, read-only proxy access: `GET /proxy/resources/{id}/schema`, `POST /proxy/resources/{id}/data` |
 | [raw-query.yaml](raw-query.yaml) | RawQuery | `POST /resources/query` |
 | [build-task.yaml](build-task.yaml) | BuildTask | `GET/POST /build-tasks`, `GET/DELETE /build-tasks/{id(s)}`, `POST .../start`, `POST .../stop` |

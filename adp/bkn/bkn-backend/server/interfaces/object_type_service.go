@@ -44,6 +44,12 @@ type ObjectTypeService interface {
 	CreateObjectInstance(ctx context.Context, knID string, branch string, otID string,
 		request *ObjectInstanceCreateRequest) (*ObjectInstanceCreateResult, error)
 
+	// DeleteObjectInstance physically deletes one object instance selected by its complete primary
+	// key. It requires modify permission on the object type; the store write itself is authorized
+	// separately by vega-backend.
+	DeleteObjectInstance(ctx context.Context, knID string, branch string, otID string,
+		request *ObjectInstanceDeleteRequest) (*ObjectInstanceDeleteResult, error)
+
 	SearchObjectTypes(ctx context.Context, query *ConceptsQuery) (ObjectTypes, error)
 
 	// Get basic object-type information without translation-dependent resources.

@@ -70,6 +70,21 @@ func (mr *MockVegaBackendServiceMockRecorder) CreateResource(ctx, req any) *gomo
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateResource", reflect.TypeOf((*MockVegaBackendService)(nil).CreateResource), ctx, req)
 }
 
+// CreateTableRow mocks base method.
+func (m *MockVegaBackendService) CreateTableRow(ctx context.Context, resourceID string, req *interfaces.TableRowCreateRequest) (*interfaces.TableRowWriteResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreateTableRow", ctx, resourceID, req)
+	ret0, _ := ret[0].(*interfaces.TableRowWriteResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CreateTableRow indicates an expected call of CreateTableRow.
+func (mr *MockVegaBackendServiceMockRecorder) CreateTableRow(ctx, resourceID, req any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateTableRow", reflect.TypeOf((*MockVegaBackendService)(nil).CreateTableRow), ctx, resourceID, req)
+}
+
 // DeleteDatasetDocumentByID mocks base method.
 func (m *MockVegaBackendService) DeleteDatasetDocumentByID(ctx context.Context, datasetID, docID string) error {
 	m.ctrl.T.Helper()
@@ -110,6 +125,21 @@ func (m *MockVegaBackendService) DeleteResource(ctx context.Context, id string) 
 func (mr *MockVegaBackendServiceMockRecorder) DeleteResource(ctx, id any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteResource", reflect.TypeOf((*MockVegaBackendService)(nil).DeleteResource), ctx, id)
+}
+
+// DeleteTableRow mocks base method.
+func (m *MockVegaBackendService) DeleteTableRow(ctx context.Context, resourceID string, req *interfaces.TableRowDeleteRequest) (*interfaces.TableRowWriteResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteTableRow", ctx, resourceID, req)
+	ret0, _ := ret[0].(*interfaces.TableRowWriteResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DeleteTableRow indicates an expected call of DeleteTableRow.
+func (mr *MockVegaBackendServiceMockRecorder) DeleteTableRow(ctx, resourceID, req any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteTableRow", reflect.TypeOf((*MockVegaBackendService)(nil).DeleteTableRow), ctx, resourceID, req)
 }
 
 // GetCatalogByID mocks base method.
@@ -214,6 +244,21 @@ func (m *MockVegaBackendService) QueryResourceData(ctx context.Context, resource
 func (mr *MockVegaBackendServiceMockRecorder) QueryResourceData(ctx, resourceID, params any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QueryResourceData", reflect.TypeOf((*MockVegaBackendService)(nil).QueryResourceData), ctx, resourceID, params)
+}
+
+// UpdateTableRow mocks base method.
+func (m *MockVegaBackendService) UpdateTableRow(ctx context.Context, resourceID string, req *interfaces.TableRowUpdateRequest) (*interfaces.TableRowWriteResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateTableRow", ctx, resourceID, req)
+	ret0, _ := ret[0].(*interfaces.TableRowWriteResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateTableRow indicates an expected call of UpdateTableRow.
+func (mr *MockVegaBackendServiceMockRecorder) UpdateTableRow(ctx, resourceID, req any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateTableRow", reflect.TypeOf((*MockVegaBackendService)(nil).UpdateTableRow), ctx, resourceID, req)
 }
 
 // WriteDatasetDocument mocks base method.

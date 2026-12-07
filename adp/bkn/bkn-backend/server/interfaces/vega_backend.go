@@ -65,15 +65,18 @@ type Catalog struct {
 
 // VegaResource represents a Resource entity in vega-backend.
 type VegaResource struct {
-	ID               string                   `json:"id"`
-	CatalogID        string                   `json:"catalog_id"`
-	Name             string                   `json:"name"`
-	Tags             []string                 `json:"tags"`
-	Description      string                   `json:"description"`
-	Category         string                   `json:"category"`
-	Builtin          bool                     `json:"built_in"`
-	SchemaDefinition []*Property              `json:"schema_definition,omitempty"`
-	IndexConfig      *VegaResourceIndexConfig `json:"index_config,omitempty"`
+	ID               string      `json:"id"`
+	CatalogID        string      `json:"catalog_id"`
+	Name             string      `json:"name"`
+	Tags             []string    `json:"tags"`
+	Description      string      `json:"description"`
+	Category         string      `json:"category"`
+	Builtin          bool        `json:"built_in"`
+	SchemaDefinition []*Property `json:"schema_definition,omitempty"`
+	// SourceMetadata carries connector-specific metadata, including the source
+	// primary keys discovered for a table resource.
+	SourceMetadata map[string]any           `json:"source_metadata,omitempty"`
+	IndexConfig    *VegaResourceIndexConfig `json:"index_config,omitempty"`
 	// LocalIndexName names the managed index behind the resource. An empty value means there is
 	// none: the dataset row exists but accepts no writes.
 	LocalIndexName string `json:"index_name,omitempty"`
@@ -84,6 +87,7 @@ type VegaResource struct {
 // VegaResourceIndexConfig mirrors vega-backend's resource-level index configuration.
 type VegaResourceIndexConfig struct {
 	BuildKeyFields          []string `json:"build_key_fields,omitempty"`
+	PrimaryKeyFields        []string `json:"primary_key_fields,omitempty"`
 	DefaultFulltextAnalyzer string   `json:"default_fulltext_analyzer,omitempty"`
 	DefaultEmbeddingModel   string   `json:"default_embedding_model,omitempty"`
 }
@@ -109,6 +113,31 @@ type DatasetQueryResponse struct {
 	Entries    []map[string]any          `json:"entries"`
 	TotalCount int64                     `json:"total_count"`
 	Paging     *ResourceDataPagingResult `json:"paging,omitempty"`
+}
+
+// TableRowCreateRequest creates one row in a table resource. Values are keyed by Vega field names.
+type TableRowCreateRequest struct {
+	Values map[string]any `json:"values"`
+}
+
+// TableRowUpdateRequest updates one table row selected by its complete identity. Expected values
+// narrow the read-then-write window; they are not an atomic compare-and-set.
+type TableRowUpdateRequest struct {
+	Identity map[string]any `json:"identity"`
+	Patch    map[string]any `json:"patch"`
+	Expected map[string]any `json:"expected,omitempty"`
+}
+
+// TableRowDeleteRequest deletes one table row selected by its complete identity.
+type TableRowDeleteRequest struct {
+	Identity map[string]any `json:"identity"`
+	Expected map[string]any `json:"expected,omitempty"`
+}
+
+// TableRowWriteResult reports how many rows a row write touched.
+type TableRowWriteResult struct {
+	AffectedRows int64          `json:"affected_rows"`
+	Identity     map[string]any `json:"identity,omitempty"`
 }
 
 type ResourceDataPagingRequest struct {

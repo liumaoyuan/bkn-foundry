@@ -13,8 +13,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/google/uuid"
-
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/oteltrace"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/rest"
 
@@ -79,15 +77,9 @@ func (ots *objectTypeService) CreateObjectInstance(ctx context.Context, knID str
 		return nil, invalid("InstanceCreatePropertiesRequired", map[string]any{"objectType": objectTypeName})
 	}
 
-	dataSource := objectType.DataSource
-	if dataSource == nil || strings.TrimSpace(dataSource.ID) == "" ||
-		dataSource.Type != interfaces.DATA_SOURCE_TYPE_RESOURCE {
-		sourceType := ""
-		if dataSource != nil {
-			sourceType = dataSource.Type
-		}
-		return nil, invalid("InstanceDataSourceNotSupported",
-			map[string]any{"objectType": objectTypeName, "type": sourceType})
+	capability, err := ots.instanceCapability(ctx, knID, branch, objectType)
+	if err != nil {
+		return nil, err
 	}
 
 	properties := make(map[string]*interfaces.DataProperty, len(objectType.DataProperties))
@@ -162,7 +154,7 @@ func (ots *objectTypeService) CreateObjectInstance(ctx context.Context, knID str
 	for _, primaryKey := range objectType.PrimaryKeys {
 		outputFields = append(outputFields, instancePropertySourceField(properties[primaryKey], primaryKey))
 	}
-	response, err := ots.vbs.QueryResourceData(ctx, dataSource.ID, &interfaces.ResourceDataQueryParams{
+	response, err := ots.vbs.QueryResourceData(ctx, capability.DataSource.ID, &interfaces.ResourceDataQueryParams{
 		FilterCondition: filter,
 		Paging: interfaces.ResourceDataPagingRequest{
 			Mode:  "single",
@@ -182,23 +174,29 @@ func (ots *objectTypeService) CreateObjectInstance(ctx context.Context, knID str
 		})
 	}
 
-	generatedID, genErr := uuid.NewV7()
-	if genErr != nil {
-		span.RecordError(genErr)
-		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
-			berrors.BknBackend_ObjectType_InternalError_CreateInstanceFailed).
-			WithErrorDetails(genErr.Error())
+	store, err := instanceStoreFor(ctx, ots.vbs, capability)
+	if err != nil {
+		return nil, err
 	}
-	docID := generatedID.String()
-	if err := ots.vbs.WriteDatasetDocument(ctx, dataSource.ID, docID, document); err != nil {
-		var statusErr *interfaces.VegaStatusError
-		if errors.As(err, &statusErr) && statusErr.HTTPStatus == http.StatusForbidden {
-			return nil, rest.NewHTTPError(ctx, http.StatusForbidden, rest.PublicError_Forbidden)
-		}
+	docID, err := store.Create(ctx, capability, document)
+	if err != nil {
 		span.RecordError(err)
-		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
-			berrors.BknBackend_ObjectType_InternalError_CreateInstanceFailed).
-			WithErrorDetails(err.Error())
+		var statusErr *interfaces.VegaStatusError
+		switch {
+		case errors.As(err, &statusErr) && statusErr.HTTPStatus == http.StatusForbidden:
+			return nil, rest.NewHTTPError(ctx, http.StatusForbidden, rest.PublicError_Forbidden)
+		case errors.As(err, &statusErr) && statusErr.HTTPStatus == http.StatusConflict:
+			return nil, conflict("InstanceExists", map[string]any{
+				"objectType": objectTypeName,
+				"key":        strings.Join(primaryKeyParts, "|"),
+			})
+		case errors.As(err, &statusErr) && statusErr.HTTPStatus == http.StatusBadRequest:
+			return nil, invalid("InstanceWriteRejected", map[string]any{"objectType": objectTypeName})
+		default:
+			return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
+				berrors.BknBackend_ObjectType_InternalError_CreateInstanceFailed).
+				WithErrorDetails(err.Error())
+		}
 	}
 
 	return &interfaces.ObjectInstanceCreateResult{

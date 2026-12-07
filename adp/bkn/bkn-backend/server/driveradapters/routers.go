@@ -264,9 +264,11 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 	bknApiInV1.GET("/knowledge-networks/:kn_id/rules/:rule_ids", r.GetRulesByIn)
 	bknApiInV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/run", r.RunRuleByIn)
 	bknApiInV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/execute", r.ExecuteRuleByIn)
-	// Instance property write-back is called by the MCP service only: it needs both modify
-	// permission on the object type and data_write on the dataset behind it.
+	// Instance writes are called by the MCP service only: they need both modify permission on
+	// the object type and data_write on the resource behind it. They are never exposed externally.
+	bknApiInV1.POST("/knowledge-networks/:kn_id/object-types/:ot_id/instances", r.verifyJsonContentType(), r.CreateObjectInstanceByIn)
 	bknApiInV1.PATCH("/knowledge-networks/:kn_id/object-types/:ot_id/instances", r.verifyJsonContentType(), r.UpdateObjectInstancePropertiesByIn)
+	bknApiInV1.DELETE("/knowledge-networks/:kn_id/object-types/:ot_id/instances", r.verifyJsonContentType(), r.DeleteObjectInstanceByIn)
 
 	for _, apiInV1 := range []*gin.RouterGroup{bknApiInV1, otlApiInV1} {
 		// Knowledge networks.

@@ -13,7 +13,7 @@ info:
     输入推荐使用整数字符串（可含正负号及前导零）；非法及越界常量遵循源端 CAST 设置。
     区间不重排边界，range/between 为闭区间，out_range 为两端严格外部区间；NULL 边界拒绝。
 
-    本规范覆盖两类语义：
+    本规范覆盖三类语义：
 
     1. **通用资源数据查询**：`POST /resources/{id}/data` + `X-HTTP-Method-Override: GET`，
        对任意 category 的 Resource 执行数据查询（filter + 分页）。
@@ -21,6 +21,10 @@ info:
        `PUT` 完整替换一条文档，`PATCH` 部分更新一条文档，`GET` / `DELETE` 支持按逗号
        分隔的文档 ID 批量操作；它们以及 `POST` 的 `Override: DELETE` 分支，仅对
        `Resource.category=dataset` 生效。
+    3. **table 行写入**：`POST` / `PATCH` / `DELETE /resources/{id}/rows` 直接读写
+       `Resource.category=table` 的源数据库（当前仅 MySQL/MariaDB），用于没有独立业务
+       系统的场景。该组端点同时提供内网版本（`/api/vega-backend/in/v1/...`），供 BKN
+       等集群内服务调用；直接写源库属于高风险操作，调用方必须确保已获得数据所有者授权。
 
     **dataset 不顶层化**：dataset 在系统中只是 `Resource.category=dataset` 的特化形态，
     无独立 ID 体系。CRUD 走 `/resources/{id}`，仅 documents 子资源（即本规范）独立 API surface。
@@ -290,6 +294,119 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+  /resources/{id}/rows:
+    parameters:
+      - name: id
+        description: Resource ID
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      summary: 向 table 资源插入一行
+      description: |
+        直接写入 `Resource.category=table` 的源数据库，当前仅支持 MySQL/MariaDB；
+        其他连接器返回 400 `VegaBackend.Resource.RowWrite.UnsupportedConnector`，不会静默降级。
+
+        `values` 以 Vega 逻辑字段名（`Property.name`）为键，仅允许写入资源 schema 中声明的列；
+        未声明列返回 400。主键可由数据库生成，生成值通过响应中的 `identity` 返回。
+        资源缺少可用主键元数据时返回 400
+        `VegaBackend.Resource.RowWrite.PrimaryKeyUnavailable`，且不会发出任何 SQL。
+
+        写成功后，若资源存在状态为 `available` 的本地索引，服务端会按构建任务相同的文档 ID
+        同步该行；若 schema 包含向量等无法在写入时重算的派生字段，或同步失败，则把本地索引
+        标记为 `stale`，让后续查询回源。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TableRowCreateRequest"
+      responses:
+        "201":
+          description: 插入成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TableRowWriteResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "406":
+          $ref: "#/components/responses/NotAcceptable"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+    patch:
+      summary: 按完整主键更新 table 资源的一行
+      description: |
+        `identity` 必须覆盖全部主键字段；缺项、未知字段或非主键字段均返回 400，
+        且不会发出任何 SQL。主键字段不可出现在 `patch` 中，空 `patch` 返回 400。
+
+        `expected` 可选：提供时服务端先回源读取目标行并逐字段比对，不一致返回 409
+        `VegaBackend.Resource.RowConflict`，不执行写入。比对之后到写入之间仍有并发窗口，
+        这不是原子 CAS。
+
+        目标行不存在返回 404 `VegaBackend.Resource.RowNotFound`。MySQL 的 `affected_rows`
+        表示实际变更行数，因此 0 也可能是成功的无操作更新。本地索引同步规则与创建一致。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TableRowUpdateRequest"
+      responses:
+        "200":
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TableRowWriteResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "406":
+          $ref: "#/components/responses/NotAcceptable"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+    delete:
+      summary: 按完整主键删除 table 资源的一行
+      description: |
+        物理删除一行，`identity` 必须覆盖全部主键字段。`expected` 语义与 PATCH 相同。
+        行不存在返回 404；匹配到多行返回 409 并标记本地索引 `stale`。
+        不提供按条件批量删除，避免误删。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TableRowDeleteRequest"
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TableRowWriteResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "406":
+          $ref: "#/components/responses/NotAcceptable"
+        "409":
+          $ref: "#/components/responses/Conflict"
         "500":
           $ref: "#/components/responses/InternalServerError"
 components:
@@ -659,3 +776,61 @@ components:
         id:
           description: 文档 ID
           type: string
+    TableRowCreateRequest:
+      description: |
+        插入一行 table 数据。`values` 以 Vega 逻辑字段名（`Property.name`）为键，
+        仅允许资源 schema 中声明的列。
+      type: object
+      required: [values]
+      properties:
+        values:
+          description: 逻辑字段名 → 值；至少一个字段
+          type: object
+          additionalProperties: true
+          minProperties: 1
+    TableRowUpdateRequest:
+      description: |
+        按完整主键更新一行。`identity` 必须覆盖全部主键字段，`patch` 只包含需要变更的
+        非主键字段；`expected` 可选，用于写入前回源比对。
+      type: object
+      required: [identity, patch]
+      properties:
+        identity:
+          description: 主键字段 → 值；必须覆盖全部主键
+          type: object
+          additionalProperties: true
+        patch:
+          description: 待更新字段 → 新值；不得包含主键字段
+          type: object
+          additionalProperties: true
+          minProperties: 1
+        expected:
+          description: 期望的当前值；提供时逐字段比对，不一致返回 409
+          type: object
+          additionalProperties: true
+    TableRowDeleteRequest:
+      description: 按完整主键删除一行。`expected` 语义与 PATCH 相同。
+      type: object
+      required: [identity]
+      properties:
+        identity:
+          description: 主键字段 → 值；必须覆盖全部主键
+          type: object
+          additionalProperties: true
+        expected:
+          description: 期望的当前值；提供时逐字段比对，不一致返回 409
+          type: object
+          additionalProperties: true
+    TableRowWriteResult:
+      description: table 行写入结果。
+      type: object
+      required: [affected_rows]
+      properties:
+        affected_rows:
+          description: 受影响行数；MySQL 语义下 0 可能表示无实际变更的成功更新
+          type: integer
+          format: int64
+        identity:
+          description: 创建时返回的主键值；更新和删除不返回
+          type: object
+          additionalProperties: true

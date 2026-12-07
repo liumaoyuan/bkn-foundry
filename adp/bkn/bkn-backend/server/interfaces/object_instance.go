@@ -49,10 +49,33 @@ type ObjectInstanceCreateRequest struct {
 
 // ObjectInstanceCreateResult reports the created instance.
 type ObjectInstanceCreateResult struct {
-	// InstanceID is the dataset document ID assigned to the new instance.
+	// InstanceID is the dataset document ID assigned to the new instance. A table
+	// resource has no document ID, so it is empty there.
 	InstanceID string `json:"instance_id"`
 	// PrimaryKeyValues holds the normalized primary-key values of the new instance.
 	PrimaryKeyValues map[string]any `json:"primary_key_values"`
 	// Properties holds every written value, normalized to the declared property types.
 	Properties map[string]any `json:"properties"`
+}
+
+// ObjectInstanceDeleteRequest deletes one object instance. Deletion is physical
+// and affects exactly one row; there is no batch or condition-based delete.
+type ObjectInstanceDeleteRequest struct {
+	// Branch selects the knowledge-network branch the object type is read from.
+	Branch string `json:"branch"`
+	// PrimaryKeyValues maps every primary-key property name to the value that
+	// identifies the instance. Every primary key is required.
+	PrimaryKeyValues map[string]any `json:"primary_key_values"`
+	// ExpectedCurrentValues is optional. A listed property must still hold the
+	// expected value when the delete reaches the store, or it is refused with 409.
+	ExpectedCurrentValues map[string]any `json:"expected_current_values"`
+}
+
+// ObjectInstanceDeleteResult reports the deleted instance.
+type ObjectInstanceDeleteResult struct {
+	// InstanceID is the dataset document ID of the deleted instance. A table
+	// resource has no document ID, so it is empty there.
+	InstanceID string `json:"instance_id"`
+	// PrimaryKeyValues echoes the values that selected the instance.
+	PrimaryKeyValues map[string]any `json:"primary_key_values"`
 }

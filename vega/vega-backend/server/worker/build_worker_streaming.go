@@ -547,14 +547,14 @@ func streamingDatabase(catalog *interfaces.Catalog) (string, error) {
 
 func (sbw *streamingBuildWorker) handleCreateOperation(ctx context.Context, keyMap, after map[string]any, indexName string, buildTaskInfo *interfaces.BuildTask, pipeline *embeddingPipeline, outputFields []string, schema []*interfaces.Property, messageSchema any) error {
 	document := filterBuildDocumentFields(after, outputFields)
-	if err := normalizeBuildDocumentFields(document, schema, debeziumAfterLogicalTypes(messageSchema)); err != nil {
+	if err := local_index.NormalizeDocumentFields(document, schema, debeziumAfterLogicalTypes(messageSchema)); err != nil {
 		return fmt.Errorf("normalize streaming document: %w", err)
 	}
 	kafkaKeyValues, err := getKafkaKeyValues(buildTaskInfo.IndexConfig.PrimaryKeyFields, keyMap)
 	if err != nil {
 		return fmt.Errorf("extract Kafka key values: %w", err)
 	}
-	docID, err := generateDocumentID(kafkaKeyValues)
+	docID, err := local_index.GenerateDocumentID(kafkaKeyValues)
 	if err != nil {
 		return fmt.Errorf("generate streaming document ID: %w", err)
 	}
@@ -576,7 +576,7 @@ func (sbw *streamingBuildWorker) handleUpdateOperation(ctx context.Context, keyM
 	if err != nil {
 		return fmt.Errorf("extract Kafka key values: %w", err)
 	}
-	oldDocID, err := generateDocumentID(kafkaKeyValues)
+	oldDocID, err := local_index.GenerateDocumentID(kafkaKeyValues)
 	if err != nil {
 		return fmt.Errorf("generate old document ID: %w", err)
 	}
@@ -584,15 +584,15 @@ func (sbw *streamingBuildWorker) handleUpdateOperation(ctx context.Context, keyM
 	// Create updated document from the after data
 	document := filterBuildDocumentFields(after, outputFields)
 
-	newKeyValues, err := extractKeyValues(documentIDFields, document)
+	newKeyValues, err := local_index.ExtractKeyValues(documentIDFields, document)
 	if err != nil {
 		return fmt.Errorf("generate new document key values: %w", err)
 	}
-	newDocID, err := generateDocumentID(newKeyValues)
+	newDocID, err := local_index.GenerateDocumentID(newKeyValues)
 	if err != nil {
 		return fmt.Errorf("generate new document ID: %w", err)
 	}
-	if err := normalizeBuildDocumentFields(document, schema, debeziumAfterLogicalTypes(messageSchema)); err != nil {
+	if err := local_index.NormalizeDocumentFields(document, schema, debeziumAfterLogicalTypes(messageSchema)); err != nil {
 		return fmt.Errorf("normalize streaming document: %w", err)
 	}
 	if buildTaskHasEmbedding(buildTaskInfo) {
@@ -629,7 +629,7 @@ func (sbw *streamingBuildWorker) handleDeleteOperation(ctx context.Context, keyM
 	if err != nil {
 		return fmt.Errorf("extract Kafka key values: %w", err)
 	}
-	oldDocID, err := generateDocumentID(kafkaKeyValues)
+	oldDocID, err := local_index.GenerateDocumentID(kafkaKeyValues)
 	if err != nil {
 		return fmt.Errorf("generate old document ID: %w", err)
 	}
@@ -658,7 +658,7 @@ func (sbw *streamingBuildWorker) checkConnectorNeedToStop(ctx context.Context, c
 
 // getKafkaKeyValues extracts the task's document-ID fields from a Kafka key.
 func getKafkaKeyValues(documentIDFields []string, keyMap map[string]any) ([]interfaces.KeyValue, error) {
-	return extractKeyValues(documentIDFields, keyMap)
+	return local_index.ExtractKeyValues(documentIDFields, keyMap)
 }
 
 // buildTableName 由连接器根据原始表元数据生成 CDC 名称，不连接源数据库。

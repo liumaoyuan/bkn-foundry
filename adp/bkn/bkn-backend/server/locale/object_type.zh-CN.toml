@@ -226,6 +226,10 @@ InstanceDataSourceNotSupported = "对象类 {{.objectType}} 的数据来源类�
 InstanceNotWritable = "对象类 {{.objectType}} 的实例数据不在可写的 dataset 中。"
 InstanceExpectedPropertyMismatch = "期望值中的属性 {{.property}} 不在本次更新的属性列表中。"
 InstanceCreatePropertiesRequired = "创建实例时必须提供属性值。"
+InstanceResourceCategoryUnsupported = "对象类 {{.objectType}} 的数据来源资源类别 {{.category}} 不支持实例读写，仅支持 dataset 和 table。"
+InstancePrimaryKeyMetadataUnavailable = "对象类 {{.objectType}} 的数据来源表 {{.resource}} 没有主键元数据，无法写入实例。"
+InstanceWriteRejected = "对象类 {{.objectType}} 的数据来源拒绝了本次写入，请检查资源结构是否已变化。"
+InstanceDeleteRequestRequired = "删除实例时必须提供请求体。"
 
 [BknBackend.ObjectType.InstanceNotFound]
 Description = "对象实例不存在"
@@ -244,6 +248,7 @@ ErrorLink = ""
 InstanceDuplicated = "对象类 {{.objectType}} 按主键 {{.key}} 匹配到 {{.count}} 个实例，无法确定更新目标。"
 InstanceExists = "对象类 {{.objectType}} 下已存在主键为 {{.key}} 的实例，不能重复创建。"
 InstanceExpectedValueMismatch = "对象类 {{.objectType}} 的属性 {{.property}} 当前值为 {{.current}}，与期望值 {{.expected}} 不一致。"
+InstanceWriteConflict = "对象类 {{.objectType}} 的实例 {{.key}} 在写入时匹配到多行，无法确定目标。"
 
 [BknBackend.ObjectType.InternalError.UpdateInstancePropertyFailed]
 Description = "更新对象实例属性失败"
@@ -252,5 +257,10 @@ ErrorLink = ""
 
 [BknBackend.ObjectType.InternalError.CreateInstanceFailed]
 Description = "创建对象实例失败"
+Solution = "请重试该操作，若再次出现该错误请提交工单或联系技术支持工程师。"
+ErrorLink = ""
+
+[BknBackend.ObjectType.InternalError.DeleteInstanceFailed]
+Description = "删除对象实例失败"
 Solution = "请重试该操作，若再次出现该错误请提交工单或联系技术支持工程师。"
 ErrorLink = ""

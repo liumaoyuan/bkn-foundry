@@ -120,3 +120,31 @@ type ResourceValue struct {
 	ByteLength *int64 `json:"byte_length,omitempty"`
 	Data       any    `json:"data,omitempty"`
 }
+
+// TableRowCreateRequest inserts one row into a table resource.
+// Values are keyed by logical field name (Property.Name).
+type TableRowCreateRequest struct {
+	Values map[string]any `json:"values"`
+}
+
+// TableRowUpdateRequest updates one row selected by its complete primary key.
+// Identity and patch are keyed by logical field name; expected, when set, must
+// match the row read from the source before the write.
+type TableRowUpdateRequest struct {
+	Identity map[string]any `json:"identity"`
+	Patch    map[string]any `json:"patch"`
+	Expected map[string]any `json:"expected"`
+}
+
+// TableRowDeleteRequest deletes one row selected by its complete primary key.
+type TableRowDeleteRequest struct {
+	Identity map[string]any `json:"identity"`
+	Expected map[string]any `json:"expected"`
+}
+
+// TableRowWriteResult reports the affected rows and, for creates, the resolved
+// primary key values of the inserted row.
+type TableRowWriteResult struct {
+	AffectedRows int64          `json:"affected_rows"`
+	Identity     map[string]any `json:"identity,omitempty"`
+}

@@ -123,4 +123,13 @@ type VegaBackendAccess interface {
 
 	// DeleteDatasetDocumentsByQuery deletes documents by query condition from dataset
 	DeleteDatasetDocumentsByQuery(ctx context.Context, datasetID string, filterCondition map[string]any) error
+
+	// CreateTableRow inserts one row into a table resource's source database.
+	CreateTableRow(ctx context.Context, resourceID string, req *TableRowCreateRequest) (*TableRowWriteResult, error)
+
+	// UpdateTableRow updates one row selected by its complete primary-key identity.
+	UpdateTableRow(ctx context.Context, resourceID string, req *TableRowUpdateRequest) (*TableRowWriteResult, error)
+
+	// DeleteTableRow deletes one row selected by its complete primary-key identity.
+	DeleteTableRow(ctx context.Context, resourceID string, req *TableRowDeleteRequest) (*TableRowWriteResult, error)
 }

@@ -65,6 +65,7 @@ func Test_objectTypeService_UpdateObjectInstanceProperties(t *testing.T) {
 				[]string{interfaces.OPERATION_TYPE_MODIFY}).Return(nil)
 			ota.EXPECT().GetObjectTypeByID(gomock.Any(), gomock.Any(), "kn1", interfaces.MAIN_BRANCH, "ot1").
 				Return(instanceTestObjectType(), nil)
+			expectDatasetCapability(vbs)
 		}
 
 		Convey("Writes only the requested property into the mapped dataset field\n", func() {
@@ -112,6 +113,7 @@ func Test_objectTypeService_UpdateObjectInstanceProperties(t *testing.T) {
 			ota.EXPECT().CheckObjectTypeExistByID(gomock.Any(), "kn1", interfaces.MAIN_BRANCH, "ot1").Return("订单", true, nil)
 			ps.EXPECT().CheckPermission(gomock.Any(), gomock.Any(), []string{interfaces.OPERATION_TYPE_MODIFY}).Return(nil)
 			ota.EXPECT().GetObjectTypeByID(gomock.Any(), gomock.Any(), "kn1", interfaces.MAIN_BRANCH, "ot1").Return(objectType, nil)
+			expectDatasetCapability(vbs)
 
 			vbs.EXPECT().QueryResourceData(gomock.Any(), "dataset1", gomock.Any()).
 				DoAndReturn(func(_ context.Context, _ string, params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {

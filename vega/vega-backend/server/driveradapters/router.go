@@ -177,6 +177,11 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 			resources.PATCH("/:id/data/:docid", r.verifyJsonContentType(), r.PatchResourceDataDocByEx)
 			resources.GET("/:id/data/:docid", r.GetResourceDataDocByEx)
 			resources.DELETE("/:id/data/:docid", r.DeleteResourceDataByEx)
+
+			// Row writes go directly to a table resource's source database.
+			resources.POST("/:id/rows", r.verifyJsonContentType(), r.CreateTableRowByEx)
+			resources.PATCH("/:id/rows", r.verifyJsonContentType(), r.UpdateTableRowByEx)
+			resources.DELETE("/:id/rows", r.verifyJsonContentType(), r.DeleteTableRowByEx)
 		}
 
 		// DiscoverTask APIs - External
@@ -287,6 +292,11 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 			resources.PATCH("/:id/data/:docid", r.verifyJsonContentType(), r.PatchResourceDataDocByIn)
 			resources.GET("/:id/data/:docid", r.GetResourceDataDocByIn)
 			resources.DELETE("/:id/data/:docid", r.DeleteResourceDataByIn)
+
+			// Row writes go directly to a table resource's source database.
+			resources.POST("/:id/rows", r.verifyJsonContentType(), r.CreateTableRowByIn)
+			resources.PATCH("/:id/rows", r.verifyJsonContentType(), r.UpdateTableRowByIn)
+			resources.DELETE("/:id/rows", r.verifyJsonContentType(), r.DeleteTableRowByIn)
 		}
 
 		// DiscoverTask APIs - Internal

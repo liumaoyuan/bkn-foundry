@@ -99,15 +99,9 @@ func (ots *objectTypeService) UpdateObjectInstanceProperties(ctx context.Context
 		return nil, invalid("InstancePropertiesRequired", map[string]any{"objectType": objectTypeName})
 	}
 
-	dataSource := objectType.DataSource
-	if dataSource == nil || strings.TrimSpace(dataSource.ID) == "" ||
-		dataSource.Type != interfaces.DATA_SOURCE_TYPE_RESOURCE {
-		sourceType := ""
-		if dataSource != nil {
-			sourceType = dataSource.Type
-		}
-		return nil, invalid("InstanceDataSourceNotSupported",
-			map[string]any{"objectType": objectTypeName, "type": sourceType})
+	capability, err := ots.instanceCapability(ctx, knID, branch, objectType)
+	if err != nil {
+		return nil, err
 	}
 
 	properties := make(map[string]*interfaces.DataProperty, len(objectType.DataProperties))
@@ -155,6 +149,7 @@ func (ots *objectTypeService) UpdateObjectInstanceProperties(ctx context.Context
 
 	subConditions := make([]map[string]any, 0, len(objectType.PrimaryKeys))
 	primaryKeyParts := make([]string, 0, len(objectType.PrimaryKeys))
+	identity := make(map[string]any, len(objectType.PrimaryKeys))
 	for _, primaryKey := range objectType.PrimaryKeys {
 		value, present := request.PrimaryKeyValues[primaryKey]
 		if !present || isBlankInstanceValue(value) {
@@ -175,6 +170,7 @@ func (ots *objectTypeService) UpdateObjectInstanceProperties(ctx context.Context
 			"value_from": "const",
 		})
 		addOutputField(field)
+		identity[field] = normalized
 		primaryKeyParts = append(primaryKeyParts, fmt.Sprintf("%s=%v", primaryKey, value))
 	}
 	for key := range request.PrimaryKeyValues {
@@ -211,7 +207,7 @@ func (ots *objectTypeService) UpdateObjectInstanceProperties(ctx context.Context
 		filter = map[string]any{"operation": "and", "sub_conditions": subConditions}
 	}
 
-	response, err := ots.vbs.QueryResourceData(ctx, dataSource.ID, &interfaces.ResourceDataQueryParams{
+	response, err := ots.vbs.QueryResourceData(ctx, capability.DataSource.ID, &interfaces.ResourceDataQueryParams{
 		FilterCondition: filter,
 		Paging: interfaces.ResourceDataPagingRequest{
 			Mode:  "single",
@@ -241,10 +237,11 @@ func (ots *objectTypeService) UpdateObjectInstanceProperties(ctx context.Context
 
 	instance := response.Entries[0]
 	docID, _ := instance["_id"].(string)
-	if strings.TrimSpace(docID) == "" {
+	if capability.ResourceCategory == resourceCategoryDataset && strings.TrimSpace(docID) == "" {
 		return nil, invalid("InstanceNotWritable", map[string]any{"objectType": objectTypeName})
 	}
 
+	expectedSource := make(map[string]any, len(request.ExpectedCurrentValues))
 	for name, expected := range request.ExpectedCurrentValues {
 		property := properties[name]
 		current := instance[previousFields[name]]
@@ -256,25 +253,25 @@ func (ots *objectTypeService) UpdateObjectInstanceProperties(ctx context.Context
 				"expected":   formatInstanceValue(expected),
 			})
 		}
+		// The store compares against the raw stored values, so the expected value
+		// is normalized to the declared type just like the patch.
+		normalized, _ := normalizeInstanceValue(instancePropertyType(property), expected)
+		expectedSource[previousFields[name]] = normalized
 	}
 
-	if err := ots.vbs.PatchDatasetDocument(ctx, dataSource.ID, docID, patch); err != nil {
-		var statusErr *interfaces.VegaStatusError
-		switch {
-		case errors.As(err, &statusErr) && statusErr.HTTPStatus == http.StatusNotFound:
-			return nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_ObjectType_InstanceNotFound).
-				WithErrorDetails(instanceNotFoundDetail(ctx, "InstanceMissing", map[string]any{
-					"objectType": objectTypeName,
-					"key":        strings.Join(primaryKeyParts, "|"),
-				}))
-		case errors.As(err, &statusErr) && statusErr.HTTPStatus == http.StatusForbidden:
-			return nil, rest.NewHTTPError(ctx, http.StatusForbidden, rest.PublicError_Forbidden)
-		default:
-			span.RecordError(err)
-			return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
-				berrors.BknBackend_ObjectType_InternalError_UpdateInstancePropertyFailed).
-				WithErrorDetails(err.Error())
-		}
+	store, err := instanceStoreFor(ctx, ots.vbs, capability)
+	if err != nil {
+		return nil, err
+	}
+	instanceID, err := store.Update(ctx, capability, docID, identity, patch, expectedSource)
+	if err != nil {
+		span.RecordError(err)
+		return nil, ots.instanceWriteError(ctx, err, objectTypeName,
+			strings.Join(primaryKeyParts, "|"),
+			berrors.BknBackend_ObjectType_InternalError_UpdateInstancePropertyFailed)
+	}
+	if strings.TrimSpace(instanceID) != "" {
+		docID = instanceID
 	}
 
 	previousValues := make(map[string]any, len(request.Properties))
@@ -488,4 +485,40 @@ func formatInstanceValue(value any) string {
 		return "null"
 	}
 	return fmt.Sprint(value)
+}
+
+// instanceWriteError maps a store failure onto the instance API's status
+// semantics. vega-backend is the authority on the row: its 404, 409 and 403
+// mean the same thing here, while a 400 means the payload no longer matches the
+// resource (for example after a schema change) and must not be retried blindly.
+func (ots *objectTypeService) instanceWriteError(ctx context.Context, err error,
+	objectTypeName, key string, internalCode string) error {
+
+	if errors.Is(err, errInstanceDocumentIDUnavailable) {
+		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ObjectType_InvalidParameter).
+			WithErrorDetails(invalidParameterDetail(ctx, "InstanceNotWritable",
+				map[string]any{"objectType": objectTypeName}))
+	}
+	var statusErr *interfaces.VegaStatusError
+	if errors.As(err, &statusErr) {
+		switch statusErr.HTTPStatus {
+		case http.StatusNotFound:
+			return rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_ObjectType_InstanceNotFound).
+				WithErrorDetails(instanceNotFoundDetail(ctx, "InstanceMissing", map[string]any{
+					"objectType": objectTypeName, "key": key,
+				}))
+		case http.StatusConflict:
+			return rest.NewHTTPError(ctx, http.StatusConflict, berrors.BknBackend_ObjectType_InstanceConflict).
+				WithErrorDetails(instanceConflictDetail(ctx, "InstanceWriteConflict", map[string]any{
+					"objectType": objectTypeName, "key": key,
+				}))
+		case http.StatusForbidden:
+			return rest.NewHTTPError(ctx, http.StatusForbidden, rest.PublicError_Forbidden)
+		case http.StatusBadRequest:
+			return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ObjectType_InvalidParameter).
+				WithErrorDetails(invalidParameterDetail(ctx, "InstanceWriteRejected",
+					map[string]any{"objectType": objectTypeName}))
+		}
+	}
+	return rest.NewHTTPError(ctx, http.StatusInternalServerError, internalCode).WithErrorDetails(err.Error())
 }

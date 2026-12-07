@@ -1564,10 +1564,14 @@ paths:
         agent tool calls: a run tool returns a result, and the result is written into an instance
         property. The instance is selected by primary-key values, never by a storage document ID.
 
-        Requires effective `modify` on `object_type:{kn_id}/{ot_id}`; the dataset write is
-        authorized separately by vega-backend with `data_write` on the backing resource. The
-        object type must be resource-backed and every written property must map to a dataset
-        field; primary keys cannot be updated.
+        Requires effective `modify` on `object_type:{kn_id}/{ot_id}`; the write is authorized
+        separately by vega-backend with `data_write` on the backing resource. The object type must
+        be backed by a resource of category `dataset` or `table`; every written property must map
+        to a resource field; primary keys cannot be updated.
+
+        For a `table` resource the update is applied directly to the source database, restricted
+        to the non-primary-key properties the object type declares. A table resource must expose
+        primary-key metadata, otherwise the request returns 400 before any write is issued.
 
         The body carries no document ID: the server resolves it from the primary key. A primary
         key that matches no instance returns 404 and never creates one; a primary key that
@@ -1639,7 +1643,7 @@ paths:
                 type: object
                 properties:
                   instance_id:
-                    description: Storage document ID of the written instance.
+                    description: Dataset document ID of the written instance. Empty for a table resource.
                     type: string
                   primary_key_values:
                     description: Primary-key values that selected the instance.
@@ -1656,8 +1660,9 @@ paths:
         "400":
           description: |
             Invalid request, such as an empty properties map, a missing or unknown primary key,
-            an unknown property, an attempt to update a primary key, an object type that is not
-            resource-backed, or an instance without a writable document ID.
+            an unknown property, an attempt to update a primary key, an object type whose resource
+            category is neither dataset nor table, a table resource without primary-key metadata,
+            or an instance without a writable document ID.
           content:
             application/json:
               schema:
@@ -1665,11 +1670,208 @@ paths:
         "401":
           description: Unauthorized
         "403":
-          description: The caller lacks modify on the object type, or vega-backend refused data_write on the dataset.
+          description: The caller lacks modify on the object type, or vega-backend refused data_write on the backing resource.
         "404":
           description: The object type or the selected instance does not exist.
         "409":
           description: The primary key matched multiple instances, or an expected current value no longer matches.
+    post:
+      tags:
+        - ObjectType
+      summary: Create one object instance
+      operationId: createObjectInstance
+      description: |
+        Creates exactly one instance of an object type. Intended for agent tool calls only; the
+        route is internal and is not exposed externally.
+
+        Requires effective `modify` on `object_type:{kn_id}/{ot_id}`; the write is authorized
+        separately by vega-backend with `data_write` on the backing resource. The object type must
+        be backed by a resource of category `dataset` or `table`.
+
+        Every primary key must be supplied. An instance whose primary key already exists is
+        refused with 409 rather than overwritten. A `table` resource is written directly to the
+        source database and must expose primary-key metadata, otherwise the request returns 400
+        before any write is issued.
+      security: []
+      parameters:
+        - name: kn_id
+          description: Business knowledge network ID
+          schema:
+            type: string
+          in: path
+          required: true
+        - name: ot_id
+          description: Object type ID
+          schema:
+            type: string
+          in: path
+          required: true
+        - name: branch
+          description: Branch. Defaults to the body's branch, then to main.
+          schema:
+            type: string
+          in: query
+        - name: X-Account-ID
+          description: Internal caller account ID. Used instead of an OAuth bearer token.
+          schema:
+            type: string
+          in: header
+        - name: X-Account-Type
+          description: Internal caller account type.
+          schema:
+            type: string
+          in: header
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - properties
+              properties:
+                branch:
+                  description: Branch. Overrides the branch query parameter when both are present.
+                  type: string
+                properties:
+                  description: Property name to value. Keys are object-model property names. Every primary key must be present.
+                  type: object
+                  additionalProperties: true
+      responses:
+        "201":
+          description: The instance was created.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  instance_id:
+                    description: Dataset document ID of the new instance. Empty for a table resource.
+                    type: string
+                  primary_key_values:
+                    description: Normalized primary-key values of the new instance.
+                    type: object
+                    additionalProperties: true
+                  properties:
+                    description: Written values after normalization to their declared types.
+                    type: object
+                    additionalProperties: true
+        "400":
+          description: |
+            Invalid request, such as an empty properties map, a missing or unknown primary key, an
+            unknown property, an object type whose resource category is neither dataset nor table,
+            or a table resource without primary-key metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+        "403":
+          description: The caller lacks modify on the object type, or vega-backend refused data_write on the backing resource.
+        "404":
+          description: The object type does not exist.
+        "409":
+          description: An instance with the same primary key already exists.
+    delete:
+      tags:
+        - ObjectType
+      summary: Delete one object instance
+      operationId: deleteObjectInstance
+      description: |
+        Physically deletes exactly one instance selected by its complete primary key. Intended for
+        agent tool calls only; the route is internal and is not exposed externally. There is no
+        batch or condition-based delete.
+
+        Requires effective `modify` on `object_type:{kn_id}/{ot_id}`; the write is authorized
+        separately by vega-backend with `data_write` on the backing resource. A primary key that
+        matches no instance returns 404; a primary key that matches more than one row returns 409
+        and nothing is deleted.
+
+        `expected_current_values`, when supplied, is a best-effort concurrency guard: if the
+        stored value differs, the request returns 409 without deleting. For a `table` resource
+        the values are also re-checked by vega-backend at write time.
+      security: []
+      parameters:
+        - name: kn_id
+          description: Business knowledge network ID
+          schema:
+            type: string
+          in: path
+          required: true
+        - name: ot_id
+          description: Object type ID
+          schema:
+            type: string
+          in: path
+          required: true
+        - name: branch
+          description: Branch. Defaults to the body's branch, then to main.
+          schema:
+            type: string
+          in: query
+        - name: X-Account-ID
+          description: Internal caller account ID. Used instead of an OAuth bearer token.
+          schema:
+            type: string
+          in: header
+        - name: X-Account-Type
+          description: Internal caller account type.
+          schema:
+            type: string
+          in: header
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - primary_key_values
+              properties:
+                branch:
+                  description: Branch. Overrides the branch query parameter when both are present.
+                  type: string
+                primary_key_values:
+                  description: Primary-key property name to value. Every primary key of the object type must be present.
+                  type: object
+                  additionalProperties: true
+                expected_current_values:
+                  description: Best-effort concurrency guard. Any listed property must still hold the expected value.
+                  type: object
+                  additionalProperties: true
+      responses:
+        "200":
+          description: The instance was deleted.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  instance_id:
+                    description: Dataset document ID of the deleted instance. Empty for a table resource.
+                    type: string
+                  primary_key_values:
+                    description: Primary-key values that selected the instance.
+                    type: object
+                    additionalProperties: true
+        "400":
+          description: |
+            Invalid request, such as a missing or unknown primary key, an unknown property, an
+            object type whose resource category is neither dataset nor table, or a table resource
+            without primary-key metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+        "403":
+          description: The caller lacks modify on the object type, or vega-backend refused data_write on the backing resource.
+        "404":
+          description: The object type or the selected instance does not exist.
+        "409":
+          description: The primary key matched multiple rows, or an expected current value no longer matches.
   /api/bkn-backend/v1/knowledge-networks/{kn_id}/object-types/{ob_id}/data_properties/{property_names}:
     put:
       description: Requires effective `modify` on `object_type:{kn_id}/{ob_id}`. Before the write, `strict_mode` controls request validation for vector-index embedding-model dependencies; it never bypasses authorization.

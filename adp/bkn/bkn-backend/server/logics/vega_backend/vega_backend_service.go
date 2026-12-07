@@ -86,3 +86,18 @@ func (vbs *vegaBackendService) DeleteDatasetDocumentByID(ctx context.Context, da
 func (vbs *vegaBackendService) DeleteDatasetDocumentsByQuery(ctx context.Context, datasetID string, filterCondition map[string]any) error {
 	return vbs.vba.DeleteDatasetDocumentsByQuery(ctx, datasetID, filterCondition)
 }
+
+func (vbs *vegaBackendService) CreateTableRow(ctx context.Context, resourceID string,
+	req *interfaces.TableRowCreateRequest) (*interfaces.TableRowWriteResult, error) {
+	return vbs.vba.CreateTableRow(ctx, resourceID, req)
+}
+
+func (vbs *vegaBackendService) UpdateTableRow(ctx context.Context, resourceID string,
+	req *interfaces.TableRowUpdateRequest) (*interfaces.TableRowWriteResult, error) {
+	return vbs.vba.UpdateTableRow(ctx, resourceID, req)
+}
+
+func (vbs *vegaBackendService) DeleteTableRow(ctx context.Context, resourceID string,
+	req *interfaces.TableRowDeleteRequest) (*interfaces.TableRowWriteResult, error) {
+	return vbs.vba.DeleteTableRow(ctx, resourceID, req)
+}

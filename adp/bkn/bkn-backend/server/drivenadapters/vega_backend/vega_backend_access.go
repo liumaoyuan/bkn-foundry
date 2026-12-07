@@ -7,9 +7,11 @@
 package vega_backend
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -19,7 +21,9 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/oteltrace"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/rest"
+	"go.opentelemetry.io/otel"
 	attr "go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common"
@@ -35,16 +39,20 @@ var (
 type vegaBackendAccess struct {
 	appSetting *common.AppSetting
 	httpClient rest.HTTPClient
-	baseUrl    string
+	// rowWriteClient sends DELETE requests that carry a JSON body, which the
+	// shared rest.HTTPClient does not support.
+	rowWriteClient *http.Client
+	baseUrl        string
 }
 
 // NewVegaBackendAccess creates a new vega-backend access instance
 func NewVegaBackendAccess(appSetting *common.AppSetting) interfaces.VegaBackendAccess {
 	vbAccessOnce.Do(func() {
 		vbAccess = &vegaBackendAccess{
-			appSetting: appSetting,
-			httpClient: common.NewHTTPClient(),
-			baseUrl:    appSetting.VegaBackendUrl,
+			appSetting:     appSetting,
+			httpClient:     common.NewHTTPClient(),
+			rowWriteClient: rest.NewRawHTTPClientWithOptions(rest.HttpClientOptions{TimeOut: 900}),
+			baseUrl:        appSetting.VegaBackendUrl,
 		}
 	})
 
@@ -883,4 +891,119 @@ func (vba *vegaBackendAccess) rawQuery(ctx context.Context, span trace.Span, hea
 
 	oteltrace.AddHttpAttrs4Ok(span, respCode)
 	return &response, nil
+}
+
+// CreateTableRow inserts one row through vega-backend's internal row-write
+// route. The row lands in the table resource's source database.
+func (vba *vegaBackendAccess) CreateTableRow(ctx context.Context, resourceID string,
+	req *interfaces.TableRowCreateRequest) (*interfaces.TableRowWriteResult, error) {
+	return vba.tableRowWrite(ctx, "CreateTableRow", http.MethodPost, resourceID, req, http.StatusCreated)
+}
+
+// UpdateTableRow updates one row selected by its complete primary-key identity.
+func (vba *vegaBackendAccess) UpdateTableRow(ctx context.Context, resourceID string,
+	req *interfaces.TableRowUpdateRequest) (*interfaces.TableRowWriteResult, error) {
+	return vba.tableRowWrite(ctx, "UpdateTableRow", http.MethodPatch, resourceID, req, http.StatusOK)
+}
+
+// DeleteTableRow deletes one row selected by its complete primary-key identity.
+func (vba *vegaBackendAccess) DeleteTableRow(ctx context.Context, resourceID string,
+	req *interfaces.TableRowDeleteRequest) (*interfaces.TableRowWriteResult, error) {
+	return vba.tableRowWrite(ctx, "DeleteTableRow", http.MethodDelete, resourceID, req, http.StatusOK)
+}
+
+func (vba *vegaBackendAccess) tableRowWrite(ctx context.Context, operation, method, resourceID string,
+	payload any, successStatus int) (*interfaces.TableRowWriteResult, error) {
+
+	ctx, span := oteltrace.StartNamedClientSpan(ctx, "driven layer: "+operation)
+	defer span.End()
+
+	span.SetAttributes(attr.Key("resource_id").String(resourceID))
+	httpURL := fmt.Sprintf("%s/resources/%s/rows", vba.baseUrl, url.PathEscape(resourceID))
+	oteltrace.AddAttrs4InternalHttp(span, oteltrace.TraceAttrs{
+		HttpUrl:         httpURL,
+		HttpMethod:      method,
+		HttpContentType: rest.ContentTypeJson,
+	})
+
+	respCode, respData, err := vba.doRowWrite(ctx, method, httpURL,
+		vba.buildDatasetDataHeaders(ctx, resourceID), payload)
+	logger.Debugf("%s finished, resource_id is [%s], response code is [%d], %s",
+		operation, resourceID, respCode, common.SafeErrorSummary(err))
+	if err != nil {
+		safeErr := fmt.Errorf("vega dependency request failed")
+		common.LogSafeError(ctx, operation+" failed: "+common.SafeErrorSummary(err), safeErr)
+		oteltrace.AddHttpAttrs4Error(span, respCode, "InternalError", "Http row write failed")
+		return nil, safeErr
+	}
+	if respCode != successStatus {
+		statusErr := &interfaces.VegaStatusError{Operation: operation, HTTPStatus: respCode}
+		common.LogSafeError(ctx, operation+" failed", statusErr)
+		logger.Debugf("%s response: %s", operation, common.SafeTextSummary("response", string(respData)))
+		oteltrace.AddHttpAttrs4Error(span, respCode, "InternalError", "Http row write status is unexpected")
+		return nil, statusErr
+	}
+
+	result := &interfaces.TableRowWriteResult{}
+	if len(respData) > 0 {
+		if err := vegaResponseJSON.Unmarshal(respData, result); err != nil {
+			common.LogSafeError(ctx, "Failed to unmarshal "+operation+" response", err)
+			oteltrace.AddHttpAttrs4Error(span, respCode, "InternalError", "Unmarshal row write response failed")
+			return nil, fmt.Errorf("failed to unmarshal %s response: %v", operation, err)
+		}
+	}
+
+	oteltrace.AddHttpAttrs4Ok(span, respCode)
+	return result, nil
+}
+
+// doRowWrite dispatches through the shared HTTP client where it can. DELETE
+// carries its identity and expected values in a JSON body, which the shared
+// client does not support, so it goes through the raw client instead.
+func (vba *vegaBackendAccess) doRowWrite(ctx context.Context, method, httpURL string,
+	headers map[string]string, payload any) (int, []byte, error) {
+
+	switch method {
+	case http.MethodPost:
+		return vba.httpClient.PostNoUnmarshal(ctx, httpURL, headers, payload)
+	case http.MethodPatch:
+		return vba.httpClient.PatchNoUnmarshal(ctx, httpURL, headers, payload)
+	case http.MethodDelete:
+		return vba.deleteWithBody(ctx, httpURL, headers, payload)
+	default:
+		return 0, nil, fmt.Errorf("unsupported row write method %s", method)
+	}
+}
+
+func (vba *vegaBackendAccess) deleteWithBody(ctx context.Context, httpURL string,
+	headers map[string]string, payload any) (int, []byte, error) {
+
+	body, err := sonic.Marshal(payload)
+	if err != nil {
+		return 0, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, httpURL, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
+
+	resp, err := vba.rowWriteClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			logger.Error(closeErr.Error())
+		}
+	}()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, respBody, nil
 }

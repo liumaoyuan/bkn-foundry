@@ -6,6 +6,8 @@
 
 package interfaces
 
+import "strings"
+
 const (
 	ResourceCategoryTable       string = "table"
 	ResourceCategoryFile        string = "file"
@@ -191,6 +193,59 @@ type ResourceIndexConfig struct {
 	DefaultKeywordIgnoreAbove *int   `json:"default_keyword_ignore_above,omitempty"`
 	DefaultFulltextAnalyzer   string `json:"default_fulltext_analyzer,omitempty"`
 	DefaultEmbeddingModel     string `json:"default_embedding_model,omitempty"`
+}
+
+// ResolvePrimaryKeyFields returns the ordered primary key field names used by
+// row writes and local-index document identities. IndexConfig keeps logical
+// property names; discovered SourceMetadata keeps source column names. The
+// flag is false when the resource exposes no usable key metadata.
+func ResolvePrimaryKeyFields(resource *Resource) ([]string, bool) {
+	if resource == nil {
+		return nil, false
+	}
+	if resource.IndexConfig != nil {
+		if names := uniqueNonEmptyNames(resource.IndexConfig.PrimaryKeyFields); len(names) > 0 {
+			return names, true
+		}
+	}
+	if resource.SourceMetadata == nil {
+		return nil, false
+	}
+
+	switch keys := resource.SourceMetadata["primary_keys"].(type) {
+	case []string:
+		if names := uniqueNonEmptyNames(keys); len(names) > 0 {
+			return names, true
+		}
+	case []any:
+		names := make([]string, 0, len(keys))
+		for _, key := range keys {
+			if text, ok := key.(string); ok {
+				names = append(names, text)
+			}
+		}
+		if names = uniqueNonEmptyNames(names); len(names) > 0 {
+			return names, true
+		}
+	}
+	return nil, false
+}
+
+func uniqueNonEmptyNames(names []string) []string {
+	seen := make(map[string]struct{}, len(names))
+	result := make([]string, 0, len(names))
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if _, exists := seen[name]; exists {
+			continue
+		}
+		seen[name] = struct{}{}
+		result = append(result, name)
+	}
+	return result
 }
 
 // ResourcesQueryParams holds resource list query parameters.

@@ -57,6 +57,10 @@ type objectTypeService struct {
 	vbs        interfaces.VegaBackendService
 	// kpr overrides the registered knowledge-network proxy resolver; tests set it directly.
 	kpr interfaces.KNProxyBindingResolver
+	// instanceCapMu guards the lazily built per-object-type instance capability
+	// cache. See instance_capability.go.
+	instanceCapMu    sync.RWMutex
+	instanceCapCache map[string]instanceCapabilityEntry
 }
 
 // registeredKNProxyResolver holds the knowledge-network service, which owns the proxy mapping.
@@ -1257,6 +1261,7 @@ func (ots *objectTypeService) updateObjectType(ctx context.Context, tx *sql.Tx,
 			WithErrorDetails(err.Error())
 	}
 
+	ots.InvalidateInstanceCapability(objectType.KNID, objectType.Branch, objectType.OTID)
 	span.SetStatus(codes.Ok, "")
 	return nil
 }
@@ -1359,6 +1364,7 @@ func (ots *objectTypeService) UpdateDataProperties(ctx context.Context,
 			WithErrorDetails(err.Error())
 	}
 
+	ots.InvalidateInstanceCapability(objectType.KNID, objectType.Branch, objectType.OTID)
 	span.SetStatus(codes.Ok, "")
 	return nil
 }
@@ -1507,6 +1513,9 @@ func (ots *objectTypeService) DeleteObjectTypesByIDs(ctx context.Context, tx *sq
 		knID, branch, otIDs, rowsAffect)
 	permission.TrackKNChildAuthorizationCleanup(ctx,
 		interfaces.RESOURCE_TYPE_OBJECT_TYPE, knID, otIDs)
+	for _, otID := range otIDs {
+		ots.InvalidateInstanceCapability(knID, branch, otID)
+	}
 
 	span.SetStatus(codes.Ok, "")
 	return nil
@@ -1552,6 +1561,7 @@ func (ots *objectTypeService) DeleteObjectTypesByKnID(ctx context.Context, tx *s
 		knID, branch, rowsAffect)
 	permission.TrackKNChildAuthorizationCleanup(ctx,
 		interfaces.RESOURCE_TYPE_OBJECT_TYPE, knID, otIDs)
+	ots.invalidateInstanceCapabilities(knID, branch)
 	span.SetStatus(codes.Ok, "")
 	return nil
 }

@@ -565,6 +565,163 @@ func (r *restHandler) deleteResourceData(c *gin.Context, visitor hydra.Visitor, 
 	rest.ReplyOK(c, http.StatusNoContent, nil)
 }
 
+// =========================== POST/PATCH/DELETE /resources/:id/rows ===========================
+
+// CreateTableRowByEx handles POST /api/vega-backend/v1/resources/:id/rows (External).
+// Inserts one row into a table resource; the write goes directly to the source database.
+func (r *restHandler) CreateTableRowByEx(c *gin.Context) {
+	visitor, err := r.verifyOAuth(rest.GetLanguageCtx(c), c)
+	if err != nil {
+		return
+	}
+	r.createTableRow(c, visitor, false)
+}
+
+// CreateTableRowByIn handles POST /api/vega-backend/in/v1/resources/:id/rows (Internal).
+func (r *restHandler) CreateTableRowByIn(c *gin.Context) {
+	visitor := visitor.GenerateVisitor(c)
+	// The internal network /in/ is the S2S boundary within the cluster: mark S2S to allow per-account authentication for internal infrastructure resources by default.
+	r.createTableRow(c, visitor, true)
+}
+
+// createTableRow inserts one row. When s2sInternal is true (only for /in/ internal network endpoints),
+// Skip the per-account view_detail check for internal directory resources.
+func (r *restHandler) createTableRow(c *gin.Context, visitor hydra.Visitor, s2sInternal bool) {
+	ctx, span := r.tableRowWriteContext(c, visitor, s2sInternal)
+	defer span.End()
+
+	var request interfaces.TableRowCreateRequest
+	if !bindTableRowRequest(c, ctx, span, &request) {
+		return
+	}
+
+	result, err := r.rds.CreateTableRow(ctx, c.Param("id"), &request)
+	if err != nil {
+		replyTableRowWriteError(c, ctx, span, err, verrors.VegaBackend_Resource_InternalError_CreateFailed)
+		return
+	}
+
+	logger.Debug("Handler createTableRow Success")
+	oteltrace.AddHttpAttrs4Ok(span, http.StatusCreated)
+	rest.ReplyOK(c, http.StatusCreated, result)
+}
+
+// UpdateTableRowByEx handles PATCH /api/vega-backend/v1/resources/:id/rows (External).
+// Updates one row selected by its complete primary key.
+func (r *restHandler) UpdateTableRowByEx(c *gin.Context) {
+	visitor, err := r.verifyOAuth(rest.GetLanguageCtx(c), c)
+	if err != nil {
+		return
+	}
+	r.updateTableRow(c, visitor, false)
+}
+
+// UpdateTableRowByIn handles PATCH /api/vega-backend/in/v1/resources/:id/rows (Internal).
+func (r *restHandler) UpdateTableRowByIn(c *gin.Context) {
+	visitor := visitor.GenerateVisitor(c)
+	// The internal network /in/ is the S2S boundary within the cluster: mark S2S to allow per-account authentication for internal infrastructure resources by default.
+	r.updateTableRow(c, visitor, true)
+}
+
+// updateTableRow updates one row. When s2sInternal is true (only for /in/ internal network endpoints),
+// Skip the per-account view_detail check for internal directory resources.
+func (r *restHandler) updateTableRow(c *gin.Context, visitor hydra.Visitor, s2sInternal bool) {
+	ctx, span := r.tableRowWriteContext(c, visitor, s2sInternal)
+	defer span.End()
+
+	var request interfaces.TableRowUpdateRequest
+	if !bindTableRowRequest(c, ctx, span, &request) {
+		return
+	}
+
+	result, err := r.rds.UpdateTableRow(ctx, c.Param("id"), &request)
+	if err != nil {
+		replyTableRowWriteError(c, ctx, span, err, verrors.VegaBackend_Resource_InternalError_UpdateFailed)
+		return
+	}
+
+	logger.Debug("Handler updateTableRow Success")
+	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
+	rest.ReplyOK(c, http.StatusOK, result)
+}
+
+// DeleteTableRowByEx handles DELETE /api/vega-backend/v1/resources/:id/rows (External).
+// Deletes one row selected by its complete primary key.
+func (r *restHandler) DeleteTableRowByEx(c *gin.Context) {
+	visitor, err := r.verifyOAuth(rest.GetLanguageCtx(c), c)
+	if err != nil {
+		return
+	}
+	r.deleteTableRow(c, visitor, false)
+}
+
+// DeleteTableRowByIn handles DELETE /api/vega-backend/in/v1/resources/:id/rows (Internal).
+func (r *restHandler) DeleteTableRowByIn(c *gin.Context) {
+	visitor := visitor.GenerateVisitor(c)
+	// The internal network /in/ is the S2S boundary within the cluster: mark S2S to allow per-account authentication for internal infrastructure resources by default.
+	r.deleteTableRow(c, visitor, true)
+}
+
+// deleteTableRow deletes one row. When s2sInternal is true (only for /in/ internal network endpoints),
+// Skip the per-account view_detail check for internal directory resources.
+func (r *restHandler) deleteTableRow(c *gin.Context, visitor hydra.Visitor, s2sInternal bool) {
+	ctx, span := r.tableRowWriteContext(c, visitor, s2sInternal)
+	defer span.End()
+
+	var request interfaces.TableRowDeleteRequest
+	if !bindTableRowRequest(c, ctx, span, &request) {
+		return
+	}
+
+	result, err := r.rds.DeleteTableRow(ctx, c.Param("id"), &request)
+	if err != nil {
+		replyTableRowWriteError(c, ctx, span, err, verrors.VegaBackend_Resource_InternalError_DeleteFailed)
+		return
+	}
+
+	logger.Debug("Handler deleteTableRow Success")
+	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
+	rest.ReplyOK(c, http.StatusOK, result)
+}
+
+// tableRowWriteContext starts the request span and installs the visitor identity
+// used by permission checks and auditing.
+func (r *restHandler) tableRowWriteContext(c *gin.Context, visitor hydra.Visitor,
+	s2sInternal bool) (context.Context, trace.Span) {
+	ctx, span := oteltrace.StartServerSpan(c)
+
+	accountInfo := interfaces.AccountInfo{ID: visitor.ID, Type: string(visitor.Type)}
+	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
+	if s2sInternal {
+		ctx = interfaces.WithS2SInternalAccess(ctx)
+	}
+	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
+	return ctx, span
+}
+
+// bindTableRowRequest decodes a row-write request body. A malformed body never
+// reaches the service, so no SQL is emitted.
+func bindTableRowRequest(c *gin.Context, ctx context.Context, span trace.Span, request any) bool {
+	if err := common.BindPreciseJSON(c.Request.Body, request); err != nil {
+		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).
+			WithErrorDetails(err.Error())
+		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		rest.ReplyError(c, httpErr)
+		return false
+	}
+	return true
+}
+
+// replyTableRowWriteError maps row-write failures to the response. The service
+// already classifies typed row-write errors; everything else becomes the
+// caller-provided internal error code.
+func replyTableRowWriteError(c *gin.Context, ctx context.Context, span trace.Span,
+	err error, internalErrorCode string) {
+	httpErr := httpErrorOrInternal(ctx, err, internalErrorCode)
+	oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+	rest.ReplyError(c, httpErr)
+}
+
 // =========================== helpers ===========================
 
 // requireDatasetResource loads resource by id and verifies it exists with category=dataset.

@@ -27,6 +27,9 @@ const (
 	VegaBackend_InvalidParameter_OrderBy                    = "VegaBackend.InvalidParameter.OrderBy"
 	VegaBackend_InvalidParameter_Having                     = "VegaBackend.InvalidParameter.Having"
 	VegaBackend_InvalidParameter_CalendarInterval           = "VegaBackend.InvalidParameter.CalendarInterval"
+	VegaBackend_Resource_RowWrite_InvalidPayload            = "VegaBackend.Resource.RowWrite.InvalidPayload"
+	VegaBackend_Resource_RowWrite_PrimaryKeyUnavailable     = "VegaBackend.Resource.RowWrite.PrimaryKeyUnavailable"
+	VegaBackend_Resource_RowWrite_UnsupportedConnector      = "VegaBackend.Resource.RowWrite.UnsupportedConnector"
 
 	// 403 Forbidden (source database privilege)
 	VegaBackend_Resource_SourceReadForbidden = "VegaBackend.Resource.SourceReadForbidden"
@@ -34,6 +37,7 @@ const (
 	// 404 Not Found
 	VegaBackend_Resource_NotFound        = "VegaBackend.Resource.NotFound"
 	VegaBackend_Resource_CatalogNotFound = "VegaBackend.Resource.CatalogNotFound"
+	VegaBackend_Resource_RowNotFound     = "VegaBackend.Resource.RowNotFound"
 
 	// 409 Conflict (Naming Conflict/State Conflict)
 	VegaBackend_Resource_NameExists             = "VegaBackend.Resource.NameExists"
@@ -46,6 +50,7 @@ const (
 	VegaBackend_Resource_EnabledFieldNotAllowed = "VegaBackend.Resource.EnabledFieldNotAllowed"
 	VegaBackend_Resource_UpdateConflict         = "VegaBackend.Resource.UpdateConflict"
 	VegaBackend_Resource_DeleteConflict         = "VegaBackend.Resource.DeleteConflict"
+	VegaBackend_Resource_RowConflict            = "VegaBackend.Resource.RowConflict"
 
 	// 500 Internal Server Error
 	VegaBackend_Resource_InternalError                       = "VegaBackend.Resource.InternalError"
@@ -77,6 +82,9 @@ var ResourceErrCodeList = []string{
 	VegaBackend_InvalidParameter_OrderBy,
 	VegaBackend_InvalidParameter_Having,
 	VegaBackend_InvalidParameter_CalendarInterval,
+	VegaBackend_Resource_RowWrite_InvalidPayload,
+	VegaBackend_Resource_RowWrite_PrimaryKeyUnavailable,
+	VegaBackend_Resource_RowWrite_UnsupportedConnector,
 
 	// 403 Forbidden (source database privilege)
 	VegaBackend_Resource_SourceReadForbidden,
@@ -84,6 +92,7 @@ var ResourceErrCodeList = []string{
 	// 404 Not Found
 	VegaBackend_Resource_NotFound,
 	VegaBackend_Resource_CatalogNotFound,
+	VegaBackend_Resource_RowNotFound,
 
 	// 409 Conflict (Naming Conflict/State Conflict)
 	VegaBackend_Resource_NameExists,
@@ -96,6 +105,7 @@ var ResourceErrCodeList = []string{
 	VegaBackend_Resource_EnabledFieldNotAllowed,
 	VegaBackend_Resource_UpdateConflict,
 	VegaBackend_Resource_DeleteConflict,
+	VegaBackend_Resource_RowConflict,
 
 	// 500 Internal Server Error
 	VegaBackend_Resource_InternalError,

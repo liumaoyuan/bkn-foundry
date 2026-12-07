@@ -448,24 +448,24 @@ func (bbw *batchBuildWorker) executeBuild(ctx context.Context, catalog *interfac
 		if readRows > 0 {
 			// Update lastBatchKeyValues with the last values in this batch
 			lastItem := result.Entries[readRows-1]
-			lastBatchKeyValues, err = extractKeyValues(effectiveCursorFields, lastItem)
+			lastBatchKeyValues, err = local_index.ExtractKeyValues(effectiveCursorFields, lastItem)
 			if err != nil {
 				return fmt.Errorf("extract cursor key values: %w", err)
 			}
 			indexDocuments := make(map[string]map[string]any, readRows)
 			for _, doc := range result.Entries {
-				keyValues, err := extractKeyValues(primaryKeyFields, doc)
+				keyValues, err := local_index.ExtractKeyValues(primaryKeyFields, doc)
 				if err != nil {
 					return err
 				}
-				docID, err := generateDocumentID(keyValues)
+				docID, err := local_index.GenerateDocumentID(keyValues)
 				if err != nil {
 					return err
 				}
 				if _, exists := indexDocuments[docID]; exists {
 					return fmt.Errorf("build document ID: duplicate primary key values %q", docID)
 				}
-				if err := normalizeBuildDocumentFields(doc, resource.SchemaDefinition, nil); err != nil {
+				if err := local_index.NormalizeDocumentFields(doc, resource.SchemaDefinition, nil); err != nil {
 					return fmt.Errorf("normalize document for local index: %w", err)
 				}
 				indexDocuments[docID] = doc

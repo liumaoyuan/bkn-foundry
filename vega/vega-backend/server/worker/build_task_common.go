@@ -8,16 +8,12 @@ package worker
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 
-	"github.com/bytedance/sonic"
 	"github.com/mohae/deepcopy"
 
-	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 	resourcelogic "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/resource"
 )
@@ -39,99 +35,6 @@ func parseBuildIndexName(indexName string) (resourceID, buildTaskID string, ok b
 		return "", "", false
 	}
 	return parts[0], parts[1], true
-}
-
-// generateDocumentID builds a document ID from ordered build-key values.
-func generateDocumentID(keys []interfaces.KeyValue) (string, error) {
-	if len(keys) == 0 {
-		return "", fmt.Errorf("build document ID: no build key fields")
-	}
-
-	for _, key := range keys {
-		if key.Value == nil {
-			return "", fmt.Errorf("build document ID: build key field %q is null", key.Key)
-		}
-		if stringValue, ok := key.Value.(string); ok && stringValue == "" {
-			return "", fmt.Errorf("build document ID: build key field %q is empty", key.Key)
-		}
-	}
-
-	serialized, err := sonic.Marshal(keys)
-	if err != nil {
-		return "", fmt.Errorf("marshal build key values: %w", err)
-	}
-	sum := sha256.Sum256(serialized)
-	return hex.EncodeToString(sum[:]), nil
-}
-
-func extractKeyValues(fields []string, document map[string]any) ([]interfaces.KeyValue, error) {
-	if document == nil {
-		return nil, fmt.Errorf("build document ID: document is required")
-	}
-
-	values := make([]interfaces.KeyValue, 0, len(fields))
-	for _, field := range fields {
-		value, exists := document[field]
-		if !exists {
-			return nil, fmt.Errorf("build document ID: build key field %q is missing", field)
-		}
-		values = append(values, interfaces.KeyValue{Key: field, Value: value})
-	}
-	return values, nil
-}
-
-// normalizeBuildDocumentFields 规范源端 JSON、日历日期与日内时间，不套用 HTTP 过滤输入的接受集。
-// sourceTypes 来自 CDC 消息 schema；缺失逻辑类型时不猜测数字的时间单位。
-func normalizeBuildDocumentFields(document map[string]any, properties []*interfaces.Property, sourceTypes map[string]string) error {
-	for _, property := range properties {
-		if property == nil || (property.Type != interfaces.DataType_Json && property.Type != interfaces.DataType_Time && property.Type != interfaces.DataType_Date) {
-			continue
-		}
-		value, exists := document[property.Name]
-		if !exists || value == nil {
-			continue
-		}
-
-		if property.Type == interfaces.DataType_Time || property.Type == interfaces.DataType_Date {
-			logicalType := sourceTypes[property.Name]
-			if logicalType == "" {
-				logicalType = sourceTypes[property.OriginalName]
-			}
-			document[property.Name] = normalizeBuildTemporalValue(property.Type, value, logicalType)
-		} else {
-			normalized, err := normalizeJSONValue(value)
-			if err != nil {
-				return fmt.Errorf("JSON field %q: %w", property.Name, err)
-			}
-			document[property.Name] = normalized
-		}
-	}
-	return nil
-}
-
-// normalizeJSONValue 解析数据库返回的 JSON 文本或字节，也接受已解码的 JSON 值。
-func normalizeJSONValue(value any) (any, error) {
-	var text string
-	switch typed := value.(type) {
-	case string:
-		text = typed
-	case []byte:
-		text = string(typed)
-	default:
-		// 已解码值保持原形；拒绝无法编码的值，避免在 bulk 写入时才发现。
-		if _, err := sonic.Marshal(value); err != nil {
-			return nil, fmt.Errorf("invalid JSON value: %w", err)
-		}
-		return value, nil
-	}
-	if strings.TrimSpace(text) == "" {
-		return text, nil // 空字符串是内容，不用空值替代。
-	}
-	var parsed any
-	if err := common.UnmarshalPreciseJSON([]byte(text), &parsed); err != nil {
-		return nil, fmt.Errorf("invalid JSON: %w", err)
-	}
-	return parsed, nil
 }
 
 // updateResourceIndexName updates the index name of a resource
