@@ -2223,6 +2223,63 @@ def entity_detail(
     )
     if visible is not None and not mentions and entity.status != "merged":
         raise LookupError("实体不存在")
+    provenance_filters = [
+        EntityMention.space_id == space_id,
+        EntityMention.entity_id == entity.id,
+    ]
+    if visible is not None:
+        provenance_filters.append(EntityMention.report_id.in_(visible))
+    provenance_mentions = list(
+        db.scalars(
+            select(EntityMention)
+            .where(*provenance_filters)
+            .order_by(EntityMention.created_at.desc())
+            .limit(300)
+        ).all()
+    )
+    attribute_evidence: dict[str, list[dict[str, Any]]] = {}
+    stored_evidence = (entity.attributes_json or {}).get(
+        "_attribute_evidence"
+    )
+    if isinstance(stored_evidence, dict):
+        for attribute_name, entries in stored_evidence.items():
+            if not isinstance(entries, list):
+                continue
+            values = attribute_evidence.setdefault(str(attribute_name), [])
+            for entry in entries:
+                evidence_id = (
+                    entry.get("evidence_id")
+                    if isinstance(entry, dict)
+                    else ""
+                )
+                evidence = db.get(Evidence, evidence_id) if evidence_id else None
+                serialized = _serialize_evidence(evidence)
+                if (
+                    serialized
+                    and not any(
+                        item.get("id") == serialized["id"] for item in values
+                    )
+                ):
+                    values.append(serialized)
+    reserved_attributes = {
+        "_attribute_evidence",
+        "canonical_surface",
+        "extracted_attributes",
+        "lexicon",
+        "lexicon_alternatives",
+        "normalized",
+    }
+    for mention in provenance_mentions:
+        evidence = db.get(Evidence, mention.evidence_id)
+        serialized = _serialize_evidence(evidence)
+        if serialized is None:
+            continue
+        for attribute_name in (mention.attributes_json or {}):
+            if attribute_name in reserved_attributes:
+                continue
+            values = attribute_evidence.setdefault(str(attribute_name), [])
+            if not any(item.get("id") == serialized["id"] for item in values):
+                values.append(serialized)
     assertion_filters = [
         Assertion.space_id == space_id,
         Assertion.graph_id == entity.graph_id,
@@ -2302,6 +2359,11 @@ def entity_detail(
         if "secret" in classifications
         else "internal"
     )
+    public_attributes = {
+        key: value
+        for key, value in (entity.attributes_json or {}).items()
+        if key != "_attribute_evidence"
+    }
     return {
         **next(
             (
@@ -2341,10 +2403,11 @@ def entity_detail(
             for item in aliases
         ],
         "attributes": redact(
-            entity.attributes_json or {},
+            public_attributes,
             classification=classification,
             viewer=viewer,
         ),
+        "attribute_evidence": attribute_evidence,
         "mentions": [_serialize_mention(db, item) for item in mentions],
         "assertions": [_serialize_assertion(db, item) for item in assertions],
         "resolution_decisions": [

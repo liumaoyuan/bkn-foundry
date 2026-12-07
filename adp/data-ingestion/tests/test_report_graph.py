@@ -988,6 +988,7 @@ class ReportGraphTest(unittest.TestCase):
             all(isinstance(alias, str) for alias in entity_detail["aliases"])
         )
         self.assertIn("alias_records", entity_detail)
+        self.assertIn("attribute_evidence", entity_detail)
         self.assertTrue(entity_detail["mentions"])
         self.assertTrue(
             all(item["report_title"] for item in entity_detail["mentions"])

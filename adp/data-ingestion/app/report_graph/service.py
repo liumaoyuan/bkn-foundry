@@ -1175,6 +1175,38 @@ def _persist_extraction(
                         merged_attributes[key] = extracted
                     else:
                         merged_attributes[key] = value
+                attribute_evidence = dict(
+                    merged_attributes.get("_attribute_evidence") or {}
+                )
+                for attribute_name in public_attributes:
+                    if attribute_name in {
+                        "_attribute_evidence",
+                        "extracted_attributes",
+                    }:
+                        continue
+                    entries = list(
+                        attribute_evidence.get(attribute_name) or []
+                    )
+                    if not any(
+                        entry.get("evidence_id") == evidence.id
+                        for entry in entries
+                        if isinstance(entry, dict)
+                    ):
+                        entries.append(
+                            {
+                                "evidence_id": evidence.id,
+                                "quote": evidence.quote,
+                                "char_start": evidence.char_start,
+                                "char_end": evidence.char_end,
+                                "page_number": evidence.page_number,
+                                "paragraph_number": evidence.paragraph_number,
+                            }
+                        )
+                    attribute_evidence[attribute_name] = entries
+                if attribute_evidence:
+                    merged_attributes["_attribute_evidence"] = (
+                        attribute_evidence
+                    )
                 entity.attributes_json = merged_attributes
             ensure_alias(
                 db,
