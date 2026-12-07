@@ -22,10 +22,13 @@ description: Import TXT, MD, DOCX, and PDF reports, including OCR for scanned PD
 
 ## 抽取规则优先级
 
-1. 用户上传并启用的规则文件优先级最高。
-2. 用户规则没有明确覆盖的部分，使用平台默认抽取方案。
-3. 自动模式优先使用平台默认 LLM 执行规则；模型不可用或单块失败时回退到内置规则抽取。
-4. 回退时必须明确说明用户自然语言规则可能没有执行，不能把 fallback 结果描述成已按用户规则完成。
+1. 只有用户在本次任务中明确指定某一份规则文件时，才把该规则的 `rule_profile_id`
+   传给 `ingest_report_file`。该规则完整替换平台默认业务规则，不自动混用。
+2. 用户没有指定规则时，`rule_profile_id` 必须留空，平台强制使用默认抽取方案。
+3. 仅上传规则不会自动应用，也不会改变后续报文的默认选择。
+4. 自动模式优先使用平台默认 LLM 执行规则。未指定用户规则时，模型不可用或单块失败可回退到内置规则抽取；
+   明确指定用户规则时不得回退，必须报告失败。
+5. 回退时必须明确说明本次未执行用户自然语言规则，不能把 fallback 结果描述成已按用户规则完成。
 
 默认方案覆盖：
 
@@ -51,14 +54,18 @@ description: Import TXT, MD, DOCX, and PDF reports, including OCR for scanned PD
    也不得要求用户提供数据库名、图谱库 ID 或 `graph_id`。若用户需要新的图谱库，
    告知其点击页面中的“新建图谱库”，创建后再继续。
 4. 调用 `report_graph_capabilities`，确认当前能力与限制。
-5. 调用 `report_graph_rules`，向用户说明当前生效的是用户规则还是平台默认方案，并展示版本。
+5. 调用 `report_graph_rules`，查看平台默认方案和全部用户规则版本。
+   如果用户已经明确指定文件名或规则 ID，先从 `user_profiles` 精确匹配并取得其 ID；
+   文件名或 ID 不能唯一匹配时必须请用户澄清。不得根据“新上传”“最近使用”或启用状态自行替用户选择。
 6. 如果用户明确上传自己的规则文件，从附件元数据取得路径并调用
-   `upload_report_rule_file`。默认启用新规则；用户指定历史版本时调用
-   `activate_report_rule`。
+   `upload_report_rule_file`。上传不会自动应用；只有用户同时明确要求使用这个文件时，
+   才把上传返回的规则 ID 传给本次 `ingest_report_file`。
 7. 用户上传报文附件后，从附件元数据取得受允许的文件路径，并直接调用
    `ingest_report_file`。系统会自动暂停写工具并显示“批准/拒绝”审批卡。默认
-   `extraction_mode=auto`，留空 `rule_profile_id` 表示使用当前生效规则。
+   `extraction_mode=auto`。用户指定规则时传对应 `rule_profile_id`；未指定时必须留空，
+   表示使用平台默认规则。
 8. 只有用户明确要求强制模型时使用 `extraction_mode=model`；用户明确要求仅用内置规则时使用 `rules`。
+   `rules` 不能与用户 `rule_profile_id` 同时使用。
 9. 保存返回的 `report_id`、`run_id`、规则来源和版本，调用
    `get_report_graph_report` 检查解析状态、实体、关系、事件、证据和失败原因。
 10. 需要重试时调用 `retry_report_graph_run`，沿用原运行记录的规则和模型上下文，不得重新猜测报文内容。
@@ -82,6 +89,8 @@ description: Import TXT, MD, DOCX, and PDF reports, including OCR for scanned PD
 - 目标数据空间、物理数据库和图谱库由页面选择并由用户点击确认；Agent 只展示人类可读名称，
   不展示内部 ID，不要求用户回复“确认”。
 - 写工具调用后必须依赖系统的“批准/拒绝”审批卡完成人工批准。
-- 规则上传和规则启用属于写入操作，需要人工批准。
+- 规则上传属于写入操作，需要人工批准。
+- 不得把“上传成功”描述成“已应用”。只有抽取时显式传入规则 ID，或抽取结果记录该规则 ID，
+  才能表述为按该用户规则执行。
 - 不得猜测文件路径、报文归属、模型名称或审核结论。
 - 附件失败时先说明具体文件和错误，不得静默跳过。

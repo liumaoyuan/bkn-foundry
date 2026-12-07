@@ -24,8 +24,8 @@ from app.report_graph.service import create_report_run, process_extraction_run
 from app.storage import storage
 from app.report_graph.rules import (
     DEFAULT_EXTRACTION_RULES,
-    activate_rule_profile,
     create_rule_profile,
+    delete_rule_profile,
     resolve_rule_profile,
     rule_catalog,
 )
@@ -65,7 +65,7 @@ class ReportGraphRulesTest(unittest.TestCase):
         ):
             self.assertIn(heading, DEFAULT_EXTRACTION_RULES)
 
-    def test_user_rule_takes_precedence_and_can_be_reactivated(self) -> None:
+    def test_uploaded_rules_are_inert_until_explicitly_selected(self) -> None:
         first = create_rule_profile(
             self.db,
             space_id=SPACE_ID,
@@ -76,9 +76,18 @@ class ReportGraphRulesTest(unittest.TestCase):
             created_by="analyst",
         )
         self.db.commit()
-        selection = resolve_rule_profile(self.db, space_id=SPACE_ID)
-        self.assertEqual(selection.source, "user")
-        self.assertEqual(selection.rule_profile_id, first.id)
+        self.assertFalse(first.active)
+        self.assertEqual(
+            resolve_rule_profile(self.db, space_id=SPACE_ID).source,
+            "default",
+        )
+        selected = resolve_rule_profile(
+            self.db,
+            space_id=SPACE_ID,
+            profile_id=first.id,
+        )
+        self.assertEqual(selected.source, "user")
+        self.assertEqual(selected.rule_profile_id, first.id)
 
         second = create_rule_profile(
             self.db,
@@ -91,22 +100,35 @@ class ReportGraphRulesTest(unittest.TestCase):
         )
         self.db.commit()
         self.assertEqual(
-            resolve_rule_profile(self.db, space_id=SPACE_ID).rule_profile_id,
+            resolve_rule_profile(
+                self.db,
+                space_id=SPACE_ID,
+                profile_id=second.id,
+            ).rule_profile_id,
             second.id,
         )
-
-        previous_version = first.version
-        activate_rule_profile(
+        self.assertEqual(
+            resolve_rule_profile(self.db, space_id=SPACE_ID).source,
+            "default",
+        )
+        delete_rule_profile(
             self.db,
             space_id=SPACE_ID,
             profile_id=first.id,
         )
         self.db.commit()
-        selected = resolve_rule_profile(self.db, space_id=SPACE_ID)
-        self.assertEqual(selected.rule_profile_id, first.id)
-        self.assertEqual(first.version, previous_version + 1)
+        self.assertEqual(
+            resolve_rule_profile(self.db, space_id=SPACE_ID).source,
+            "default",
+        )
+        with self.assertRaises(LookupError):
+            resolve_rule_profile(
+                self.db,
+                space_id=SPACE_ID,
+                profile_id=first.id,
+            )
 
-    def test_catalog_exposes_effective_default_and_user_versions(self) -> None:
+    def test_catalog_exposes_default_and_user_versions(self) -> None:
         profile = create_rule_profile(
             self.db,
             space_id=SPACE_ID,
@@ -118,15 +140,13 @@ class ReportGraphRulesTest(unittest.TestCase):
         )
         self.db.commit()
         catalog = rule_catalog(self.db, space_id=SPACE_ID)
-        self.assertEqual(catalog["effective"]["source"], "user")
-        self.assertEqual(
-            catalog["effective"]["rule_profile_id"],
-            profile.id,
-        )
+        self.assertEqual(catalog["effective"]["source"], "default")
+        self.assertEqual(catalog["effective"]["rule_profile_id"], "")
         self.assertEqual(catalog["default"]["source"], "default")
         self.assertEqual(len(catalog["user_profiles"]), 1)
+        self.assertEqual(catalog["user_profiles"][0]["id"], profile.id)
 
-    def test_rule_upload_api_activates_uploaded_document(self) -> None:
+    def test_rule_upload_api_stores_but_does_not_apply_uploaded_document(self) -> None:
         app = FastAPI()
 
         @app.middleware("http")
@@ -147,32 +167,37 @@ class ReportGraphRulesTest(unittest.TestCase):
                     "text/markdown",
                 )
             },
-            data={"name": "海空规则", "activate": "true"},
+            data={"name": "海空规则"},
         )
 
         self.assertEqual(response.status_code, 201, response.text)
         profile = response.json()
         self.assertEqual(profile["name"], "海空规则")
-        self.assertTrue(profile["active"])
+        self.assertFalse(profile["active"])
 
         catalog = client.get("/api/report-graph/rules")
         self.assertEqual(catalog.status_code, 200, catalog.text)
-        self.assertEqual(
-            catalog.json()["effective"]["rule_profile_id"],
-            profile["id"],
-        )
-
-    def test_model_failure_falls_back_to_built_in_rules_with_warning(self) -> None:
-        profile = create_rule_profile(
+        body = catalog.json()
+        self.assertEqual(body["effective"]["source"], "default")
+        self.assertEqual(body["effective"]["rule_profile_id"], "")
+        self.assertEqual(body["user_profiles"][0]["id"], profile["id"])
+        selected = resolve_rule_profile(
             self.db,
             space_id=SPACE_ID,
-            name="用户规则",
-            file_name="rules.md",
-            media_type="text/markdown",
-            content="优先抽取舰名、MMSI 和移动关系。",
-            created_by="analyst",
+            profile_id=profile["id"],
         )
-        self.db.commit()
+        self.assertEqual(selected.source, "user")
+        self.assertEqual(selected.rule_profile_id, profile["id"])
+
+        deleted = client.delete(f"/api/report-graph/rules/{profile['id']}")
+        self.assertEqual(deleted.status_code, 204, deleted.text)
+        after_delete = client.get("/api/report-graph/rules")
+        self.assertEqual(after_delete.status_code, 200, after_delete.text)
+        after_delete_body = after_delete.json()
+        self.assertEqual(after_delete_body["effective"]["source"], "default")
+        self.assertEqual(after_delete_body["user_profiles"], [])
+
+    def test_default_rule_model_failure_falls_back_with_warning(self) -> None:
         evaluation = run_evaluation(
             self.db,
             space_id=SPACE_ID,
@@ -208,10 +233,7 @@ class ReportGraphRulesTest(unittest.TestCase):
                     model_id="model-id",
                     model_name="model-name",
                     model_resolution="platform_default",
-                    rule_profile_id=profile.id,
-                    rule_source="user",
-                    rule_version=f"user-rule-{profile.id}-v{profile.version}",
-                    rule_checksum=profile.checksum,
+                    rule_source="default",
                 ),
                 viewer=Viewer(subject="analyst", is_admin=True),
             )
@@ -230,6 +252,123 @@ class ReportGraphRulesTest(unittest.TestCase):
             )
         )
         self.assertGreater(result.counts["entity_mentions"], 0)
+
+    def test_explicit_user_rule_model_failure_does_not_fall_back(self) -> None:
+        profile = create_rule_profile(
+            self.db,
+            space_id=SPACE_ID,
+            name="必须执行的用户规则",
+            file_name="rules.md",
+            media_type="text/markdown",
+            content="只抽取 U9- 对象。",
+            created_by="analyst",
+        )
+        self.db.commit()
+        values: dict[str, bytes] = {}
+
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://{len(values) + 1}"
+            values[uri] = content
+            return uri
+
+        def failing_runner(_text, _schema):
+            raise RuntimeError("model unavailable")
+
+        with (
+            patch.object(storage, "save_bytes", side_effect=save_bytes),
+            patch.object(
+                storage,
+                "read_bytes",
+                side_effect=lambda uri: values[uri],
+            ),
+        ):
+            created = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="report.txt",
+                content="U9-测试对象执行验收动作。".encode(),
+                options=ReportIngestOptions(
+                    title="用户规则不可回退",
+                    extraction_mode="auto",
+                    model_id="model-id",
+                    model_name="model-name",
+                    model_resolution="platform_default",
+                    rule_profile_id=profile.id,
+                    rule_source="user",
+                    rule_version=f"user-rule-{profile.id}-v{profile.version}",
+                    rule_checksum=profile.checksum,
+                ),
+                viewer=Viewer(subject="analyst", is_admin=True),
+            )
+            result = process_extraction_run(
+                self.db,
+                run_id=created.run.id,
+                space_id=SPACE_ID,
+                model_runner=failing_runner,
+            )
+
+        self.assertEqual(result.run.status, "failed")
+        self.assertIn("用户规则必须由模型执行", result.run.error_message)
+        self.assertFalse(
+            any(
+                warning.get("code") == "model_extraction_fallback"
+                for warning in result.run.warnings
+            )
+        )
+
+    def test_retry_refuses_to_replace_a_deleted_rule_with_default(self) -> None:
+        profile = create_rule_profile(
+            self.db,
+            space_id=SPACE_ID,
+            name="待删除规则",
+            file_name="delete-me.md",
+            media_type="text/markdown",
+            content="只抽取 U9- 对象。",
+            created_by="analyst",
+        )
+        self.db.commit()
+
+        def save_bytes(_kind, _run_id, _filename, content):
+            return f"memory://{_run_id}/{_filename}"
+
+        with patch.object(storage, "save_bytes", side_effect=save_bytes):
+            created = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="report.txt",
+                content="U9-测试对象执行验收动作。".encode(),
+                options=ReportIngestOptions(
+                    title="删除规则后的重试",
+                    extraction_mode="rules",
+                    rule_profile_id=profile.id,
+                    rule_source="user",
+                    rule_version=f"user-rule-{profile.id}-v{profile.version}",
+                    rule_checksum=profile.checksum,
+                ),
+                viewer=Viewer(subject="analyst", is_admin=True),
+            )
+        delete_rule_profile(
+            self.db,
+            space_id=SPACE_ID,
+            profile_id=profile.id,
+        )
+        self.db.commit()
+
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_space(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        response = TestClient(app).post(
+            f"/api/report-graph/runs/{created.run.id}/retry"
+        )
+
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertIn("原运行指定的用户规则已被删除", response.json()["detail"])
 
 
 if __name__ == "__main__":

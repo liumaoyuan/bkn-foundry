@@ -4,21 +4,21 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .models import ExtractionRuleProfile
 
 
-DEFAULT_RULE_VERSION = "report-graph-default-rules-v3"
+DEFAULT_RULE_VERSION = "report-graph-default-rules-v4"
 MAX_RULE_CONTENT_CHARS = 120_000
 
 DEFAULT_EXTRACTION_RULES = """# 海空情报文默认抽取方案
 
 ## 1. 执行顺序
 
-1. 用户上传并启用的规则文件优先执行。
-2. 用户规则没有明确覆盖的事项，使用本默认方案。
+1. 用户为本次报文明确指定规则文件时，该规则完整替换本默认方案。
+2. 用户未指定规则时，执行本默认方案；不得自动沿用历史上传规则。
 3. 模型不可用时，回退到平台内置规则抽取；必须标记 fallback，不能声称已执行用户自然语言规则。
 4. 所有结论必须绑定原文证据、页码/段落或字符范围。
 
@@ -153,7 +153,6 @@ def create_rule_profile(
     media_type: str,
     content: str,
     created_by: str,
-    activate: bool = True,
 ) -> ExtractionRuleProfile:
     normalized = content.replace("\x00", "").strip()
     if not normalized:
@@ -170,15 +169,7 @@ def create_rule_profile(
         ).limit(1)
     )
     if existing is not None:
-        if activate:
-            activate_rule_profile(db, space_id=space_id, profile_id=existing.id)
         return existing
-    if activate:
-        db.execute(
-            update(ExtractionRuleProfile)
-            .where(ExtractionRuleProfile.space_id == space_id)
-            .values(active=False)
-        )
     profile = ExtractionRuleProfile(
         space_id=space_id,
         name=name.strip() or file_name or "用户抽取规则",
@@ -187,33 +178,12 @@ def create_rule_profile(
         checksum=checksum,
         content=normalized,
         version=1,
-        active=activate,
-        priority=100,
+        active=False,
+        priority=0,
         created_by=created_by,
         metadata_json={},
     )
     db.add(profile)
-    db.flush()
-    return profile
-
-
-def activate_rule_profile(
-    db: Session,
-    *,
-    space_id: str,
-    profile_id: str,
-) -> ExtractionRuleProfile:
-    profile = db.get(ExtractionRuleProfile, profile_id)
-    if profile is None or profile.space_id != space_id:
-        raise LookupError("抽取规则方案不存在")
-    db.execute(
-        update(ExtractionRuleProfile)
-        .where(ExtractionRuleProfile.space_id == space_id)
-        .values(active=False)
-    )
-    profile.active = True
-    profile.priority = 100
-    profile.version += 1
     db.flush()
     return profile
 
@@ -243,19 +213,6 @@ def resolve_rule_profile(
         profile = db.get(ExtractionRuleProfile, requested)
         if profile is None or profile.space_id != space_id:
             raise LookupError("抽取规则方案不存在")
-    else:
-        profile = db.scalar(
-            select(ExtractionRuleProfile)
-            .where(
-                ExtractionRuleProfile.space_id == space_id,
-                ExtractionRuleProfile.active.is_(True),
-            )
-            .order_by(
-                ExtractionRuleProfile.priority.desc(),
-                ExtractionRuleProfile.updated_at.desc(),
-            )
-            .limit(1)
-        )
     if profile is None:
         return default_rule_selection()
     return RuleSelection(
@@ -278,16 +235,13 @@ def rule_catalog(
         db.scalars(
             select(ExtractionRuleProfile)
             .where(ExtractionRuleProfile.space_id == space_id)
-            .order_by(
-                ExtractionRuleProfile.active.desc(),
-                ExtractionRuleProfile.updated_at.desc(),
-            )
+            .order_by(ExtractionRuleProfile.updated_at.desc())
         ).all()
     )
     default = default_rule_selection()
     effective = resolve_rule_profile(db, space_id=space_id)
     return {
-        "precedence": ["user", "default", "builtin_fallback"],
+        "precedence": ["explicit_user", "default", "builtin_fallback"],
         "effective": {
             "source": effective.source,
             "rule_profile_id": effective.rule_profile_id,

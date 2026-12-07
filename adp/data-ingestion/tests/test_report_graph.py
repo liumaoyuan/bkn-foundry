@@ -24,6 +24,7 @@ from app.database import get_db
 from app.models import Base
 from app.models import utc_now
 from app.report_graph import models as _report_graph_models  # noqa: F401
+from app.report_graph.alignment import align_event
 from app.report_graph.document import ParsedDocument, parse_report_file, segment_document
 from app.report_graph.evaluation import run_evaluation
 from app.report_graph.extractor import (
@@ -82,7 +83,10 @@ from app.report_graph.service import (
     process_extraction_run,
     recover_interrupted_extraction_runs,
 )
-from app.report_graph.service import _refresh_fact_conflict_counts
+from app.report_graph.service import (
+    _find_legacy_published_assertion,
+    _refresh_fact_conflict_counts,
+)
 from app.report_graph.temporal import parse_temporal_expression
 from app.storage import storage
 
@@ -994,7 +998,7 @@ class ReportGraphTest(unittest.TestCase):
         result.run.stage_status = {
             "rule_profile": {
                 "source": "default",
-                "version": "report-graph-default-rules-v3",
+                "version": "report-graph-default-rules-v4",
                 "fallback_reason": "平台默认模型不可用，本次已回退到内置规则抽取",
             }
         }
@@ -1172,6 +1176,96 @@ class ReportGraphTest(unittest.TestCase):
                 for item in result["entries"]
             )
         )
+
+    def test_event_reextraction_enriches_legacy_approved_event(self) -> None:
+        legacy = ReportEvent(
+            space_id=SPACE_ID,
+            graph_id="default",
+            event_type="patrol",
+            title="海锋一号巡逻",
+            time_start=None,
+            time_end=None,
+            participant_entity_ids=["entity-a"],
+            status="active",
+            review_status="approved",
+            confidence=0.9,
+        )
+        self.db.add(legacy)
+        self.db.commit()
+
+        result = align_event(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="default",
+            event_type="patrol",
+            title="海锋一号巡逻",
+            time_start=ANCHOR,
+            time_end=ANCHOR + timedelta(minutes=1),
+            location_entity_id=None,
+            participant_entity_ids=["entity-a"],
+            evidence_id="not-needed-for-legacy-match",
+            confidence=0.8,
+        )
+
+        self.assertTrue(result.merged)
+        self.assertEqual(result.event.id, legacy.id)
+        self.assertEqual(result.event.review_status, "approved")
+        self.assertEqual(result.event.time_start, ANCHOR)
+
+    def test_reextraction_finds_legacy_published_fact_without_assertion_key(
+        self,
+    ) -> None:
+        report_version_id = "version-reextract"
+        legacy = Assertion(
+            space_id=SPACE_ID,
+            graph_id="default",
+            subject_entity_id="entity-subject",
+            predicate_id="predicate-patrol",
+            object_entity_id="entity-object",
+            event_id="event-patrol",
+            extraction_run_id="run-legacy",
+            report_version_id=report_version_id,
+            modality="actual",
+            source_stance="own_assessment",
+            status="published",
+            assertion_key="legacy-without-time",
+            fact_key="fact-without-time",
+        )
+        current = Assertion(
+            space_id=SPACE_ID,
+            graph_id="default",
+            subject_entity_id="entity-subject",
+            predicate_id="predicate-patrol",
+            object_entity_id="entity-object",
+            event_id="event-patrol",
+            extraction_run_id="run-current",
+            report_version_id=report_version_id,
+            occurred_at=ANCHOR,
+            modality="actual",
+            source_stance="own_assessment",
+            status="review",
+            assertion_key="current-with-time",
+            fact_key="fact-with-time",
+        )
+        self.db.add_all([legacy, current])
+        self.db.commit()
+
+        matched = _find_legacy_published_assertion(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="default",
+            report_version_id=report_version_id,
+            subject_entity_id="entity-subject",
+            predicate_id="predicate-patrol",
+            object_entity_id="entity-object",
+            event_id="event-patrol",
+            modality="actual",
+            source_stance="own_assessment",
+            exclude_id=current.id,
+        )
+
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched.id, legacy.id)
 
     def test_outbox_is_idempotent_and_projection_can_be_rebuilt_and_reconciled(
         self,

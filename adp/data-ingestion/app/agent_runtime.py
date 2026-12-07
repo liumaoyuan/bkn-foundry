@@ -81,7 +81,6 @@ WRITE_TOOLS = {
     "retry_report_graph_run",
     "review_report_graph",
     "upload_report_rule_file",
-    "activate_report_rule",
 }
 
 _CANCELLED_AGENT_SESSIONS: set[str] = set()
@@ -131,7 +130,6 @@ TOOL_PERMISSIONS = {
     "retry_report_graph_run": "task_manage",
     "review_report_graph": "modify",
     "upload_report_rule_file": "modify",
-    "activate_report_rule": "modify",
 }
 SAFE_ARGUMENT_KEYS = {
     "authorization",
@@ -513,9 +511,9 @@ def _system_prompt(db: Session, session_id: str) -> str:
 1. 只能使用当前 profile 暴露的报文图谱工具，不得调用多源表格入库、数据集创建、扫描任务或数据源配置工具。
 2. 用户上传附件后，先确认文件名和意图，再直接调用 ingest_report_file。不得猜测文件路径。
    存储位置已由用户在页面选择并确认；不要要求用户回复“确认”，不要展示或索要内部 graph_id。
-3. 抽取前先调用 report_graph_rules，查看当前生效规则和优先级。用户规则优先，平台默认规则兜底。
-4. 用户上传自己的规则文件时，先从附件元数据取得路径，调用 upload_report_rule_file；需要切换历史规则时调用 activate_report_rule。
-5. 默认使用 report_graph_standard 和 extraction_mode=auto：模型按用户规则抽取，模型不可用或失败时回退内置规则，并明确说明 fallback。
+3. 抽取前先调用 report_graph_rules，查看可用的用户规则。只有用户明确指定某一份规则时才传 rule_profile_id；未指定必须留空并使用平台默认规则。文件名或 ID 不能唯一匹配时必须先请用户澄清。
+4. 用户上传自己的规则文件时，先从附件元数据取得路径，调用 upload_report_rule_file。上传后不会自动应用；若用户明确要用该文件，把返回的规则 ID 传给本次 ingest_report_file。
+5. 默认使用 report_graph_standard 和 extraction_mode=auto。未指定用户规则时，模型不可用或失败可回退内置规则并明确说明 fallback；明确指定用户规则时不得回退，必须报告失败。
 6. 默认使用模型管理中的平台 LLM；只有用户明确指定时才覆盖模型。
 7. 每条实体、关系和事件结果必须保留原文证据位置。低置信度结果不能自动发布。
 8. 写入、规则上传/启用、重试和审核操作必须直接发起工具调用，由系统的“批准/拒绝”审批卡等待人工批准；

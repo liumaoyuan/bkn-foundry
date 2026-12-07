@@ -178,7 +178,7 @@ class ReportGraphModelAccessTest(unittest.TestCase):
         assert isinstance(payload, dict)
         messages = payload["messages"]
         self.assertIn("用户规则：优先识别 MMSI 和舷号。", messages[0]["content"])
-        self.assertIn("用户规则优先", messages[0]["content"])
+        self.assertIn("唯一的业务抽取方案", messages[0]["content"])
 
     def test_runner_retries_without_thinking_when_first_content_is_empty(self) -> None:
         payloads: list[dict[str, object]] = []

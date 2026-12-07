@@ -134,7 +134,6 @@ from .security import (
     viewer_from_request,
 )
 from .rules import (
-    activate_rule_profile,
     create_rule_profile,
     delete_rule_profile,
     resolve_rule_profile,
@@ -435,7 +434,7 @@ def capabilities(
             for item in predicates
         ],
         "predicate_surfaces": predicate_surfaces(),
-        "rule_priority": ["user", "default", "builtin_fallback"],
+        "rule_priority": ["explicit_user", "default", "builtin_fallback"],
     }
 
 
@@ -452,7 +451,6 @@ async def upload_rule(
     request: Request,
     file: Annotated[UploadFile, File()],
     name: Annotated[str, Form()] = "",
-    activate: Annotated[bool, Form()] = True,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     filename = Path(file.filename or "rules.md").name
@@ -476,7 +474,6 @@ async def upload_rule(
             ),
             content=parsed.text,
             created_by=viewer_from_request(request).subject,
-            activate=activate,
         )
         audit(
             db,
@@ -488,37 +485,7 @@ async def upload_rule(
             detail={
                 "name": profile.name,
                 "checksum": profile.checksum,
-                "active": profile.active,
             },
-        )
-        db.commit()
-        db.refresh(profile)
-        return rule_profile_payload(profile)
-    except Exception as error:
-        db.rollback()
-        raise _lookup_error(error) from error
-
-
-@router.post("/rules/{profile_id}/activate")
-def activate_rule(
-    profile_id: str,
-    request: Request,
-    db: Session = Depends(get_db),
-) -> dict[str, Any]:
-    try:
-        profile = activate_rule_profile(
-            db,
-            space_id=current_space_id(request),
-            profile_id=profile_id,
-        )
-        audit(
-            db,
-            space_id=current_space_id(request),
-            viewer=viewer_from_request(request),
-            action="report.rules.activate",
-            target_type="rule_profile",
-            target_id=profile.id,
-            detail={"version": profile.version},
         )
         db.commit()
         db.refresh(profile)
@@ -603,6 +570,12 @@ async def ingest_report(
         )
     except Exception as error:
         raise _lookup_error(error) from error
+    explicit_user_rule = rule_selection.source == "user"
+    if extraction_mode == "rules" and explicit_user_rule:
+        raise HTTPException(
+            status_code=400,
+            detail="“仅内置规则”模式不能同时指定用户规则；请改用 auto 或 model。",
+        )
     options = ReportIngestOptions(
         title=title,
         graph_id=target_graph_id,
@@ -637,13 +610,13 @@ async def ingest_report(
                 model_name=options.model_name,
             )
         except HTTPException:
-            if options.extraction_mode == "model":
+            if options.extraction_mode == "model" or explicit_user_rule:
                 raise
             options.extraction_mode = "rules"
             options.model_resolution = "rules"
             options.rule_fallback_reason = (
                 "平台默认模型不可用，本次已回退到内置规则抽取；"
-                "用户自然语言规则未交给模型执行。"
+                "本次未指定用户规则，执行的是平台默认方案的回退路径。"
             )
     if resolved_model is not None:
         options.model_id = resolved_model.model_id
@@ -831,9 +804,12 @@ async def retry_run(
             profile_id=str(rule_metadata.get("profile_id") or ""),
         )
     except LookupError:
-        rule_selection = resolve_rule_profile(
-            db,
-            space_id=current_space_id(request),
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "原运行指定的用户规则已被删除，无法安全沿用原规则重试；"
+                "请重新选择或上传规则后发起新的抽取。"
+            ),
         )
     model_resolution = (run.stage_status or {}).get("model_resolution")
     fallback_reason = str(rule_metadata.get("fallback_reason") or "")

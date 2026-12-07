@@ -39,7 +39,6 @@ REPORT_GRAPH_PROFILE_TOOLS = frozenset(
         "report_graph_capabilities",
         "report_graph_rules",
         "upload_report_rule_file",
-        "activate_report_rule",
         "list_report_graph_reports",
         "get_report_graph_report",
         "ingest_report_file",
@@ -384,7 +383,7 @@ REPORT_GRAPH_MCP_TOOLS = [
     {
         "name": "report_graph_rules",
         "display_name": "报文抽取规则",
-        "description": "读取当前生效规则、平台默认方案和用户上传的规则版本。",
+        "description": "读取平台默认方案和用户上传的规则版本，供用户为本次报文明确选择。",
         "read_only": True,
         "requires_approval": False,
     },
@@ -392,13 +391,6 @@ REPORT_GRAPH_MCP_TOOLS = [
         "name": "upload_report_rule_file",
         "display_name": "上传抽取规则",
         "description": "把用户指定的 TXT、MD、DOCX 或 PDF 规则文件保存为可版本化抽取方案。",
-        "read_only": False,
-        "requires_approval": True,
-    },
-    {
-        "name": "activate_report_rule",
-        "display_name": "启用抽取规则",
-        "description": "启用用户指定规则方案，后续报文默认优先使用该方案。",
         "read_only": False,
         "requires_approval": True,
     },
@@ -492,15 +484,8 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
         "arguments": [
             {"name": "file_path", "type": "string", "required": True},
             {"name": "name", "type": "string", "required": False},
-            {"name": "activate", "type": "boolean", "required": False},
         ],
-        "returns": "规则方案 ID、版本、校验和和启用状态",
-    },
-    "activate_report_rule": {
-        "arguments": [
-            {"name": "rule_profile_id", "type": "string", "required": True},
-        ],
-        "returns": "已启用的规则方案",
+        "returns": "规则的 ID、版本、校验和和上传状态",
     },
     "list_report_graph_reports": {
         "arguments": [
@@ -936,10 +921,10 @@ def _report_graph_agent_manifest() -> dict[str, Any]:
             "writeToolsRequireApproval": True,
         },
         "workflow": [
-            "检查当前用户规则和平台默认抽取方案",
+            "检查用户规则版本和平台默认抽取方案",
             "检查报文附件或文件路径",
             "读取报文图谱能力与现有报文任务",
-            "提交 report_graph_standard 自动抽取，用户规则优先",
+            "提交 report_graph_standard；仅在用户明确指定时传 rule_profile_id，否则使用默认规则",
             "查询抽取状态和原文证据",
             "审核实体、关系事实和事件",
             "检查 Outbox 与图投影同步",

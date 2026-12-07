@@ -2847,35 +2847,6 @@ paths:
                 $ref: '#/components/schemas/HTTPValidationError'
       parameters:
       - $ref: '#/components/parameters/DataIngestionSpace'
-  /api/data-ingestion/report-graph/rules/{profile_id}/activate:
-    post:
-      tags:
-      - report-graph
-      summary: Activate Rule
-      operationId: activate_rule_api_report_graph_rules__profile_id__activate_post
-      parameters:
-      - name: profile_id
-        in: path
-        required: true
-        schema:
-          type: string
-          title: Profile Id
-      - $ref: '#/components/parameters/DataIngestionSpace'
-      responses:
-        '200':
-          description: Successful Response
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
-                title: Response Activate Rule Api Report Graph Rules  Profile Id  Activate Post
-        '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
   /api/data-ingestion/report-graph/rules/{profile_id}:
     delete:
       tags:
@@ -6032,10 +6003,6 @@ components:
           type: string
           title: Name
           default: ''
-        activate:
-          type: boolean
-          title: Activate
-          default: true
       type: object
       required:
       - file

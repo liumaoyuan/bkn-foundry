@@ -642,6 +642,7 @@ def align_event(
         ).all()
     )
     best: tuple[float, ReportEvent, str] | None = None
+    legacy_match: tuple[float, ReportEvent, str] | None = None
     participants = set(participant_entity_ids)
     for candidate in candidates:
         time_score = _overlap_ratio(
@@ -670,8 +671,69 @@ def align_event(
             f"time={time_score:.2f}, location={location_score:.2f}, "
             f"participants={participant_score:.2f}, title={title_score:.2f}"
         )
+        if (
+            candidate.review_status == "approved"
+            and candidate.time_start is None
+            and participant_score >= 0.5
+            and title_score >= 0.6
+        ):
+            legacy_score = 0.6 * participant_score + 0.4 * title_score
+            if legacy_match is None or legacy_score > legacy_match[0]:
+                legacy_match = (legacy_score, candidate, rationale)
         if best is None or score > best[0]:
             best = (score, candidate, rationale)
+
+    if (
+        legacy_match is not None
+        and allow_auto_merge
+        and confidence >= 0.72
+    ):
+        _legacy_score, event, rationale = legacy_match
+        event.time_start = time_start
+        event.time_end = time_end
+        event.time_granularity = "range"
+        event.location_entity_id = location_entity_id or event.location_entity_id
+        event.participant_entity_ids = sorted(
+            set(event.participant_entity_ids or []) | participants
+        )
+        event.attributes_json = {
+            **(event.attributes_json or {}),
+            **(attributes or {}),
+        }
+        event.confidence = max(event.confidence, confidence)
+        event.status = "active"
+        event.review_status = "approved"
+        event.version += 1
+        proposed.status = "merged"
+        proposed.review_status = "approved"
+        duplicate_events = db.scalars(
+            select(ReportEvent).where(
+                ReportEvent.space_id == space_id,
+                ReportEvent.graph_id == graph_id,
+                ReportEvent.event_type == event_type,
+                ReportEvent.id.notin_((event.id, proposed.id)),
+                ReportEvent.time_start.is_not(None),
+                ReportEvent.review_status == "pending",
+                ReportEvent.deleted_at.is_(None),
+            )
+        ).all()
+        for duplicate in duplicate_events:
+            duplicate_participants = set(duplicate.participant_entity_ids or [])
+            if (
+                len(participants & duplicate_participants)
+                / max(1, len(participants | duplicate_participants))
+                >= 0.5
+                and SequenceMatcher(None, title, duplicate.title).ratio() >= 0.75
+            ):
+                duplicate.status = "withdrawn"
+                duplicate.review_status = "rejected"
+                duplicate.version += 1
+        return EventAlignmentResult(
+            event,
+            None,
+            True,
+            "复用历史已通过事件并补齐时间：" + rationale,
+        )
 
     if best is None or best[0] < 0.78:
         return EventAlignmentResult(

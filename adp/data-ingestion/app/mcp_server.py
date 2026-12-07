@@ -918,7 +918,7 @@ def report_graph_capabilities() -> dict[str, Any]:
 
 @mcp.tool()
 def report_graph_rules() -> dict[str, Any]:
-    """读取当前生效的报文抽取规则、平台默认方案和用户规则版本。"""
+    """读取平台默认方案和用户规则版本，供本次抽取明确选择。"""
     return _request("GET", "/api/report-graph/rules", timeout=20)
 
 
@@ -926,9 +926,8 @@ def report_graph_rules() -> dict[str, Any]:
 def upload_report_rule_file(
     file_path: str,
     name: str = "",
-    activate: bool = True,
 ) -> dict[str, Any]:
-    """保存用户指定规则文件；启用后新报文优先使用用户规则。"""
+    """保存用户规则文件；上传不会自动应用，抽取时需显式传 rule_profile_id。"""
     path = _allowed_path(file_path)
     if path.suffix.lower() not in {".txt", ".md", ".docx", ".pdf"}:
         raise ValueError("抽取规则只接受 TXT、MD、DOCX 或 PDF")
@@ -944,19 +943,8 @@ def upload_report_rule_file(
         },
         data={
             "name": name,
-            "activate": str(activate).lower(),
         },
         timeout=120,
-    )
-
-
-@mcp.tool()
-def activate_report_rule(rule_profile_id: str) -> dict[str, Any]:
-    """启用一个用户规则方案，后续报文默认优先应用该规则。"""
-    return _request(
-        "POST",
-        f"/api/report-graph/rules/{rule_profile_id}/activate",
-        timeout=30,
     )
 
 
@@ -1014,8 +1002,9 @@ def ingest_report_file(
     """
     把允许目录中的 TXT、MD、DOCX 或 PDF 报文提交到 report_graph_standard。
     目标图谱库由用户在页面确认，并通过当前 Agent 会话内部传递。
-    extraction_mode=auto 时优先使用当前用户规则和平台默认 LLM，
-    模型不可用或失败时回退到内置规则；extraction_mode=model 时强制使用模型。
+    extraction_mode=auto 时使用本次明确选择的规则；未选择时使用平台默认规则和平台默认 LLM，
+    未指定用户规则时，模型不可用或失败可回退到内置规则；
+    指定用户规则时不得回退，必须返回失败；extraction_mode=model 时强制使用模型。
     """
     path = _allowed_path(file_path)
     if path.suffix.lower() not in {".txt", ".md", ".docx", ".pdf"}:

@@ -92,8 +92,9 @@ class OpenAICompatibleStructuredRunner:
         system_content = SYSTEM_PROMPT
         if self.rules:
             system_content += (
-                "\n\n以下规则为用户指定或平台默认的当前有效抽取方案。"
-                "用户规则优先，未覆盖处再使用默认口径。规则与基础 JSON 契约冲突时，"
+                "\n\n以下规则是本次报文唯一的业务抽取方案。"
+                "若它是用户规则，则完整替换平台默认业务规则，不得自动混用其他规则。"
+                "规则与基础 JSON 契约冲突时，"
                 "以基础 JSON 契约和证据一致性要求为准：\n\n" + self.rules[:120_000]
             )
         payload: dict[str, Any] = {
@@ -263,7 +264,7 @@ class OpenAICompatibleEntityReranker:
         )
         if self.rules:
             rerank_prompt += (
-                "\n优先按以下用户或默认消歧规则判断；规则不得突破实体类型约束：\n"
+                "\n按以下本次选定的消歧规则判断；规则不得突破实体类型约束：\n"
                 + self.rules[:60_000]
             )
         payload: dict[str, Any] = {

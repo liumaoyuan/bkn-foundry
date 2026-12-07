@@ -1023,6 +1023,12 @@ def _persist_extraction(
                 )
                 assert isinstance(bundle, ExtractionBundle)
             except Exception as error:
+                if rule_profile.get("source") == "user":
+                    raise RuntimeError(
+                        "用户规则必须由模型执行，当前分块模型抽取失败；"
+                        "为避免错误改用内置规则，本次运行已终止。"
+                        f"{type(error).__name__}: {error}"
+                    ) from error
                 extraction_warnings.append(
                     {
                         "code": "model_extraction_fallback",
@@ -1466,6 +1472,21 @@ def _persist_extraction(
                 )
                 .limit(1)
             )
+            legacy_published = None
+            if assertion is None or assertion.status != "published":
+                legacy_published = _find_legacy_published_assertion(
+                    db,
+                    space_id=space_id,
+                    graph_id=report.graph_id,
+                    report_version_id=version.id,
+                    subject_entity_id=subject.id,
+                    predicate_id=relation_alignment.predicate.id,
+                    object_entity_id=obj.id,
+                    event_id=event.id if event else None,
+                    modality=relation.modality,
+                    source_stance=relation.source_stance,
+                    exclude_id=assertion.id if assertion is not None else "",
+                )
             status = _assertion_status(
                 confidence=relation.confidence,
                 aligned=relation_alignment.status == "aligned",
@@ -1474,6 +1495,8 @@ def _persist_extraction(
                     and obj.review_status == "approved"
                 ),
             )
+            if legacy_published is not None:
+                status = "published"
             if assertion is None:
                 assertion = Assertion(
                     space_id=space_id,
@@ -1538,6 +1561,26 @@ def _persist_extraction(
                 if status == "published" and assertion.status != "published":
                     assertion.status = "published"
                     assertion.version += 1
+                    assertion.graph_sync_status = "pending"
+                    _queue_assertion(
+                        db,
+                        assertion,
+                        space_id=space_id,
+                        projection_version=projection_version,
+                    )
+            if legacy_published is not None:
+                legacy_published.status = "withdrawn"
+                legacy_published.version += 1
+                legacy_published.graph_sync_status = "pending"
+                _queue_delete(
+                    db,
+                    space_id=space_id,
+                    graph_id=report.graph_id,
+                    aggregate_type="assertion",
+                    aggregate_id=legacy_published.id,
+                    version=legacy_published.version,
+                    projection_version=projection_version,
+                )
             existing_link = db.scalar(
                 select(AssertionEvidence.assertion_id)
                 .where(
@@ -1735,6 +1778,46 @@ def _refresh_fact_conflict_counts(
     return rows
 
 
+def _find_legacy_published_assertion(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    report_version_id: str,
+    subject_entity_id: str,
+    predicate_id: str,
+    object_entity_id: str | None,
+    event_id: str | None,
+    modality: str,
+    source_stance: str,
+    exclude_id: str = "",
+) -> Assertion | None:
+    """Find the approved no-time fact replaced by a timestamped re-extraction."""
+    filters = [
+        Assertion.space_id == space_id,
+        Assertion.graph_id == graph_id,
+        Assertion.report_version_id == report_version_id,
+        Assertion.subject_entity_id == subject_entity_id,
+        Assertion.predicate_id == predicate_id,
+        Assertion.object_entity_id == object_entity_id,
+        Assertion.event_id == event_id,
+        Assertion.modality == modality,
+        Assertion.source_stance == source_stance,
+        Assertion.status == "published",
+        Assertion.occurred_at.is_(None),
+        Assertion.valid_from.is_(None),
+        Assertion.deleted_at.is_(None),
+    ]
+    if exclude_id:
+        filters.append(Assertion.id != exclude_id)
+    return db.scalar(
+        select(Assertion)
+        .where(*filters)
+        .order_by(Assertion.created_at.desc(), Assertion.id.desc())
+        .limit(1)
+    )
+
+
 def _assertion_status(
     *,
     confidence: float,
@@ -1925,6 +2008,53 @@ def _queue_assertion(
         )
     )
     return True
+
+
+def _queue_delete(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    aggregate_type: str,
+    aggregate_id: str,
+    version: int,
+    projection_version: str = "",
+) -> None:
+    projection_version = projection_version or current_projection_version(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+    )
+    existing = db.scalar(
+        select(GraphOutbox.id)
+        .where(
+            GraphOutbox.space_id == space_id,
+            GraphOutbox.projection_version == projection_version,
+            GraphOutbox.aggregate_type == aggregate_type,
+            GraphOutbox.aggregate_id == aggregate_id,
+            GraphOutbox.version == version,
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        return
+    db.add(
+        outbox_event(
+            space_id=space_id,
+            projection_version=projection_version,
+            aggregate_type=aggregate_type,
+            aggregate_id=aggregate_id,
+            operation="delete",
+            version=version,
+            payload={
+                "space_id": space_id,
+                "graph_id": graph_id,
+                "id": aggregate_id,
+                "kind": aggregate_type,
+                "deleted": True,
+            },
+        )
+    )
 
 
 def _queue_time_point(
