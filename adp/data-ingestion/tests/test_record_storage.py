@@ -27,6 +27,16 @@ from app.record_storage import (
 
 
 class DedicatedRecordStorageTest(unittest.TestCase):
+    def test_missing_dedicated_table_counts_as_zero(self) -> None:
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        try:
+            self.assertEqual(
+                count_dedicated_records(engine, "di_records_missing_guard"),
+                0,
+            )
+        finally:
+            engine.dispose()
+
     def test_dedicated_table_stores_and_pages_records(self) -> None:
         engine = create_engine("sqlite+pysqlite:///:memory:")
         dataset = Dataset(

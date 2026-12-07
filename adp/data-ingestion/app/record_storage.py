@@ -778,6 +778,10 @@ def backfill_dedicated_record_keys(
 
 
 def count_dedicated_records(engine: Engine, table_name: str) -> int:
+    if not table_name:
+        return 0
+    if not inspect(engine).has_table(table_name):
+        return 0
     with engine.connect() as connection:
         return int(
             connection.scalar(

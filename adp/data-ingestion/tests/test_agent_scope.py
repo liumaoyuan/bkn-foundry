@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 from types import SimpleNamespace
+from uuid import uuid4
 
 from fastapi import HTTPException
 from starlette.requests import Request
@@ -63,21 +64,23 @@ class AgentScopeTest(unittest.TestCase):
 
     def test_agent_history_is_persisted_and_filtered_by_agent_key(self) -> None:
         db = SessionLocal()
+        owner = f"history-owner-{uuid4().hex}"
+        title = f"{owner}-ingestion"
         try:
             ingestion = AgentSession(
-                owner_id="history-owner",
+                owner_id=owner,
                 agent_key="marine-data-ingestion-agent",
-                title="入库历史会话",
+                title=title,
             )
             report = AgentSession(
-                owner_id="history-owner",
+                owner_id=owner,
                 agent_key=REPORT_AGENT_KEY,
-                title="报图历史会话",
+                title=f"{owner}-report",
             )
             other_owner = AgentSession(
-                owner_id="someone-else",
+                owner_id=f"{owner}-other",
                 agent_key="marine-data-ingestion-agent",
-                title="其他用户会话",
+                title=f"{owner}-other",
             )
             db.add_all([ingestion, report, other_owner])
             db.commit()
@@ -90,7 +93,7 @@ class AgentScopeTest(unittest.TestCase):
                 }
             )
             request.state.caller = SimpleNamespace(
-                subject="history-owner",
+                subject=owner,
                 access_token="token",
             )
             sessions = list_agent_sessions(
@@ -102,7 +105,7 @@ class AgentScopeTest(unittest.TestCase):
             db.close()
         self.assertEqual(
             [item["title"] for item in sessions],
-            ["入库历史会话"],
+            [title],
         )
         self.assertEqual(
             sessions[0]["agent_key"],
