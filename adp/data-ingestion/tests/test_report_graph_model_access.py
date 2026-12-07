@@ -129,7 +129,7 @@ class ReportGraphModelAccessTest(unittest.TestCase):
         self.assertEqual(result["mentions"], [])
         self.assertEqual(captured["url"], STRUCTURED_MODEL_API_URL)
         self.assertEqual(captured["authorization"], "Bearer user-token")
-        self.assertEqual(captured["thinking_mode"], "enabled")
+        self.assertEqual(captured["thinking_mode"], "disabled")
         payload = captured["payload"]
         self.assertIsInstance(payload, dict)
         assert isinstance(payload, dict)
@@ -180,62 +180,13 @@ class ReportGraphModelAccessTest(unittest.TestCase):
         self.assertIn("用户规则：优先识别 MMSI 和舷号。", messages[0]["content"])
         self.assertIn("唯一的业务抽取方案", messages[0]["content"])
 
-    def test_runner_retries_without_thinking_when_first_content_is_empty(self) -> None:
+    def test_runner_always_disables_thinking_for_structured_extraction(self) -> None:
         payloads: list[dict[str, object]] = []
         thinking_modes: list[str | None] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
             payloads.append(json.loads(request.content))
             thinking_modes.append(request.headers.get("x-bkn-model-thinking-mode"))
-            content = (
-                None
-                if len(payloads) == 1
-                else json.dumps({"mentions": [], "relations": [], "events": []})
-            )
-            return httpx.Response(
-                200,
-                json={
-                    "choices": [
-                        {
-                            "finish_reason": "stop",
-                            "message": {"content": content},
-                        }
-                    ]
-                },
-            )
-
-        client = httpx.Client(transport=httpx.MockTransport(handler))
-        runner = OpenAICompatibleStructuredRunner(
-            access_token="user-token",
-            model_id="model-id",
-            model_name="model-name",
-            client=client,
-        )
-        try:
-            result = runner("待抽取文本", {"type": "object"})
-        finally:
-            client.close()
-
-        self.assertEqual(result["mentions"], [])
-        self.assertEqual(len(payloads), 2)
-        self.assertIn("response_format", payloads[0])
-        self.assertIn("response_format", payloads[1])
-        self.assertEqual(payloads[0]["max_tokens"], 16384)
-        self.assertEqual(payloads[1]["max_tokens"], 8192)
-        self.assertEqual(thinking_modes, ["enabled", "disabled"])
-
-    def test_runner_retries_without_thinking_when_thinking_request_fails(self) -> None:
-        payloads: list[dict[str, object]] = []
-        thinking_modes: list[str | None] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            payloads.append(json.loads(request.content))
-            thinking_modes.append(request.headers.get("x-bkn-model-thinking-mode"))
-            if len(payloads) == 1:
-                return httpx.Response(
-                    400,
-                    json={"error": {"message": "thinking mode unavailable"}},
-                )
             return httpx.Response(
                 200,
                 json={
@@ -269,21 +220,25 @@ class ReportGraphModelAccessTest(unittest.TestCase):
             client.close()
 
         self.assertEqual(result["mentions"], [])
-        self.assertEqual(len(payloads), 2)
+        self.assertEqual(len(payloads), 1)
         self.assertEqual(payloads[0]["max_tokens"], 16384)
-        self.assertEqual(payloads[1]["max_tokens"], 8192)
-        self.assertEqual(thinking_modes, ["enabled", "disabled"])
+        self.assertEqual(thinking_modes, ["disabled"])
 
-    def test_runner_reports_both_thinking_and_fallback_failures(self) -> None:
+    def test_runner_does_not_retry_model_for_invalid_json(self) -> None:
         thinking_modes: list[str | None] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
             thinking_modes.append(request.headers.get("x-bkn-model-thinking-mode"))
-            if len(thinking_modes) == 1:
-                raise httpx.ReadTimeout("thinking request timed out", request=request)
             return httpx.Response(
-                400,
-                json={"error": {"message": "fallback request rejected"}},
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"content": None},
+                        }
+                    ]
+                },
             )
 
         client = httpx.Client(transport=httpx.MockTransport(handler))
@@ -294,15 +249,12 @@ class ReportGraphModelAccessTest(unittest.TestCase):
             client=client,
         )
         try:
-            with self.assertRaisesRegex(
-                RuntimeError,
-                "关闭思考后仍失败.*thinking request timed out",
-            ):
+            with self.assertRaisesRegex(RuntimeError, "未返回有效 JSON"):
                 runner("待抽取文本", {"type": "object"})
         finally:
             client.close()
 
-        self.assertEqual(thinking_modes, ["enabled", "disabled"])
+        self.assertEqual(thinking_modes, ["disabled"])
 
     def test_router_resolution_uses_current_user_token_and_override(self) -> None:
         request = Request(

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,9 +20,6 @@ SYSTEM_PROMPT = """你是报文知识与事件图谱抽取器。
 每个实体提及必须带 evidence.quote、char_start、char_end，且 quote 必须与输入文本对应区间完全一致。
 关系必须引用 mentions 中的 mention_id，不得创建正式实体 ID。
 保留否定、计划、可能性、转述和来源立场。不得输出 Markdown 或解释文字。"""
-
-logger = logging.getLogger(__name__)
-
 
 class PlatformModelUnavailable(RuntimeError):
     pass
@@ -126,7 +122,6 @@ class OpenAICompatibleStructuredRunner:
 
         def call_model(
             *,
-            thinking_mode: str,
             max_tokens: int,
         ) -> tuple[dict[str, Any], dict[str, Any], str]:
             request_payload = {
@@ -134,7 +129,7 @@ class OpenAICompatibleStructuredRunner:
                 "max_tokens": max_tokens,
             }
             headers = auth_headers(self.access_token)
-            headers["x-bkn-model-thinking-mode"] = thinking_mode
+            headers["x-bkn-model-thinking-mode"] = "disabled"
             response = client.post(
                 STRUCTURED_MODEL_API_URL,
                 headers=headers,
@@ -175,55 +170,13 @@ class OpenAICompatibleStructuredRunner:
             return parsed if isinstance(parsed, dict) else None
 
         try:
-            try:
-                data, choice, content = call_model(
-                    thinking_mode="enabled",
-                    max_tokens=16384,
-                )
-                parsed = parse_content(content)
-            # Any provider error must fall through to the non-thinking retry.
-            except Exception as thinking_error:  # noqa: BLE001
-                thinking_error_message = str(thinking_error)
-                data = {}
-                choice = {}
-                parsed = None
-            else:
-                thinking_error_message = ""
-
+            data, choice, content = call_model(max_tokens=16384)
+            parsed = parse_content(content)
             if parsed is None:
-                logger.warning(
-                    "Structured extraction is retrying with thinking disabled: %s",
-                    (
-                        thinking_error_message
-                        or "thinking-mode response did not contain valid JSON"
-                    )[:500],
-                )
-                try:
-                    data, choice, content = call_model(
-                        thinking_mode="disabled",
-                        max_tokens=8192,
-                    )
-                    parsed = parse_content(content)
-                except Exception as fallback_error:
-                    detail = (
-                        f"；思考模式失败：{thinking_error_message}"
-                        if thinking_error_message
-                        else ""
-                    )
-                    raise RuntimeError(
-                        f"模型抽取在关闭思考后仍失败：{fallback_error}{detail}"
-                    ) from fallback_error
-
-            if parsed is None:
-                detail = (
-                    f"；思考模式失败：{thinking_error_message}"
-                    if thinking_error_message
-                    else ""
-                )
                 raise RuntimeError(
                     "模型未返回有效 JSON "
                     f"(finish_reason={choice.get('finish_reason', '')}, "
-                    f"usage={data.get('usage', {})}){detail}"
+                    f"usage={data.get('usage', {})})"
                 )
             return parsed
         finally:
