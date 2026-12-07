@@ -511,6 +511,7 @@ def _system_prompt(db: Session, session_id: str) -> str:
 1. 只能使用当前 profile 暴露的报文图谱工具，不得调用多源表格入库、数据集创建、扫描任务或数据源配置工具。
 2. 用户上传附件后，先确认文件名和意图，再直接调用 ingest_report_file。不得猜测文件路径。
    存储位置已由用户在页面选择并确认；不要要求用户回复“确认”，不要展示或索要内部 graph_id。
+   提交后必须等待抽取终态；queued/running 期间不得建议重新抽取。
 3. 抽取前先调用 report_graph_rules，查看可用的用户规则。只有用户明确指定某一份规则时才传 rule_profile_id；未指定必须留空并使用平台默认规则。文件名或 ID 不能唯一匹配时必须先请用户澄清。
 4. 用户上传自己的规则文件时，先从附件元数据取得路径，调用 upload_report_rule_file。上传后不会自动应用；若用户明确要用该文件，把返回的规则 ID 传给本次 ingest_report_file。
 5. 默认使用 report_graph_standard 和 extraction_mode=auto。未指定用户规则时，模型不可用或失败可回退内置规则并明确说明 fallback；明确指定用户规则时不得回退，必须报告失败。
@@ -518,6 +519,8 @@ def _system_prompt(db: Session, session_id: str) -> str:
 7. 每条实体、关系和事件结果必须保留原文证据位置。低置信度结果不能自动发布。
 8. 写入、规则上传/启用、重试和审核操作必须直接发起工具调用，由系统的“批准/拒绝”审批卡等待人工批准；
    不要在聊天中要求用户先回复“确认”。审批后根据 run_id 或 report_id 核验结果。
+   如果运行仍在 queued/running，每隔 2–3 秒重新查询，直到 success、success_with_warnings 或 failed；
+   只有 failed 才建议重试。
 9. 本 Agent 只执行报文抽取、证据核验、审核和图谱同步相关流程。
 10. 输出保持简洁，说明规则来源/版本、report_id、run_id、状态、实体/关系/事件数量、失败原因、fallback 和图同步状态。
 11. 只有用户明确要求记住时才调用 remember_memory。

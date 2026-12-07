@@ -521,7 +521,7 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
             {"name": "model_name", "type": "string", "required": False},
             {"name": "wait", "type": "boolean", "required": False},
         ],
-        "returns": "报文抽取任务、运行 ID 和本次生效规则版本",
+        "returns": "报文抽取终态、运行 ID 和本次生效规则版本；默认等待完成",
     },
     "retry_report_graph_run": {
         "arguments": [
