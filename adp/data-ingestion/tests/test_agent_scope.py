@@ -575,9 +575,11 @@ class AgentScopeTest(unittest.TestCase):
                 access_token="token",
             )
             order: list[str] = []
+            forced_async: list[bool] = []
 
-            async def fake_approve(_db, *, approval, **_kwargs):
+            async def fake_approve(_db, *, approval, force_async=False, **_kwargs):
                 order.append(approval.id)
+                forced_async.append(force_async)
                 if approval.id == approvals[1].id:
                     raise HTTPException(status_code=409, detail="执行失败")
                 return {
@@ -609,6 +611,7 @@ class AgentScopeTest(unittest.TestCase):
                     )
                 )
             self.assertEqual(order, [item.id for item in approvals])
+            self.assertEqual(forced_async, [True, True])
             self.assertEqual(result["succeeded"], 1)
             self.assertEqual(result["failed"], 1)
             self.assertTrue(result["items"][0]["success"])

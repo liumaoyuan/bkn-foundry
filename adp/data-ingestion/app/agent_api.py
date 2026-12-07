@@ -604,6 +604,7 @@ async def _approve_one(
     access_token: str,
     space_id: str,
     reason: str = "",
+    force_async: bool = False,
 ) -> dict[str, Any]:
     if approval is None or approval.session_id != session.id:
         raise HTTPException(status_code=404, detail="审批记录不存在")
@@ -632,12 +633,19 @@ async def _approve_one(
             session.owner_id,
             access_token,
         ) as mcp:
+            arguments = _approval_execution_arguments(approval)
+            if force_async and approval.tool_name in {
+                "ingest_report_file",
+                "ingest_local_file",
+                "ingest_text",
+            }:
+                arguments["wait"] = False
             result = await _execute_tool(
                 db,
                 session.id,
                 mcp,
                 approval.tool_name,
-                _approval_execution_arguments(approval),
+                arguments,
             )
         content = json.dumps(result, ensure_ascii=False, default=str)
         approval.result = result
@@ -723,6 +731,7 @@ async def approve_agent_tools_batch(
                     access_token=access_token,
                     space_id=space_id,
                     reason=payload.reason,
+                    force_async=True,
                 )
             )
         except HTTPException as error:

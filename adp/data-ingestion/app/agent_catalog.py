@@ -521,7 +521,7 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
             {"name": "model_name", "type": "string", "required": False},
             {"name": "wait", "type": "boolean", "required": False},
         ],
-        "returns": "报文抽取终态、运行 ID 和本次生效规则版本；默认等待完成",
+        "returns": "报文任务 ID、运行 ID 和本次生效规则版本；默认提交后立即返回",
     },
     "retry_report_graph_run": {
         "arguments": [
@@ -677,7 +677,7 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
             {"name": "source_id", "type": "string", "required": False},
             {"name": "wait", "type": "boolean", "required": False},
         ],
-        "returns": "入库任务、阶段、插入数和重复数",
+        "returns": "入库任务 ID 和 queued/running 状态；默认提交后立即返回",
     },
     "ingest_text": {
         "arguments": [
@@ -687,7 +687,7 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
             {"name": "template_code", "type": "string", "required": False},
             {"name": "wait", "type": "boolean", "required": False},
         ],
-        "returns": "入库任务和最终核验结果",
+        "returns": "入库任务 ID 和 queued/running 状态；默认提交后立即返回",
     },
     "get_ingestion_run": {
         "arguments": [{"name": "run_id", "type": "string", "required": True}],

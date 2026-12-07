@@ -370,7 +370,7 @@ def ingest_local_file(
     dataset_id: str,
     template_code: str = "auto",
     source_id: str | None = None,
-    wait: bool = True,
+    wait: bool = False,
 ) -> dict[str, Any]:
     """
     把 MCP 服务所在机器上的文件直接入库。
@@ -426,7 +426,7 @@ def ingest_text(
     filename: str,
     dataset_id: str,
     template_code: str = "auto",
-    wait: bool = True,
+    wait: bool = False,
 ) -> dict[str, Any]:
     """
     直接入库 Agent 提供的小型文本内容，例如 CSV、JSON、Markdown。
@@ -997,7 +997,7 @@ def ingest_report_file(
     model_id: str = "",
     model_name: str = "",
     rule_profile_id: str = "",
-    wait: bool = True,
+    wait: bool = False,
 ) -> dict[str, Any]:
     """
     把允许目录中的 TXT、MD、DOCX 或 PDF 报文提交到 report_graph_standard。
@@ -1005,7 +1005,8 @@ def ingest_report_file(
     extraction_mode=auto 时使用本次明确选择的规则；未选择时使用平台默认规则和平台默认 LLM，
     未指定用户规则时，模型不可用或失败可回退到内置规则；
     指定用户规则时不得回退，必须返回失败；extraction_mode=model 时强制使用模型。
-    默认等待抽取进入终态后再返回；queued/running 不是失败，不得据此建议重新抽取。
+    默认提交后立即返回，抽取在后台队列运行；需要读取最终结果时调用查询工具。
+    queued/running 不是失败，不得据此建议重新抽取。
     """
     path = _allowed_path(file_path)
     if path.suffix.lower() not in {".txt", ".md", ".docx", ".pdf"}:
@@ -1036,7 +1037,7 @@ def ingest_report_file(
             "rule_profile_id": rule_profile_id,
             "wait": str(wait).lower(),
         },
-        timeout=900,
+        timeout=900 if wait else 120,
     )
 
 

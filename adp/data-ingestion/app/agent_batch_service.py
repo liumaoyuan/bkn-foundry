@@ -2,13 +2,17 @@ from __future__ import annotations
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import os
 from pathlib import Path
+import subprocess
+import sys
+import threading
 from typing import Any
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session, selectinload
 
-from .config import AGENT_BATCH_CONCURRENCY
+from .config import AGENT_BATCH_CONCURRENCY, APP_ENV
 from .data_source_service import public_source_config
 from .dataset_naming import (
     dataset_storage_values,
@@ -1231,58 +1235,79 @@ def execute_batch_plan(db: Session, plan: AgentBatchPlan) -> AgentBatchPlan:
         plan.status = "failed"
         db.commit()
         raise
-    item_ids = [item.id for item in plan.items if item.status == "queued"]
     space_id = plan.data_space_id
 
-    def worker() -> None:
-        from .database import session_for_space
-
-        executor_failed = False
-        try:
-            with ThreadPoolExecutor(
-                max_workers=max(1, min(AGENT_BATCH_CONCURRENCY, 16))
-            ) as executor:
-                futures = [
-                    executor.submit(_execute_item, item_id, space_id)
-                    for item_id in item_ids
-                ]
-                for future in as_completed(futures):
-                    future.result()
-        except Exception:
-            # Always finalize the plan. Individual item helpers already
-            # isolate file failures; this guard covers the executor itself.
-            executor_failed = True
-        final_db = session_for_space(space_id)
-        try:
-            final_plan = load_batch_plan(final_db, plan.id)
-            if executor_failed:
-                for item in final_plan.items:
-                    if item.status in ACTIVE_ITEM_STATUSES:
-                        item.status = "failed"
-                        item.error = (
-                            "批次执行器中断；请使用重试失败项继续"
-                        )
-            _refresh_plan_summary(final_plan)
-            if final_plan.status != "cancelled":
-                final_plan.status = (
-                    "completed_with_errors"
-                    if final_plan.summary["failed"]
-                    else "completed"
-                )
-            final_db.commit()
-        finally:
-            final_db.close()
-
-    import threading
-
-    threading.Thread(
-        target=worker,
-        name=f"agent-batch-{plan.id}",
-        daemon=True,
-    ).start()
+    if APP_ENV == "test":
+        threading.Thread(
+            target=run_batch_plan_job,
+            args=(plan.id, space_id),
+            name=f"agent-batch-{plan.id}",
+            daemon=True,
+        ).start()
+    else:
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "app.agent_batch_worker",
+                plan.id,
+                space_id,
+            ],
+            env={**os.environ, "PYTHONUTF8": "1"},
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
     _refresh_plan_summary(plan)
     db.commit()
     return load_batch_plan(db, plan.id)
+
+
+def run_batch_plan_job(plan_id: str, space_id: str) -> None:
+    from .database import session_for_space
+
+    executor_failed = False
+    try:
+        with ThreadPoolExecutor(
+            max_workers=max(1, min(AGENT_BATCH_CONCURRENCY, 16)),
+            thread_name_prefix=f"agent-batch-{plan_id}",
+        ) as executor:
+            item_db = session_for_space(space_id)
+            try:
+                plan = load_batch_plan(item_db, plan_id)
+                item_ids = [
+                    item.id for item in plan.items if item.status == "queued"
+                ]
+            finally:
+                item_db.close()
+            futures = [
+                executor.submit(_execute_item, item_id, space_id)
+                for item_id in item_ids
+            ]
+            for future in as_completed(futures):
+                future.result()
+    except Exception:
+        # Individual items isolate their own failures. This covers worker-level
+        # failures so the plan never remains permanently running.
+        executor_failed = True
+    final_db = session_for_space(space_id)
+    try:
+        final_plan = load_batch_plan(final_db, plan_id)
+        if executor_failed:
+            for item in final_plan.items:
+                if item.status in ACTIVE_ITEM_STATUSES:
+                    item.status = "failed"
+                    item.error = "批次执行器中断；请使用重试失败项继续"
+        _refresh_plan_summary(final_plan)
+        if final_plan.status != "cancelled":
+            final_plan.status = (
+                "completed_with_errors"
+                if final_plan.summary["failed"]
+                else "completed"
+            )
+        final_db.commit()
+    finally:
+        final_db.close()
 
 
 def retry_batch_items(

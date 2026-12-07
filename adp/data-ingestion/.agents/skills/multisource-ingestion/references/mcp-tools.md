@@ -29,7 +29,7 @@ Arguments:
 - `dataset_id`: target dataset identifier from `list_datasets`.
 - `template_code`: `auto` by default; otherwise a template code.
 - `source_id`: optional registered source identifier.
-- `wait`: wait for completion by default.
+- `wait`: defaults to `false`; the task returns after entering the background queue.
 
 Returns the completed ingestion run with `status`, counts, fingerprint, and
 all stage results. Failures raised by the API are protocol errors.
@@ -42,7 +42,7 @@ Arguments:
 - `filename`: name with an extension that identifies content type.
 - `dataset_id`: target dataset identifier.
 - `template_code`: `auto` by default.
-- `wait`: wait for completion by default.
+- `wait`: defaults to `false`; the task returns after entering the background queue.
 
 Use this for small CSV, JSON, or Markdown content produced by the Agent. Prefer
 `ingest_local_file` for existing or large files.

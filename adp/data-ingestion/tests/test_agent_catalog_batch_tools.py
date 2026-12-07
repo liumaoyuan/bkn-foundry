@@ -143,7 +143,7 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
         self.assertTrue(result["confirmation_required"])
         self.assertIn("独立存储", result["storage"]["isolation"])
 
-    def test_report_ingest_waits_for_terminal_state_by_default(self) -> None:
+    def test_report_ingest_returns_after_background_enqueue_by_default(self) -> None:
         captured: dict[str, object] = {}
 
         def request(_method, path, **kwargs):
@@ -160,6 +160,32 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
                 patch.object(mcp_server, "_request", side_effect=request),
             ):
                 result = mcp_server.ingest_report_file(str(source))
+
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(captured["path"], "/api/report-graph/reports")
+        self.assertEqual(captured["data"]["wait"], "false")
+        self.assertEqual(captured["timeout"], 120)
+
+    def test_report_ingest_can_explicitly_wait_for_terminal_state(self) -> None:
+        captured: dict[str, object] = {}
+
+        def request(_method, path, **kwargs):
+            captured["path"] = path
+            captured["data"] = kwargs.get("data")
+            captured["timeout"] = kwargs.get("timeout")
+            return {"status": "success"}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "report.txt"
+            source.write_text("测试报文", encoding="utf-8")
+            with (
+                patch.object(mcp_server, "_allowed_path", return_value=source),
+                patch.object(mcp_server, "_request", side_effect=request),
+            ):
+                result = mcp_server.ingest_report_file(
+                    str(source),
+                    wait=True,
+                )
 
         self.assertEqual(result["status"], "success")
         self.assertEqual(captured["path"], "/api/report-graph/reports")
@@ -209,7 +235,8 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
         self.assertIn("实体", skill)
         self.assertIn("关系", skill)
         self.assertIn("证据", skill)
-        self.assertIn("wait=true", skill)
+        self.assertIn("wait=false", skill)
+        self.assertNotIn("wait=true", skill)
         self.assertIn("不得建议重新抽取", skill)
         for unrelated in ("GraphRAG", "全文检索", "社区发现", "全局摘要"):
             self.assertNotIn(unrelated, skill)

@@ -683,10 +683,12 @@ def _approval_execution_arguments(approval: AgentApproval) -> dict[str, Any]:
     if approval.arguments_encrypted:
         try:
             value = json.loads(decrypt_secret(approval.arguments_encrypted))
-            return value if isinstance(value, dict) else {}
+            arguments = value if isinstance(value, dict) else {}
         except Exception as error:
             raise RuntimeError("审批执行参数无法解密") from error
-    return dict(approval.arguments or {})
+    else:
+        arguments = dict(approval.arguments or {})
+    return arguments
 
 
 def _encrypted_tool_arguments(arguments: dict[str, Any]) -> str:

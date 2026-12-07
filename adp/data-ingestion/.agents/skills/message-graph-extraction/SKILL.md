@@ -63,13 +63,13 @@ description: Import TXT, MD, DOCX, and PDF reports, including OCR for scanned PD
 7. 用户上传报文附件后，从附件元数据取得受允许的文件路径，并直接调用
    `ingest_report_file`。系统会自动暂停写工具并显示“批准/拒绝”审批卡。默认
    `extraction_mode=auto`。用户指定规则时传对应 `rule_profile_id`；未指定时必须留空，
-   表示使用平台默认规则。`ingest_report_file` 默认 `wait=true`，不得主动改成 `false`。
+   表示使用平台默认规则。`ingest_report_file` 默认 `wait=false`，提交后立即进入后台队列；
+   批量审批时不得改成 `true` 同步等待。
 8. 只有用户明确要求强制模型时使用 `extraction_mode=model`；用户明确要求仅用内置规则时使用 `rules`。
    `rules` 不能与用户 `rule_profile_id` 同时使用。
 9. 保存返回的 `report_id`、`run_id`、规则来源和版本。若返回 `queued` 或 `running`，
-   每隔 2–3 秒调用 `get_report_graph_report`，直到状态变为 `success`、
-   `success_with_warnings` 或 `failed`。等待期间只能说明“正在处理”，不得建议重新抽取。
-   进入终态后，再报告实体、关系、事件、证据或真实失败原因。
+   说明任务已进入后台队列，不要在一个审批请求里持续阻塞轮询。用户之后可通过任务列表或
+   `get_report_graph_report` 查看终态。`queued/running` 不得建议重新抽取。
 10. 需要重试时调用 `retry_report_graph_run`，沿用原运行记录的规则和模型上下文，不得重新猜测报文内容。
 11. 需要审核时调用 `review_report_graph`。低置信度结果不得自动发布。
 12. 需要检查双存储时调用 `get_report_graph_sync`，说明 Outbox、投影版本、死信和延迟。

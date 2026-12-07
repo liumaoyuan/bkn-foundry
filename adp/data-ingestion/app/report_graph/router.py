@@ -680,20 +680,29 @@ async def ingest_report(
             },
         }
     if wait:
-        result = process_extraction_run(
-            db,
-            run_id=created.run.id,
-            space_id=current_space_id(request),
-            model_runner=runner,
-            reranker=reranker,
-            timezone=options.timezone,
-        )
-        sync_result = _sync_projection_now(
-            db,
-            space_id=current_space_id(request),
-            graph_id=created.report.graph_id,
-            access_token=access_token,
-        )
+        def execute_wait():
+            with _report_extraction_guard(
+                db,
+                space_id=current_space_id(request),
+                run_id=created.run.id,
+            ):
+                wait_result = process_extraction_run(
+                    db,
+                    run_id=created.run.id,
+                    space_id=current_space_id(request),
+                    model_runner=runner,
+                    reranker=reranker,
+                    timezone=options.timezone,
+                )
+            wait_sync = _sync_projection_now(
+                db,
+                space_id=current_space_id(request),
+                graph_id=wait_result.report.graph_id,
+                access_token=access_token,
+            )
+            return wait_result, wait_sync
+
+        result, sync_result = await run_report_task(execute_wait)
         return {
             "report_id": result.report.id,
             "run_id": result.run.id,
