@@ -2047,6 +2047,8 @@ def list_entities(
             )
         else:
             statement = statement.where(Entity.status == status)
+    else:
+        statement = statement.where(Entity.review_status == "approved")
     if report_id:
         get_report(
             db,
@@ -2394,6 +2396,8 @@ def list_assertions(
         statement = statement.where(Assertion.object_entity_id == object_entity_id)
     if status:
         statement = statement.where(Assertion.status == status)
+    else:
+        statement = statement.where(Assertion.status == "published")
     if start_at:
         statement = statement.where(
             or_(
@@ -2505,6 +2509,8 @@ def list_events(
         statement = statement.where(ReportEvent.title.ilike(f"%{q.strip()}%"))
     if status:
         statement = statement.where(ReportEvent.review_status == status)
+    else:
+        statement = statement.where(ReportEvent.review_status == "approved")
     if start_at:
         statement = statement.where(ReportEvent.time_end >= start_at)
     if end_at:

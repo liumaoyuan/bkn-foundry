@@ -68,7 +68,9 @@ from app.report_graph.models import (
 from app.report_graph.repository import (
     decide_review,
     graph_overview,
+    list_assertions,
     list_entities,
+    list_events,
     purge_orphan_graph_records,
 )
 from app.report_graph.router import _adapter, _report_extraction_guard, router
@@ -807,7 +809,14 @@ class ReportGraphTest(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200, response.text)
         returned_ids = {item["id"] for item in response.json()["entries"]}
-        self.assertEqual(returned_ids, {item.id for item in first_entities})
+        self.assertEqual(
+            returned_ids,
+            {
+                item.id
+                for item in first_entities
+                if item.review_status == "approved"
+            },
+        )
 
     def test_graph_overview_returns_all_facts_in_the_selected_library(self) -> None:
         self.ingest()
@@ -2258,6 +2267,58 @@ class ReportGraphTest(unittest.TestCase):
         )
         self.assertNotIn(candidate.id, {item["id"] for item in default_view["nodes"]})
         self.assertIn(candidate.id, {item["id"] for item in review_view["nodes"]})
+
+    def test_default_lists_hide_unapproved_results(self) -> None:
+        self.ingest()
+        entity = self.db.scalar(select(Entity).limit(1))
+        assertion = self.db.scalar(select(Assertion).limit(1))
+        event = self.db.scalar(select(ReportEvent).limit(1))
+        self.assertIsNotNone(entity)
+        self.assertIsNotNone(assertion)
+        self.assertIsNotNone(event)
+        entity.status = "review"
+        entity.review_status = "pending"
+        assertion.status = "review"
+        event.review_status = "pending"
+        self.db.commit()
+
+        common = {
+            "space_id": SPACE_ID,
+            "viewer": VIEWER,
+            "page": 1,
+            "page_size": 200,
+        }
+        self.assertNotIn(
+            entity.id,
+            {
+                item["id"]
+                for item in list_entities(self.db, **common)["entries"]
+            },
+        )
+        self.assertNotIn(
+            assertion.id,
+            {
+                item["id"]
+                for item in list_assertions(self.db, **common)["entries"]
+            },
+        )
+        self.assertNotIn(
+            event.id,
+            {
+                item["id"]
+                for item in list_events(self.db, **common)["entries"]
+            },
+        )
+        self.assertIn(
+            entity.id,
+            {
+                item["id"]
+                for item in list_entities(
+                    self.db,
+                    **{**common, "status": "review"},
+                )["entries"]
+            },
+        )
 
     def test_review_terms_hard_cases_and_dead_letters_are_server_paged(self) -> None:
         self.ingest()
