@@ -2,6 +2,12 @@ import type { FastifyInstance } from "fastify";
 import { zipSync } from "fflate";
 
 import { composeAnalyzeSource } from "../analyze-source.js";
+import {
+  extractTextChunked,
+  extractTextChunkedPlatform,
+  shouldChunkText,
+  type ChunkTrace,
+} from "../chunked-extract.js";
 import { maskSchemaSamples, maskSensitiveText } from "../mask.js";
 import { inferIrBindings } from "../bind-datasource.js";
 import { buildBindingKit } from "../datasource-kit.js";
@@ -49,6 +55,9 @@ import {
   schemaToTables,
   type Schema,
 } from "../schema.js";
+import { buildSchemaBaseline, mergeLlmEnrichment } from "../schema-baseline.js";
+import { candidatesFromSchema, resolveTextCandidates } from "../candidate-source.js";
+import { mergeSynonymObjects } from "../synonym-merge.js";
 import {
   chatWithDraftPlatformStream,
   chatWithDraftStream,
@@ -57,6 +66,8 @@ import {
   extractIrWithPlatform,
   isCompatMode,
   isLlmConfigured,
+  proposeCandidateNames,
+  proposeCandidateNamesPlatform,
   readModelSettings,
   testLlmConnection,
   testPlatformConnection,
@@ -96,7 +107,18 @@ import {
   readStoredSettings,
   resolveSettings,
   writeStoredSettings,
+  type ModelSettings,
 } from "../settings.js";
+import {
+  buildRunTrace,
+  listRunTraces,
+  readRunTrace,
+  saveRunTrace,
+  sha256Text,
+  toManifest,
+  type RunTraceInput,
+  type RunTraceModel,
+} from "../run-trace.js";
 import type { OntologyIr } from "../types/ir.js";
 import { normalizeIr } from "../types/ir.js";
 
@@ -175,9 +197,17 @@ async function analyzeSchemaSource(
   evidence: ReturnType<typeof attachEvidence>["stats"];
   summary: { objectTypes: number; relations: number; conceptGroups: number };
   masking: { columns: number; values: number };
+  schemaBaseline: {
+    quality: ReturnType<typeof buildSchemaBaseline>["quality"];
+    summary: ReturnType<typeof buildSchemaBaseline>["summary"];
+    decisions: ReturnType<typeof buildSchemaBaseline>["decisions"];
+    questions: string[];
+    outOfScopeDropped: number;
+  };
 }> {
   const masked = maskSchemaSamples(schema);
   const brief = buildSchemaBrief(masked.schema);
+  const baseline = buildSchemaBaseline(masked.schema, options.fallbackName);
   const openQuestions: string[] = [];
   let mode: "llm" | "heuristic" = "heuristic";
   let llmError: string | undefined;
@@ -193,10 +223,15 @@ async function analyzeSchemaSource(
     }
   }
 
-  const fallback = schemaToIr(schema, options.fallbackName);
+  let baselineDropped = 0;
+  if (raw !== null) {
+    const merged = mergeLlmEnrichment(baseline.ir, raw);
+    raw = merged.ir;
+    baselineDropped = merged.dropped;
+  }
   if (raw === null) {
-    raw = fallback;
-    openQuestions.push(...fallback.questions);
+    raw = baseline.ir;
+    openQuestions.push(...baseline.questions);
   } else if (raw && typeof raw === "object") {
     const fromLlm = (raw as { questions?: unknown }).questions;
     if (Array.isArray(fromLlm)) {
@@ -252,6 +287,13 @@ async function analyzeSchemaSource(
         : []),
     ],
     schemaStats: schemaStats(schema),
+    schemaBaseline: {
+      quality: baseline.quality,
+      summary: baseline.summary,
+      decisions: baseline.decisions,
+      questions: baseline.questions,
+      outOfScopeDropped: baselineDropped,
+    },
     openQuestions,
     binding: binding.stats,
     bindingDetails: binding.details,
@@ -306,6 +348,82 @@ function platformReady(token: string): boolean {
   );
 }
 
+/** Run trace inputs: what the model actually saw (masked, hashed), never raw text. */
+function traceInputs(params: {
+  evidenceSources: EvidenceSource[];
+  pastedText: string;
+  schemaBrief: string;
+  schemaMode: boolean;
+  networkName: string;
+  fileNames: string[];
+}): RunTraceInput[] {
+  const inputs: RunTraceInput[] = params.evidenceSources.map((source) => ({
+    kind: "document",
+    name: source.location ? `${source.fileName}#${source.location}` : source.fileName,
+    chars: source.text.length,
+    sha256: sha256Text(source.text),
+  }));
+  if (params.schemaMode) {
+    inputs.push({
+      kind: "schema",
+      name: params.networkName || params.fileNames[0] || "数据库",
+      chars: params.schemaBrief.length,
+      sha256: sha256Text(params.schemaBrief),
+    });
+  }
+  const pasted = params.pastedText.trim();
+  if (pasted) {
+    inputs.push({
+      kind: "text",
+      name: "粘贴文本",
+      chars: pasted.length,
+      sha256: sha256Text(pasted),
+    });
+  }
+  return inputs;
+}
+
+function traceModel(settings: ModelSettings | null): RunTraceModel {
+  if (settings?.mode === "platform") {
+    return {
+      provider: "platform",
+      name: (settings.platformModelName ?? settings.platformModel ?? "platform").trim(),
+    };
+  }
+  return { provider: "openai-compatible", name: settings?.model?.trim() || "heuristic" };
+}
+
+/**
+ * Best-effort run trace persistence: a broken trace directory must never fail
+ * an analysis the user already paid for.
+ */
+function recordRun(params: {
+  mode: "llm" | "heuristic";
+  settings: ModelSettings | null;
+  startedAt: Date;
+  inputs: RunTraceInput[];
+  chunkTrace?: ChunkTrace | null;
+  quality?: Record<string, number>;
+  issues: Array<{ code?: string; level?: string; fixed?: boolean }>;
+  summary: { objects: number; relations: number };
+}): string | undefined {
+  try {
+    const trace = buildRunTrace({
+      mode: params.mode,
+      model: traceModel(params.settings),
+      startedAt: params.startedAt,
+      inputs: params.inputs,
+      chunking: params.chunkTrace ?? undefined,
+      quality: params.quality,
+      issues: params.issues,
+      summary: params.summary,
+    });
+    return saveRunTrace(trace).runId;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function copilotRoutes(app: FastifyInstance) {
   app.get("/health", async () => {
     const { source, settings } = resolveSettings();
@@ -320,6 +438,36 @@ export async function copilotRoutes(app: FastifyInstance) {
   });
 
   // ---- 平台「模型配置」里已配置的模型清单（透传当前登录用户 token） ----
+  // ---- 抽取 run trace（M3b）：质量页签的数据源与 manifest 下载 ----
+  app.get("/runs", async (request) => {
+    const query = (request.query ?? {}) as { limit?: string | number };
+    const parsed = Number(query.limit);
+    const limit = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : undefined;
+    return { ok: true, runs: listRunTraces({ limit }) };
+  });
+
+  app.get("/runs/:runId", async (request, reply) => {
+    const { runId } = request.params as { runId: string };
+    const trace = readRunTrace(runId);
+    if (!trace) {
+      reply.code(404);
+      return { ok: false, error: "没有找到这次抽取记录" };
+    }
+    return { ok: true, trace };
+  });
+
+  app.get("/runs/:runId/manifest", async (request, reply) => {
+    const { runId } = request.params as { runId: string };
+    const trace = readRunTrace(runId);
+    if (!trace) {
+      reply.code(404);
+      return { ok: false, error: "没有找到这次抽取记录" };
+    }
+    reply.header("content-disposition", `attachment; filename="${runId}-manifest.json"`);
+    reply.header("content-type", "application/json; charset=utf-8");
+    return toManifest(trace);
+  });
+
   app.get("/platform-models", async (request, reply) => {
     const token = readToken(
       request as unknown as { headers: Record<string, unknown> },
@@ -1235,6 +1383,7 @@ export async function copilotRoutes(app: FastifyInstance) {
 
   // ---- 流式构建（NDJSON：逐条回传阶段进度与最终草案） ----
   app.post("/analyze/stream", async (request, reply) => {
+    const analysisStartedAt = new Date();
     reply.raw.writeHead(200, {
       "content-type": "application/x-ndjson; charset=utf-8",
       "cache-control": "no-cache, no-transform",
@@ -1309,6 +1458,12 @@ export async function copilotRoutes(app: FastifyInstance) {
       const mergedSchema = mergeSchemas(sqlSchemas);
       const schemaMode = mergedSchema.tables.length > 0;
       const streamMasked = schemaMode ? maskSchemaSamples(mergedSchema) : null;
+      const schemaBaseline = schemaMode
+        ? buildSchemaBaseline(
+            streamMasked?.schema ?? mergedSchema,
+            networkName || fileNames[0] || "数据库知识网络",
+          )
+        : null;
       const schemaBrief = streamMasked ? buildSchemaBrief(streamMasked.schema) : "";
       const streamSource = schemaMode
         ? [schemaBrief, ...(pastedText.trim() ? [`## 补充说明\n${pastedText}`] : [])].join("\n\n")
@@ -1336,6 +1491,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       });
 
       let mode: "llm" | "heuristic" = "heuristic";
+      let chunkTrace: ChunkTrace | null = null;
       let raw: unknown = null;
       let llmError: string | undefined;
       const settings = readModelSettings();
@@ -1351,7 +1507,45 @@ export async function copilotRoutes(app: FastifyInstance) {
         const modelName = (
           settings.platformModelName ?? settings.platformModel
         ).trim();
-        const staged = await extractIrStagedWithPlatform(
+        let chunkedPlatform = false;
+        if (!schemaMode && shouldChunkText(sourceText)) {
+          const chunkCandidates = await resolveTextCandidates({
+            text: sourceText,
+            lists: [candidatesFromSchema(mergedSchema)],
+            propose: async (sample) => {
+              const proposed = await proposeCandidateNamesPlatform(
+                token,
+                modelName,
+                settings.platformModel,
+                sample,
+              );
+              return proposed.ok ? proposed.candidates : [];
+            },
+          });
+          const chunkResult = await extractTextChunkedPlatform(
+            token,
+            modelName,
+            settings.platformModel,
+            sourceText,
+            {
+              candidates: chunkCandidates,
+              maxCandidates: chunkCandidates.length || undefined,
+            },
+          );
+          chunkTrace = chunkResult.trace
+            ? { ...chunkResult.trace, candidates: chunkCandidates.length }
+            : null;
+          if (chunkResult.ok) {
+            raw = chunkResult.raw;
+            mode = "llm";
+            chunkedPlatform = true;
+          } else {
+            llmError = chunkResult.error;
+          }
+        }
+        const staged = chunkedPlatform
+          ? ({ ok: false as const, error: "" })
+          : await extractIrStagedWithPlatform(
           token,
           modelName,
           settings.platformModel,
@@ -1385,6 +1579,11 @@ export async function copilotRoutes(app: FastifyInstance) {
         } else {
           llmError = staged.error;
         }
+      if (schemaBaseline && raw !== null) {
+        const merged = mergeLlmEnrichment(schemaBaseline.ir, raw);
+        raw = merged.ir;
+      }
+
         if (raw === null) {
           send({
             type: "step",
@@ -1415,12 +1614,39 @@ export async function copilotRoutes(app: FastifyInstance) {
         const labelKey = schemaMode ? "copilotStepLlmSchema" : "copilotStepLlmExtract";
         send({ type: "step", id: "llm", status: "running", label, labelKey });
         const startedAt = Date.now();
-        const result = schemaMode ? await extractIrFromSchema(sourceText) : await extractIrWithLlm(sourceText);
-        if ("raw" in result) {
-          raw = result.raw;
-          mode = "llm";
-        } else {
-          llmError = result.error;
+        let chunked = false;
+        if (!schemaMode && shouldChunkText(sourceText)) {
+          const chunkCandidates = await resolveTextCandidates({
+            text: sourceText,
+            lists: [candidatesFromSchema(mergedSchema)],
+            propose: async (sample) => {
+              const proposed = await proposeCandidateNames(sample);
+              return proposed.ok ? proposed.candidates : [];
+            },
+          });
+          const chunkResult = await extractTextChunked(sourceText, {
+            candidates: chunkCandidates,
+            maxCandidates: chunkCandidates.length || undefined,
+          });
+          chunkTrace = chunkResult.trace
+            ? { ...chunkResult.trace, candidates: chunkCandidates.length }
+            : null;
+          if (chunkResult.ok) {
+            raw = chunkResult.raw;
+            mode = "llm";
+            chunked = true;
+          } else {
+            llmError = chunkResult.error;
+          }
+        }
+        if (!chunked) {
+          const result = schemaMode ? await extractIrFromSchema(sourceText) : await extractIrWithLlm(sourceText);
+          if ("raw" in result) {
+            raw = result.raw;
+            mode = "llm";
+          } else {
+            llmError = result.error;
+          }
         }
         send({
           type: "step",
@@ -1441,8 +1667,9 @@ export async function copilotRoutes(app: FastifyInstance) {
           label: "规则模式生成草案",
           labelKey: "copilotStepHeuristic",
         });
-        const schemaFallback = schemaMode ? schemaToIr(mergedSchema, networkName || fileNames[0] || "数据库知识网络") : null;
-        raw = schemaFallback ?? heuristicExtract(sourceText, networkName || fileNames[0]);
+        raw = schemaBaseline
+          ? schemaBaseline.ir
+          : heuristicExtract(sourceText, networkName || fileNames[0]);
         send({
           type: "step",
           id: "heuristic",
@@ -1484,8 +1711,16 @@ export async function copilotRoutes(app: FastifyInstance) {
         detail: `${repaired.issues.length} 条提示 / 修复 ${repaired.issues.filter((issue) => issue.fixed).length} 处`,
       });
 
-      const deduped = dedupeRelations(repaired.ir.relations);
-      const constrainedIr = { ...repaired.ir, relations: deduped.relations };
+      const synonymMerge = mergeSynonymObjects(repaired.ir);
+      if (chunkTrace) {
+        chunkTrace = {
+          ...chunkTrace,
+          mergedObjects: synonymMerge.decisions.length,
+          selfRelationsDropped: synonymMerge.droppedSelfRelations,
+        };
+      }
+      const deduped = dedupeRelations(synonymMerge.ir.relations);
+      const constrainedIr = { ...synonymMerge.ir, relations: deduped.relations };
       const audit = auditIr(constrainedIr);
       send({
         type: "step",
@@ -1514,15 +1749,42 @@ export async function copilotRoutes(app: FastifyInstance) {
         detail: `${binding.stats.boundObjects}/${binding.stats.objects} 个对象匹配来源表、${binding.stats.mappedProperties}/${binding.stats.properties} 个属性`,
       });
 
+      const runId = recordRun({
+        mode,
+        settings,
+        startedAt: analysisStartedAt,
+        inputs: traceInputs({
+          evidenceSources,
+          pastedText,
+          schemaBrief,
+          schemaMode,
+          networkName,
+          fileNames,
+        }),
+        chunkTrace,
+        quality: schemaBaseline ? { ...schemaBaseline.quality } : undefined,
+        issues: repaired.issues,
+        summary: {
+          objects: grounded.ir.objectTypes.length,
+          relations: grounded.ir.relations.length,
+        },
+      });
       send({
         type: "result",
         ok: true,
         mode,
+        runId,
         llmError,
         files: fileNames,
         warnings: [
           ...normalized.warnings,
           ...repairWarnings,
+          ...(synonymMerge.decisions.length
+            ? [`已合并同义对象：${synonymMerge.decisions
+                .slice(0, 5)
+                .map((decision) => `${decision.canonicalName}←${decision.mergedNames.join("/")}`)
+                .join("、")}`]
+            : []),
           ...binding.warnings,
           ...fileErrors,
         ],
@@ -1532,6 +1794,8 @@ export async function copilotRoutes(app: FastifyInstance) {
         bindingDetails: binding.details,
         evidence: grounded.stats,
         schema: schemaMode ? schemaStats(mergedSchema) : undefined,
+        schemaBaseline: schemaBaseline ?? undefined,
+        chunkTrace: chunkTrace ?? undefined,
         audit,
         summary: {
           objectTypes: grounded.ir.objectTypes.length,
@@ -1551,6 +1815,7 @@ export async function copilotRoutes(app: FastifyInstance) {
   });
 
   app.post("/analyze", async (request, reply) => {
+    const analysisStartedAt = new Date();
     const reportPieces: string[] = [];
     const dataPieces: string[] = [];
     const tables: ExtractedTable[] = [];
@@ -1628,6 +1893,12 @@ export async function copilotRoutes(app: FastifyInstance) {
     const mergedSchema = mergeSchemas(sqlSchemas);
     const schemaMode = mergedSchema.tables.length > 0;
     const maskedSchema = schemaMode ? maskSchemaSamples(mergedSchema) : null;
+    const schemaBaseline = schemaMode
+      ? buildSchemaBaseline(
+          maskedSchema?.schema ?? mergedSchema,
+          networkName || fileNames[0] || "数据库知识网络",
+        )
+      : null;
     const schemaBrief = maskedSchema ? buildSchemaBrief(maskedSchema.schema) : "";
     const openQuestions: string[] = [];
 
@@ -1654,6 +1925,7 @@ export async function copilotRoutes(app: FastifyInstance) {
     }
 
     let mode: "llm" | "heuristic" = "heuristic";
+    let chunkTrace: ChunkTrace | null = null;
     let raw: unknown = null;
     let llmError: string | undefined;
 
@@ -1672,7 +1944,44 @@ export async function copilotRoutes(app: FastifyInstance) {
       const modelName = (
         analysisSettings.platformModelName ?? analysisSettings.platformModel
       ).trim();
+      let chunkedPlatform = false;
+      if (!schemaMode && shouldChunkText(sourceText)) {
+        const chunkCandidates = await resolveTextCandidates({
+          text: sourceText,
+          lists: [candidatesFromSchema(mergedSchema)],
+          propose: async (sample) => {
+            const proposed = await proposeCandidateNamesPlatform(
+              analysisToken,
+              modelName,
+              analysisSettings.platformModel,
+              sample,
+            );
+            return proposed.ok ? proposed.candidates : [];
+          },
+        });
+        const chunkResult = await extractTextChunkedPlatform(
+          analysisToken,
+          modelName,
+          analysisSettings.platformModel,
+          sourceText,
+          {
+            candidates: chunkCandidates,
+            maxCandidates: chunkCandidates.length || undefined,
+          },
+        );
+        chunkTrace = chunkResult.trace
+          ? { ...chunkResult.trace, candidates: chunkCandidates.length }
+          : null;
+        if (chunkResult.ok) {
+          raw = chunkResult.raw;
+          mode = "llm";
+          chunkedPlatform = true;
+        } else {
+          llmError = chunkResult.error;
+        }
+      }
       const stagedEnabled =
+        !chunkedPlatform &&
         process.env.COPILOT_STAGED_EXTRACT !== "0" &&
         String(request.headers["x-copilot-staged"] ?? "") !== "0";
       if (stagedEnabled) {
@@ -1713,25 +2022,52 @@ export async function copilotRoutes(app: FastifyInstance) {
         llmError = result.error;
       }
     } else if (manualAnalysis && !schemaMode) {
-      const result = await extractIrWithLlm(sourceText);
-      if ("raw" in result) {
-        raw = result.raw;
-        mode = "llm";
-      } else {
-        llmError = result.error;
+      let chunked = false;
+      if (shouldChunkText(sourceText)) {
+        const chunkCandidates = await resolveTextCandidates({
+          text: sourceText,
+          lists: [candidatesFromSchema(mergedSchema)],
+          propose: async (sample) => {
+            const proposed = await proposeCandidateNames(sample);
+            return proposed.ok ? proposed.candidates : [];
+          },
+        });
+        const chunkResult = await extractTextChunked(sourceText, {
+          candidates: chunkCandidates,
+          maxCandidates: chunkCandidates.length || undefined,
+        });
+        chunkTrace = chunkResult.trace
+          ? { ...chunkResult.trace, candidates: chunkCandidates.length }
+          : null;
+        if (chunkResult.ok) {
+          raw = chunkResult.raw;
+          mode = "llm";
+          chunked = true;
+        } else {
+          llmError = chunkResult.error;
+        }
+      }
+      if (!chunked) {
+        const result = await extractIrWithLlm(sourceText);
+        if ("raw" in result) {
+          raw = result.raw;
+          mode = "llm";
+        } else {
+          llmError = result.error;
+        }
       }
     }
 
-    const schemaFallback = schemaMode
-      ? schemaToIr(
-          mergedSchema,
-          networkName || fileNames[0] || "数据库知识网络",
-        )
-      : null;
+    const schemaFallback = schemaBaseline ? schemaBaseline.ir : null;
+
+    if (schemaBaseline && raw !== null) {
+      const merged = mergeLlmEnrichment(schemaBaseline.ir, raw);
+      raw = merged.ir;
+    }
 
     if (raw === null && schemaFallback) {
       raw = schemaFallback;
-      openQuestions.push(...schemaFallback.questions);
+      if (schemaBaseline) openQuestions.push(...schemaBaseline.questions);
     } else if (raw === null) {
       raw = heuristicExtract(sourceText, networkName || fileNames[0]);
     } else if (raw && typeof raw === "object") {
@@ -1757,8 +2093,16 @@ export async function copilotRoutes(app: FastifyInstance) {
         issue.fixed ? `已自动修复：${issue.message}` : issue.message,
       );
 
-    const deduped = dedupeRelations(repaired.ir.relations);
-    const constrainedIr = { ...repaired.ir, relations: deduped.relations };
+    const synonymMerge = mergeSynonymObjects(repaired.ir);
+    if (chunkTrace) {
+      chunkTrace = {
+        ...chunkTrace,
+        mergedObjects: synonymMerge.decisions.length,
+        selfRelationsDropped: synonymMerge.droppedSelfRelations,
+      };
+    }
+    const deduped = dedupeRelations(synonymMerge.ir.relations);
+    const constrainedIr = { ...synonymMerge.ir, relations: deduped.relations };
     const audit = auditIr(constrainedIr);
 
     if (pastedText.trim()) {
@@ -1771,15 +2115,43 @@ export async function copilotRoutes(app: FastifyInstance) {
     );
     const grounded = attachEvidence(binding.ir, evidenceSources);
 
+    const runId = recordRun({
+      mode,
+      settings: analysisSettings,
+      startedAt: analysisStartedAt,
+      inputs: traceInputs({
+        evidenceSources,
+        pastedText,
+        schemaBrief,
+        schemaMode,
+        networkName,
+        fileNames,
+      }),
+      chunkTrace,
+      quality: schemaBaseline ? { ...schemaBaseline.quality } : undefined,
+      issues: repaired.issues,
+      summary: {
+        objects: grounded.ir.objectTypes.length,
+        relations: grounded.ir.relations.length,
+      },
+    });
+
     return {
       ok: true,
       mode,
+      runId,
       llmError,
       files: fileNames,
       characters: sourceText.length,
       warnings: [
         ...normalized.warnings,
         ...repairWarnings,
+        ...(synonymMerge.decisions.length
+          ? [`已合并同义对象：${synonymMerge.decisions
+              .slice(0, 5)
+              .map((decision) => `${decision.canonicalName}←${decision.mergedNames.join("/")}`)
+              .join("、")}`]
+          : []),
         ...(dedupeWarning(deduped) ? [dedupeWarning(deduped) as string] : []),
         ...health.map((item) => item.message),
         ...bindingWarnings(binding.stats),
@@ -1798,6 +2170,8 @@ export async function copilotRoutes(app: FastifyInstance) {
       })),
       health,
       schema: schemaMode ? schemaStats(mergedSchema) : undefined,
+      schemaBaseline: schemaBaseline ?? undefined,
+      chunkTrace: chunkTrace ?? undefined,
       masking,
       openQuestions,
       audit,
