@@ -1543,9 +1543,14 @@ def serialize_source(source: DataSource) -> dict[str, Any]:
 
 
 @app.get("/api/sources")
-def sources(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+def sources(
+    limit: Annotated[int, Query(ge=1, le=1000)] = 500,
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
     items = db.scalars(
-        select(DataSource).order_by(DataSource.created_at.asc())
+        select(DataSource)
+        .order_by(DataSource.created_at.asc())
+        .limit(limit)
     ).all()
     return [serialize_source(item) for item in items]
 

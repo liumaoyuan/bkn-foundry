@@ -7,11 +7,21 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .document_extraction import extract_document_content
+from .config import MAX_TABULAR_ROWS
 from .media_inspection import image_metadata, video_metadata
 from .tabular_plan import (
     SheetParsePlan,
     parse_tabular_rows,
 )
+
+READ_ONLY_EXCEL_THRESHOLD_BYTES = 8 * 1024 * 1024
+
+
+def _check_tabular_row_limit(count: int) -> None:
+    if count > MAX_TABULAR_ROWS:
+        raise ValueError(
+            f"表格数据超过 {MAX_TABULAR_ROWS} 行限制，请拆分文件后分批入库"
+        )
 
 
 PIPELINE_BY_TYPE = {
@@ -87,11 +97,11 @@ def _parse_csv(
     plan: SheetParsePlan | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     reader = csv.reader(io.StringIO(decode_text(content)))
-    physical_rows = [
-        (row_number, list(values))
-        for row_number, values in enumerate(reader, start=1)
-        if any(value.strip() for value in values)
-    ]
+    physical_rows = []
+    for row_number, values in enumerate(reader, start=1):
+        if any(value.strip() for value in values):
+            physical_rows.append((row_number, list(values)))
+            _check_tabular_row_limit(len(physical_rows))
     parsed = parse_tabular_rows(physical_rows, plan)
     warnings = list(parsed["warnings"])
     parsed_rows = parsed["rows"]
@@ -165,32 +175,40 @@ def inspect_excel(
     from openpyxl import load_workbook
 
     plans = _sheet_plans(sheet_plans)
-    workbook = load_workbook(io.BytesIO(content), read_only=False, data_only=True)
+    read_only = len(content) >= READ_ONLY_EXCEL_THRESHOLD_BYTES
+    workbook = load_workbook(io.BytesIO(content), read_only=read_only, data_only=True)
     active_sheet_name = workbook.active.title
     sheet_previews: list[dict[str, Any]] = []
     total_rows = 0
     for sheet_index, worksheet in enumerate(workbook.worksheets):
-        physical_rows = [
-            (row_number, list(values))
-            for row_number, values in enumerate(
-                worksheet.iter_rows(values_only=True),
-                start=1,
-            )
-            if any(value is not None and str(value).strip() for value in values)
-        ]
+        physical_rows = []
+        for row_number, values in enumerate(
+            worksheet.iter_rows(values_only=True),
+            start=1,
+        ):
+            if any(
+                value is not None and str(value).strip()
+                for value in values
+            ):
+                physical_rows.append((row_number, list(values)))
+                _check_tabular_row_limit(len(physical_rows))
         parsed = parse_tabular_rows(
             physical_rows,
             plans.get(worksheet.title),
             sheet_name=worksheet.title,
-            merged_ranges=[
-                {
-                    "min_row": item.min_row,
-                    "max_row": item.max_row,
-                    "min_col": item.min_col,
-                    "max_col": item.max_col,
-                }
-                for item in worksheet.merged_cells.ranges
-            ],
+            merged_ranges=(
+                [
+                    {
+                        "min_row": item.min_row,
+                        "max_row": item.max_row,
+                        "min_col": item.min_col,
+                        "max_col": item.max_col,
+                    }
+                    for item in worksheet.merged_cells.ranges
+                ]
+                if hasattr(worksheet, "merged_cells")
+                else []
+            ),
         )
         columns = parsed["columns"]
         raw_rows = parsed["rows"][:20]

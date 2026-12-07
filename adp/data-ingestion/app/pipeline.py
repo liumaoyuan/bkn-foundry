@@ -11,11 +11,12 @@ from typing import Any, Callable
 
 from sqlalchemy import func, select
 
-from .config import DATA_DIR, MAX_DOCUMENT_TEXT_CHARS
+from .config import DATA_DIR, MAX_DOCUMENT_TEXT_CHARS, MAX_TABULAR_ROWS
 from .database import session_for_space
 from .document_extraction import extract_document_content
 from .errors import IngestionCancelled
 from .file_inspector import (
+    READ_ONLY_EXCEL_THRESHOLD_BYTES,
     inspect_file,
     read_csv_rows,
 )
@@ -326,7 +327,7 @@ def extract_rows(
 
         workbook = load_workbook(
             io.BytesIO(content),
-            read_only=False,
+            read_only=len(content) >= READ_ONLY_EXCEL_THRESHOLD_BYTES,
             data_only=True,
         )
         rows: list[dict[str, Any]] = []
@@ -336,27 +337,37 @@ def extract_rows(
                 cancel_check()
             if sheet_names and sheet.title not in sheet_names:
                 continue
-            physical_rows = [
-                (row_number, list(values))
-                for row_number, values in enumerate(
-                    sheet.iter_rows(values_only=True),
-                    start=1,
-                )
-                if any(value is not None and str(value).strip() for value in values)
-            ]
+            physical_rows = []
+            for row_number, values in enumerate(
+                sheet.iter_rows(values_only=True),
+                start=1,
+            ):
+                if any(
+                    value is not None and str(value).strip()
+                    for value in values
+                ):
+                    physical_rows.append((row_number, list(values)))
+                    if len(physical_rows) > MAX_TABULAR_ROWS:
+                        raise ValueError(
+                            f"表格数据超过 {MAX_TABULAR_ROWS} 行限制，请拆分文件后分批入库"
+                        )
             parsed = parse_tabular_rows(
                 physical_rows,
                 plan_map.get(sheet.title),
                 sheet_name=sheet.title,
-                merged_ranges=[
-                    {
-                        "min_row": item.min_row,
-                        "max_row": item.max_row,
-                        "min_col": item.min_col,
-                        "max_col": item.max_col,
-                    }
-                    for item in sheet.merged_cells.ranges
-                ],
+                merged_ranges=(
+                    [
+                        {
+                            "min_row": item.min_row,
+                            "max_row": item.max_row,
+                            "min_col": item.min_col,
+                            "max_col": item.max_col,
+                        }
+                        for item in sheet.merged_cells.ranges
+                    ]
+                    if hasattr(sheet, "merged_cells")
+                    else []
+                ),
             )
             columns = parsed["columns"]
             for row in parsed["rows"]:
