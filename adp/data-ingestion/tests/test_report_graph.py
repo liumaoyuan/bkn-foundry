@@ -7,6 +7,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 import threading
 import tempfile
 import time
@@ -24,7 +25,7 @@ from app.database import get_db
 from app.models import Base
 from app.models import utc_now
 from app.report_graph import models as _report_graph_models  # noqa: F401
-from app.report_graph.alignment import align_event
+from app.report_graph.alignment import align_entity, align_event
 from app.report_graph.document import ParsedDocument, parse_report_file, segment_document
 from app.report_graph.evaluation import run_evaluation
 from app.report_graph.extractor import (
@@ -52,6 +53,8 @@ from app.report_graph.models import (
     AssertionRelationMention,
     Entity,
     EntityMention,
+    EntityResolutionCandidate,
+    EntityResolutionDecision,
     Evidence,
     ExtractionRun,
     GraphDeadLetter,
@@ -68,15 +71,21 @@ from app.report_graph.models import (
 )
 from app.report_graph.repository import (
     decide_review,
+    decide_entity_alignment,
     graph_overview,
     list_assertions,
+    list_entity_alignments,
     list_entities,
     list_events,
     purge_orphan_graph_records,
     timeline,
 )
 from app.report_graph.router import _adapter, _report_extraction_guard, router
-from app.report_graph.schemas import ReportIngestOptions, ReviewRequest
+from app.report_graph.schemas import (
+    EntityAlignmentDecisionRequest,
+    ReportIngestOptions,
+    ReviewRequest,
+)
 from app.report_graph.security import Viewer
 from app.report_graph.service import (
     create_report_run,
@@ -2148,6 +2157,241 @@ class ReportGraphTest(unittest.TestCase):
                 for warning in result.run.warnings
             )
         )
+
+    def _entity_alignment_fixture(
+        self,
+        *,
+        target_count: int = 2,
+    ) -> tuple[Entity, list[Entity], Any, Any]:
+        ingested = self.ingest()
+        evidence = self.db.scalar(select(Evidence).limit(1))
+        self.assertIsNotNone(evidence)
+        source = Entity(
+            space_id=SPACE_ID,
+            graph_id="default",
+            entity_type="Facility",
+            canonical_name="东岸甲训练港",
+            canonical_key="facility:东岸甲训练港",
+            status="review",
+            review_status="pending",
+            confidence=0.8,
+        )
+        targets = [
+            Entity(
+                space_id=SPACE_ID,
+                graph_id="default",
+                entity_type="Facility",
+                canonical_name=f"东岸备选设施{index}",
+                canonical_key=f"facility:东岸备选设施{index}",
+                status="active",
+                review_status="approved",
+                confidence=1.0,
+            )
+            for index in range(1, target_count + 1)
+        ]
+        self.db.add_all([source, *targets])
+        self.db.flush()
+        self.db.add_all(
+            [
+                EntityMention(
+                    space_id=SPACE_ID,
+                    report_id=ingested.report.id,
+                    report_version_id=ingested.run.report_version_id,
+                    extraction_run_id=ingested.run.id,
+                    chunk_id=evidence.chunk_id,
+                    surface_form=entity.canonical_name,
+                    candidate_types=[entity.entity_type],
+                    normalized_form=entity.canonical_name,
+                    entity_id=entity.id,
+                    evidence_id=evidence.id,
+                    status="review" if entity is source else "approved",
+                )
+                for entity in [source, *targets]
+            ]
+        )
+        self.db.add_all(
+            [
+                EntityResolutionCandidate(
+                    space_id=SPACE_ID,
+                    graph_id="default",
+                    source_entity_id=source.id,
+                    candidate_entity_id=target.id,
+                    rank=index,
+                    recall_source="hybrid",
+                    total_score=0.8,
+                )
+                for index, target in enumerate(targets, start=1)
+            ]
+        )
+        self.db.commit()
+        return source, targets, ingested, evidence
+
+    def test_exact_realignment_does_not_create_self_candidate(self) -> None:
+        first = align_entity(
+            self.db,
+            space_id=SPACE_ID,
+            surface="东岸甲训练港",
+            entity_type="Facility",
+            extraction_confidence=0.5,
+        )
+        self.db.flush()
+        second = align_entity(
+            self.db,
+            space_id=SPACE_ID,
+            surface="东岸甲训练港",
+            entity_type="Facility",
+            extraction_confidence=1.0,
+        )
+        self.db.commit()
+
+        self.assertEqual(second.entity.id, first.entity.id)
+        self.assertEqual(second.method, "canonical_exact")
+        self.assertEqual(
+            self.db.scalar(
+                select(func.count())
+                .select_from(EntityResolutionCandidate)
+                .where(
+                    EntityResolutionCandidate.source_entity_id == first.entity.id,
+                    EntityResolutionCandidate.candidate_entity_id
+                    == first.entity.id,
+                )
+            ),
+            0,
+        )
+        self.db.refresh(first.entity)
+        self.assertEqual(first.entity.status, "candidate")
+        self.assertEqual(first.entity.review_status, "pending")
+
+    def test_entity_alignment_list_excludes_low_confidence_and_self(
+        self,
+    ) -> None:
+        source, targets, _, _ = self._entity_alignment_fixture(target_count=1)
+        low_source = Entity(
+            space_id=SPACE_ID,
+            graph_id="default",
+            entity_type="Equipment",
+            canonical_name="海燕三号",
+            canonical_key="equipment:海燕三号",
+            status="candidate",
+            review_status="pending",
+            confidence=0.5,
+        )
+        self.db.add(low_source)
+        self.db.flush()
+        self.db.add_all(
+            [
+                EntityResolutionCandidate(
+                    space_id=SPACE_ID,
+                    graph_id="default",
+                    source_entity_id=source.id,
+                    candidate_entity_id=source.id,
+                    rank=0,
+                    recall_source="canonical_exact",
+                    total_score=1.0,
+                ),
+                EntityResolutionCandidate(
+                    space_id=SPACE_ID,
+                    graph_id="default",
+                    source_entity_id=low_source.id,
+                    candidate_entity_id=targets[0].id,
+                    rank=1,
+                    recall_source="hybrid",
+                    total_score=0.5,
+                ),
+                EntityResolutionDecision(
+                    space_id=SPACE_ID,
+                    graph_id="default",
+                    source_entity_id=source.id,
+                    selected_entity_id=targets[0].id,
+                    decision="review",
+                    confidence=0.8,
+                    automatic=False,
+                    review_status="pending",
+                ),
+            ]
+        )
+        self.db.commit()
+
+        page = list_entity_alignments(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=Viewer(
+                subject="admin",
+                is_admin=True,
+                trace_id="alignment-review-test",
+            ),
+            graph_id="default",
+            page=1,
+            page_size=200,
+        )
+
+        self.assertEqual(page["total"], 1)
+        self.assertEqual(page["entries"][0]["source_entity"]["id"], source.id)
+        self.assertEqual(
+            [
+                item["candidate_entity_id"]
+                for item in page["entries"][0]["candidates"]
+            ],
+            [targets[0].id],
+        )
+        self.assertEqual(
+            page["entries"][0]["decision"]["selected_entity_id"],
+            targets[0].id,
+        )
+
+    def test_entity_alignment_reject_keeps_source_separate(self) -> None:
+        source, targets, _, _ = self._entity_alignment_fixture(target_count=1)
+        result = decide_entity_alignment(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="default",
+            viewer=VIEWER,
+            payload=EntityAlignmentDecisionRequest(
+                source_entity_id=source.id,
+                candidate_entity_id=targets[0].id,
+                decision="reject",
+                reason="不是同一设施",
+            ),
+        )
+
+        self.db.refresh(source)
+        self.assertEqual(result["decision"], "reject")
+        self.assertEqual(source.status, "active")
+        self.assertEqual(source.review_status, "approved")
+        self.assertFalse(source.redirect_to_id)
+
+    def test_entity_alignment_cannot_be_resolved_twice(self) -> None:
+        source, targets, _, _ = self._entity_alignment_fixture()
+        decide_entity_alignment(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="default",
+            viewer=VIEWER,
+            payload=EntityAlignmentDecisionRequest(
+                source_entity_id=source.id,
+                candidate_entity_id=targets[0].id,
+                decision="approve",
+                reason="确认合并",
+            ),
+        )
+        self.db.refresh(source)
+        self.assertEqual(source.status, "merged")
+        self.assertEqual(source.redirect_to_id, targets[0].id)
+
+        with self.assertRaisesRegex(ValueError, "已处理"):
+            decide_entity_alignment(
+                self.db,
+                space_id=SPACE_ID,
+                graph_id="default",
+                viewer=VIEWER,
+                payload=EntityAlignmentDecisionRequest(
+                    source_entity_id=source.id,
+                    candidate_entity_id=targets[1].id,
+                    decision="approve",
+                    reason="重复提交",
+                ),
+            )
+        self.assertFalse(targets[1].redirect_to_id)
 
     def test_different_security_context_does_not_reuse_extraction(self) -> None:
         first = self.ingest()

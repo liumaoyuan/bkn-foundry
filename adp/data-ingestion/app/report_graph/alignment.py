@@ -245,27 +245,6 @@ def align_entity(
         method = "canonical_exact" if exact is not None else "alias_exact"
         confidence = 1.0 if exact is not None else 0.98
         db.add(
-            EntityResolutionCandidate(
-                space_id=space_id,
-                graph_id=graph_id,
-                source_entity_id=entity.id,
-                candidate_entity_id=entity.id,
-                rank=1,
-                recall_source=method,
-                rule_score=confidence,
-                lexical_score=1.0,
-                bm25_score=1.0,
-                vector_score=1.0,
-                model_score=0.0,
-                total_score=confidence,
-                evidence_json={
-                    "surface": surface,
-                    "matched_method": method,
-                    "ranking_reason": "strong name or alias match",
-                },
-            )
-        )
-        db.add(
             EntityResolutionDecision(
                 space_id=space_id,
                 graph_id=graph_id,

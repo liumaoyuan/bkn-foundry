@@ -3635,7 +3635,7 @@ def list_entity_alignments(
         Entity.graph_id == graph_id,
         Entity.deleted_at.is_(None),
         Entity.review_status == "pending",
-        Entity.status.in_(("review", "candidate")),
+        Entity.status == "review",
     ]
     if visible is not None:
         filters.append(
@@ -3665,12 +3665,12 @@ def list_entity_alignments(
                     EntityResolutionCandidate.space_id == space_id,
                     EntityResolutionCandidate.graph_id == graph_id,
                     EntityResolutionCandidate.source_entity_id == source.id,
+                    EntityResolutionCandidate.candidate_entity_id != source.id,
                 )
                 .order_by(
                     EntityResolutionCandidate.rank.asc(),
                     EntityResolutionCandidate.total_score.desc(),
                 )
-                .limit(10)
             ).all()
         )
         decision = db.scalar(
@@ -3679,6 +3679,10 @@ def list_entity_alignments(
                 EntityResolutionDecision.space_id == space_id,
                 EntityResolutionDecision.graph_id == graph_id,
                 EntityResolutionDecision.source_entity_id == source.id,
+                or_(
+                    EntityResolutionDecision.selected_entity_id.is_(None),
+                    EntityResolutionDecision.selected_entity_id != source.id,
+                ),
             )
             .order_by(EntityResolutionDecision.created_at.desc())
             .limit(1)
@@ -3695,6 +3699,7 @@ def list_entity_alignments(
                 "decision": (
                     {
                         "id": decision.id,
+                        "selected_entity_id": decision.selected_entity_id,
                         "decision": decision.decision,
                         "confidence": decision.confidence,
                         "rationale": decision.rationale,
@@ -3747,8 +3752,14 @@ def decide_entity_alignment(
     viewer: Viewer,
     payload: EntityAlignmentDecisionRequest,
 ) -> dict[str, Any]:
-    source = db.get(Entity, payload.source_entity_id)
+    source = db.scalar(
+        select(Entity)
+        .where(Entity.id == payload.source_entity_id)
+        .with_for_update()
+    )
     candidate = db.get(Entity, payload.candidate_entity_id)
+    if source is not None and candidate is not None and source.id == candidate.id:
+        raise ValueError("实体对齐候选不能指向实体自身")
     if (
         source is None
         or candidate is None
@@ -3757,6 +3768,22 @@ def decide_entity_alignment(
         or source.graph_id != graph_id
         or candidate.graph_id != graph_id
     ):
+        raise LookupError("实体对齐候选不存在")
+    if (
+        source.review_status != "pending"
+        or source.status not in {"review", "candidate"}
+        or source.redirect_to_id
+    ):
+        raise ValueError("该实体对齐任务已处理")
+    relation = db.scalar(
+        select(EntityResolutionCandidate).where(
+            EntityResolutionCandidate.space_id == space_id,
+            EntityResolutionCandidate.graph_id == graph_id,
+            EntityResolutionCandidate.source_entity_id == source.id,
+            EntityResolutionCandidate.candidate_entity_id == candidate.id,
+        )
+    )
+    if relation is None:
         raise LookupError("实体对齐候选不存在")
     report = _find_report_for_target(
         db,
@@ -3810,24 +3837,17 @@ def decide_entity_alignment(
             "merge": merged,
         }
 
-    source.review_status = "rejected"
-    source.status = "rejected"
+    source.review_status = "approved"
+    source.status = "active"
     source.version += 1
-    _queue_delete(
-        db,
-        space_id=space_id,
-        graph_id=graph_id,
-        aggregate_type="entity",
-        aggregate_id=source.id,
-        version=source.version,
-    )
+    _queue_entity(db, source, space_id=space_id)
     db.add(
         EntityResolutionDecision(
             space_id=space_id,
             graph_id=graph_id,
             source_entity_id=source.id,
             selected_entity_id=None,
-            decision="manual_reject",
+            decision="manual_keep_separate",
             confidence=source.confidence,
             automatic=False,
             rationale=payload.reason,
@@ -3839,7 +3859,7 @@ def decide_entity_alignment(
         db,
         space_id=space_id,
         viewer=viewer,
-        action="report.entity_alignment.reject",
+        action="report.entity_alignment.keep_separate",
         target_type="entity",
         target_id=source.id,
         detail={"candidate_entity_id": candidate.id, "reason": payload.reason},
