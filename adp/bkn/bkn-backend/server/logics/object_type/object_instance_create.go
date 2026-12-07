@@ -184,7 +184,7 @@ func (ots *objectTypeService) CreateObjectInstance(ctx context.Context, knID str
 		var statusErr *interfaces.VegaStatusError
 		switch {
 		case errors.As(err, &statusErr) && statusErr.HTTPStatus == http.StatusForbidden:
-			return nil, rest.NewHTTPError(ctx, http.StatusForbidden, rest.PublicError_Forbidden)
+			return nil, vegaForbiddenHTTPError(ctx, statusErr)
 		case errors.As(err, &statusErr) && statusErr.HTTPStatus == http.StatusConflict:
 			return nil, conflict("InstanceExists", map[string]any{
 				"objectType": objectTypeName,

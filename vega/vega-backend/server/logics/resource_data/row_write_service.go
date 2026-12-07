@@ -225,6 +225,11 @@ func (rds *resourceDataService) tableRowWriter(ctx context.Context, resource *in
 	if err := connector.Connect(ctx); err != nil {
 		_ = connector.Close(ctx)
 		otellog.LogError(ctx, "Connect row write connector failed", err)
+		var sourceForbidden *interfaces.SourceForbiddenError
+		if errors.As(err, &sourceForbidden) {
+			return nil, nil, rest.NewHTTPError(ctx, http.StatusForbidden, verrors.VegaBackend_Resource_SourceWriteForbidden).
+				WithErrorDetails(sourceForbidden.Detail)
+		}
 		return nil, nil, rest.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError).
 			WithErrorDetails(fmt.Sprintf("failed to connect to data source: %v", err))
 	}
@@ -749,6 +754,11 @@ func rowWriteHTTPError(ctx context.Context, err error, internalCode string) erro
 			code = verrors.VegaBackend_Resource_RowWrite_PrimaryKeyUnavailable
 		}
 		return rest.NewHTTPError(ctx, http.StatusBadRequest, code).WithErrorDetails(writeErr.Error())
+	}
+	var sourceForbidden *interfaces.SourceForbiddenError
+	if errors.As(err, &sourceForbidden) {
+		return rest.NewHTTPError(ctx, http.StatusForbidden, verrors.VegaBackend_Resource_SourceWriteForbidden).
+			WithErrorDetails(sourceForbidden.Detail)
 	}
 	var httpErr *rest.HTTPError
 	if errors.As(err, &httpErr) {

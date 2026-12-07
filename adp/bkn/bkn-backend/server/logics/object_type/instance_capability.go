@@ -8,6 +8,7 @@ package object_type
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -150,8 +151,9 @@ func (ots *objectTypeService) buildInstanceCapability(ctx context.Context,
 
 	resource, err := ots.vbs.GetResourceByID(ctx, dataSource.ID)
 	if err != nil {
-		if interfaces.IsVegaForbidden(err) {
-			return nil, rest.NewHTTPError(ctx, http.StatusForbidden, rest.PublicError_Forbidden)
+		var statusErr *interfaces.VegaStatusError
+		if errors.As(err, &statusErr) && statusErr.HTTPStatus == http.StatusForbidden {
+			return nil, vegaForbiddenHTTPError(ctx, statusErr)
 		}
 		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
 			berrors.BknBackend_ObjectType_InternalError).WithErrorDetails(err.Error())

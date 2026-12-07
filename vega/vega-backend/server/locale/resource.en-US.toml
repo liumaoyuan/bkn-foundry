@@ -63,6 +63,11 @@ Description = "The data source account cannot read this resource"
 Solution = "Check the connection's schema scope or grant SELECT on the source table"
 ErrorLink = ""
 
+[VegaBackend.Resource.SourceWriteForbidden]
+Description = "The data source account cannot write to this resource"
+Solution = "Grant INSERT, UPDATE, or DELETE on the source table"
+ErrorLink = ""
+
 [VegaBackend.Resource.NameExists]
 Description = "Resource name already exists in catalog"
 Solution = "Please use a different name"

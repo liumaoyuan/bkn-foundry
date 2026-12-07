@@ -219,7 +219,8 @@ func (c *MariaDBConnector) InsertRow(ctx context.Context, resource *interfaces.R
 	}
 	result, err := c.db.ExecContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("insert row into %s: %w", resource.SourceIdentifier, err)
+		return nil, fmt.Errorf("insert row into %s: %w", resource.SourceIdentifier,
+			sourceForbiddenError("write", err))
 	}
 
 	identity := make(map[string]any, len(schema.primary))
@@ -275,7 +276,8 @@ func (c *MariaDBConnector) executeRowWrite(ctx context.Context, builder sq.Sqliz
 	}
 	result, err := c.db.ExecContext(ctx, query, args...)
 	if err != nil {
-		return 0, fmt.Errorf("%s row in %s: %w", operation, sourceIdentifier, err)
+		return 0, fmt.Errorf("%s row in %s: %w", operation, sourceIdentifier,
+			sourceForbiddenError("write", err))
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {

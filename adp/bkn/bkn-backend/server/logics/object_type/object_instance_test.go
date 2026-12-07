@@ -272,7 +272,11 @@ func Test_objectTypeService_UpdateObjectInstanceProperties(t *testing.T) {
 					"order_status": "open",
 				}}}, nil)
 			vbs.EXPECT().PatchDatasetDocument(gomock.Any(), "dataset1", "doc-1", gomock.Any()).
-				Return(&interfaces.VegaStatusError{Operation: "PatchDatasetDocument", HTTPStatus: http.StatusForbidden})
+				Return(&interfaces.VegaStatusError{
+					Operation:  "PatchDatasetDocument",
+					HTTPStatus: http.StatusForbidden,
+					Cause:      "write privilege denied (source error 1142)",
+				})
 
 			_, err := service.UpdateObjectInstanceProperties(ctx, "kn1", interfaces.MAIN_BRANCH, "ot1",
 				&interfaces.ObjectInstancePropertyUpdateRequest{
@@ -281,6 +285,7 @@ func Test_objectTypeService_UpdateObjectInstanceProperties(t *testing.T) {
 				})
 
 			So(err.(*rest.HTTPError).HTTPCode, ShouldEqual, http.StatusForbidden)
+			So(err.(*rest.HTTPError).BaseError.ErrorDetails, ShouldEqual, "write privilege denied (source error 1142)")
 		})
 	})
 }

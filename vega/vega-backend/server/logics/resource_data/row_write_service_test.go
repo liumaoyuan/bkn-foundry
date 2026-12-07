@@ -379,6 +379,33 @@ func TestResourceDataServiceUpdateTableRow(t *testing.T) {
 		assert.Equal(t, verrors.VegaBackend_Resource_RowConflict, httpErr.BaseError.ErrorCode)
 	})
 
+	t.Run("returns 403 when the source account lacks write privilege", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		env := newRowWriteTestEnv(ctrl)
+		resource := rowWriteTestResource()
+		env.expectResource(resource)
+		env.expectCatalog()
+		cause := errors.New("Access denied for user 'app'@'10.0.0.1' to table 'ship'")
+		store := &rowWriteTestStore{
+			queryResults: [][]map[string]any{{{"id": int64(11), "kind": "ship"}}},
+			update: func(_, _ map[string]any) (int64, error) {
+				return 0, interfaces.NewSourceForbiddenError("write privilege denied (source error 1142)", cause)
+			},
+		}
+		env.expectConnector(store)
+
+		_, err := env.service.UpdateTableRow(context.Background(), resource.ID, &interfaces.TableRowUpdateRequest{
+			Identity: map[string]any{"id": json.Number("11")},
+			Patch:    map[string]any{"kind": "test"},
+		})
+
+		httpErr := rowWriteTestHTTPError(t, err)
+		assert.Equal(t, http.StatusForbidden, httpErr.HTTPCode)
+		assert.Equal(t, verrors.VegaBackend_Resource_SourceWriteForbidden, httpErr.BaseError.ErrorCode)
+		assert.Equal(t, "write privilege denied (source error 1142)", httpErr.BaseError.ErrorDetails)
+		assert.NotContains(t, httpErr.Error(), "10.0.0.1")
+	})
+
 	t.Run("returns not found when the identity matches no row", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		env := newRowWriteTestEnv(ctrl)

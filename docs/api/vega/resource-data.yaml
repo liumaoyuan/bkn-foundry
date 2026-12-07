@@ -71,8 +71,9 @@ paths:
         `paging.next_cursor` 续页；`total_count` 仅在 `need_total=true` 时返回。
         逻辑视图查询要求 EE 专业版及以上授权；未安装 EE 扩展返回 501，
         授权版本不足返回 403 `Public.Forbidden`。
-        HANA 源表无 SELECT 权限时返回 403
-        `VegaBackend.Resource.SourceReadForbidden`，不暴露驱动原始错误。
+        数据源账号读取权限不足时返回 403 `VegaBackend.Resource.SourceReadForbidden`；
+        `error_details` 包含分类原因与源端错误号（如 `read privilege denied (source error 1142)`），
+        不包含账号、主机、SQL 语句或驱动原始错误。
         已保存的衍生逻辑视图因源字段删除、绑定/类型不匹配、输出 Feature 变化，
         或固定过滤条件非法（包括缺值、非法范围、不支持的算子）、无法按当前 schema/index 配置构造时，
         返回 400 `VegaBackend.LogicalView.DefinitionInvalid`。
@@ -335,6 +336,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/SourceWriteForbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "406":
@@ -370,6 +373,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/SourceWriteForbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "406":
@@ -401,6 +406,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/SourceWriteForbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "406":
@@ -434,7 +441,20 @@ components:
           schema:
             $ref: "../_shared/errors.yaml#/components/schemas/Error"
     Forbidden:
-      description: 当前 EE 授权版本不包含逻辑视图功能（`Public.Forbidden`）
+      description: |
+        当前 EE 授权版本不包含逻辑视图功能（`Public.Forbidden`），或数据源账号无法读取被查询资源
+        （`VegaBackend.Resource.SourceReadForbidden`）。数据源权限不足时 `error_details`
+        只包含分类原因与源端错误号（例如 `read privilege denied (source error 1142)`），
+        不包含账号、主机、SQL 语句或驱动原始错误。
+      content:
+        application/json:
+          schema:
+            $ref: "../_shared/errors.yaml#/components/schemas/Error"
+    SourceWriteForbidden:
+      description: |
+        数据源账号无权写入该资源（`VegaBackend.Resource.SourceWriteForbidden`）。`error_details`
+        只包含分类原因与源端错误号（例如 `write privilege denied (source error 1142)`），
+        不包含账号、主机、SQL 语句或驱动原始错误。
       content:
         application/json:
           schema:

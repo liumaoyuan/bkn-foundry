@@ -718,7 +718,8 @@ func TestRawQueryServiceExecuteSQL(t *testing.T) {
 		connector.EXPECT().Connect(gomock.Any()).Return(nil)
 		connector.EXPECT().ExecuteRawSQL(gomock.Any(), "SELECT id FROM brands").
 			Return(nil, fmt.Errorf("execute query failed: %w",
-				interfaces.NewSourceReadForbiddenError(errors.New("source driver privilege details"))))
+				interfaces.NewSourceForbiddenError("read privilege denied (source error 1142)",
+					errors.New("source driver privilege details"))))
 
 		result, err := svc.executeSQL(context.Background(), catalog,
 			"SELECT id FROM brands", interfaces.PagingModeSingle, nil)
@@ -728,7 +729,8 @@ func TestRawQueryServiceExecuteSQL(t *testing.T) {
 		var httpErr *rest.HTTPError
 		require.ErrorAs(t, err, &httpErr)
 		assert.Equal(t, verrors.VegaBackend_Resource_SourceReadForbidden, httpErr.BaseError.ErrorCode)
-		assert.Empty(t, httpErr.BaseError.ErrorDetails)
+		assert.Equal(t, "read privilege denied (source error 1142)", httpErr.BaseError.ErrorDetails)
+		assert.NotContains(t, httpErr.Error(), "source driver privilege details")
 	})
 
 	t.Run("connects before executing unpaged SQL", func(t *testing.T) {

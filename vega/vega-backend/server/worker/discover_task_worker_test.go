@@ -1170,7 +1170,7 @@ func TestRecordCountQueryFailure(t *testing.T) {
 		{"wrapped timeout", "timeout", fmt.Errorf("source query: %w", context.DeadlineExceeded)},
 		{"unavailable", "count_unavailable", interfaces.ErrRowCountUnavailable},
 		{"invalid", "invalid_count", errInvalidExactCount},
-		{"forbidden", "source_read_forbidden", interfaces.NewSourceReadForbiddenError(errors.New("private-value"))},
+		{"forbidden", "source_read_forbidden", interfaces.NewSourceForbiddenError("read privilege denied (source error 1142)", errors.New("private-value"))},
 		{"wrapped memory error", "source_memory_limit", fmt.Errorf("count query: %w", interfaces.NewSourceMemoryLimitError(errors.New("private-value")))},
 		{"unknown", "count_failed", errors.New("private-value")},
 		{"unclassified source text", "count_failed", errors.New("[MEM_ALLOC_FAILED] private-value")},

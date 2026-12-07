@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -151,6 +152,24 @@ func TestMariaDBConnectorUpdateRow(t *testing.T) {
 			map[string]any{"id": 7}, map[string]any{})
 
 		requireRowWriteReason(t, err, interfaces.RowWriteEmptyPatch)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("classifies a privilege refusal without exposing driver text", func(t *testing.T) {
+		connector, mock := newRowWriteTestConnector(t)
+		cause := &mysql.MySQLError{Number: 1142, Message: "UPDATE command denied to user 'app'@'10.0.0.1' for table 'orders'"}
+		mock.ExpectExec("UPDATE `sales`.`orders` SET `kind` = ? WHERE `id` = ?").
+			WithArgs("test", int64(7)).
+			WillReturnError(cause)
+
+		_, err := connector.UpdateRow(ctx, rowWriteTestResource(),
+			map[string]any{"id": 7}, map[string]any{"kind": "test"})
+
+		var forbidden *interfaces.SourceForbiddenError
+		require.ErrorAs(t, err, &forbidden)
+		assert.Equal(t, "write privilege denied (source error 1142)", forbidden.Detail)
+		assert.ErrorIs(t, err, cause)
+		assert.NotContains(t, err.Error(), "10.0.0.1")
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 

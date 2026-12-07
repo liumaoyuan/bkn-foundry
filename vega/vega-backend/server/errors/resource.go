@@ -32,7 +32,8 @@ const (
 	VegaBackend_Resource_RowWrite_UnsupportedConnector      = "VegaBackend.Resource.RowWrite.UnsupportedConnector"
 
 	// 403 Forbidden (source database privilege)
-	VegaBackend_Resource_SourceReadForbidden = "VegaBackend.Resource.SourceReadForbidden"
+	VegaBackend_Resource_SourceReadForbidden  = "VegaBackend.Resource.SourceReadForbidden"
+	VegaBackend_Resource_SourceWriteForbidden = "VegaBackend.Resource.SourceWriteForbidden"
 
 	// 404 Not Found
 	VegaBackend_Resource_NotFound        = "VegaBackend.Resource.NotFound"
@@ -88,6 +89,7 @@ var ResourceErrCodeList = []string{
 
 	// 403 Forbidden (source database privilege)
 	VegaBackend_Resource_SourceReadForbidden,
+	VegaBackend_Resource_SourceWriteForbidden,
 
 	// 404 Not Found
 	VegaBackend_Resource_NotFound,

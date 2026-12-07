@@ -209,7 +209,7 @@ func (vba *vegaBackendAccess) GetResourceByID(ctx context.Context, id string) (*
 	}
 
 	if respCode != http.StatusOK {
-		err := &interfaces.VegaStatusError{Operation: "GetResourceByID", HTTPStatus: respCode}
+		err := interfaces.NewVegaStatusError("GetResourceByID", respCode, respData)
 		common.LogSafeError(ctx, "GetResourceByID failed", err)
 		logger.Debugf("GetResourceByID response: %s", common.SafeTextSummary("response", string(respData)))
 		oteltrace.AddHttpAttrs4Error(span, respCode, "InternalError", "Http status is not 200")
@@ -291,7 +291,7 @@ func (vba *vegaBackendAccess) getResourcesByIDs(ctx context.Context, operation s
 	}
 
 	if respCode != http.StatusOK {
-		err := &interfaces.VegaStatusError{Operation: operation, HTTPStatus: respCode}
+		err := interfaces.NewVegaStatusError(operation, respCode, respData)
 		common.LogSafeError(ctx, operation+" failed", err)
 		logger.Debugf("%s response: %s", operation, common.SafeTextSummary("response", string(respData)))
 		oteltrace.AddHttpAttrs4Error(span, respCode, "InternalError", "Http status is not 200")
@@ -752,7 +752,7 @@ func (vba *vegaBackendAccess) PatchDatasetDocument(ctx context.Context, datasetI
 		return safeErr
 	}
 	if respCode != http.StatusOK {
-		statusErr := &interfaces.VegaStatusError{Operation: "PatchDatasetDocument", HTTPStatus: respCode}
+		statusErr := interfaces.NewVegaStatusError("PatchDatasetDocument", respCode, respData)
 		common.LogSafeError(ctx, "PatchDatasetDocument failed", statusErr)
 		logger.Debugf("PatchDatasetDocument response: %s", common.SafeTextSummary("response", string(respData)))
 		oteltrace.AddHttpAttrs4Error(span, respCode, "InternalError", "Http status is not 200")
@@ -937,7 +937,7 @@ func (vba *vegaBackendAccess) tableRowWrite(ctx context.Context, operation, meth
 		return nil, safeErr
 	}
 	if respCode != successStatus {
-		statusErr := &interfaces.VegaStatusError{Operation: operation, HTTPStatus: respCode}
+		statusErr := interfaces.NewVegaStatusError(operation, respCode, respData)
 		common.LogSafeError(ctx, operation+" failed", statusErr)
 		logger.Debugf("%s response: %s", operation, common.SafeTextSummary("response", string(respData)))
 		oteltrace.AddHttpAttrs4Error(span, respCode, "InternalError", "Http row write status is unexpected")

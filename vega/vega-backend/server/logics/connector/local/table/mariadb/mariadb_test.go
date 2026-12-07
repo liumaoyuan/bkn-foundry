@@ -10,11 +10,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -397,6 +399,28 @@ func validMariaDBConfig(port int) interfaces.ConnectorConfig {
 		"username": "root",
 		"password": "secret",
 	}
+}
+
+// TestSourceForbiddenError verifies privilege refusals become a classified
+// error without exposing driver text, and other failures pass through.
+func TestSourceForbiddenError(t *testing.T) {
+	for _, number := range []uint16{1044, 1045, 1142, 1145} {
+		t.Run(fmt.Sprintf("mysql %d", number), func(t *testing.T) {
+			cause := &mysql.MySQLError{Number: number, Message: "Access denied for user 'app'@'10.0.0.1'"}
+			err := sourceForbiddenError("read", cause)
+
+			var forbidden *interfaces.SourceForbiddenError
+			require.ErrorAs(t, err, &forbidden)
+			assert.Equal(t, fmt.Sprintf("read privilege denied (source error %d)", number), forbidden.Detail)
+			assert.ErrorIs(t, err, cause)
+			assert.NotContains(t, err.Error(), "10.0.0.1")
+		})
+	}
+
+	t.Run("other driver failures pass through unchanged", func(t *testing.T) {
+		cause := &mysql.MySQLError{Number: 1062, Message: "Duplicate entry"}
+		assert.Equal(t, cause, sourceForbiddenError("write", cause))
+	})
 }
 
 // newMariaDBConnectorMock returns a scoped connector with a mock pool and its cleanup function.

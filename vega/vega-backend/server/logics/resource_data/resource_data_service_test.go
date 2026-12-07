@@ -1191,7 +1191,8 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockConn.EXPECT().Connect(gomock.Any()).Return(nil)
 		mockConn.EXPECT().Close(gomock.Any()).Return(nil)
 		mockConn.EXPECT().ExecuteQuery(gomock.Any(), resource, gomock.Any()).
-			Return(nil, fmt.Errorf("execute source query: %w", interfaces.NewSourceReadForbiddenError(errors.New("source database error"))))
+			Return(nil, fmt.Errorf("execute source query: %w", interfaces.NewSourceForbiddenError("read privilege denied (source error 1142)",
+			errors.New("source database error"))))
 
 		rows, total, err := rds.query(context.Background(), resource, &interfaces.ResourceDataQueryParams{})
 		assert.Nil(t, rows)
@@ -1200,6 +1201,7 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		require.ErrorAs(t, err, &httpErr)
 		assert.Equal(t, http.StatusForbidden, httpErr.HTTPCode)
 		assert.Equal(t, verrors.VegaBackend_Resource_SourceReadForbidden, httpErr.BaseError.ErrorCode)
+		assert.Equal(t, "read privilege denied (source error 1142)", httpErr.BaseError.ErrorDetails)
 		assert.NotContains(t, httpErr.Error(), "source database error")
 	})
 
@@ -1217,7 +1219,8 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockConn.EXPECT().Connect(gomock.Any()).Return(nil)
 		mockConn.EXPECT().Close(gomock.Any()).Return(nil)
 		mockConn.EXPECT().ExecuteQuery(gomock.Any(), resource.SourceIdentifier, resource, gomock.Any()).
-			Return(nil, interfaces.NewSourceReadForbiddenError(errors.New("source database error")))
+			Return(nil, interfaces.NewSourceForbiddenError("read privilege denied (source error 1142)",
+			errors.New("source database error")))
 
 		_, _, err := rds.query(context.Background(), resource, &interfaces.ResourceDataQueryParams{})
 		var httpErr *rest.HTTPError
@@ -1266,7 +1269,8 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockConn.EXPECT().Connect(gomock.Any()).Return(nil)
 		mockConn.EXPECT().Close(gomock.Any()).Return(nil)
 		mockConn.EXPECT().ExecuteQuery(gomock.Any(), resource, gomock.Any()).
-			Return(nil, interfaces.NewSourceReadForbiddenError(errors.New("source database error")))
+			Return(nil, interfaces.NewSourceForbiddenError("read privilege denied (source error 1142)",
+			errors.New("source database error")))
 
 		_, _, err := rds.query(context.Background(), resource, &interfaces.ResourceDataQueryParams{})
 		var httpErr *rest.HTTPError

@@ -11,22 +11,30 @@ import (
 	"fmt"
 )
 
-// SourceReadForbiddenError reports that a source account cannot read a resource.
-// Connectors return this error so callers can choose the appropriate response.
-type SourceReadForbiddenError struct{ Cause error }
-
-// NewSourceReadForbiddenError preserves the source failure for diagnostics.
-func NewSourceReadForbiddenError(cause error) *SourceReadForbiddenError {
-	return &SourceReadForbiddenError{Cause: cause}
+// SourceForbiddenError reports that a source account lacks the privilege an
+// operation needs, or cannot connect with its configured credentials. Connectors
+// return this error so callers can choose the appropriate 403 response.
+type SourceForbiddenError struct {
+	// Detail is a caller-safe reason. It names the operation and the source error
+	// number, never the account, host, statement or other driver text.
+	Detail string
+	// Cause keeps the driver failure for logs and diagnostics only.
+	Cause error
 }
 
-func (e *SourceReadForbiddenError) Error() string {
-	if e.Cause == nil {
-		return "source read forbidden"
+// NewSourceForbiddenError preserves the driver failure for diagnostics while
+// exposing only the caller-safe detail.
+func NewSourceForbiddenError(detail string, cause error) *SourceForbiddenError {
+	return &SourceForbiddenError{Detail: detail, Cause: cause}
+}
+
+func (e *SourceForbiddenError) Error() string {
+	if e.Detail == "" {
+		return "source forbidden"
 	}
-	return fmt.Sprintf("source read forbidden: %v", e.Cause)
+	return "source forbidden: " + e.Detail
 }
-func (e *SourceReadForbiddenError) Unwrap() error { return e.Cause }
+func (e *SourceForbiddenError) Unwrap() error { return e.Cause }
 
 // RowWriteErrorReason identifies a caller-safe row write failure category.
 // Callers map the reason to an HTTP status instead of parsing the message.

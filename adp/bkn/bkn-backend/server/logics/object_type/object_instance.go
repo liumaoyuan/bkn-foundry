@@ -487,6 +487,17 @@ func formatInstanceValue(value any) string {
 	return fmt.Sprint(value)
 }
 
+// vegaForbiddenHTTPError maps a Vega refusal to the public 403. Vega's
+// caller-safe detail is attached when it classified one, so a source privilege
+// failure is actionable instead of a bare forbidden.
+func vegaForbiddenHTTPError(ctx context.Context, statusErr *interfaces.VegaStatusError) error {
+	httpErr := rest.NewHTTPError(ctx, http.StatusForbidden, rest.PublicError_Forbidden)
+	if statusErr != nil && statusErr.Cause != "" {
+		httpErr = httpErr.WithErrorDetails(statusErr.Cause)
+	}
+	return httpErr
+}
+
 // instanceWriteError maps a store failure onto the instance API's status
 // semantics. vega-backend is the authority on the row: its 404, 409 and 403
 // mean the same thing here, while a 400 means the payload no longer matches the
@@ -513,7 +524,7 @@ func (ots *objectTypeService) instanceWriteError(ctx context.Context, err error,
 					"objectType": objectTypeName, "key": key,
 				}))
 		case http.StatusForbidden:
-			return rest.NewHTTPError(ctx, http.StatusForbidden, rest.PublicError_Forbidden)
+			return vegaForbiddenHTTPError(ctx, statusErr)
 		case http.StatusBadRequest:
 			return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ObjectType_InvalidParameter).
 				WithErrorDetails(invalidParameterDetail(ctx, "InstanceWriteRejected",
