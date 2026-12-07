@@ -2290,7 +2290,8 @@ def entity_detail(
                 "confidence": entity.confidence,
             },
         ),
-        "aliases": [
+        "aliases": [item.alias for item in aliases],
+        "alias_records": [
             {
                 "id": item.id,
                 "alias": item.alias,

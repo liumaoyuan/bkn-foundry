@@ -976,6 +976,13 @@ class ReportGraphTest(unittest.TestCase):
                 200,
                 f"{url}: {response.text}",
             )
+        entity_detail = client.get(
+            f"/api/report-graph/entities/{entity.id}"
+        ).json()
+        self.assertTrue(
+            all(isinstance(alias, str) for alias in entity_detail["aliases"])
+        )
+        self.assertIn("alias_records", entity_detail)
         self.assertEqual(
             client.get("/api/report-graph/audit").status_code,
             403,
