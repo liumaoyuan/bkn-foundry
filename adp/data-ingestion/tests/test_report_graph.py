@@ -1771,6 +1771,7 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["processed"], 1)
         self.assertEqual(response.json()["failed"], 1)
+        self.assertIn("candidate_id", response.json()["errors"][0])
         self.db.expire_all()
         self.assertEqual(
             self.db.get(Assertion, assertion.id).status,

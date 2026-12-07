@@ -1731,6 +1731,7 @@ def batch_review(
                     {
                         "target_type": item.target_type,
                         "target_id": item.target_id,
+                        "candidate_id": item.candidate_id,
                         "error": str(error),
                     }
                 )
