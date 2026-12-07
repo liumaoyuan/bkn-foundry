@@ -15,6 +15,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/comm-go/i18n"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/rest"
 
+	cond "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common/condition"
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 )
@@ -78,14 +79,10 @@ func ValidateRule(ctx context.Context, rule *interfaces.RuleDefinition) error {
 	}
 	rule.Tags = libCommon.TagSliceTransform(rule.Tags)
 
-	if strings.TrimSpace(rule.ObjectTypeID) == "" {
-		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
-			WithErrorDetails(ruleInvalidDetail(ctx, "ObjectTypeRequired", nil))
-	}
-
 	switch rule.ConclusionType {
-	case "", interfaces.RULE_CONCLUSION_TYPE_ENUM:
-		if err := validateRuleEnumConclusion(ctx, rule); err != nil {
+	case "", interfaces.RULE_CONCLUSION_TYPE_ACTION:
+		rule.ConclusionType = interfaces.RULE_CONCLUSION_TYPE_ACTION
+		if err := validateRuleActionConclusion(ctx, rule); err != nil {
 			return err
 		}
 	default:
@@ -114,49 +111,226 @@ func ValidateRule(ctx context.Context, rule *interfaces.RuleDefinition) error {
 	return nil
 }
 
-func validateRuleEnumConclusion(ctx context.Context, rule *interfaces.RuleDefinition) error {
+// validateRuleActionConclusion checks the shape of the branch list and of every action. Existence of
+// the referenced object types, action types, properties and functions is verified in the logic layer,
+// which has access to the knowledge network's catalogs.
+func validateRuleActionConclusion(ctx context.Context, rule *interfaces.RuleDefinition) error {
 	invalid := func(key string, data map[string]any) error {
 		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
 			WithErrorDetails(ruleInvalidDetail(ctx, key, data))
-	}
-
-	if len(rule.EnumOptions) == 0 {
-		return invalid("EnumOptionsRequired", nil)
-	}
-	options := make(map[string]struct{}, len(rule.EnumOptions))
-	for _, option := range rule.EnumOptions {
-		if option == nil || strings.TrimSpace(option.Value) == "" {
-			return invalid("EnumOptionValueRequired", nil)
-		}
-		value := strings.TrimSpace(option.Value)
-		if _, duplicate := options[value]; duplicate {
-			return invalid("EnumOptionDuplicated", map[string]any{"value": value})
-		}
-		options[value] = struct{}{}
 	}
 
 	if len(rule.Branches) == 0 {
 		return invalid("BranchRequired", nil)
 	}
 	for _, branch := range rule.Branches {
-		if branch == nil || branch.Condition == nil {
+		if branch == nil {
+			return invalid("BranchInvalid", nil)
+		}
+		if branch.Condition == nil {
 			return invalid("BranchConditionRequired", nil)
 		}
-		result := strings.TrimSpace(branch.Result)
-		if result == "" {
-			return invalid("BranchResultRequired", nil)
+		if branch.Action == nil {
+			return invalid("ActionRequired", nil)
 		}
-		if _, exist := options[result]; !exist {
-			return invalid("BranchResultInvalid", map[string]any{"result": result})
+		if err := validateRuleConditionShape(ctx, branch.Condition); err != nil {
+			return err
 		}
+		if err := validateRuleAction(ctx, branch.Action); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateRuleConditionShape checks the structure of one condition tree: groups carry only a logical
+// operation and children, leaves carry an object type, an optional relation scope, a field and an
+// operator. Whether the referenced properties and relations exist is checked by the logic layer.
+func validateRuleConditionShape(ctx context.Context, cfg *interfaces.RuleCondition) error {
+	invalid := func(key string, data map[string]any) error {
+		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidDetail(ctx, key, data))
+	}
+	if cfg == nil {
+		return invalid("BranchConditionRequired", nil)
+	}
+	if len(cfg.SubConds) > 0 {
+		switch strings.TrimSpace(cfg.Operation) {
+		case cond.OperationAnd, cond.OperationOr:
+		default:
+			return invalid("ConditionGroupInvalid", nil)
+		}
+		if strings.TrimSpace(cfg.ObjectTypeID) != "" || strings.TrimSpace(cfg.RelationTypeID) != "" ||
+			strings.TrimSpace(cfg.RelationDirection) != "" || strings.TrimSpace(cfg.Field) != "" ||
+			cfg.Value != nil || strings.TrimSpace(cfg.ValueFrom) != "" {
+			return invalid("ConditionGroupInvalid", nil)
+		}
+		for _, sub := range cfg.SubConds {
+			if err := validateRuleConditionShape(ctx, sub); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
-	defaultResult := strings.TrimSpace(rule.DefaultResult)
-	if defaultResult == "" {
-		return invalid("DefaultResultRequired", nil)
+	if strings.TrimSpace(cfg.ObjectTypeID) == "" {
+		return invalid("ConditionObjectTypeRequired", nil)
 	}
-	if _, exist := options[defaultResult]; !exist {
-		return invalid("DefaultResultInvalid", map[string]any{"result": defaultResult})
+	operation := strings.TrimSpace(cfg.Operation)
+	if operation == "" || operation == cond.OperationAnd || operation == cond.OperationOr {
+		return invalid("ConditionEmpty", nil)
+	}
+	if _, supported := cond.OperationMap[operation]; !supported {
+		return invalid("ConditionOperationInvalid", map[string]any{"operation": operation})
+	}
+	if strings.TrimSpace(cfg.Field) == "" {
+		return invalid("ConditionEmpty", nil)
+	}
+	valueFrom := strings.TrimSpace(cfg.ValueFrom)
+	if valueFrom != "" && valueFrom != cond.ValueFrom_Const {
+		return invalid("ActionValueSourceInvalid", nil)
+	}
+	relationTypeID := strings.TrimSpace(cfg.RelationTypeID)
+	direction := strings.TrimSpace(cfg.RelationDirection)
+	if relationTypeID == "" {
+		if direction != "" {
+			return invalid("ConditionRelationDirectionInvalid", nil)
+		}
+		return nil
+	}
+	switch direction {
+	case interfaces.RULE_RELATION_DIRECTION_FORWARD, interfaces.RULE_RELATION_DIRECTION_BACKWARD:
+	default:
+		return invalid("ConditionRelationDirectionInvalid", nil)
+	}
+	return nil
+}
+
+func validateRuleAction(ctx context.Context, action *interfaces.RuleAction) error {
+	invalid := func(key string, data map[string]any) error {
+		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidDetail(ctx, key, data))
+	}
+
+	switch action.Kind {
+	case interfaces.RULE_ACTION_KIND_TEXT:
+		if strings.TrimSpace(action.Template) == "" {
+			return invalid("ActionTextRequired", nil)
+		}
+	case interfaces.RULE_ACTION_KIND_CREATE_OBJECT:
+		if strings.TrimSpace(action.ObjectTypeID) == "" {
+			return invalid("ActionObjectTypeRequired", nil)
+		}
+		properties := make(map[string]struct{}, len(action.Properties))
+		for _, entry := range action.Properties {
+			if entry == nil || strings.TrimSpace(entry.Property) == "" {
+				return invalid("ActionPropertyRequired", nil)
+			}
+			if _, duplicate := properties[entry.Property]; duplicate {
+				return invalid("ActionPropertyDuplicated", map[string]any{"property": entry.Property})
+			}
+			properties[entry.Property] = struct{}{}
+			if err := validateRuleActionValueSource(ctx, entry.Value, false); err != nil {
+				return err
+			}
+		}
+	case interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY:
+		if strings.TrimSpace(action.UpdateTargetTypeID) == "" {
+			return invalid("ActionUpdateTargetRequired", nil)
+		}
+		relationTypeID := strings.TrimSpace(action.UpdateTargetRelationTypeID)
+		direction := strings.TrimSpace(action.UpdateTargetRelationDirection)
+		if relationTypeID == "" {
+			if direction != "" {
+				return invalid("ConditionRelationDirectionInvalid", nil)
+			}
+		} else {
+			switch direction {
+			case interfaces.RULE_RELATION_DIRECTION_FORWARD,
+				interfaces.RULE_RELATION_DIRECTION_BACKWARD:
+			default:
+				return invalid("ConditionRelationDirectionInvalid", nil)
+			}
+		}
+		if len(action.Properties) == 0 {
+			return invalid("ActionPropertyRequired", nil)
+		}
+		updateProperties := make(map[string]struct{}, len(action.Properties))
+		for _, entry := range action.Properties {
+			if entry == nil || strings.TrimSpace(entry.Property) == "" {
+				return invalid("ActionPropertyRequired", nil)
+			}
+			if _, duplicate := updateProperties[entry.Property]; duplicate {
+				return invalid("ActionPropertyDuplicated", map[string]any{"property": entry.Property})
+			}
+			updateProperties[entry.Property] = struct{}{}
+			if err := validateRuleActionValueSource(ctx, entry.Value, true); err != nil {
+				return err
+			}
+		}
+	case interfaces.RULE_ACTION_KIND_EXECUTE_OPERATION:
+		switch action.TargetType {
+		case "", interfaces.RULE_ACTION_TARGET_ACTION_TYPE:
+			if strings.TrimSpace(action.ActionTypeID) == "" {
+				return invalid("ActionTypeRequired", nil)
+			}
+		case interfaces.RULE_ACTION_TARGET_FUNCTION:
+			if action.Function == nil || strings.TrimSpace(action.Function.BoxID) == "" ||
+				strings.TrimSpace(action.Function.ToolID) == "" {
+				return invalid("ActionFunctionRequired", nil)
+			}
+		default:
+			return invalid("ActionTargetTypeInvalid", nil)
+		}
+		parameters := make(map[string]struct{}, len(action.Parameters))
+		for _, entry := range action.Parameters {
+			if entry == nil || strings.TrimSpace(entry.Name) == "" {
+				return invalid("ActionParameterNameRequired", nil)
+			}
+			if _, duplicate := parameters[entry.Name]; duplicate {
+				return invalid("ActionParameterDuplicated", map[string]any{"name": entry.Name})
+			}
+			parameters[entry.Name] = struct{}{}
+			if err := validateRuleActionValueSource(ctx, entry.Value, false); err != nil {
+				return err
+			}
+		}
+	default:
+		return invalid("ActionKindInvalid", nil)
+	}
+	return nil
+}
+
+// validateRuleActionValueSource checks that one action value is a constant, an instance property, or
+// the property of the instance being updated. target_property is only accepted for update actions.
+func validateRuleActionValueSource(ctx context.Context, source *interfaces.RuleActionValueSource,
+	allowTargetProperty bool) error {
+	invalid := func(key string, data map[string]any) error {
+		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidDetail(ctx, key, data))
+	}
+
+	if source == nil {
+		return invalid("ActionValueRequired", nil)
+	}
+	switch source.Kind {
+	case "", interfaces.RULE_ACTION_VALUE_SOURCE_CONST:
+		if source.Value == nil {
+			return invalid("ActionValueRequired", nil)
+		}
+	case interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY:
+		if strings.TrimSpace(source.Property) == "" {
+			return invalid("ActionValuePropertyRequired", nil)
+		}
+	case interfaces.RULE_ACTION_VALUE_SOURCE_TARGET_PROPERTY:
+		if !allowTargetProperty {
+			return invalid("ActionValueTargetPropertyForbidden", nil)
+		}
+		if strings.TrimSpace(source.Property) == "" {
+			return invalid("ActionValuePropertyRequired", nil)
+		}
+	default:
+		return invalid("ActionValueSourceInvalid", nil)
 	}
 	return nil
 }

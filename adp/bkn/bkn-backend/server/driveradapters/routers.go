@@ -206,6 +206,7 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 		apiV1.DELETE("/knowledge-networks/:kn_id/rules/:rule_ids", r.DeleteRules)
 		apiV1.GET("/knowledge-networks/:kn_id/rules/:rule_ids", r.GetRulesByEx)
 		apiV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/run", r.RunRuleByEx)
+		apiV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/execute", r.ExecuteRuleByEx)
 
 		// Value types.
 		apiV1.POST("/knowledge-networks/:kn_id/value-types", r.verifyJsonContentType(), r.CreateValueTypesByEx)
@@ -262,6 +263,7 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 	bknApiInV1.GET("/knowledge-networks/:kn_id/rules", r.ListRulesByIn)
 	bknApiInV1.GET("/knowledge-networks/:kn_id/rules/:rule_ids", r.GetRulesByIn)
 	bknApiInV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/run", r.RunRuleByIn)
+	bknApiInV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/execute", r.ExecuteRuleByIn)
 	// Instance property write-back is called by the MCP service only: it needs both modify
 	// permission on the object type and data_write on the dataset behind it.
 	bknApiInV1.PATCH("/knowledge-networks/:kn_id/object-types/:ot_id/instances", r.verifyJsonContentType(), r.UpdateObjectInstancePropertiesByIn)

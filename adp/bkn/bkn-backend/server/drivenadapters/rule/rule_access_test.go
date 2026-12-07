@@ -33,11 +33,12 @@ func MockNewRuleAccess(appSetting *common.AppSetting) (*ruleAccess, sqlmock.Sqlm
 func addRuleRow(rows *sqlmock.Rows, id, name string) *sqlmock.Rows {
 	return rows.AddRow(
 		id, name, "test comment", `"tag1"`, "icon1", "color1",
-		"kn1", "main", "ot1", "",
-		"orders over 1000", `{"field":"amount","operation":">","value":1000}`,
-		"alert", nil, nil, "", nil, "订单金额异常", "订单 {{amount}} 超过阈值", "high", "enabled", 1,
-		"admin", "admin", int64(1735786555379),
-		"admin", "admin", int64(1735786555379),
+		"kn1", "main", "rt1", "action",
+		`[{"object_type_id":"ot1","condition":{"field":"amount","operation":">","value":1000},`+
+			`"action":{"kind":"text","template":"订单 {{amount}} 超过阈值"}}]`,
+		"high", "enabled", 1,
+		"admin", "user", int64(1735786555379),
+		"admin", "user", int64(1735786555379),
 	)
 }
 
@@ -97,7 +98,7 @@ func Test_RuleAccess_GetRulesByIDs(t *testing.T) {
 			So(rules, ShouldBeEmpty)
 		})
 
-		Convey("decodes condition and tags\n", func() {
+		Convey("decodes branches and tags\n", func() {
 			sqlStr := "SELECT " + joinColumnsForTest(ruleDefinitionColumns) +
 				fmt.Sprintf(" FROM %s WHERE f_kn_id = ? AND f_branch = ? AND f_id IN (?)", RULE_DEFINITION_TABLE_NAME)
 			rows := addRuleRow(sqlmock.NewRows(ruleDefinitionColumns), "rule1", "规则1")
@@ -108,10 +109,14 @@ func Test_RuleAccess_GetRulesByIDs(t *testing.T) {
 			So(rules, ShouldHaveLength, 1)
 			So(rules[0].RuleID, ShouldEqual, "rule1")
 			So(rules[0].Tags, ShouldResemble, []string{"tag1"})
-			So(rules[0].Condition, ShouldNotBeNil)
-			So(rules[0].Condition.Field, ShouldEqual, "amount")
-			So(rules[0].Condition.Operation, ShouldEqual, ">")
-			So(rules[0].MessageTemplate, ShouldEqual, "订单 {{amount}} 超过阈值")
+			So(rules[0].Branches, ShouldHaveLength, 1)
+			So(rules[0].Branches[0].ObjectTypeID, ShouldEqual, "ot1")
+			So(rules[0].Branches[0].Condition, ShouldNotBeNil)
+			So(rules[0].Branches[0].Condition.Field, ShouldEqual, "amount")
+			So(rules[0].Branches[0].Condition.Operation, ShouldEqual, ">")
+			So(rules[0].Branches[0].Action, ShouldNotBeNil)
+			So(rules[0].Branches[0].Action.Kind, ShouldEqual, "text")
+			So(rules[0].Branches[0].Action.Template, ShouldEqual, "订单 {{amount}} 超过阈值")
 			So(smock.ExpectationsWereMet(), ShouldBeNil)
 		})
 	})

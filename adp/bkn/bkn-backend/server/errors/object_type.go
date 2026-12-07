@@ -48,6 +48,7 @@ const (
 	BknBackend_ObjectType_InternalError_GetSmallModelByIDFailed          = "BknBackend.ObjectType.InternalError.GetSmallModelByIDFailed"
 	BknBackend_ObjectType_InternalError_InsertOpenSearchDataFailed       = "BknBackend.ObjectType.InternalError.InsertOpenSearchDataFailed"
 	BknBackend_ObjectType_InternalError_UpdateInstancePropertyFailed     = "BknBackend.ObjectType.InternalError.UpdateInstancePropertyFailed"
+	BknBackend_ObjectType_InternalError_CreateInstanceFailed             = "BknBackend.ObjectType.InternalError.CreateInstanceFailed"
 )
 
 var (
@@ -92,5 +93,6 @@ var (
 		BknBackend_ObjectType_InternalError_GetSmallModelByIDFailed,
 		BknBackend_ObjectType_InternalError_InsertOpenSearchDataFailed,
 		BknBackend_ObjectType_InternalError_UpdateInstancePropertyFailed,
+		BknBackend_ObjectType_InternalError_CreateInstanceFailed,
 	}
 )

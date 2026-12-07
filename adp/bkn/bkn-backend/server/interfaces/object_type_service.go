@@ -38,6 +38,12 @@ type ObjectTypeService interface {
 	UpdateObjectInstanceProperties(ctx context.Context, knID string, branch string, otID string,
 		request *ObjectInstancePropertyUpdateRequest) (*ObjectInstancePropertyUpdateResult, error)
 
+	// CreateObjectInstance creates one object instance in the object type's dataset. It requires
+	// modify permission on the object type and refuses a primary key that already exists instead of
+	// overwriting the existing instance.
+	CreateObjectInstance(ctx context.Context, knID string, branch string, otID string,
+		request *ObjectInstanceCreateRequest) (*ObjectInstanceCreateResult, error)
+
 	SearchObjectTypes(ctx context.Context, query *ConceptsQuery) (ObjectTypes, error)
 
 	// Get basic object-type information without translation-dependent resources.

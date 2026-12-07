@@ -21,7 +21,6 @@ import (
 	"go.opentelemetry.io/otel/codes"
 
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common"
-	cond "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common/condition"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 )
 
@@ -53,10 +52,8 @@ func NewRuleAccess(appSetting *common.AppSetting) interfaces.RuleAccess {
 
 var ruleDefinitionColumns = []string{
 	"f_id", "f_name", "f_comment", "f_tags", "f_icon", "f_color",
-	"f_kn_id", "f_branch", "f_object_type_id", "f_risk_type_id",
-	"f_trigger_condition", "f_condition", "f_conclusion_type",
-	"f_enum_options", "f_branches", "f_default_result", "f_action_config",
-	"f_title_template", "f_message_template", "f_level", "f_status", "f_rule_version",
+	"f_kn_id", "f_branch", "f_risk_type_id", "f_conclusion_type",
+	"f_branches", "f_level", "f_status", "f_rule_version",
 	"f_creator", "f_creator_type", "f_create_time", "f_updater", "f_updater_type", "f_update_time",
 }
 
@@ -148,28 +145,15 @@ func (ra *ruleAccess) CreateRules(ctx context.Context, tx *sql.Tx, rules []*inte
 }
 
 func ruleDefinitionInsertValues(rule *interfaces.RuleDefinition) ([]any, error) {
-	condition, err := encodeRuleCondition(rule.Condition)
-	if err != nil {
-		return nil, err
-	}
-	actionConfig, err := encodeRuleActionConfig(rule.ActionConfig)
-	if err != nil {
-		return nil, err
-	}
-	enumOptions, err := encodeRuleEnumOptions(rule.EnumOptions)
-	if err != nil {
-		return nil, err
-	}
 	branches, err := encodeRuleBranches(rule.Branches)
 	if err != nil {
 		return nil, err
 	}
 	return []any{
 		rule.RuleID, rule.RuleName, rule.Comment, libCommon.TagSlice2TagString(rule.Tags),
-		rule.Icon, rule.Color, rule.KNID, rule.Branch, rule.ObjectTypeID,
-		rule.RiskTypeID, rule.TriggerCondition, condition, rule.ConclusionType,
-		enumOptions, branches, rule.DefaultResult, actionConfig,
-		rule.TitleTemplate, rule.MessageTemplate, rule.Level, rule.Status, rule.RuleVersion,
+		rule.Icon, rule.Color, rule.KNID, rule.Branch,
+		rule.RiskTypeID, rule.ConclusionType,
+		branches, rule.Level, rule.Status, rule.RuleVersion,
 		rule.Creator.ID, rule.Creator.Type, rule.CreateTime,
 		rule.Updater.ID, rule.Updater.Type, rule.UpdateTime,
 	}, nil
@@ -295,21 +279,6 @@ func (ra *ruleAccess) UpdateRule(ctx context.Context, tx *sql.Tx, rule *interfac
 	_, span := oteltrace.StartNamedClientSpan(ctx, "UpdateRule")
 	defer span.End()
 
-	condition, err := encodeRuleCondition(rule.Condition)
-	if err != nil {
-		span.SetStatus(codes.Error, "Encode rule condition failed")
-		return err
-	}
-	actionConfig, err := encodeRuleActionConfig(rule.ActionConfig)
-	if err != nil {
-		span.SetStatus(codes.Error, "Encode rule action config failed")
-		return err
-	}
-	enumOptions, err := encodeRuleEnumOptions(rule.EnumOptions)
-	if err != nil {
-		span.SetStatus(codes.Error, "Encode rule enum options failed")
-		return err
-	}
 	branches, err := encodeRuleBranches(rule.Branches)
 	if err != nil {
 		span.SetStatus(codes.Error, "Encode rule branches failed")
@@ -318,28 +287,20 @@ func (ra *ruleAccess) UpdateRule(ctx context.Context, tx *sql.Tx, rule *interfac
 
 	sqlStr, vals, err := sq.Update(RULE_DEFINITION_TABLE_NAME).
 		SetMap(map[string]any{
-			"f_name":              rule.RuleName,
-			"f_comment":           rule.Comment,
-			"f_tags":              libCommon.TagSlice2TagString(rule.Tags),
-			"f_icon":              rule.Icon,
-			"f_color":             rule.Color,
-			"f_object_type_id":    rule.ObjectTypeID,
-			"f_risk_type_id":      rule.RiskTypeID,
-			"f_trigger_condition": rule.TriggerCondition,
-			"f_condition":         condition,
-			"f_conclusion_type":   rule.ConclusionType,
-			"f_enum_options":      enumOptions,
-			"f_branches":          branches,
-			"f_default_result":    rule.DefaultResult,
-			"f_action_config":     actionConfig,
-			"f_title_template":    rule.TitleTemplate,
-			"f_message_template":  rule.MessageTemplate,
-			"f_level":             rule.Level,
-			"f_status":            rule.Status,
-			"f_rule_version":      rule.RuleVersion,
-			"f_updater":           rule.Updater.ID,
-			"f_updater_type":      rule.Updater.Type,
-			"f_update_time":       rule.UpdateTime,
+			"f_name":            rule.RuleName,
+			"f_comment":         rule.Comment,
+			"f_tags":            libCommon.TagSlice2TagString(rule.Tags),
+			"f_icon":            rule.Icon,
+			"f_color":           rule.Color,
+			"f_risk_type_id":    rule.RiskTypeID,
+			"f_conclusion_type": rule.ConclusionType,
+			"f_branches":        branches,
+			"f_level":           rule.Level,
+			"f_status":          rule.Status,
+			"f_rule_version":    rule.RuleVersion,
+			"f_updater":         rule.Updater.ID,
+			"f_updater_type":    rule.Updater.Type,
+			"f_update_time":     rule.UpdateTime,
 		}).
 		Where(sq.Eq{"f_id": rule.RuleID}).
 		Where(sq.Eq{"f_kn_id": rule.KNID}).
@@ -395,9 +356,6 @@ func processRuleDefinitionQueryCondition(query interfaces.RuleDefinitionsQueryPa
 	if query.NamePattern != "" {
 		builder = builder.Where(sq.Expr("(instr(f_name, ?) > 0 OR instr(f_id, ?) > 0)", query.NamePattern, query.NamePattern))
 	}
-	if query.ObjectTypeID != "" {
-		builder = builder.Where(sq.Eq{"f_object_type_id": query.ObjectTypeID})
-	}
 	if query.Status != "" {
 		builder = builder.Where(sq.Eq{"f_status": query.Status})
 	}
@@ -419,19 +377,13 @@ type rowScanner interface {
 func scanRuleDefinition(row rowScanner) (*interfaces.RuleDefinition, error) {
 	rule := &interfaces.RuleDefinition{ModuleType: interfaces.MODULE_TYPE_RULE}
 	var tagsStr string
-	var triggerCondition sql.NullString
-	var conditionJSON []byte
-	var enumOptionsJSON []byte
 	var branchesJSON []byte
-	var actionConfigJSON []byte
-	var messageTemplate sql.NullString
 
 	if err := row.Scan(
 		&rule.RuleID, &rule.RuleName, &rule.Comment, &tagsStr, &rule.Icon, &rule.Color,
-		&rule.KNID, &rule.Branch, &rule.ObjectTypeID, &rule.RiskTypeID,
-		&triggerCondition, &conditionJSON, &rule.ConclusionType,
-		&enumOptionsJSON, &branchesJSON, &rule.DefaultResult, &actionConfigJSON,
-		&rule.TitleTemplate, &messageTemplate, &rule.Level, &rule.Status, &rule.RuleVersion,
+		&rule.KNID, &rule.Branch, &rule.RiskTypeID,
+		&rule.ConclusionType,
+		&branchesJSON, &rule.Level, &rule.Status, &rule.RuleVersion,
 		&rule.Creator.ID, &rule.Creator.Type, &rule.CreateTime,
 		&rule.Updater.ID, &rule.Updater.Type, &rule.UpdateTime,
 	); err != nil {
@@ -439,67 +391,13 @@ func scanRuleDefinition(row rowScanner) (*interfaces.RuleDefinition, error) {
 	}
 
 	rule.Tags = libCommon.TagString2TagSlice(tagsStr)
-	rule.TriggerCondition = triggerCondition.String
-	rule.MessageTemplate = messageTemplate.String
 
-	if len(conditionJSON) > 0 {
-		var condition cond.CondCfg
-		if err := json.Unmarshal(conditionJSON, &condition); err != nil {
-			return nil, err
-		}
-		rule.Condition = &condition
-	}
-	if len(enumOptionsJSON) > 0 {
-		if err := json.Unmarshal(enumOptionsJSON, &rule.EnumOptions); err != nil {
-			return nil, err
-		}
-	}
 	if len(branchesJSON) > 0 {
 		if err := json.Unmarshal(branchesJSON, &rule.Branches); err != nil {
 			return nil, err
 		}
 	}
-	if len(actionConfigJSON) > 0 {
-		var actionConfig map[string]any
-		if err := json.Unmarshal(actionConfigJSON, &actionConfig); err != nil {
-			return nil, err
-		}
-		rule.ActionConfig = actionConfig
-	}
 	return rule, nil
-}
-
-func encodeRuleCondition(condition *cond.CondCfg) (any, error) {
-	if condition == nil {
-		return nil, nil
-	}
-	encoded, err := json.Marshal(condition)
-	if err != nil {
-		return nil, err
-	}
-	return string(encoded), nil
-}
-
-func encodeRuleActionConfig(actionConfig map[string]any) (any, error) {
-	if len(actionConfig) == 0 {
-		return nil, nil
-	}
-	encoded, err := json.Marshal(actionConfig)
-	if err != nil {
-		return nil, err
-	}
-	return string(encoded), nil
-}
-
-func encodeRuleEnumOptions(options []*interfaces.RuleEnumOption) (any, error) {
-	if len(options) == 0 {
-		return nil, nil
-	}
-	encoded, err := json.Marshal(options)
-	if err != nil {
-		return nil, err
-	}
-	return string(encoded), nil
 }
 
 func encodeRuleBranches(branches []*interfaces.RuleBranch) (any, error) {

@@ -139,7 +139,6 @@ func (r *restHandler) ListRules(c *gin.Context, visitor hydra.Visitor) {
 	query := interfaces.RuleDefinitionsQueryParams{
 		PaginationQueryParameters: pageParam,
 		NamePattern:               c.Query("name_pattern"),
-		ObjectTypeID:              c.Query("object_type_id"),
 		Status:                    c.Query("status"),
 		Branch:                    branch,
 		KNID:                      knID,
@@ -377,7 +376,7 @@ func (r *restHandler) RunRule(c *gin.Context, visitor hydra.Visitor) {
 			rest.ReplyError(c, httpErr)
 			return
 		}
-		if err := decodeRuleInstanceIdentities(raw, &request); err != nil {
+		if err := decodeRuleInstanceIdentities(raw, &request.InstanceIdentities); err != nil {
 			httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
 				WithErrorDetails(ruleInvalidDetail(ctx, "RequestBindingFailed", nil))
 			oteltrace.AddHttpAttrs4HttpError(span, httpErr)
@@ -401,9 +400,97 @@ func (r *restHandler) RunRule(c *gin.Context, visitor hydra.Visitor) {
 	rest.ReplyOK(c, http.StatusOK, result)
 }
 
+func (r *restHandler) ExecuteRuleByEx(c *gin.Context) {
+	visitor, err := r.verifyOAuth(rest.GetLanguageCtx(c), c)
+	if err != nil {
+		return
+	}
+	r.ExecuteRule(c, visitor)
+}
+
+// ExecuteRuleByIn serves internal callers; the caller identity travels in the forwarded headers
+// instead of an OAuth token.
+func (r *restHandler) ExecuteRuleByIn(c *gin.Context) {
+	r.ExecuteRule(c, visitor.GenerateVisitor(c))
+}
+
+// ExecuteRule performs a real execution of one rule. Unlike the trial run, it writes object data,
+// creates objects, and calls action types or functions.
+func (r *restHandler) ExecuteRule(c *gin.Context, visitor hydra.Visitor) {
+	ctx, span := oteltrace.StartServerSpan(c)
+	defer span.End()
+
+	accountInfo := interfaces.AccountInfo{ID: visitor.ID, Type: string(visitor.Type)}
+	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
+	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
+
+	knID := c.Param("kn_id")
+	ruleIDsParam := c.Param("rule_ids")
+	branch := c.DefaultQuery("branch", interfaces.MAIN_BRANCH)
+	span.SetAttributes(attr.Key("kn_id").String(knID), attr.Key("rule_ids").String(ruleIDsParam), attr.Key("branch").String(branch))
+
+	if !r.checkKNExists(ctx, c, knID, branch) {
+		return
+	}
+
+	ruleIDs := common.StringToStringSlice(ruleIDsParam)
+	if len(ruleIDs) != 1 {
+		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidDetail(ctx, "MultipleRuleIDsNotSupported", nil))
+		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		rest.ReplyError(c, httpErr)
+		return
+	}
+
+	var request interfaces.RuleExecuteRequest
+	raw, readErr := c.GetRawData()
+	if readErr != nil {
+		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidDetail(ctx, "RequestBindingFailed", nil))
+		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		rest.ReplyError(c, httpErr)
+		return
+	}
+	if len(raw) == 0 {
+		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidDetail(ctx, "RequestBindingFailed", nil))
+		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		rest.ReplyError(c, httpErr)
+		return
+	}
+	if err := json.Unmarshal(raw, &request); err != nil {
+		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidDetail(ctx, "RequestBindingFailed", nil))
+		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		rest.ReplyError(c, httpErr)
+		return
+	}
+	if err := decodeRuleInstanceIdentities(raw, &request.InstanceIdentities); err != nil {
+		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidDetail(ctx, "RequestBindingFailed", nil))
+		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		rest.ReplyError(c, httpErr)
+		return
+	}
+	if request.Branch == "" {
+		request.Branch = branch
+	}
+
+	result, err := r.rules.ExecuteRule(ctx, knID, ruleIDs[0], request)
+	if err != nil {
+		httpErr := err.(*rest.HTTPError)
+		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		rest.ReplyError(c, httpErr)
+		return
+	}
+
+	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
+	rest.ReplyOK(c, http.StatusOK, result)
+}
+
 // decodeRuleInstanceIdentities re-decodes instance identities with json.Number so large numeric
 // keys keep their precision instead of passing through float64.
-func decodeRuleInstanceIdentities(raw []byte, request *interfaces.RuleRunRequest) error {
+func decodeRuleInstanceIdentities(raw []byte, identities *[]map[string]any) error {
 	var envelope struct {
 		InstanceIdentities []map[string]json.RawMessage `json:"instance_identities"`
 	}
@@ -413,7 +500,7 @@ func decodeRuleInstanceIdentities(raw []byte, request *interfaces.RuleRunRequest
 	if envelope.InstanceIdentities == nil {
 		return nil
 	}
-	identities := make([]map[string]any, 0, len(envelope.InstanceIdentities))
+	decoded := make([]map[string]any, 0, len(envelope.InstanceIdentities))
 	for _, rawIdentity := range envelope.InstanceIdentities {
 		identity := make(map[string]any, len(rawIdentity))
 		for key, rawValue := range rawIdentity {
@@ -425,9 +512,9 @@ func decodeRuleInstanceIdentities(raw []byte, request *interfaces.RuleRunRequest
 			}
 			identity[key] = value
 		}
-		identities = append(identities, identity)
+		decoded = append(decoded, identity)
 	}
-	request.InstanceIdentities = identities
+	*identities = decoded
 	return nil
 }
 

@@ -2,12 +2,19 @@
 openapi: 3.0.2
 info:
   title: BKN 知识网络 · 规则 API
-  version: 0.1.0
+  version: 0.3.1
   description: |-
-    Rule management and the simplified rule engine. A rule is bound to one object type and maps an
-    ordered list of condition branches to enum values. Running a rule evaluates the branches for
-    the listed object instances and returns the resulting enum value per instance; it persists
-    nothing.
+    Rule management and the simplified rule engine. A rule is an ordered list of branches. Each
+    branch derives its subject object type from the first condition leaf; every leaf names the object
+    type that owns its field and, for a related object type, the direct relation and direction that
+    lead to it from the branch subject. A branch runs one built-in action when it matches: return
+    text, create an object, execute an operation, or preview property updates on the subject or a
+    related object type referenced by the condition.
+    A trial run evaluates the branches of one object type against the listed instances and returns
+    the action each instance would produce; it persists nothing and never creates objects, updates
+    instances, runs action types, or calls functions. An execution applies the same evaluation for
+    real: it writes properties, creates objects, and calls action types or functions. Execution is
+    not atomic; each instance and each write target reports its own outcome.
     All APIs are exposed under /api/bkn-backend/v1 and require OAuth2 authentication; the branch query
     parameter defaults to main.
 security:
@@ -72,7 +79,7 @@ paths:
         "401":
           description: Unauthorized
         "404":
-          description: Knowledge network or bound object type not found
+          description: Knowledge network, or a referenced object type, action type, or function not found
           content:
             application/json:
               schema:
@@ -101,11 +108,6 @@ paths:
         - name: name_pattern
           in: query
           description: Fuzzy match by name or ID. Defaults to empty.
-          schema:
-            type: string
-        - name: object_type_id
-          in: query
-          description: Filter by bound object type ID.
           schema:
             type: string
         - name: status
@@ -312,7 +314,7 @@ paths:
         "401":
           description: Unauthorized
         "404":
-          description: Knowledge network, rule, or bound object type not found
+          description: Knowledge network, rule, or a referenced object type, action type, or function not found
           content:
             application/json:
               schema:
@@ -321,14 +323,20 @@ paths:
     post:
       tags:
         - Rule
-      summary: Run one rule against listed instances
+      summary: Trial-run one rule against listed instances
       description: |-
-        Evaluates one rule against the listed object instances without persisting anything.
+        Trial-runs one rule against the listed object instances without persisting anything. A trial
+        run evaluates exactly one object type: object_type_id must be used by at least one branch,
+        and it may be omitted only when every branch uses the same object type. Branches of other
+        object types are not evaluated. The first matching branch of the selected object type wins;
+        when no branch matches, the instance reports matched=false, branch_index=-1 and no action.
         instance_identities names the instances by primary key values; at most 1000 identities are
         accepted and duplicates are evaluated once. The whole run fails with 404 when any named
         instance does not exist, so a successful response always covers every requested instance.
         The returned trace is capped by trace_limit (default 20, max 100). The rule must be in
-        enabled status.
+        enabled status. A matched branch only produces an action preview: nothing is written, no
+        object is created, and no action type or function is called. Use /execute to apply the
+        actions for real.
       operationId: runRule
       security:
         - OAuth2: []
@@ -359,7 +367,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/RuleRunResult"
         "400":
-          description: Rule not enabled, invalid parameter, or invalid condition
+          description: |-
+            Rule not enabled, invalid parameter or condition, object_type_id missing for a rule whose
+            branches use several object types, or object_type_id not used by any branch
           content:
             application/json:
               schema:
@@ -367,7 +377,93 @@ paths:
         "401":
           description: Unauthorized
         "404":
-          description: Knowledge network, rule, object type index, or a listed instance not found
+          description: Knowledge network, rule, object type, object type index, or a listed instance not found
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rules/{rule_id}/execute:
+    post:
+      tags:
+        - Rule
+      summary: Execute one rule for real against listed instances
+      description: |-
+        Executes one rule against the listed object instances and applies every action of every
+        matched instance for real. Evaluation is identical to the trial run: object_type_id selects
+        one object type, the first matching branch wins, and instances that match no branch produce
+        no action. All requested instances must exist, otherwise the request fails with 404 before
+        any write.
+
+        Execution is not atomic. Every matched instance and every write target reports its own
+        status, and a failure does not roll back writes that already succeeded. `update_property`
+        writes each resolved target through the object instance data service and uses the values
+        read during evaluation as optimistic concurrency guards; `create_object` creates a new
+        instance and fails instead of overwriting an existing primary key; `execute_operation`
+        submits the action type to ontology-query, which executes asynchronously and returns an
+        `execution_id` with status `accepted`, or calls the function synchronously through the
+        execution-factory tool proxy; `text` produces no side effect and reports `skipped`.
+
+        Before the first write the service checks modify permission on every target object type,
+        validates every action type and function reference, and rejects the whole request when the
+        resolved write target count exceeds the limit. A rejected preflight writes nothing. The
+        rule must be in enabled status and the caller needs modify permission on the knowledge
+        network.
+      operationId: executeRule
+      security:
+        - OAuth2: []
+      parameters:
+        - name: kn_id
+          in: path
+          required: true
+          description: Business knowledge network ID
+          schema:
+            type: string
+        - name: rule_id
+          in: path
+          required: true
+          description: Rule ID. Exactly one ID is accepted.
+          schema:
+            type: string
+        - name: branch
+          in: query
+          required: false
+          description: Branch name. Defaults to main.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RuleExecuteRequest"
+      responses:
+        "200":
+          description: |-
+            Execution applied. The body reports every scanned instance and every action outcome;
+            action type executions may be only accepted and still be running. Individual action
+            failures are part of the body and do not change the HTTP status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RuleExecuteResult"
+        "400":
+          description: |-
+            Rule not enabled, invalid parameter, object_type_id missing or unused by any branch, or
+            the resolved write target count exceeds the execution limit
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+        "403":
+          description: Missing modify permission on the knowledge network or on a target object type
+          content:
+            application/json:
+              schema:
+                $ref: "../_shared/errors.yaml#/components/schemas/Error"
+        "404":
+          description: Knowledge network, rule, object type, action type, function, or a listed instance not found
           content:
             application/json:
               schema:
@@ -389,7 +485,7 @@ components:
           type: string
     Rule:
       type: object
-      description: Rule definition bound to one object type
+      description: Rule definition whose branches may address different object types
       properties:
         id:
           type: string
@@ -410,42 +506,21 @@ components:
           type: string
         branch:
           type: string
-        object_type_id:
-          type: string
         risk_type_id:
           type: string
-        trigger_condition:
-          type: string
-          description: Natural-language trigger condition
-        condition:
-          $ref: "#/components/schemas/Condition"
         conclusion_type:
           type: string
-          description: Rules currently only support enum conclusions; each instance gets a value.
+          description: Always action; every branch produces an action.
           enum:
-            - enum
-        enum_options:
-          type: array
-          description: Selectable values of an enum conclusion
-          items:
-            $ref: "#/components/schemas/RuleEnumOption"
+            - action
+          default: action
         branches:
           type: array
-          description: Ordered condition → enum result list; the first matching branch wins
+          description: >-
+            Ordered branch list; the first matching branch for the evaluated object type wins.
+            If no branch matches, the instance produces no action.
           items:
             $ref: "#/components/schemas/RuleBranch"
-        default_result:
-          type: string
-          description: Enum value returned when no branch matches
-        action_config:
-          type: object
-          description: Reserved
-        title_template:
-          type: string
-          description: Alert title template with {{property}} placeholders
-        message_template:
-          type: string
-          description: Alert message template with {{property}} placeholders
         level:
           type: string
           enum:
@@ -479,13 +554,14 @@ components:
       description: Writable rule fields for create and update requests
       required:
         - name
-        - object_type_id
+        - branches
       properties:
         id:
           type: string
           description: Optional. Generated automatically when empty during creation.
         name:
           type: string
+          description: Name, with a maximum length of 40
         tags:
           type: array
           items:
@@ -496,35 +572,20 @@ components:
           type: string
         color:
           type: string
-        object_type_id:
-          type: string
         risk_type_id:
           type: string
-        trigger_condition:
-          type: string
-        condition:
-          $ref: "#/components/schemas/Condition"
         conclusion_type:
           type: string
+          description: Always action; the only accepted value.
           enum:
-            - enum
-          default: enum
-        enum_options:
-          type: array
-          items:
-            $ref: "#/components/schemas/RuleEnumOption"
+            - action
+          default: action
         branches:
           type: array
+          description: Ordered branch list. At least one branch is required.
+          minItems: 1
           items:
             $ref: "#/components/schemas/RuleBranch"
-        default_result:
-          type: string
-        action_config:
-          type: object
-        title_template:
-          type: string
-        message_template:
-          type: string
         level:
           type: string
           enum:
@@ -559,11 +620,17 @@ components:
         branch:
           type: string
           description: Branch name. Defaults to main.
+        object_type_id:
+          type: string
+          description: >-
+            The object type whose instances are evaluated. It must be the subject of at least one
+            branch. It may be omitted only when every branch has the same subject; for a rule whose
+            branches have several subjects, omitting it returns 400.
         instance_identities:
           type: array
           description: >-
-            Instances to run the rule against. Each entry maps the object type's primary key
-            property names to values; every primary key is required. Duplicate identities are
+            Instances to run the rule against. Each entry maps the selected object type's primary
+            key property names to values; every primary key is required. Duplicate identities are
             evaluated once.
           minItems: 1
           maxItems: 1000
@@ -577,32 +644,346 @@ components:
         include_source:
           type: boolean
           description: Whether to return the raw source document of the single instance when exactly one identity is requested.
-    RuleEnumOption:
-      type: object
-      description: One selectable value of an enum conclusion
-      required:
-        - value
-      properties:
-        value:
-          type: string
-          description: Stored enum code
-        label:
-          type: string
-          description: Display name; defaults to the code
-        color:
-          type: string
     RuleBranch:
       type: object
-      description: One ordered condition and the enum value it returns
+      description: >-
+        One ordered branch. It applies only to instances of object_type_id; the first branch of the
+        evaluated object type whose condition matches wins and its action is previewed. The subject
+        is the object type of the first condition leaf and is persisted as an anchor; every
+        subject-scope leaf must use the same object type.
       required:
+        - object_type_id
         - condition
-        - result
+        - action
       properties:
+        object_type_id:
+          type: string
+          description: >-
+            Subject object type (the branch anchor). It must equal the object_type_id of the first
+            condition leaf and of every leaf without a relation_type_id.
         condition:
           $ref: "#/components/schemas/Condition"
-        result:
+        action:
+          $ref: "#/components/schemas/RuleAction"
+    RuleAction:
+      description: >-
+        One built-in action. The kind field selects which other fields are used; fields that belong
+        to another kind are ignored.
+      oneOf:
+        - $ref: "#/components/schemas/RuleTextAction"
+        - $ref: "#/components/schemas/RuleCreateObjectAction"
+        - $ref: "#/components/schemas/RuleExecuteOperationAction"
+        - $ref: "#/components/schemas/RuleUpdatePropertyAction"
+      discriminator:
+        propertyName: kind
+        mapping:
+          text: "#/components/schemas/RuleTextAction"
+          create_object: "#/components/schemas/RuleCreateObjectAction"
+          execute_operation: "#/components/schemas/RuleExecuteOperationAction"
+          update_property: "#/components/schemas/RuleUpdatePropertyAction"
+    RuleTextAction:
+      type: object
+      description: Returns a text result.
+      required:
+        - kind
+        - template
+      properties:
+        kind:
           type: string
-          description: One of the rule's enum option codes
+          enum:
+            - text
+        template:
+          type: string
+          description: >-
+            Text returned when the branch matches. Supports {{property}} placeholders that refer to
+            data properties of the branch's object type; a placeholder for a missing property is
+            kept verbatim and reported in the preview warnings.
+    RuleCreateObjectAction:
+      type: object
+      description: >-
+        Describes the object to create. A rule run only previews the resolved property values; it
+        never creates the object.
+      required:
+        - kind
+        - object_type_id
+        - properties
+      properties:
+        kind:
+          type: string
+          enum:
+            - create_object
+        object_type_id:
+          type: string
+          description: Object type to create. Must exist in the knowledge network.
+        properties:
+          type: array
+          description: Property assignments for the object. Property names must be unique.
+          items:
+            $ref: "#/components/schemas/RuleActionPropertyValue"
+    RuleExecuteOperationAction:
+      type: object
+      description: >-
+        Describes an operation to execute. A rule run only previews the resolved parameter values;
+        it never runs the action type or calls the function.
+      required:
+        - kind
+      properties:
+        kind:
+          type: string
+          enum:
+            - execute_operation
+        target_type:
+          type: string
+          description: >-
+            action_type runs an action type of the knowledge network (action_type_id is required);
+            function calls a mounted execution-factory tool (function is required). Defaults to
+            action_type.
+          enum:
+            - action_type
+            - function
+          default: action_type
+        action_type_id:
+          type: string
+          description: Action type to run when target_type is action_type.
+        function:
+          $ref: "#/components/schemas/RuleActionFunctionRef"
+        parameters:
+          type: array
+          description: >-
+            Parameter assignments for the action type or function. Names must be unique and must be
+            defined by the referenced action type or function.
+          items:
+            $ref: "#/components/schemas/RuleActionParameterValue"
+    RuleUpdatePropertyAction:
+      type: object
+      description: >-
+        Describes property changes for an object instance. A rule run only previews the previous and
+        new values; it never writes the instance. The target is the branch subject when the relation
+        fields are empty, otherwise an object type directly related to the branch subject. The
+        relation does not need to appear in the branch condition: when it does, only the related
+        instances that witnessed the match are targeted; otherwise every instance related to the
+        matched subject is targeted.
+      required:
+        - kind
+        - update_target_type_id
+        - properties
+      properties:
+        kind:
+          type: string
+          enum:
+            - update_property
+        update_target_type_id:
+          type: string
+          description: Object type of the instances to update.
+        update_target_relation_type_id:
+          type: string
+          description: >-
+            Direct relation leading from the branch subject to the target when the target is not the
+            subject itself. It does not need to be used by a condition leaf of the same branch.
+        update_target_relation_direction:
+          type: string
+          description: Direction of the relation relative to the branch subject.
+          enum:
+            - forward
+            - backward
+        properties:
+          type: array
+          description: >-
+            Property assignments. Property names must be unique and must not be primary keys of the
+            target object type.
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/RuleActionPropertyValue"
+    RuleActionValueSource:
+      type: object
+      description: >-
+        A value used by an action: a constant, a data property of the branch subject instance, or,
+        for update_property only, a data property of the target instance.
+      required:
+        - kind
+      properties:
+        kind:
+          type: string
+          description: >-
+            const uses value (value is required and must not be null); instance_property reads
+            property from the matched branch subject; target_property reads property from the update
+            target and is accepted only by update_property actions.
+          enum:
+            - const
+            - instance_property
+            - target_property
+          default: const
+        value:
+          description: Constant value. Type is not fixed. Used when kind is const.
+        property:
+          type: string
+          description: >-
+            Data property name of the branch's object type for instance_property, or of the update
+            target object type for target_property.
+    RuleActionPropertyValue:
+      type: object
+      description: One property assignment of a create_object or update_property action.
+      required:
+        - property
+        - value
+      properties:
+        property:
+          type: string
+          description: Property of the object type being created or updated.
+        value:
+          $ref: "#/components/schemas/RuleActionValueSource"
+    RuleActionParameterValue:
+      type: object
+      description: One parameter assignment of an execute_operation action.
+      required:
+        - name
+        - value
+      properties:
+        name:
+          type: string
+          description: Parameter name defined by the action type or function.
+        value:
+          $ref: "#/components/schemas/RuleActionValueSource"
+    RuleActionFunctionRef:
+      type: object
+      description: Identifies a mounted execution-factory tool.
+      required:
+        - box_id
+        - tool_id
+      properties:
+        box_id:
+          type: string
+        tool_id:
+          type: string
+        tool_name:
+          type: string
+          description: Display name kept for convenience; the tool is identified by box_id and tool_id.
+    RuleActionPreview:
+      type: object
+      description: >-
+        The read-only, instance-resolved form of an action. Rendering it never creates an object,
+        runs an action type, or calls the execution factory.
+      properties:
+        kind:
+          type: string
+          enum:
+            - text
+            - create_object
+            - execute_operation
+            - update_property
+        text:
+          type: string
+          description: Rendered text of a text action.
+        object_type_id:
+          type: string
+          description: Object type to create, for a create_object action.
+        properties:
+          type: array
+          description: Resolved property assignments of a create_object action.
+          items:
+            $ref: "#/components/schemas/RuleActionPreviewValue"
+        target_type:
+          type: string
+          description: Target of an execute_operation action; action_type when the stored value was empty.
+          enum:
+            - action_type
+            - function
+        action_type_id:
+          type: string
+          description: Action type of an execute_operation action.
+        function:
+          $ref: "#/components/schemas/RuleActionFunctionRef"
+        parameters:
+          type: array
+          description: Resolved parameter assignments of an execute_operation action.
+          items:
+            $ref: "#/components/schemas/RuleActionPreviewValue"
+        updates:
+          type: array
+          description: >-
+            Targets an update_property action would modify with their previous and new values. At
+            most 20 targets are returned.
+          items:
+            $ref: "#/components/schemas/RuleActionPreviewUpdate"
+        update_total:
+          type: integer
+          description: Total number of targets before truncation.
+        updates_truncated:
+          type: boolean
+          description: True when update_total exceeds the number of returned updates.
+        warnings:
+          type: array
+          description: >-
+            Non-fatal issues found while rendering, such as a template placeholder whose property is
+            missing from the instance or an update target scope without related instances.
+          items:
+            type: string
+    RuleActionPreviewUpdate:
+      type: object
+      description: One instance an update_property action would modify. Rendering it never writes it.
+      required:
+        - target_kind
+        - object_type_id
+        - instance_id
+        - properties
+      properties:
+        target_kind:
+          type: string
+          description: subject when the target is the branch subject, related otherwise.
+          enum:
+            - subject
+            - related
+        object_type_id:
+          type: string
+        relation_type_id:
+          type: string
+          description: Relation used to reach the target; absent for the branch subject.
+        relation_direction:
+          type: string
+          enum:
+            - forward
+            - backward
+        instance_id:
+          type: string
+        instance_display:
+          type: string
+        primary_key_values:
+          type: object
+          additionalProperties: true
+        properties:
+          type: array
+          items:
+            $ref: "#/components/schemas/RuleActionPreviewUpdateValue"
+    RuleActionPreviewUpdateValue:
+      type: object
+      description: One property change of a previewed update target.
+      required:
+        - property
+      properties:
+        property:
+          type: string
+        previous:
+          description: Current value read from the target. Absent when it could not be read.
+        value:
+          description: Resolved new value. Absent when the value source could not be resolved.
+        source_kind:
+          type: string
+          description: const, instance_property, or target_property.
+        warning:
+          type: string
+          description: A non-fatal issue for this property, such as an unresolved value source.
+    RuleActionPreviewValue:
+      type: object
+      description: One resolved property or parameter value of a previewed action.
+      properties:
+        property:
+          type: string
+          description: Set for create_object properties.
+        name:
+          type: string
+          description: Set for execute_operation parameters.
+        value:
+          description: Resolved value. Type is not fixed. Absent when the referenced value could not be resolved.
     RuleRunTraceEntry:
       type: object
       properties:
@@ -612,15 +993,18 @@ components:
           type: string
         matched:
           type: boolean
-        result:
+        object_type_id:
           type: string
-          description: Enum result
-        result_label:
-          type: string
-          description: Enum result display name
+          description: Object type the run evaluated.
         branch_index:
           type: integer
-          description: Matched branch index; -1 for the default value
+          description: >-
+            Index of the matched branch in the rule's full branch list; -1 when no branch matched.
+        action:
+          description: Resolved action preview, or null when no branch matched.
+          allOf:
+            - $ref: "#/components/schemas/RuleActionPreview"
+          nullable: true
     RuleRunResult:
       type: object
       properties:
@@ -635,25 +1019,25 @@ components:
           type: integer
         object_type_id:
           type: string
+          description: Object type the run evaluated.
         index_name:
           type: string
-        default_result:
-          type: string
-          description: Enum value used when no branch matches
         scanned:
           type: integer
-          description: Number of evaluated instances
+          description: >-
+            Number of evaluated instances. Counters satisfy scanned = matched + unmatched.
         matched:
           type: integer
-          description: Number of instances that matched a real branch (excludes the default value)
-        result_counts:
-          type: object
-          description: Enum value to instance count, including the default value
-          additionalProperties:
-            type: integer
+          description: Number of instances that matched a branch
+        unmatched:
+          type: integer
+          description: >-
+            Number of instances that matched no branch and therefore produced no action
         branch_counts:
           type: object
-          description: Branch index to instance count; -1 counts instances that took the default value
+          description: >-
+            Branch index to instance count. Only matched branches appear; -1 is never present
+            because unmatched instances produce no action.
           additionalProperties:
             type: integer
         trace_total:
@@ -679,29 +1063,246 @@ components:
           type: string
         matched:
           type: boolean
-        result:
+        object_type_id:
           type: string
-        result_label:
-          type: string
+          description: Object type the run evaluated.
         branch_index:
           type: integer
+          description: Index of the matched branch in the rule's full branch list; -1 when no branch matched.
+        action:
+          description: Resolved action preview, or null when no branch matched.
+          allOf:
+            - $ref: "#/components/schemas/RuleActionPreview"
+          nullable: true
         source:
           type: object
           description: Raw instance document; returned only when include_source is true
           additionalProperties: true
     Condition:
       type: object
-      description: Recursive condition tree accepted by rule branches.
+      description: |-
+        Recursive condition tree accepted by rule branches. A group node
+        carries only operation (and or or) and sub_conditions. A leaf carries object_type_id and the
+        field comparison. A leaf without relation_type_id is evaluated on the branch subject; a leaf
+        with relation_type_id must name a direct relation and its direction, and is evaluated on the
+        object type one hop away from the subject:
+        - forward: the subject is the relation source and the leaf object type is the target.
+        - backward: the subject is the relation target and the leaf object type is the source.
+        Relations are never inferred; non-direct relations and chains longer than one hop are
+        rejected.
       properties:
+        object_type_id:
+          type: string
+          description: >-
+            Object type that owns field. Required on leaves; it must equal the branch subject when
+            relation_type_id is empty.
+        relation_type_id:
+          type: string
+          description: >-
+            Direct relation leading to the leaf object type. Empty for the branch subject scope.
+        relation_direction:
+          type: string
+          description: >-
+            Direction of the relation relative to the branch subject. Required when relation_type_id
+            is set and must be empty otherwise.
+          enum:
+            - forward
+            - backward
         field:
           type: string
+          description: Data property of object_type_id.
         operation:
           type: string
+          description: >-
+            Group node: and or or. Leaf: a comparison operator supported by the data property.
         sub_conditions:
           type: array
           items:
             $ref: "#/components/schemas/Condition"
         value_from:
           type: string
+          description: Only const (or empty) is accepted.
         value:
           description: Type is not fixed
+    RuleExecuteRequest:
+      type: object
+      description: >-
+        Body of a real rule execution. It accepts neither trace nor source options: every matched
+        instance is executed and its full outcome is returned.
+      required:
+        - instance_identities
+      properties:
+        branch:
+          type: string
+          description: Branch name. Defaults to main.
+        object_type_id:
+          type: string
+          description: >-
+            The object type whose instances are executed. It must be the subject of at least one
+            branch and may be omitted only when every branch has the same subject.
+        instance_identities:
+          type: array
+          description: >-
+            Instances to execute the rule against. Each entry maps the selected object type's
+            primary key property names to values; every primary key is required. Duplicate
+            identities are evaluated once. All named instances must exist.
+          minItems: 1
+          maxItems: 1000
+          items:
+            type: object
+            additionalProperties: true
+    RuleExecuteResult:
+      type: object
+      description: |-
+        Outcome of a real rule execution. Execution is not atomic: each matched instance and each
+        write target reports its own status, and a failure does not roll back writes that already
+        succeeded. Counters satisfy scanned = matched + unmatched; matched instances are counted
+        once in succeeded, partial, failed, skipped, or accepted according to their action status.
+      properties:
+        mode:
+          type: string
+          enum:
+            - single
+            - list
+        rule_id:
+          type: string
+        rule_version:
+          type: integer
+        object_type_id:
+          type: string
+        index_name:
+          type: string
+        scanned:
+          type: integer
+          description: Number of evaluated instances.
+        matched:
+          type: integer
+          description: Number of instances that matched a branch.
+        unmatched:
+          type: integer
+          description: Number of instances that matched no branch and produced no action.
+        succeeded:
+          type: integer
+          description: Matched instances whose action completed successfully.
+        partial:
+          type: integer
+          description: >-
+            Matched instances whose update_property action wrote some targets but not all of them.
+        failed:
+          type: integer
+          description: Matched instances whose action failed.
+        skipped:
+          type: integer
+          description: >-
+            Matched instances whose action produced no side effect, such as a text action.
+        accepted:
+          type: integer
+          description: >-
+            Matched instances whose action type execution was accepted asynchronously. The final
+            outcome is tracked by ontology-query under execution_id.
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/RuleExecuteInstanceResult"
+    RuleExecuteInstanceResult:
+      type: object
+      description: Execution outcome of one scanned instance.
+      properties:
+        instance_id:
+          type: string
+        instance_display:
+          type: string
+        matched:
+          type: boolean
+        object_type_id:
+          type: string
+        branch_index:
+          type: integer
+          description: Index of the matched branch in the rule's full branch list; -1 when no branch matched.
+        action:
+          description: Outcome of the applied action, or absent when no branch matched.
+          allOf:
+            - $ref: "#/components/schemas/RuleActionExecution"
+          nullable: true
+    RuleActionExecution:
+      type: object
+      description: Real outcome of one action applied to one matched instance.
+      required:
+        - kind
+        - status
+      properties:
+        kind:
+          type: string
+          enum:
+            - text
+            - create_object
+            - execute_operation
+            - update_property
+        status:
+          type: string
+          enum:
+            - succeeded
+            - partial
+            - failed
+            - skipped
+            - accepted
+        updates:
+          type: array
+          description: >-
+            Every update_property target with its write outcome. Unlike a preview, this list is not
+            truncated.
+          items:
+            $ref: "#/components/schemas/RuleActionExecutionUpdate"
+        update_total:
+          type: integer
+          description: Number of update targets.
+        created:
+          $ref: "#/components/schemas/RuleCreatedInstance"
+        execution_id:
+          type: string
+          description: >-
+            Returned for an asynchronous action type execution. The action is accepted, not
+            necessarily finished; query ontology-query execution records for the final result.
+        warnings:
+          type: array
+          description: Non-fatal issues found while resolving or applying the action.
+          items:
+            type: string
+        error:
+          type: string
+          description: Set when the action failed.
+    RuleActionExecutionUpdate:
+      type: object
+      description: >-
+        Write outcome of one update_property target. The previewed target fields are repeated, with
+        status describing whether this target was written.
+      allOf:
+        - $ref: "#/components/schemas/RuleActionPreviewUpdate"
+        - type: object
+          required:
+            - status
+          properties:
+            status:
+              type: string
+              description: >-
+                succeeded when every property was written; partial when some properties were
+                skipped because their value could not be resolved; failed when the write failed or
+                no property value could be resolved.
+              enum:
+                - succeeded
+                - partial
+                - failed
+            error:
+              type: string
+              description: Set when this target could not be written.
+    RuleCreatedInstance:
+      type: object
+      description: Identity of the object instance created by a create_object action.
+      properties:
+        object_type_id:
+          type: string
+        instance_id:
+          type: string
+        primary_key_values:
+          type: object
+          additionalProperties: true

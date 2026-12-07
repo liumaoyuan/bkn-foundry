@@ -297,6 +297,21 @@ func (mr *MockObjectTypeServiceMockRecorder) UpdateDataProperties(ctx, objectTyp
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateDataProperties", reflect.TypeOf((*MockObjectTypeService)(nil).UpdateDataProperties), ctx, objectType, dataProperties)
 }
 
+// CreateObjectInstance mocks base method.
+func (m *MockObjectTypeService) CreateObjectInstance(ctx context.Context, knID, branch, otID string, request *interfaces.ObjectInstanceCreateRequest) (*interfaces.ObjectInstanceCreateResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreateObjectInstance", ctx, knID, branch, otID, request)
+	ret0, _ := ret[0].(*interfaces.ObjectInstanceCreateResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CreateObjectInstance indicates an expected call of CreateObjectInstance.
+func (mr *MockObjectTypeServiceMockRecorder) CreateObjectInstance(ctx, knID, branch, otID, request any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateObjectInstance", reflect.TypeOf((*MockObjectTypeService)(nil).CreateObjectInstance), ctx, knID, branch, otID, request)
+}
+
 // UpdateObjectInstanceProperties mocks base method.
 func (m *MockObjectTypeService) UpdateObjectInstanceProperties(ctx context.Context, knID, branch, otID string, request *interfaces.ObjectInstancePropertyUpdateRequest) (*interfaces.ObjectInstancePropertyUpdateResult, error) {
 	m.ctrl.T.Helper()

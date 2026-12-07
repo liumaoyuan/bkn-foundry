@@ -173,3 +173,18 @@ func (mr *MockAgentOperatorAccessMockRecorder) ListMCPTools(ctx, mcpID any) *gom
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListMCPTools", reflect.TypeOf((*MockAgentOperatorAccess)(nil).ListMCPTools), ctx, mcpID)
 }
+
+// ExecuteTool mocks base method.
+func (m *MockAgentOperatorAccess) ExecuteTool(ctx context.Context, boxID, toolID string, request interfaces.ToolExecutionRequest) (any, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ExecuteTool", ctx, boxID, toolID, request)
+	ret0, _ := ret[0].(any)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ExecuteTool indicates an expected call of ExecuteTool.
+func (mr *MockAgentOperatorAccessMockRecorder) ExecuteTool(ctx, boxID, toolID, request any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExecuteTool", reflect.TypeOf((*MockAgentOperatorAccess)(nil).ExecuteTool), ctx, boxID, toolID, request)
+}

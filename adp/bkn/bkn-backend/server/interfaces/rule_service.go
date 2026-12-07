@@ -23,7 +23,12 @@ type RuleService interface {
 	UpdateRule(ctx context.Context, tx *sql.Tx, rule *RuleDefinition) error
 	DeleteRulesByIDs(ctx context.Context, tx *sql.Tx, knID string, branch string, ruleIDs []string) error
 
-	// RunRule runs one rule against the listed object instances without persisting. Every identity
-	// must address an existing instance; a missing one fails the whole run.
+	// RunRule is a trial run: it evaluates one rule against the listed object instances and returns
+	// the matched action previews without persisting anything. Every identity must address an
+	// existing instance; a missing one fails the whole run.
 	RunRule(ctx context.Context, knID string, ruleID string, request RuleRunRequest) (*RuleRunResult, error)
+
+	// ExecuteRule performs a real execution: every action of every matched instance is applied.
+	// Execution is not atomic; each instance and each write target reports its own outcome.
+	ExecuteRule(ctx context.Context, knID string, ruleID string, request RuleExecuteRequest) (*RuleExecuteResult, error)
 }

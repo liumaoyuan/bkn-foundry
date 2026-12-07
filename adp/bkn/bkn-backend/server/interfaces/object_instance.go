@@ -37,3 +37,22 @@ type ObjectInstancePropertyUpdateResult struct {
 	// PreviousValues holds the stored values the update replaced, keyed by property name.
 	PreviousValues map[string]any `json:"previous_values"`
 }
+
+// ObjectInstanceCreateRequest creates one object instance in the object type's dataset.
+type ObjectInstanceCreateRequest struct {
+	// Branch selects the knowledge-network branch the object type is read from.
+	Branch string `json:"branch"`
+	// Properties maps data property names to the values of the new instance. Every primary-key
+	// property is required; other properties are optional.
+	Properties map[string]any `json:"properties"`
+}
+
+// ObjectInstanceCreateResult reports the created instance.
+type ObjectInstanceCreateResult struct {
+	// InstanceID is the dataset document ID assigned to the new instance.
+	InstanceID string `json:"instance_id"`
+	// PrimaryKeyValues holds the normalized primary-key values of the new instance.
+	PrimaryKeyValues map[string]any `json:"primary_key_values"`
+	// Properties holds every written value, normalized to the declared property types.
+	Properties map[string]any `json:"properties"`
+}

@@ -225,6 +225,7 @@ InstancePropertyValueInvalid = "The value of property {{.property}} on object ty
 InstanceDataSourceNotSupported = "Object type {{.objectType}} uses unsupported data-source type {{.type}} for instance writes; only resource is supported."
 InstanceNotWritable = "The instance data of object type {{.objectType}} is not in a writable dataset."
 InstanceExpectedPropertyMismatch = "Expected value property {{.property}} is not in the properties being updated."
+InstanceCreatePropertiesRequired = "Creating an instance requires property values."
 
 [BknBackend.ObjectType.InstanceNotFound]
 Description = "Object instance not found"
@@ -241,9 +242,15 @@ ErrorLink = ""
 
 [BknBackend.ObjectType.InstanceConflict.Detail]
 InstanceDuplicated = "Primary key {{.key}} of object type {{.objectType}} matched {{.count}} instances, so the update target is ambiguous."
+InstanceExists = "An instance with primary key {{.key}} already exists for object type {{.objectType}} and cannot be created again."
 InstanceExpectedValueMismatch = "Property {{.property}} of object type {{.objectType}} currently holds {{.current}}, which does not match the expected value {{.expected}}."
 
 [BknBackend.ObjectType.InternalError.UpdateInstancePropertyFailed]
 Description = "Update Object Instance Property Failed"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""
+
+[BknBackend.ObjectType.InternalError.CreateInstanceFailed]
+Description = "Create Object Instance Failed"
 Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
 ErrorLink = ""

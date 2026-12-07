@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,7 @@ import (
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/object_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/permission"
 )
 
@@ -41,6 +43,11 @@ type ruleService struct {
 	ota        interfaces.ObjectTypeAccess
 	osa        interfaces.OpenSearchAccess
 	vba        interfaces.VegaBackendAccess
+	ata        interfaces.ActionTypeAccess
+	aoa        interfaces.AgentOperatorAccess
+	aea        interfaces.ActionExecutionAccess
+	rta        interfaces.RelationTypeAccess
+	ots        interfaces.ObjectTypeService
 	ps         interfaces.PermissionService
 }
 
@@ -53,6 +60,11 @@ func NewRuleService(appSetting *common.AppSetting) interfaces.RuleService {
 			ota:        logics.OTA,
 			osa:        logics.OSA,
 			vba:        logics.VBA,
+			ata:        logics.ATA,
+			aoa:        logics.AOA,
+			aea:        logics.AEA,
+			rta:        logics.RTA,
+			ots:        object_type.NewObjectTypeService(appSetting),
 			ps:         permission.NewPermissionService(appSetting),
 		}
 	})
@@ -101,97 +113,542 @@ func isValidRuleLevel(level string) bool {
 	}
 }
 
-// applyRuleDefaults fills optional fields and validates enumerated fields.
+// applyRuleDefaults fills optional fields and normalizes the branch actions. The rules always use
+// the action conclusion; branch object types and actions are mandatory.
 func applyRuleDefaults(ctx context.Context, rule *interfaces.RuleDefinition) error {
-	if strings.TrimSpace(rule.RuleName) == "" {
-		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
-			WithErrorDetails(ruleInvalidParameterDetail(ctx, "NameRequired", nil))
-	}
-	if strings.TrimSpace(rule.ObjectTypeID) == "" {
-		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
-			WithErrorDetails(ruleInvalidParameterDetail(ctx, "ObjectTypeRequired", nil))
-	}
-	if rule.ConclusionType == "" {
-		rule.ConclusionType = interfaces.RULE_CONCLUSION_TYPE_ENUM
-	}
-	switch rule.ConclusionType {
-	case interfaces.RULE_CONCLUSION_TYPE_ENUM:
-		if err := normalizeEnumConclusion(ctx, rule); err != nil {
-			return err
-		}
-		rule.Condition = nil
-	default:
-		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
-			WithErrorDetails(ruleInvalidParameterDetail(ctx, "ConclusionTypeInvalid", nil))
-	}
-	if rule.Level == "" {
-		rule.Level = "medium"
-	}
-	if !isValidRuleLevel(rule.Level) {
-		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
-			WithErrorDetails(ruleInvalidParameterDetail(ctx, "LevelInvalid", nil))
-	}
-	if rule.Status == "" {
-		rule.Status = interfaces.RULE_STATUS_DRAFT
-	}
-	if !isValidRuleStatus(rule.Status) {
-		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
-			WithErrorDetails(ruleInvalidParameterDetail(ctx, "StatusInvalid", nil))
-	}
-	return nil
-}
-
-// normalizeEnumConclusion validates enum options, ordered branches and the default value.
-func normalizeEnumConclusion(ctx context.Context, rule *interfaces.RuleDefinition) error {
 	invalid := func(key string, data map[string]any) error {
 		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
 			WithErrorDetails(ruleInvalidParameterDetail(ctx, key, data))
 	}
 
-	if len(rule.EnumOptions) == 0 {
-		return invalid("EnumOptionsRequired", nil)
+	if strings.TrimSpace(rule.RuleName) == "" {
+		return invalid("NameRequired", nil)
 	}
-	options := make(map[string]struct{}, len(rule.EnumOptions))
-	for _, option := range rule.EnumOptions {
-		if option == nil {
-			return invalid("EnumOptionValueRequired", nil)
-		}
-		option.Value = strings.TrimSpace(option.Value)
-		if option.Value == "" {
-			return invalid("EnumOptionValueRequired", nil)
-		}
-		if _, duplicate := options[option.Value]; duplicate {
-			return invalid("EnumOptionDuplicated", map[string]any{"value": option.Value})
-		}
-		options[option.Value] = struct{}{}
-		option.Label = strings.TrimSpace(option.Label)
-		if option.Label == "" {
-			option.Label = option.Value
-		}
-	}
+	rule.ConclusionType = interfaces.RULE_CONCLUSION_TYPE_ACTION
 
 	if len(rule.Branches) == 0 {
 		return invalid("BranchRequired", nil)
 	}
 	for _, branch := range rule.Branches {
-		if branch == nil || branch.Condition == nil {
+		if branch == nil {
+			return invalid("BranchInvalid", nil)
+		}
+		if branch.Condition == nil {
 			return invalid("BranchConditionRequired", nil)
 		}
-		branch.Result = strings.TrimSpace(branch.Result)
-		if branch.Result == "" {
-			return invalid("BranchResultRequired", nil)
+		if branch.Action == nil {
+			return invalid("ActionRequired", nil)
 		}
-		if _, exist := options[branch.Result]; !exist {
-			return invalid("BranchResultInvalid", map[string]any{"result": branch.Result})
+
+		// The first condition leaf owns the branch subject. A client-supplied anchor is only
+		// accepted when it agrees, so a stale anchor cannot silently move the subject.
+		derived, err := deriveRuleBranchSubject(ctx, branch.Condition)
+		if err != nil {
+			return err
 		}
+		declared := strings.TrimSpace(branch.ObjectTypeID)
+		if declared != "" && declared != derived {
+			leaves := collectRuleConditionLeaves(branch.Condition)
+			field := ""
+			if len(leaves) > 0 {
+				field = strings.TrimSpace(leaves[0].Field)
+			}
+			return invalid("BranchSubjectMismatch", map[string]any{
+				"field":        field,
+				"objectTypeID": declared,
+			})
+		}
+		branch.ObjectTypeID = derived
+		if err = validateRuleConditionTree(ctx, branch.Condition, derived); err != nil {
+			return err
+		}
+		normalizeRuleAction(branch.Action)
 	}
 
-	rule.DefaultResult = strings.TrimSpace(rule.DefaultResult)
-	if rule.DefaultResult == "" {
-		return invalid("DefaultResultRequired", nil)
+	if rule.Level == "" {
+		rule.Level = "medium"
 	}
-	if _, exist := options[rule.DefaultResult]; !exist {
-		return invalid("DefaultResultInvalid", map[string]any{"result": rule.DefaultResult})
+	if !isValidRuleLevel(rule.Level) {
+		return invalid("LevelInvalid", nil)
+	}
+	if rule.Status == "" {
+		rule.Status = interfaces.RULE_STATUS_DRAFT
+	}
+	if !isValidRuleStatus(rule.Status) {
+		return invalid("StatusInvalid", nil)
+	}
+	return nil
+}
+
+// normalizeRuleAction trims identifying fields and applies defaults that do not depend on the
+// knowledge network's catalogs.
+func normalizeRuleAction(action *interfaces.RuleAction) {
+	action.Kind = strings.TrimSpace(action.Kind)
+	switch action.Kind {
+	case interfaces.RULE_ACTION_KIND_CREATE_OBJECT:
+		action.ObjectTypeID = strings.TrimSpace(action.ObjectTypeID)
+	case interfaces.RULE_ACTION_KIND_EXECUTE_OPERATION:
+		if action.TargetType == "" {
+			action.TargetType = interfaces.RULE_ACTION_TARGET_ACTION_TYPE
+		}
+		action.ActionTypeID = strings.TrimSpace(action.ActionTypeID)
+		if action.Function != nil {
+			action.Function.BoxID = strings.TrimSpace(action.Function.BoxID)
+			action.Function.ToolID = strings.TrimSpace(action.Function.ToolID)
+		}
+	case interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY:
+		action.UpdateTargetTypeID = strings.TrimSpace(action.UpdateTargetTypeID)
+		action.UpdateTargetRelationTypeID = strings.TrimSpace(action.UpdateTargetRelationTypeID)
+		action.UpdateTargetRelationDirection = strings.TrimSpace(action.UpdateTargetRelationDirection)
+	}
+}
+
+// ruleValidationCache memoizes the object types and action types one save request references.
+type ruleValidationCache struct {
+	objectTypes map[string]*interfaces.ObjectType
+	actionTypes map[string]*interfaces.ActionType
+	relations   map[string]*interfaces.RelationType
+}
+
+func newRuleValidationCache() *ruleValidationCache {
+	return &ruleValidationCache{
+		objectTypes: map[string]*interfaces.ObjectType{},
+		actionTypes: map[string]*interfaces.ActionType{},
+		relations:   map[string]*interfaces.RelationType{},
+	}
+}
+
+func (rs *ruleService) loadRuleObjectType(ctx context.Context, knID string, branch string,
+	objectTypeID string, cache *ruleValidationCache) (*interfaces.ObjectType, error) {
+	if cached, exists := cache.objectTypes[objectTypeID]; exists {
+		return cached, nil
+	}
+	objectTypes, err := rs.ota.GetObjectTypesByIDs(ctx, nil, knID, branch, []string{objectTypeID})
+	if err != nil {
+		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
+			berrors.BknBackend_Rule_InternalError).WithErrorDetails(err.Error())
+	}
+	if len(objectTypes) == 0 {
+		return nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_Rule_ObjectTypeNotFound).
+			WithDescription(map[string]any{"objectTypeID": objectTypeID})
+	}
+	cache.objectTypes[objectTypeID] = objectTypes[0]
+	return objectTypes[0], nil
+}
+
+func (rs *ruleService) loadRuleRelationType(ctx context.Context, knID string, branch string,
+	relationTypeID string, cache *ruleValidationCache) (*interfaces.RelationType, error) {
+	if cached, exists := cache.relations[relationTypeID]; exists {
+		return cached, nil
+	}
+	if rs.rta == nil {
+		return nil, nil
+	}
+	relations, err := rs.rta.GetRelationTypesByIDs(ctx, knID, branch, []string{relationTypeID})
+	if err != nil {
+		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
+			berrors.BknBackend_Rule_InternalError).WithErrorDetails(err.Error())
+	}
+	if len(relations) == 0 {
+		cache.relations[relationTypeID] = nil
+		return nil, nil
+	}
+	cache.relations[relationTypeID] = relations[0]
+	return relations[0], nil
+}
+
+func (rs *ruleService) loadRuleActionType(ctx context.Context, knID string, branch string,
+	actionTypeID string, cache *ruleValidationCache) (*interfaces.ActionType, error) {
+	if cached, exists := cache.actionTypes[actionTypeID]; exists {
+		return cached, nil
+	}
+	if rs.ata == nil {
+		return nil, nil
+	}
+	actionTypes, err := rs.ata.GetActionTypesByIDs(ctx, knID, branch, []string{actionTypeID})
+	if err != nil {
+		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
+			berrors.BknBackend_Rule_InternalError).WithErrorDetails(err.Error())
+	}
+	if len(actionTypes) == 0 {
+		return nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_Rule_ActionTypeNotFound).
+			WithDescription(map[string]any{"actionTypeID": actionTypeID})
+	}
+	cache.actionTypes[actionTypeID] = actionTypes[0]
+	return actionTypes[0], nil
+}
+
+// validateRuleActionReferences resolves every object type, action type and function a rule refers
+// to, and checks that the referenced properties and parameters exist.
+func (rs *ruleService) validateRuleActionReferences(ctx context.Context, knID string, branch string,
+	rule *interfaces.RuleDefinition, cache *ruleValidationCache) error {
+	invalid := func(key string, data map[string]any) error {
+		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidParameterDetail(ctx, key, data))
+	}
+
+	for _, branchDef := range rule.Branches {
+		objectType, err := rs.loadRuleObjectType(ctx, knID, branch, branchDef.ObjectTypeID, cache)
+		if err != nil {
+			return err
+		}
+		properties := ruleObjectTypeProperties(objectType)
+
+		if err = rs.validateRuleConditionReferences(ctx, knID, branch, branchDef.Condition,
+			branchDef.ObjectTypeID, cache); err != nil {
+			return err
+		}
+
+		action := branchDef.Action
+		switch action.Kind {
+		case interfaces.RULE_ACTION_KIND_TEXT:
+			if err = validateRuleActionTemplate(ctx, action.Template, properties); err != nil {
+				return err
+			}
+		case interfaces.RULE_ACTION_KIND_CREATE_OBJECT:
+			target, loadErr := rs.loadRuleObjectType(ctx, knID, branch, action.ObjectTypeID, cache)
+			if loadErr != nil {
+				return loadErr
+			}
+			targetProperties := ruleObjectTypeProperties(target)
+			for _, entry := range action.Properties {
+				targetProperty, exists := targetProperties[strings.TrimSpace(entry.Property)]
+				if !exists {
+					return invalid("ActionPropertyInvalid", map[string]any{"property": entry.Property})
+				}
+				if err = validateRuleActionValue(ctx, entry.Value, properties, nil,
+					targetProperty.Type); err != nil {
+					return err
+				}
+			}
+		case interfaces.RULE_ACTION_KIND_EXECUTE_OPERATION:
+			if action.TargetType == interfaces.RULE_ACTION_TARGET_FUNCTION {
+				if err = rs.validateRuleActionFunction(ctx, action.Function); err != nil {
+					return err
+				}
+				for _, entry := range action.Parameters {
+					if err = validateRuleActionValue(ctx, entry.Value, properties, nil, ""); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			actionType, loadErr := rs.loadRuleActionType(ctx, knID, branch, action.ActionTypeID, cache)
+			if loadErr != nil {
+				return loadErr
+			}
+			parameters := map[string]*interfaces.Parameter{}
+			if actionType != nil {
+				for index := range actionType.Parameters {
+					parameter := &actionType.Parameters[index]
+					parameters[strings.TrimSpace(parameter.Name)] = parameter
+				}
+			}
+			for _, entry := range action.Parameters {
+				name := strings.TrimSpace(entry.Name)
+				if name == "" {
+					return invalid("ActionParameterNameRequired", nil)
+				}
+				parameter, exists := parameters[name]
+				if actionType != nil && !exists {
+					return invalid("ActionParameterInvalid", map[string]any{"name": name})
+				}
+				parameterType := ""
+				if parameter != nil {
+					parameterType = parameter.Type
+				}
+				if err = validateRuleActionValue(ctx, entry.Value, properties, nil,
+					parameterType); err != nil {
+					return err
+				}
+			}
+		case interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY:
+			if err = rs.validateRuleUpdateAction(ctx, knID, branch, branchDef, properties,
+				cache); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// validateRuleConditionReferences checks that every condition leaf addresses a property of its own
+// object type and that every associated leaf names an existing direct relation oriented from the
+// subject to that object type. Relation catalogs are read at save time so a broken rule is rejected
+// before it can run.
+func (rs *ruleService) validateRuleConditionReferences(ctx context.Context, knID string,
+	branch string, cfg *interfaces.RuleCondition, subjectObjectTypeID string,
+	cache *ruleValidationCache) error {
+	invalid := func(key string, data map[string]any) error {
+		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidParameterDetail(ctx, key, data))
+	}
+
+	scopeObjectTypes := map[string]string{}
+	for _, leaf := range collectRuleConditionLeaves(cfg) {
+		scope := ruleScopeOf(leaf)
+		objectType, err := rs.loadRuleObjectType(ctx, knID, branch, scope.ObjectTypeID, cache)
+		if err != nil {
+			return err
+		}
+		field := strings.TrimSpace(leaf.Field)
+		if _, exists := ruleObjectTypeProperties(objectType)[field]; !exists {
+			return invalid("ConditionFieldInvalid", map[string]any{
+				"field":        field,
+				"objectTypeID": scope.ObjectTypeID,
+			})
+		}
+		if scope.IsSubject() {
+			continue
+		}
+
+		if existing, exists := scopeObjectTypes[scope.Key()]; exists && existing != scope.ObjectTypeID {
+			return invalid("ConditionScopeDuplicate", map[string]any{
+				"relationTypeID": scope.RelationTypeID,
+				"direction":      scope.RelationDirection,
+			})
+		}
+		scopeObjectTypes[scope.Key()] = scope.ObjectTypeID
+
+		relation, err := rs.loadRuleRelationType(ctx, knID, branch, scope.RelationTypeID, cache)
+		if err != nil {
+			return err
+		}
+		if relation == nil {
+			return invalid("ConditionRelationNotFound",
+				map[string]any{"relationTypeID": scope.RelationTypeID})
+		}
+		if relation.Type != interfaces.RELATION_TYPE_DIRECT {
+			return invalid("ConditionRelationNotDirect",
+				map[string]any{"relationTypeID": scope.RelationTypeID})
+		}
+		if endpointErr := validateRuleRelationEndpoint(ctx, subjectObjectTypeID, scope,
+			relation); endpointErr != nil {
+			return endpointErr
+		}
+	}
+	return nil
+}
+
+// validateRuleRelationEndpoint checks that a scope points at the expected endpoint of its relation
+// when traversed from the branch subject.
+func validateRuleRelationEndpoint(ctx context.Context, subjectObjectTypeID string,
+	scope interfaces.RuleScope, relation *interfaces.RelationType) error {
+	source, target := subjectObjectTypeID, scope.ObjectTypeID
+	if scope.RelationDirection == interfaces.RULE_RELATION_DIRECTION_BACKWARD {
+		source, target = scope.ObjectTypeID, subjectObjectTypeID
+	}
+	if relation.SourceObjectTypeID == source && relation.TargetObjectTypeID == target {
+		return nil
+	}
+	return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+		WithErrorDetails(ruleInvalidParameterDetail(ctx, "ConditionRelationEndpointMismatch",
+			map[string]any{
+				"relationTypeID": scope.RelationTypeID,
+				"direction":      scope.RelationDirection,
+				"objectTypeID":   scope.ObjectTypeID,
+			}))
+}
+
+// validateRuleUpdateAction checks the target scope and every property of an update_property action.
+// The target is the branch subject or an object type directly related to the subject; it does not
+// need to appear in the branch condition. Primary keys cannot be modified.
+func (rs *ruleService) validateRuleUpdateAction(ctx context.Context, knID string, branch string,
+	branchDef *interfaces.RuleBranch, subjectProperties map[string]*interfaces.DataProperty,
+	cache *ruleValidationCache) error {
+	invalid := func(key string, data map[string]any) error {
+		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidParameterDetail(ctx, key, data))
+	}
+
+	action := branchDef.Action
+	scope := interfaces.RuleScope{
+		ObjectTypeID:      strings.TrimSpace(action.UpdateTargetTypeID),
+		RelationTypeID:    strings.TrimSpace(action.UpdateTargetRelationTypeID),
+		RelationDirection: strings.TrimSpace(action.UpdateTargetRelationDirection),
+	}
+	if scope.ObjectTypeID == "" {
+		return invalid("ActionUpdateTargetRequired", nil)
+	}
+
+	var targetObjectType *interfaces.ObjectType
+	if scope.IsSubject() {
+		if scope.ObjectTypeID != branchDef.ObjectTypeID {
+			return invalid("ActionUpdateTargetSubjectMismatch",
+				map[string]any{"objectTypeID": scope.ObjectTypeID})
+		}
+		if scope.RelationDirection != "" {
+			return invalid("ConditionRelationDirectionInvalid", nil)
+		}
+		objectType, err := rs.loadRuleObjectType(ctx, knID, branch, scope.ObjectTypeID, cache)
+		if err != nil {
+			return err
+		}
+		targetObjectType = objectType
+	} else {
+		switch scope.RelationDirection {
+		case interfaces.RULE_RELATION_DIRECTION_FORWARD, interfaces.RULE_RELATION_DIRECTION_BACKWARD:
+		default:
+			return invalid("ConditionRelationDirectionInvalid", nil)
+		}
+		relation, err := rs.loadRuleRelationType(ctx, knID, branch, scope.RelationTypeID, cache)
+		if err != nil {
+			return err
+		}
+		if relation == nil {
+			return invalid("ConditionRelationNotFound",
+				map[string]any{"relationTypeID": scope.RelationTypeID})
+		}
+		if relation.Type != interfaces.RELATION_TYPE_DIRECT {
+			return invalid("ConditionRelationNotDirect",
+				map[string]any{"relationTypeID": scope.RelationTypeID})
+		}
+		if err = validateRuleRelationEndpoint(ctx, branchDef.ObjectTypeID, scope, relation); err != nil {
+			return err
+		}
+		target, err := rs.loadRuleObjectType(ctx, knID, branch, scope.ObjectTypeID, cache)
+		if err != nil {
+			return err
+		}
+		targetObjectType = target
+	}
+
+	targetProperties := ruleObjectTypeProperties(targetObjectType)
+	primaryKeys := make(map[string]struct{}, len(targetObjectType.PrimaryKeys))
+	for _, primaryKey := range targetObjectType.PrimaryKeys {
+		primaryKeys[primaryKey] = struct{}{}
+	}
+	if len(action.Properties) == 0 {
+		return invalid("ActionPropertyRequired", nil)
+	}
+	seen := make(map[string]struct{}, len(action.Properties))
+	for _, entry := range action.Properties {
+		if entry == nil {
+			return invalid("ActionPropertyRequired", nil)
+		}
+		property := strings.TrimSpace(entry.Property)
+		if property == "" {
+			return invalid("ActionPropertyRequired", nil)
+		}
+		if _, duplicate := seen[property]; duplicate {
+			return invalid("ActionPropertyDuplicated", map[string]any{"property": property})
+		}
+		seen[property] = struct{}{}
+		targetProperty, exists := targetProperties[property]
+		if !exists {
+			return invalid("ActionUpdatePropertyInvalid", map[string]any{"property": property})
+		}
+		if _, isPrimaryKey := primaryKeys[property]; isPrimaryKey {
+			return invalid("ActionUpdatePrimaryKeyForbidden", map[string]any{"property": property})
+		}
+		if err := validateRuleActionValue(ctx, entry.Value, subjectProperties, targetProperties,
+			targetProperty.Type); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateRuleActionFunction verifies that the referenced execution-factory tool exists.
+func (rs *ruleService) validateRuleActionFunction(ctx context.Context,
+	function *interfaces.RuleActionFunctionRef) error {
+	if function == nil || rs.aoa == nil {
+		return nil
+	}
+	if err := rs.aoa.GetToolByID(ctx, function.BoxID, function.ToolID); err != nil {
+		invalidErr := rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_Rule_FunctionNotFound).
+			WithDescription(map[string]any{"boxID": function.BoxID, "toolID": function.ToolID})
+		return logics.MapDependencyError(ctx, err, false, invalidErr, berrors.BknBackend_Rule_InternalError)
+	}
+	return nil
+}
+
+// ruleObjectTypeProperties indexes an object type's data properties by name.
+func ruleObjectTypeProperties(objectType *interfaces.ObjectType) map[string]*interfaces.DataProperty {
+	properties := make(map[string]*interfaces.DataProperty, len(objectType.DataProperties))
+	for _, property := range objectType.DataProperties {
+		if property == nil || strings.TrimSpace(property.Name) == "" {
+			continue
+		}
+		properties[property.Name] = property
+	}
+	return properties
+}
+
+var ruleActionTemplatePattern = regexp.MustCompile(`\{\{\s*([^{}]+?)\s*\}\}`)
+
+// validateRuleActionTemplate checks that every {{property}} the template references belongs to the
+// branch object type.
+func validateRuleActionTemplate(ctx context.Context, template string,
+	properties map[string]*interfaces.DataProperty) error {
+	unknown := make([]string, 0)
+	seen := map[string]struct{}{}
+	for _, match := range ruleActionTemplatePattern.FindAllStringSubmatch(template, -1) {
+		property := strings.TrimSpace(match[1])
+		if property == "" {
+			continue
+		}
+		if _, duplicate := seen[property]; duplicate {
+			continue
+		}
+		seen[property] = struct{}{}
+		if _, exists := properties[property]; !exists {
+			unknown = append(unknown, property)
+		}
+	}
+	if len(unknown) == 0 {
+		return nil
+	}
+	return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+		WithErrorDetails(ruleInvalidParameterDetail(ctx, "ActionTemplatePropertyInvalid",
+			map[string]any{"properties": strings.Join(unknown, ", ")}))
+}
+
+// validateRuleActionValue checks one action value source. instance_property always reads the branch
+// subject; target_property reads the instance being updated and is only accepted when the action
+// supplies the target properties. A constant must be convertible to the target type when known.
+func validateRuleActionValue(ctx context.Context, source *interfaces.RuleActionValueSource,
+	subjectProperties map[string]*interfaces.DataProperty,
+	targetProperties map[string]*interfaces.DataProperty, targetType string) error {
+	if source == nil {
+		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidParameterDetail(ctx, "ActionValueRequired", nil))
+	}
+	invalid := func(key string, data map[string]any) error {
+		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidParameterDetail(ctx, key, data))
+	}
+	switch source.Kind {
+	case "", interfaces.RULE_ACTION_VALUE_SOURCE_CONST:
+		if source.Value == nil {
+			return invalid("ActionValueRequired", nil)
+		}
+		if targetType != "" {
+			if _, err := normalizeRulePrimaryKeyValue(targetType, source.Value); err != nil {
+				return invalid("ActionValueInvalid", map[string]any{"value": fmt.Sprint(source.Value)})
+			}
+		}
+	case interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY:
+		property := strings.TrimSpace(source.Property)
+		if property == "" {
+			return invalid("ActionValuePropertyRequired", nil)
+		}
+		if _, exists := subjectProperties[property]; !exists {
+			return invalid("ActionValuePropertyInvalid", map[string]any{"property": property})
+		}
+	case interfaces.RULE_ACTION_VALUE_SOURCE_TARGET_PROPERTY:
+		if targetProperties == nil {
+			return invalid("ActionValueTargetPropertyForbidden", nil)
+		}
+		property := strings.TrimSpace(source.Property)
+		if property == "" {
+			return invalid("ActionValuePropertyRequired", nil)
+		}
+		if _, exists := targetProperties[property]; !exists {
+			return invalid("ActionValueTargetPropertyInvalid", map[string]any{"property": property})
+		}
+	default:
+		return invalid("ActionValueSourceInvalid", nil)
 	}
 	return nil
 }
@@ -224,21 +681,6 @@ func (rs *ruleService) CheckRuleExistByName(ctx context.Context, knID string, br
 	return ruleID, exist, nil
 }
 
-// checkObjectTypeExists verifies that the bound object type exists in the knowledge network.
-func (rs *ruleService) checkObjectTypeExists(ctx context.Context, knID string, branch string, otID string) error {
-	_, exist, err := rs.ota.CheckObjectTypeExistByID(ctx, knID, branch, otID)
-	if err != nil {
-		return rest.NewHTTPError(ctx, http.StatusInternalServerError,
-			berrors.BknBackend_Rule_InternalError).WithErrorDetails(err.Error())
-	}
-	if !exist {
-		return rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_Rule_ObjectTypeNotFound).
-			WithDescription(map[string]any{"objectTypeID": otID}).
-			WithErrorDetails(fmt.Sprintf("object type '%s' not found", otID))
-	}
-	return nil
-}
-
 func (rs *ruleService) CreateRules(ctx context.Context, tx *sql.Tx,
 	ruleDefs []*interfaces.RuleDefinition, mode string) (ids []string, err error) {
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "CreateRules")
@@ -259,7 +701,7 @@ func (rs *ruleService) CreateRules(ctx context.Context, tx *sql.Tx,
 
 	currentTime := time.Now().UnixMilli()
 	accountInfo := ruleAccountInfo(ctx)
-	objectTypeCache := map[string]bool{}
+	validationCache := newRuleValidationCache()
 
 	overwriteIDs := map[string]bool{}
 	for _, rule := range ruleDefs {
@@ -313,11 +755,8 @@ func (rs *ruleService) CreateRules(ctx context.Context, tx *sql.Tx,
 			}
 		}
 
-		if !objectTypeCache[rule.ObjectTypeID] {
-			if err = rs.checkObjectTypeExists(ctx, rule.KNID, rule.Branch, rule.ObjectTypeID); err != nil {
-				return nil, err
-			}
-			objectTypeCache[rule.ObjectTypeID] = true
+		if err = rs.validateRuleActionReferences(ctx, rule.KNID, rule.Branch, rule, validationCache); err != nil {
+			return nil, err
 		}
 		if rule.RuleVersion <= 0 {
 			rule.RuleVersion = 1
@@ -436,7 +875,8 @@ func (rs *ruleService) UpdateRule(ctx context.Context, tx *sql.Tx, rule *interfa
 	if err = applyRuleDefaults(ctx, rule); err != nil {
 		return err
 	}
-	if err = rs.checkObjectTypeExists(ctx, rule.KNID, rule.Branch, rule.ObjectTypeID); err != nil {
+	if err = rs.validateRuleActionReferences(ctx, rule.KNID, rule.Branch, rule,
+		newRuleValidationCache()); err != nil {
 		return err
 	}
 	if existing.RuleName != rule.RuleName {

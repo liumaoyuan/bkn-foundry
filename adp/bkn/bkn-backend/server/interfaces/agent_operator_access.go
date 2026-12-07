@@ -85,6 +85,16 @@ type MCPToolBrief struct {
 	Description string
 }
 
+// ToolExecutionRequest is the execution-factory tool proxy payload. Parameters are placed in the
+// header, query, path, or body according to where the tool declares them.
+type ToolExecutionRequest struct {
+	Header  map[string]any `json:"header,omitempty"`
+	Body    map[string]any `json:"body,omitempty"`
+	Query   map[string]any `json:"query,omitempty"`
+	Path    map[string]any `json:"path,omitempty"`
+	Timeout int64          `json:"timeout,omitempty"`
+}
+
 //go:generate mockgen -source ../interfaces/agent_operator_access.go -destination ../interfaces/mock/mock_agent_operator_access.go -package mock_interfaces
 type AgentOperatorAccess interface {
 	// GetToolByID verifies the tool exists in the tool-box via internal GET .../tool-box/{box_id}/tool/{tool_id}.
@@ -116,6 +126,10 @@ type AgentOperatorAccess interface {
 	// missing container and an empty one are different answers, and only the caller knows which
 	// of the two is an error for what it is doing.
 	ListMCPTools(ctx context.Context, mcpID string) ([]*MCPToolBrief, error)
+
+	// ExecuteTool runs a mounted tool through the execution-factory tool proxy as the caller in the
+	// context. It returns the tool response body when the proxy reports a 1xx-2xx status code.
+	ExecuteTool(ctx context.Context, boxID string, toolID string, request ToolExecutionRequest) (any, error)
 
 	// FindMCPServersByName returns the ids of MCP Servers with exactly this name.
 	//
