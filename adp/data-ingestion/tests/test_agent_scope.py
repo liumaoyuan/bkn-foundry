@@ -203,6 +203,8 @@ class AgentScopeTest(unittest.TestCase):
                 prompt = _system_prompt(db, session.id)
 
             self.assertIn("报文抽取", prompt)
+            self.assertIn("页面会自动刷新抽取状态", prompt)
+            self.assertNotIn("每隔 2–3 秒", prompt)
             for unrelated in ("GraphRAG", "全文检索", "社区发现", "全局摘要"):
                 self.assertNotIn(unrelated, prompt)
         finally:

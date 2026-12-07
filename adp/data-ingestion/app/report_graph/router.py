@@ -1294,6 +1294,7 @@ def entities(
     report_id: str = "",
     graph_id: str = "",
     include_attributes: bool = False,
+    exclude_aligned: bool = False,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1309,6 +1310,7 @@ def entities(
             report_id=report_id,
             graph_id=graph_id or current_graph_id(request),
             include_attributes=include_attributes,
+            exclude_aligned=exclude_aligned,
         )
     except Exception as error:
         raise _lookup_error(error) from error

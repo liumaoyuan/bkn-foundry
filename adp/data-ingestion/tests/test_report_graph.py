@@ -2298,6 +2298,15 @@ class ReportGraphTest(unittest.TestCase):
                     recall_source="hybrid",
                     total_score=0.5,
                 ),
+                EntityResolutionCandidate(
+                    space_id=SPACE_ID,
+                    graph_id="default",
+                    source_entity_id=source.id,
+                    candidate_entity_id=low_source.id,
+                    rank=2,
+                    recall_source="hybrid",
+                    total_score=0.1,
+                ),
                 EntityResolutionDecision(
                     space_id=SPACE_ID,
                     graph_id="default",
@@ -2338,6 +2347,24 @@ class ReportGraphTest(unittest.TestCase):
             page["entries"][0]["decision"]["selected_entity_id"],
             targets[0].id,
         )
+        approval_page = list_entities(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=Viewer(
+                subject="admin",
+                is_admin=True,
+                trace_id="alignment-review-test",
+            ),
+            graph_id="default",
+            page=1,
+            page_size=200,
+            status="review",
+            exclude_aligned=True,
+        )
+        approval_ids = {
+            item["id"] for item in approval_page["entries"]
+        }
+        self.assertNotIn(source.id, approval_ids)
 
     def test_entity_alignment_reject_keeps_source_separate(self) -> None:
         source, targets, _, _ = self._entity_alignment_fixture(target_count=1)

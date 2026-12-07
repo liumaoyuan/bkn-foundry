@@ -9,7 +9,7 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..models import utc_now
-from .alignment import canonical_entity_key
+from .alignment import MEDIUM_THRESHOLD, canonical_entity_key
 from .graph_projection import (
     GraphProjectionAdapter,
     GraphProjectionError,
@@ -2019,6 +2019,7 @@ def list_entities(
     report_id: str = "",
     graph_id: str = "",
     include_attributes: bool = False,
+    exclude_aligned: bool = False,
 ) -> dict[str, Any]:
     visible = _report_ids_from_clause(
         db,
@@ -2056,6 +2057,17 @@ def list_entities(
                 Entity.status.in_(("review", "candidate")),
                 Entity.review_status == "pending",
             )
+            if exclude_aligned:
+                statement = statement.where(
+                    Entity.id.notin_(
+                        select(EntityResolutionCandidate.source_entity_id).where(
+                            EntityResolutionCandidate.space_id == space_id,
+                            EntityResolutionCandidate.graph_id == graph_id,
+                            EntityResolutionCandidate.candidate_entity_id != Entity.id,
+                            EntityResolutionCandidate.total_score >= MEDIUM_THRESHOLD,
+                        )
+                    )
+                )
         else:
             statement = statement.where(Entity.status == status)
     else:
@@ -3642,6 +3654,15 @@ def list_entity_alignments(
         Entity.deleted_at.is_(None),
         Entity.review_status == "pending",
         Entity.status == "review",
+        Entity.id.in_(
+            select(EntityResolutionCandidate.source_entity_id).where(
+                EntityResolutionCandidate.space_id == space_id,
+                EntityResolutionCandidate.graph_id == graph_id,
+                EntityResolutionCandidate.source_entity_id == Entity.id,
+                EntityResolutionCandidate.candidate_entity_id != Entity.id,
+                EntityResolutionCandidate.total_score >= MEDIUM_THRESHOLD,
+            )
+        ),
     ]
     if visible is not None:
         filters.append(
@@ -3672,6 +3693,7 @@ def list_entity_alignments(
                     EntityResolutionCandidate.graph_id == graph_id,
                     EntityResolutionCandidate.source_entity_id == source.id,
                     EntityResolutionCandidate.candidate_entity_id != source.id,
+                    EntityResolutionCandidate.total_score >= MEDIUM_THRESHOLD,
                 )
                 .order_by(
                     EntityResolutionCandidate.rank.asc(),
