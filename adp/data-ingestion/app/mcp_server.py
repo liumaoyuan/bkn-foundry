@@ -1119,7 +1119,11 @@ def get_report_graph_timeline(
 def get_report_graph_subgraph(
     entity_id: str,
     hops: int = 2,
+    page: int = 1,
+    page_size: int = 100,
     include_unreviewed: bool = False,
+    mode: str = "canonical",
+    evidence_depth: str = "summary",
 ) -> dict[str, Any]:
     """读取实体的 1 至 3 跳邻域图；默认可在投影不可用时降级读取关系事实。"""
     return _request(
@@ -1127,7 +1131,11 @@ def get_report_graph_subgraph(
         f"/api/report-graph/entities/{entity_id}/subgraph",
         params={
             "hops": max(1, min(3, hops)),
+            "page": max(1, page),
+            "page_size": max(1, min(100, page_size)),
             "include_unreviewed": str(include_unreviewed).lower(),
+            "mode": mode,
+            "evidence_depth": evidence_depth,
         },
         timeout=30,
     )

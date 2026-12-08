@@ -78,6 +78,7 @@ from app.report_graph.repository import (
     list_entities,
     list_events,
     purge_orphan_graph_records,
+    subgraph,
     timeline,
 )
 from app.report_graph.router import _adapter, _report_extraction_guard, router
@@ -956,20 +957,29 @@ class ReportGraphTest(unittest.TestCase):
             )
             for page in range(1, first_page["total_pages"] + 1)
         ]
-        self.assertEqual(len(first_page["nodes"]), 50)
+        self.assertEqual(first_page["seed_node_count"], 50)
+        self.assertGreaterEqual(first_page["rendered_node_count"], 50)
         self.assertTrue(first_page["has_next"])
         self.assertEqual(len(pages), first_page["total_pages"])
         self.assertFalse(pages[-1]["has_next"])
-        page_node_ids = [
-            node["id"]
+        seed_node_ids = [
+            node_id
             for page in pages
-            for node in page["nodes"]
+            for node_id in page["seed_node_ids"]
         ]
-        self.assertEqual(len(page_node_ids), len(set(page_node_ids)))
+        self.assertEqual(len(seed_node_ids), len(set(seed_node_ids)))
         self.assertEqual(
-            sum(len(page["nodes"]) for page in pages),
+            len(seed_node_ids),
             pages[0]["total_nodes"],
         )
+        for page in pages:
+            node_ids = {node["id"] for node in page["nodes"]}
+            self.assertEqual(len(node_ids), len(page["nodes"]))
+            for edge in page["edges"]:
+                self.assertIn(edge["source"], node_ids)
+                self.assertTrue(
+                    not edge["target"] or edge["target"] in node_ids
+                )
 
     def test_graph_overview_omits_non_canonical_and_generic_entities(self) -> None:
         self.ingest()
@@ -1096,11 +1106,22 @@ class ReportGraphTest(unittest.TestCase):
             )
         canonical_graph = client.get(
             f"/api/report-graph/entities/{entity.id}/subgraph",
-            params={"hops": 1, "max_nodes": 250, "mode": "canonical"},
+            params={
+                "hops": 1,
+                "max_nodes": 250,
+                "page": 1,
+                "page_size": 100,
+                "mode": "canonical",
+            },
         )
         evidence_graph = client.get(
             f"/api/report-graph/entities/{entity.id}/subgraph",
-            params={"hops": 2, "max_nodes": 250, "mode": "evidence"},
+            params={
+                "hops": 2,
+                "max_nodes": 250,
+                "mode": "evidence",
+                "evidence_depth": "evidence",
+            },
         )
         three_hop_graph = client.get(
             f"/api/report-graph/entities/{entity.id}/subgraph",
@@ -1113,6 +1134,9 @@ class ReportGraphTest(unittest.TestCase):
             "evidence",
             {item["kind"] for item in canonical_graph.json()["nodes"]},
         )
+        self.assertEqual(canonical_graph.json()["page"], 1)
+        self.assertEqual(canonical_graph.json()["page_size"], 100)
+        self.assertIn("seed_node_ids", canonical_graph.json())
         self.assertIn(
             "evidence",
             {item["kind"] for item in evidence_graph.json()["nodes"]},
@@ -2805,6 +2829,212 @@ class ReportGraphTest(unittest.TestCase):
         )
         self.assertNotIn(candidate.id, {item["id"] for item in default_view["nodes"]})
         self.assertIn(candidate.id, {item["id"] for item in review_view["nodes"]})
+
+    def test_evidence_graph_defaults_to_summary_and_expands_on_demand(self) -> None:
+        created = self.ingest()
+        assertion = self.db.scalar(
+            select(Assertion).where(Assertion.report_version_id == created.run.report_version_id)
+        )
+        self.assertIsNotNone(assertion)
+        root = self.db.get(Entity, assertion.subject_entity_id)
+        self.assertIsNotNone(root)
+
+        summary = subgraph(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            entity_id=root.id,
+            hops=2,
+            mode="evidence",
+            evidence_depth="summary",
+        )
+        expanded = subgraph(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            entity_id=root.id,
+            hops=2,
+            mode="evidence",
+            evidence_depth="evidence",
+        )
+        self.assertFalse(
+            {"assertion", "evidence"}.intersection(
+                {item["kind"] for item in summary["nodes"]}
+            )
+        )
+        self.assertIn("assertion", {item["kind"] for item in expanded["nodes"]})
+        self.assertIn("evidence", {item["kind"] for item in expanded["nodes"]})
+
+    def test_subgraph_hides_unreviewed_events_by_default(self) -> None:
+        created = self.ingest()
+        source_assertion = self.db.scalar(
+            select(Assertion).where(
+                Assertion.report_version_id == created.run.report_version_id,
+                Assertion.event_id.is_not(None),
+            )
+        )
+        self.assertIsNotNone(source_assertion)
+        event = self.db.get(ReportEvent, source_assertion.event_id)
+        root = self.db.get(Entity, source_assertion.subject_entity_id)
+        self.assertIsNotNone(event)
+        self.assertIsNotNone(root)
+        event.review_status = "pending"
+        self.db.add(
+            Assertion(
+                space_id=SPACE_ID,
+                graph_id="default",
+                subject_entity_id=root.id,
+                predicate_id=source_assertion.predicate_id,
+                object_entity_id=None,
+                event_id=event.id,
+                extraction_run_id=created.run.id,
+                report_version_id=created.run.report_version_id,
+                confidence=0.95,
+                credibility=0.9,
+                status="published",
+                assertion_key="event-only-subgraph-test",
+                fact_key="event-only-subgraph-test",
+            )
+        )
+        self.db.commit()
+
+        default_view = subgraph(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            entity_id=root.id,
+            hops=1,
+            page=1,
+            page_size=100,
+            mode="evidence",
+        )
+        review_view = subgraph(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            entity_id=root.id,
+            hops=1,
+            page=1,
+            page_size=100,
+            include_unreviewed=True,
+            mode="evidence",
+        )
+        default_overview = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            page=1,
+            page_size=100,
+        )
+        review_overview = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            page=1,
+            page_size=100,
+            include_unreviewed=True,
+        )
+        self.assertNotIn(event.id, {item["id"] for item in default_view["nodes"]})
+        self.assertNotIn(event.id, {item["id"] for item in default_overview["nodes"]})
+        self.assertIn(event.id, {item["id"] for item in review_view["nodes"]})
+        self.assertIn(event.id, {item["id"] for item in review_overview["nodes"]})
+
+    def test_subgraph_pages_keep_complete_edges_and_stable_seeds(self) -> None:
+        created = self.ingest()
+        assertion = self.db.scalar(
+            select(Assertion).where(Assertion.report_version_id == created.run.report_version_id)
+        )
+        self.assertIsNotNone(assertion)
+        root = self.db.get(Entity, assertion.subject_entity_id)
+        self.assertIsNotNone(root)
+
+        first = subgraph(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            entity_id=root.id,
+            hops=3,
+            page=1,
+            page_size=2,
+        )
+        all_seed_ids: list[str] = []
+        for page in range(1, (first["total_pages"] or 1) + 1):
+            result = subgraph(
+                self.db,
+                space_id=SPACE_ID,
+                viewer=VIEWER,
+                entity_id=root.id,
+                hops=3,
+                page=page,
+                page_size=2,
+            )
+            node_ids = {item["id"] for item in result["nodes"]}
+            all_seed_ids.extend(result["seed_node_ids"])
+            for edge in result["edges"]:
+                self.assertIn(edge["source"], node_ids)
+                self.assertTrue(not edge["target"] or edge["target"] in node_ids)
+        self.assertEqual(len(all_seed_ids), len(set(all_seed_ids)))
+
+    def test_entity_neighborhood_is_a_subset_of_graph_overview(self) -> None:
+        created = self.ingest()
+        assertion = self.db.scalar(
+            select(Assertion).where(Assertion.report_version_id == created.run.report_version_id)
+        )
+        self.assertIsNotNone(assertion)
+        root = self.db.get(Entity, assertion.subject_entity_id)
+        self.assertIsNotNone(root)
+        overview = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            page=1,
+            page_size=500,
+        )
+        neighborhood = subgraph(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            entity_id=root.id,
+            hops=3,
+            page=1,
+            page_size=100,
+        )
+        overview_ids = {item["id"] for item in overview["nodes"]}
+        neighborhood_ids = {item["id"] for item in neighborhood["nodes"]}
+        neighborhood_only = [
+            item for item in neighborhood["nodes"] if item["id"] in neighborhood_ids - overview_ids
+        ]
+        event_debug = [
+            {
+                "id": item["id"],
+                "assertions": [
+                    {
+                        "id": value.id,
+                        "status": value.status,
+                        "confidence": value.confidence,
+                        "report_version_id": value.report_version_id,
+                    }
+                    for value in self.db.scalars(
+                        select(Assertion).where(Assertion.event_id == item["id"])
+                    ).all()
+                ],
+            }
+            for item in neighborhood_only
+            if item["kind"] == "event"
+        ]
+        self.assertTrue(
+            neighborhood_ids.issubset(overview_ids),
+            (
+                f"neighborhood-only={neighborhood_only} debug={event_debug} "
+                f"overview_total={overview.get('total_nodes')} "
+                f"overview_pages={overview.get('total_pages')} "
+                f"overview_edges={[edge.get('assertion_id') for edge in overview.get('edges', [])]} "
+                f"root={root.canonical_name}/{root.status}/{root.review_status}"
+            ),
+        )
 
     def test_default_lists_hide_unapproved_results(self) -> None:
         self.ingest()

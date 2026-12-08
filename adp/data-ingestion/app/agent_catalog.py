@@ -560,9 +560,23 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
         "arguments": [
             {"name": "entity_id", "type": "string", "required": True},
             {"name": "hops", "type": "integer", "required": False},
+            {"name": "page", "type": "integer", "required": False},
+            {"name": "page_size", "type": "integer", "required": False},
             {"name": "include_unreviewed", "type": "boolean", "required": False},
+            {
+                "name": "mode",
+                "type": "string",
+                "required": False,
+                "description": "canonical 或 evidence",
+            },
+            {
+                "name": "evidence_depth",
+                "type": "string",
+                "required": False,
+                "description": "summary、assertion 或 evidence",
+            },
         ],
-        "returns": "实体邻域关系图和证据",
+        "returns": "分页实体邻域、关系补全节点和按需展开的证据",
     },
     "get_report_graph_sync": {
         "arguments": [],

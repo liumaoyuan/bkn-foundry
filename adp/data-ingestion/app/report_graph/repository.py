@@ -4,7 +4,6 @@ from datetime import UTC, datetime
 import hashlib
 from typing import Any, Iterable
 
-import httpx
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
@@ -12,7 +11,6 @@ from ..models import utc_now
 from .alignment import MEDIUM_THRESHOLD, canonical_entity_key
 from .graph_projection import (
     GraphProjectionAdapter,
-    GraphProjectionError,
     assertion_projection_payload,
     current_projection_version,
     entity_projection_payload,
@@ -88,6 +86,61 @@ GENERIC_GRAPH_ENTITY_LABELS = (
     "地区A",
     "地区B",
 )
+GRAPH_DEFAULT_PAGE_SIZE = 100
+GRAPH_SUBGRAPH_SCAN_LIMIT = 10_000
+
+
+def _graph_entity_is_visible(entity: Entity, *, include_unreviewed: bool) -> bool:
+    allowed_statuses = {"active", "candidate"} if include_unreviewed else {"active"}
+    return bool(
+        entity.deleted_at is None
+        and entity.status in allowed_statuses
+        and entity.entity_type in GRAPH_ENTITY_TYPES
+        and entity.canonical_name not in GENERIC_GRAPH_ENTITY_LABELS
+        and (include_unreviewed or entity.review_status == "approved")
+    )
+
+
+def _graph_event_is_visible(event: ReportEvent, *, include_unreviewed: bool) -> bool:
+    return bool(
+        event.deleted_at is None
+        and (include_unreviewed or event.review_status == "approved")
+    )
+
+
+def _aggregate_semantic_edges(edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[tuple[Any, ...], dict[str, Any]] = {}
+    order: list[tuple[Any, ...]] = []
+    for edge in edges:
+        key = (
+            edge.get("source"),
+            edge.get("target"),
+            edge.get("label"),
+            edge.get("kind"),
+            edge.get("event_id"),
+            edge.get("occurred_at"),
+            edge.get("valid_from"),
+            edge.get("valid_to"),
+            edge.get("modality"),
+        )
+        if key not in grouped:
+            item = {**edge, "assertion_ids": [edge.get("assertion_id") or edge.get("id")]}
+            item["support_count"] = 1
+            grouped[key] = item
+            order.append(key)
+            continue
+        item = grouped[key]
+        assertion_id = edge.get("assertion_id") or edge.get("id")
+        if assertion_id:
+            item["assertion_ids"].append(assertion_id)
+        item["support_count"] = int(item["support_count"]) + 1
+        if float(edge.get("confidence") or 0) > float(item.get("confidence") or 0):
+            grouped[key] = {
+                **edge,
+                "assertion_ids": item["assertion_ids"],
+                "support_count": item["support_count"],
+            }
+    return [grouped[key] for key in order]
 
 
 def _dt(value: datetime | None) -> str | None:
@@ -2882,9 +2935,12 @@ def subgraph(
     viewer: Viewer,
     entity_id: str,
     hops: int = 1,
-    max_nodes: int = 100,
+    max_nodes: int | None = None,
+    page: int = 1,
+    page_size: int = GRAPH_DEFAULT_PAGE_SIZE,
     include_unreviewed: bool = False,
     mode: str = "canonical",
+    evidence_depth: str = "summary",
     relation_types: Iterable[str] = (),
     graph_id: str = "",
     start_at: datetime | None = None,
@@ -2909,61 +2965,18 @@ def subgraph(
             viewer=viewer,
             graph_id=graph_id,
         )
-    if (
-        graph_adapter is not None
-        and mode == "canonical"
-        and visible is None
-    ):
-        try:
-            projected = graph_adapter.query_subgraph(
-                space_id=space_id,
-                entity_id=entity_id,
-                hops=hops,
-                max_nodes=max_nodes,
-            )
-            if projected.get("nodes"):
-                for edge in projected.get("edges", []):
-                    predicate = db.get(
-                        Predicate,
-                        str(edge.get("predicate_id") or ""),
-                    )
-                    if predicate is not None:
-                        edge["label"] = predicate.canonical_name
-                status = sync_status(
-                    db,
-                    space_id=space_id,
-                    projection_version=current_projection_version(
-                        db,
-                        space_id=space_id,
-                        graph_id=entity.graph_id,
-                    ),
-                )
-                projected["projection"] = {
-                    "lag_seconds": status.lag_seconds,
-                    "failed": status.failed + status.dead_letter,
-                    "degraded": False,
-                }
-                return projected
-        except (
-            GraphProjectionError,
-            FileNotFoundError,
-            httpx.HTTPError,
-            KeyError,
-            ValueError,
-        ):
-            pass
     allowed_statuses = (
         {"published", "review", "candidate"} if include_unreviewed else {"published"}
     )
-    allowed_entity_statuses = (
-        {"active", "candidate"} if include_unreviewed else {"active"}
-    )
     relation_type_set = set(relation_types)
-    node_ids = {entity.id}
+    entity_by_id: dict[str, Entity] = {entity.id: entity}
+    hop_by_id: dict[str, int] = {entity.id: 0}
     frontier = {entity.id}
     selected_assertions: dict[str, Assertion] = {}
-    for _ in range(max(1, min(3, hops))):
-        if not frontier or len(node_ids) >= max_nodes:
+    scan_limit = GRAPH_SUBGRAPH_SCAN_LIMIT
+    scan_limit_hit = False
+    for depth in range(1, max(1, min(3, hops)) + 1):
+        if not frontier:
             break
         edge_filters = [
             Assertion.space_id == space_id,
@@ -3001,229 +3014,143 @@ def subgraph(
                 select(Assertion)
                 .where(*edge_filters)
                 .order_by(Assertion.confidence.desc())
-                .limit(max_nodes)
+                .limit(scan_limit)
             ).all()
         )
-        next_frontier: set[str] = set()
+        if len(edges) >= scan_limit:
+            scan_limit_hit = True
+        boundary_ids: set[str] = set()
         for edge in edges:
             selected_assertions[edge.id] = edge
-            for value in (edge.subject_entity_id, edge.object_entity_id):
-                if value and value not in node_ids:
-                    boundary = db.get(Entity, value)
-                    if (
-                        boundary
-                        and boundary.graph_id == entity.graph_id
-                        and boundary.status in allowed_entity_statuses
-                        and boundary.entity_type in GRAPH_ENTITY_TYPES
-                        and boundary.canonical_name
-                        not in GENERIC_GRAPH_ENTITY_LABELS
-                        and (
-                            include_unreviewed
-                            or boundary.review_status == "approved"
-                        )
-                    ):
-                        node_ids.add(value)
-                        next_frontier.add(value)
-        frontier = next_frontier
-    nodes = []
-    for node_id in node_ids:
-        node = db.get(Entity, node_id)
-        if node is None:
-            continue
-        nodes.append(
-            {
-                "id": node.id,
-                "kind": "entity",
-                "label": node.canonical_name,
-                "entity_type": node.entity_type,
-                "status": node.status,
-                "confidence": node.confidence,
-            }
-        )
-    event_ids = {
-        assertion.event_id
-        for assertion in selected_assertions.values()
-        if assertion.event_id
-    }
-    for event_id in event_ids:
-        event = db.get(ReportEvent, event_id)
-        if event and event.graph_id == entity.graph_id:
-            nodes.append(
-                {
-                    "id": event.id,
-                    "kind": "event",
-                    "label": event.title,
-                    "entity_type": "Event",
-                    "status": event.review_status,
-                    "confidence": event.confidence,
-                }
-            )
-    if mode == "evidence":
-        evidence_edges: list[dict[str, Any]] = []
-        evidence_ids = {
-            association.evidence_id
-            for assertion in selected_assertions.values()
-            for association in db.scalars(
-                select(AssertionEvidence).where(
-                    AssertionEvidence.assertion_id == assertion.id
+            if edge.subject_entity_id:
+                boundary_ids.add(edge.subject_entity_id)
+            if edge.object_entity_id:
+                boundary_ids.add(edge.object_entity_id)
+        boundaries = (
+            db.scalars(
+                select(Entity).where(
+                    Entity.space_id == space_id,
+                    Entity.graph_id == entity.graph_id,
+                    Entity.id.in_(boundary_ids),
+                    Entity.deleted_at.is_(None),
                 )
             ).all()
-        }
-        for evidence_id in evidence_ids:
-            evidence = db.get(Evidence, evidence_id)
-            if evidence:
-                chunk = db.get(ReportChunk, evidence.chunk_id)
-                report = db.get(Report, evidence.report_id)
-                if chunk:
-                    nodes.append(
-                        {
-                            "id": chunk.id,
-                            "kind": "report_chunk",
-                            "label": f"Chunk {chunk.chunk_index}",
-                            "entity_type": "ReportChunk",
-                            "status": "source",
-                            "confidence": 1.0,
-                        }
-                    )
-                    evidence_edges.append(
-                        {
-                            "id": f"{chunk.id}:evidence:{evidence.id}",
-                            "source": chunk.id,
-                            "target": evidence.id,
-                            "label": "EVIDENCE_FOR",
-                            "predicate_id": "",
-                            "assertion_id": "",
-                            "event_id": None,
-                            "kind": "direct",
-                            "occurred_at": None,
-                            "valid_from": None,
-                            "valid_to": None,
-                            "modality": "actual",
-                            "confidence": 1.0,
-                            "status": "source",
-                        }
-                    )
-                if report:
-                    if not any(item["id"] == report.id for item in nodes):
-                        nodes.append(
-                            {
-                                "id": report.id,
-                                "kind": "report",
-                                "label": report.title,
-                                "entity_type": "Report",
-                                "status": report.parse_status,
-                                "confidence": 1.0,
-                            }
-                        )
-                    if chunk:
-                        evidence_edges.append(
-                            {
-                                "id": f"{report.id}:contains:{chunk.id}",
-                                "source": report.id,
-                                "target": chunk.id,
-                                "label": "CONTAINS",
-                                "predicate_id": "",
-                                "assertion_id": "",
-                                "event_id": None,
-                                "kind": "direct",
-                                "occurred_at": None,
-                                "valid_from": None,
-                                "valid_to": None,
-                                "modality": "actual",
-                                "confidence": 1.0,
-                                "status": "source",
-                            }
-                        )
-                nodes.append(
-                    {
-                        "id": evidence.id,
-                        "kind": "evidence",
-                        "label": evidence.quote[:80],
-                        "entity_type": "Evidence",
-                        "status": "source",
-                        "confidence": 1.0,
-                    }
-                )
-        for assertion in selected_assertions.values():
-            nodes.append(
-                {
-                    "id": assertion.id,
-                    "kind": "assertion",
-                    "label": _assertion_title(db, assertion),
-                    "entity_type": "Assertion",
-                    "status": assertion.status,
-                    "confidence": assertion.confidence,
-                }
-            )
-            evidence_edges.extend(
-                [
-                    {
-                        "id": f"{assertion.subject_entity_id}:subject:{assertion.id}",
-                        "source": assertion.subject_entity_id,
-                        "target": assertion.id,
-                        "label": "SUBJECT",
-                        "predicate_id": assertion.predicate_id,
-                        "assertion_id": assertion.id,
-                        "event_id": assertion.event_id,
-                        "kind": "direct",
-                        "occurred_at": None,
-                        "valid_from": None,
-                        "valid_to": None,
-                        "modality": assertion.modality,
-                        "confidence": assertion.confidence,
-                        "status": assertion.status,
-                    },
-                    {
-                        "id": f"{assertion.id}:object:{assertion.object_entity_id or assertion.event_id}",
-                        "source": assertion.id,
-                        "target": assertion.object_entity_id or assertion.event_id,
-                        "label": "OBJECT"
-                        if assertion.object_entity_id
-                        else "REFERS_TO_EVENT",
-                        "predicate_id": assertion.predicate_id,
-                        "assertion_id": assertion.id,
-                        "event_id": assertion.event_id,
-                        "kind": "event" if assertion.event_id else "direct",
-                        "occurred_at": _dt(assertion.occurred_at),
-                        "valid_from": _dt(assertion.valid_from),
-                        "valid_to": _dt(assertion.valid_to),
-                        "modality": assertion.modality,
-                        "confidence": assertion.confidence,
-                        "status": assertion.status,
-                    },
-                ]
-            )
-            for association in db.scalars(
-                select(AssertionEvidence).where(
-                    AssertionEvidence.assertion_id == assertion.id
-                )
-            ).all():
-                evidence_edges.append(
-                    {
-                        "id": f"{assertion.id}:evidence:{association.evidence_id}",
-                        "source": assertion.id,
-                        "target": association.evidence_id,
-                        "label": "SUPPORTED_BY",
-                        "predicate_id": "",
-                        "assertion_id": assertion.id,
-                        "event_id": None,
-                        "kind": "direct",
-                        "occurred_at": None,
-                        "valid_from": None,
-                        "valid_to": None,
-                        "modality": "actual",
-                        "confidence": 1.0,
-                        "status": "source",
-                    }
-                )
-    graph_edges = []
+            if boundary_ids
+            else []
+        )
+        next_frontier: set[str] = set()
+        for boundary in boundaries:
+            if not _graph_entity_is_visible(
+                boundary,
+                include_unreviewed=include_unreviewed,
+            ):
+                continue
+            if boundary.id not in entity_by_id:
+                entity_by_id[boundary.id] = boundary
+                hop_by_id[boundary.id] = depth
+                next_frontier.add(boundary.id)
+            if len(entity_by_id) >= scan_limit:
+                scan_limit_hit = True
+                break
+        frontier = next_frontier
+    event_by_id: dict[str, ReportEvent] = {}
     for assertion in selected_assertions.values():
+        if (
+            not assertion.event_id
+            or assertion.object_entity_id
+            or assertion.event_id in event_by_id
+        ):
+            continue
+        event = db.get(ReportEvent, assertion.event_id)
+        if (
+            event is not None
+            and event.graph_id == entity.graph_id
+            and _graph_event_is_visible(
+                event,
+                include_unreviewed=include_unreviewed,
+            )
+        ):
+            event_by_id[event.id] = event
+            hop_by_id[event.id] = min(
+                hop_by_id.get(assertion.subject_entity_id, 1),
+                hop_by_id.get(assertion.object_entity_id or "", 1),
+            )
+
+    node_data: dict[str, dict[str, Any]] = {}
+    for item in entity_by_id.values():
+        node_data[item.id] = {
+            "id": item.id,
+            "kind": "entity",
+            "label": item.canonical_name,
+            "entity_type": item.entity_type,
+            "status": item.status,
+            "confidence": item.confidence,
+        }
+    for item in event_by_id.values():
+        node_data[item.id] = {
+            "id": item.id,
+            "kind": "event",
+            "label": item.title,
+            "entity_type": "Event",
+            "status": item.review_status,
+            "confidence": item.confidence,
+        }
+
+    def node_sort_key(node_id: str) -> tuple[Any, ...]:
+        node = node_data[node_id]
+        return (
+            0 if node_id == entity.id else 1,
+            hop_by_id.get(node_id, 99),
+            0 if node["kind"] == "entity" else 1,
+            -float(node.get("confidence") or 0),
+            str(node.get("label") or ""),
+            node_id,
+        )
+
+    ordered_node_ids = sorted(node_data, key=node_sort_key)
+    total_nodes = len(ordered_node_ids)
+    resolved_page_size = max(1, min(100, int(page_size or GRAPH_DEFAULT_PAGE_SIZE)))
+    total_pages = (
+        (total_nodes + resolved_page_size - 1) // resolved_page_size
+        if total_nodes
+        else 0
+    )
+    resolved_page = max(1, int(page or 1))
+    if total_pages:
+        resolved_page = min(resolved_page, total_pages)
+    start = (resolved_page - 1) * resolved_page_size
+    seed_ids = set(ordered_node_ids[start : start + resolved_page_size])
+    rendered_ids = set(seed_ids)
+    rendered_ids.add(entity.id)
+
+    page_assertions: list[Assertion] = []
+    for assertion in selected_assertions.values():
+        endpoints = {
+            value
+            for value in (
+                assertion.subject_entity_id,
+                assertion.object_entity_id,
+                assertion.event_id,
+            )
+            if value
+        }
+        if endpoints.intersection(seed_ids):
+            page_assertions.append(assertion)
+            rendered_ids.update(endpoint for endpoint in endpoints if endpoint in node_data)
+
+    graph_edges: list[dict[str, Any]] = []
+    for assertion in page_assertions:
         predicate = db.get(Predicate, assertion.predicate_id)
+        target = assertion.object_entity_id or assertion.event_id
+        if assertion.subject_entity_id not in rendered_ids or (
+            target and target not in rendered_ids
+        ):
+            continue
         graph_edges.append(
             {
                 "id": assertion.id,
                 "source": assertion.subject_entity_id,
-                "target": assertion.object_entity_id or assertion.event_id,
+                "target": target,
                 "label": predicate.canonical_name if predicate else "",
                 "predicate_id": assertion.predicate_id,
                 "assertion_id": assertion.id,
@@ -3243,6 +3170,107 @@ def subgraph(
                 "status": assertion.status,
             }
         )
+    graph_edges = _aggregate_semantic_edges(graph_edges)
+
+    evidence_edges: list[dict[str, Any]] = []
+    if mode == "evidence" and evidence_depth != "summary":
+        graph_edges = []
+        evidence_ids: set[str] = set()
+        for assertion in page_assertions:
+            assertion_node_id = f"assertion:{assertion.id}"
+            node_data[assertion_node_id] = {
+                "id": assertion_node_id,
+                "kind": "assertion",
+                "label": _assertion_title(db, assertion),
+                "entity_type": "Assertion",
+                "status": assertion.status,
+                "confidence": assertion.confidence,
+            }
+            rendered_ids.add(assertion_node_id)
+            evidence_edges.extend(
+                [
+                    {
+                        "id": f"{assertion.subject_entity_id}:subject:{assertion.id}",
+                        "source": assertion.subject_entity_id,
+                        "target": assertion_node_id,
+                        "label": "SUBJECT",
+                        "predicate_id": assertion.predicate_id,
+                        "assertion_id": assertion.id,
+                        "event_id": assertion.event_id,
+                        "kind": "direct",
+                        "occurred_at": None,
+                        "valid_from": None,
+                        "valid_to": None,
+                        "modality": assertion.modality,
+                        "confidence": assertion.confidence,
+                        "status": assertion.status,
+                        "support_count": 1,
+                        "assertion_ids": [assertion.id],
+                    },
+                    {
+                        "id": f"{assertion.id}:object:{assertion.object_entity_id or assertion.event_id}",
+                        "source": assertion_node_id,
+                        "target": assertion.object_entity_id or assertion.event_id,
+                        "label": (
+                            "OBJECT" if assertion.object_entity_id else "REFERS_TO_EVENT"
+                        ),
+                        "predicate_id": assertion.predicate_id,
+                        "assertion_id": assertion.id,
+                        "event_id": assertion.event_id,
+                        "kind": "event" if assertion.event_id else "direct",
+                        "occurred_at": _dt(assertion.occurred_at),
+                        "valid_from": _dt(assertion.valid_from),
+                        "valid_to": _dt(assertion.valid_to),
+                        "modality": assertion.modality,
+                        "confidence": assertion.confidence,
+                        "status": assertion.status,
+                        "support_count": 1,
+                        "assertion_ids": [assertion.id],
+                    },
+                ]
+            )
+            if evidence_depth == "evidence":
+                for association in db.scalars(
+                    select(AssertionEvidence).where(
+                        AssertionEvidence.assertion_id == assertion.id
+                    )
+                ).all():
+                    evidence_ids.add(association.evidence_id)
+                    evidence_edges.append(
+                        {
+                            "id": f"{assertion.id}:evidence:{association.evidence_id}",
+                            "source": assertion_node_id,
+                            "target": association.evidence_id,
+                            "label": "SUPPORTED_BY",
+                            "predicate_id": "",
+                            "assertion_id": assertion.id,
+                            "event_id": None,
+                            "kind": "direct",
+                            "occurred_at": None,
+                            "valid_from": None,
+                            "valid_to": None,
+                            "modality": "actual",
+                            "confidence": 1.0,
+                            "status": "source",
+                            "support_count": 1,
+                            "assertion_ids": [assertion.id],
+                        }
+                    )
+        for evidence_id in evidence_ids:
+            evidence = db.get(Evidence, evidence_id)
+            if evidence is None:
+                continue
+            node_data[evidence.id] = {
+                "id": evidence.id,
+                "kind": "evidence",
+                "label": f"证据 {len(node_data) + 1}",
+                "entity_type": "Evidence",
+                "status": "source",
+                "confidence": 1.0,
+            }
+            rendered_ids.add(evidence.id)
+        graph_edges = evidence_edges
+
     sync = sync_status(
         db,
         space_id=space_id,
@@ -3252,14 +3280,54 @@ def subgraph(
             graph_id=graph_id,
         ),
     )
-    if mode == "evidence":
-        graph_edges.extend(evidence_edges)
+    page_nodes = [
+        node_data[node_id]
+        for node_id in ordered_node_ids
+        if node_id in rendered_ids and node_id in node_data
+    ]
+    extra_node_ids = sorted(
+        (
+            node_id
+            for node_id in rendered_ids
+            if node_id not in ordered_node_ids and node_id in node_data
+        ),
+        key=lambda node_id: (
+            0 if node_data[node_id]["kind"] == "assertion" else 1,
+            str(node_data[node_id]["label"]),
+            node_id,
+        ),
+    )
+    page_nodes.extend(node_data[node_id] for node_id in extra_node_ids)
+    context_node_ids = sorted(
+        rendered_ids.difference(seed_ids),
+        key=lambda node_id: (0 if node_id == entity.id else 1, node_id),
+    )
     return {
         "root_entity_id": entity_id,
-        "nodes": nodes,
-        "edges": graph_edges,
-        "truncated": len(node_ids) >= max_nodes,
+        "nodes": page_nodes,
+        "edges": [
+            edge
+            for edge in graph_edges
+            if edge.get("source") in rendered_ids
+            and (
+                not edge.get("target")
+                or edge.get("target") in rendered_ids
+            )
+        ],
+        "page": resolved_page,
+        "page_size": resolved_page_size,
+        "total_nodes": total_nodes,
+        "total_pages": total_pages,
+        "has_previous": resolved_page > 1,
+        "has_next": resolved_page < total_pages,
+        "seed_node_ids": sorted(seed_ids),
+        "context_node_ids": context_node_ids,
+        "seed_node_count": len(seed_ids),
+        "rendered_node_count": len(page_nodes),
+        "truncated": scan_limit_hit,
+        "scan_limit_hit": scan_limit_hit,
         "mode": mode,
+        "evidence_depth": evidence_depth,
         "projection": {
             "lag_seconds": sync.lag_seconds,
             "failed": sync.failed + sync.dead_letter,
@@ -3279,6 +3347,7 @@ def graph_overview(
     page_size: int | None = None,
     include_unreviewed: bool = False,
     mode: str = "canonical",
+    evidence_depth: str = "summary",
     relation_types: Iterable[str] = (),
     start_at: datetime | None = None,
     end_at: datetime | None = None,
@@ -3312,7 +3381,13 @@ def graph_overview(
             "total_pages": 0,
             "has_previous": False,
             "has_next": False,
+            "seed_node_ids": [],
+            "context_node_ids": [],
+            "seed_node_count": 0,
+            "rendered_node_count": 0,
+            "scan_limit_hit": False,
             "mode": mode,
+            "evidence_depth": evidence_depth,
             "projection": {
                 "lag_seconds": sync.lag_seconds,
                 "failed": sync.failed + sync.dead_letter,
@@ -3381,6 +3456,31 @@ def graph_overview(
             .order_by(Assertion.confidence.desc(), Assertion.created_at.desc())
         ).all()
     )
+    endpoint_ids = {
+        value
+        for assertion in assertions
+        for value in (
+            assertion.subject_entity_id,
+            assertion.object_entity_id,
+        )
+        if value
+    }
+    entity_by_id = {item.id: item for item in entities}
+    if endpoint_ids:
+        for item in db.scalars(
+            select(Entity).where(
+                Entity.space_id == space_id,
+                Entity.graph_id == graph_id,
+                Entity.id.in_(endpoint_ids),
+                Entity.deleted_at.is_(None),
+            )
+        ).all():
+            if _graph_entity_is_visible(
+                item,
+                include_unreviewed=include_unreviewed,
+            ):
+                entity_by_id[item.id] = item
+    entities = list(entity_by_id.values())
 
     nodes_by_id: dict[str, dict[str, Any]] = {
         entity.id: {
@@ -3460,16 +3560,21 @@ def graph_overview(
         if node_id in connected_ids
     }
 
-    if mode == "evidence":
-        evidence_ids = {
-            association.evidence_id
-            for assertion in selected_assertions
-            for association in db.scalars(
-                select(AssertionEvidence).where(
-                    AssertionEvidence.assertion_id == assertion.id
-                )
-            ).all()
-        }
+    if mode == "evidence" and evidence_depth != "summary":
+        edges = []
+        evidence_ids = (
+            {
+                association.evidence_id
+                for assertion in selected_assertions
+                for association in db.scalars(
+                    select(AssertionEvidence).where(
+                        AssertionEvidence.assertion_id == assertion.id
+                    )
+                ).all()
+            }
+            if evidence_depth == "evidence"
+            else set()
+        )
         report_cache: dict[str, Report] = {}
         for evidence_id in evidence_ids:
             evidence = db.get(Evidence, evidence_id)
@@ -3593,31 +3698,37 @@ def graph_overview(
                     },
                 ]
             )
-            for association in db.scalars(
-                select(AssertionEvidence).where(
-                    AssertionEvidence.assertion_id == assertion.id
-                )
-            ).all():
-                edges.append(
-                    {
-                        "id": f"{assertion.id}:evidence:{association.evidence_id}",
-                        "source": assertion.id,
-                        "target": association.evidence_id,
-                        "label": "SUPPORTED_BY",
-                        "predicate_id": "",
-                        "assertion_id": assertion.id,
-                        "event_id": None,
-                        "kind": "direct",
-                        "occurred_at": None,
-                        "valid_from": None,
-                        "valid_to": None,
-                        "modality": "actual",
-                        "confidence": 1.0,
-                        "status": "source",
-                    }
-                )
+            if evidence_depth == "evidence":
+                for association in db.scalars(
+                    select(AssertionEvidence).where(
+                        AssertionEvidence.assertion_id == assertion.id
+                    )
+                ).all():
+                    edges.append(
+                        {
+                            "id": f"{assertion.id}:evidence:{association.evidence_id}",
+                            "source": assertion.id,
+                            "target": association.evidence_id,
+                            "label": "SUPPORTED_BY",
+                            "predicate_id": "",
+                            "assertion_id": assertion.id,
+                            "event_id": None,
+                            "kind": "direct",
+                            "occurred_at": None,
+                            "valid_from": None,
+                            "valid_to": None,
+                            "modality": "actual",
+                            "confidence": 1.0,
+                            "status": "source",
+                            "support_count": 1,
+                            "assertion_ids": [assertion.id],
+                        }
+                    )
 
-    nodes = sorted(
+    if mode == "canonical" or evidence_depth == "summary":
+        edges = _aggregate_semantic_edges(edges)
+
+    ordered_nodes = sorted(
         nodes_by_id.values(),
         key=lambda node: (
             1 if node["kind"] == "event" else 0,
@@ -3625,15 +3736,24 @@ def graph_overview(
             str(node["id"]),
         ),
     )
-    total_nodes = len(nodes)
+    total_nodes = len(ordered_nodes)
     total_pages = (
         (total_nodes + resolved_page_size - 1) // resolved_page_size
         if total_nodes
         else 0
     )
     offset = (resolved_page - 1) * resolved_page_size
-    nodes = nodes[offset : offset + resolved_page_size]
-    allowed_ids = {node["id"] for node in nodes}
+    seed_nodes = ordered_nodes[offset : offset + resolved_page_size]
+    seed_ids = {node["id"] for node in seed_nodes}
+    rendered_ids = set(seed_ids)
+    for edge in edges:
+        if edge["source"] not in seed_ids and edge["target"] not in seed_ids:
+            continue
+        rendered_ids.add(edge["source"])
+        if edge["target"]:
+            rendered_ids.add(edge["target"])
+    nodes = [node for node in ordered_nodes if node["id"] in rendered_ids]
+    allowed_ids = rendered_ids
     edges = [
         edge
         for edge in edges
@@ -3651,7 +3771,13 @@ def graph_overview(
         "total_pages": total_pages,
         "has_previous": resolved_page > 1,
         "has_next": resolved_page < total_pages,
+        "seed_node_ids": sorted(seed_ids),
+        "context_node_ids": sorted(rendered_ids.difference(seed_ids)),
+        "seed_node_count": len(seed_ids),
+        "rendered_node_count": len(nodes),
+        "scan_limit_hit": False,
         "mode": mode,
+        "evidence_depth": evidence_depth,
         "projection": {
             "lag_seconds": sync.lag_seconds,
             "failed": sync.failed + sync.dead_letter,

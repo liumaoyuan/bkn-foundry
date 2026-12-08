@@ -1385,8 +1385,14 @@ def entity_subgraph(
     request: Request,
     hops: Annotated[int, Query(ge=1, le=3)] = 1,
     max_nodes: Annotated[int, Query(ge=1, le=250)] = 100,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 100,
     include_unreviewed: bool = False,
     mode: Annotated[str, Query(pattern=r"^(canonical|evidence)$")] = "canonical",
+    evidence_depth: Annotated[
+        str,
+        Query(pattern=r"^(summary|assertion|evidence)$"),
+    ] = "summary",
     relation_types: Annotated[str, Query()] = "",
     graph_id: str = "",
     start_at: datetime | None = None,
@@ -1401,8 +1407,11 @@ def entity_subgraph(
             entity_id=entity_id,
             hops=hops,
             max_nodes=max_nodes,
+            page=page,
+            page_size=page_size,
             include_unreviewed=include_unreviewed,
             mode=mode,
+            evidence_depth=evidence_depth,
             relation_types=[
                 item.strip() for item in relation_types.split(",") if item.strip()
             ],
@@ -1428,6 +1437,10 @@ def graph_overview_route(
     page_size: Annotated[int, Query(ge=1, le=500)] | None = None,
     include_unreviewed: bool = False,
     mode: Annotated[str, Query(pattern=r"^(canonical|evidence)$")] = "canonical",
+    evidence_depth: Annotated[
+        str,
+        Query(pattern=r"^(summary|assertion|evidence)$"),
+    ] = "summary",
     relation_types: Annotated[str, Query()] = "",
     graph_id: str = "",
     start_at: datetime | None = None,
@@ -1445,6 +1458,7 @@ def graph_overview_route(
             page_size=page_size,
             include_unreviewed=include_unreviewed,
             mode=mode,
+            evidence_depth=evidence_depth,
             relation_types=[
                 item.strip() for item in relation_types.split(",") if item.strip()
             ],
