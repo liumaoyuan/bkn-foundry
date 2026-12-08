@@ -125,14 +125,22 @@ func NewSetting() *AppSetting {
 	return appSetting
 }
 
+// applySettingDefaults keeps the newly introduced switches enabled when an older
+// external configuration file does not contain them. An explicit false still
+// disables a worker, which the stopped upgrade procedure relies on.
+func applySettingDefaults(vp *viper.Viper) {
+	vp.SetDefault("server.proxySyncWorkerEnabled", true)
+	// A mounted configuration rendered from an older template omits the rule
+	// trigger switch; without this default the missing key unmarshals to false
+	// and every instance write silently skips rule evaluation.
+	vp.SetDefault("server.ruleTriggerWorkerEnabled", true)
+	vp.SetDefault("server.cypherExecutor", CypherExecutorSQL)
+}
+
 // Initialize configuration.
 func initSetting(vp *viper.Viper) {
 	logger.Infof("Init Setting From File %s%s.%s", configPath, configName, configType)
-	// Keep the worker enabled when an older external configuration file does not
-	// contain the newly introduced switch. An explicit false still disables it
-	// for the stopped upgrade procedure.
-	vp.SetDefault("server.proxySyncWorkerEnabled", true)
-	vp.SetDefault("server.cypherExecutor", CypherExecutorSQL)
+	applySettingDefaults(vp)
 	_ = vp.BindEnv("server.cypherExecutor", "BKN_CYPHER_EXECUTOR")
 
 	vp.AddConfigPath(configPath)

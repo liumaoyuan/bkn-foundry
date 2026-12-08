@@ -113,6 +113,12 @@ config:
     proxySyncLeaseSeconds: 60
     proxySyncMaxAttempts: 12
     proxyOutboxCleanupInterval: 3600
+    # Instance create/update triggers the enabled rules through this outbox worker.
+    ruleTriggerWorkerEnabled: true
+    ruleTriggerWorkerCount: 2
+    ruleTriggerPollInterval: 1
+    ruleTriggerLeaseSeconds: 600
+    ruleTriggerMaxAttempts: 3
   log:
     logLevel: info
     developMode: false
