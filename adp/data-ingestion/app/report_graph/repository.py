@@ -3947,22 +3947,39 @@ def graph_overview(
             str(node["id"]),
         ),
     )
-    total_nodes = len(ordered_nodes)
+    semantic_node_ids = [
+        node["id"]
+        for node in ordered_nodes
+        if node["kind"] in {"entity", "event"}
+    ]
+    total_nodes = len(semantic_node_ids)
     total_pages = (
         (total_nodes + resolved_page_size - 1) // resolved_page_size
         if total_nodes
         else 0
     )
     offset = (resolved_page - 1) * resolved_page_size
-    seed_nodes = ordered_nodes[offset : offset + resolved_page_size]
-    seed_ids = {node["id"] for node in seed_nodes}
+    seed_ids = set(semantic_node_ids[offset : offset + resolved_page_size])
     rendered_ids = set(seed_ids)
+    node_kinds = {node["id"]: node["kind"] for node in ordered_nodes}
+    adjacency: dict[str, list[str]] = {}
     for edge in edges:
-        if edge["source"] not in seed_ids and edge["target"] not in seed_ids:
-            continue
-        rendered_ids.add(edge["source"])
-        if edge["target"]:
-            rendered_ids.add(edge["target"])
+        source = edge["source"]
+        target = edge["target"]
+        if target:
+            adjacency.setdefault(source, []).append(target)
+            adjacency.setdefault(target, []).append(source)
+    frontier = set(seed_ids)
+    while frontier:
+        next_frontier: set[str] = set()
+        for node_id in frontier:
+            for linked_id in adjacency.get(node_id, []):
+                if linked_id in rendered_ids:
+                    continue
+                rendered_ids.add(linked_id)
+                if node_kinds.get(linked_id) not in {"entity", "event"}:
+                    next_frontier.add(linked_id)
+        frontier = next_frontier
     nodes = [node for node in ordered_nodes if node["id"] in rendered_ids]
     allowed_ids = rendered_ids
     edges = [

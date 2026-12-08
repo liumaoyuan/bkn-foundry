@@ -981,6 +981,74 @@ class ReportGraphTest(unittest.TestCase):
                     not edge["target"] or edge["target"] in node_ids
                 )
 
+    def test_evidence_graph_pages_expand_context_around_semantic_seeds(self) -> None:
+        self.ingest()
+        full = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            page=1,
+            page_size=500,
+            mode="evidence",
+            evidence_depth="evidence",
+            include_unreviewed=True,
+        )
+        semantic_ids = {
+            node["id"]
+            for node in full["nodes"]
+            if node["kind"] in {"entity", "event"}
+        }
+        first_page = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            page=1,
+            page_size=2,
+            mode="evidence",
+            evidence_depth="evidence",
+            include_unreviewed=True,
+        )
+        pages = [
+            graph_overview(
+                self.db,
+                space_id=SPACE_ID,
+                viewer=VIEWER,
+                graph_id="default",
+                page=page,
+                page_size=2,
+                mode="evidence",
+                evidence_depth="evidence",
+                include_unreviewed=True,
+            )
+            for page in range(1, first_page["total_pages"] + 1)
+        ]
+
+        self.assertEqual(first_page["total_nodes"], len(semantic_ids))
+        self.assertEqual(
+            {
+                node_id
+                for page in pages
+                for node_id in page["seed_node_ids"]
+            },
+            semantic_ids,
+        )
+        for page in pages:
+            node_ids = {node["id"] for node in page["nodes"]}
+            self.assertEqual(len(node_ids), len(page["nodes"]))
+            self.assertTrue(
+                any(
+                    node["kind"] in {"assertion", "evidence", "report", "report_chunk"}
+                    for node in page["nodes"]
+                )
+            )
+            for edge in page["edges"]:
+                self.assertIn(edge["source"], node_ids)
+                self.assertTrue(
+                    not edge["target"] or edge["target"] in node_ids
+                )
+
     def test_graph_overview_omits_non_canonical_and_generic_entities(self) -> None:
         self.ingest()
         assertion = self.db.scalar(select(Assertion).limit(1))
