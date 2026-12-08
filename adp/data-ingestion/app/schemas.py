@@ -42,6 +42,10 @@ class DataSpaceCreate(BaseModel):
     database_url: str = Field(min_length=1, max_length=4000)
 
 
+class DataSpaceConnectionTest(BaseModel):
+    database_url: str = Field(min_length=1, max_length=4000)
+
+
 class DataSpaceOut(ORMModel):
     id: str
     name: str

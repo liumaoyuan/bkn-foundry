@@ -335,6 +335,31 @@ def init_database() -> None:
     _control_database_error = ""
 
 
+def initialize_control_database_for_worker() -> None:
+    """Initialize control metadata in a standalone worker process.
+
+    Batch workers are separate processes. They need the control schema and
+    seeded platform metadata, but must not run startup recovery for the batch
+    they were spawned to execute.
+    """
+    configured_engine = require_control_database()
+    create_control_schema(configured_engine)
+    _ensure_instance_mount_columns(configured_engine)
+    _ensure_instance_mount_content_target_unique(configured_engine)
+    from .data_source_service import migrate_plaintext_mcp_headers
+    from .seed import seed_pipeline_templates
+
+    control_db = SessionLocal()
+    try:
+        seed_pipeline_templates(control_db)
+        migrate_plaintext_mcp_headers(control_db)
+    finally:
+        control_db.close()
+    global _control_database_initialized, _control_database_error
+    _control_database_initialized = True
+    _control_database_error = ""
+
+
 def _ensure_default_space() -> None:
     # Production must not silently choose a database for the user. The
     # built-in space is kept only for isolated test fixtures.
@@ -400,26 +425,48 @@ def _space_database_url(space: DataSpace) -> str:
     return decrypt_secret(space.database_url_encrypted)
 
 
-def initialize_space_database(space: DataSpace) -> Engine:
+def connect_space_database(space: DataSpace) -> Engine:
+    """Connect to a space without changing its schema.
+
+    Connection checks must not require DDL privileges. Some deployments use a
+    pre-provisioned runtime account whose only permission is to read and write
+    the tables that an administrator created.
+    """
     configured_engine = _space_engine_cache.get(space.id)
-    if configured_engine is not None:
-        return configured_engine
-    database_url = _space_database_url(space)
-    configured_engine = create_engine(
-        database_url,
-        **_engine_options(database_url),
-    )
-    create_space_schema(configured_engine)
-    _ensure_report_graph_columns(configured_engine)
-    _ensure_auto_scan_columns(configured_engine)
-    _ensure_agent_session_columns(configured_engine)
-    _ensure_agent_message_columns(configured_engine)
-    _ensure_agent_approval_columns(configured_engine)
-    _ensure_dataset_storage_columns(configured_engine)
-    _ensure_ingestion_columns(configured_engine)
-    _ensure_instance_mount_columns(configured_engine)
-    _ensure_instance_mount_content_target_unique(configured_engine)
-    _space_engine_cache[space.id] = configured_engine
+    if configured_engine is None:
+        database_url = _space_database_url(space)
+        configured_engine = create_engine(
+            database_url,
+            **_engine_options(database_url),
+        )
+        _space_engine_cache[space.id] = configured_engine
+    try:
+        with configured_engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except Exception:
+        invalidate_space_cache(space.id)
+        raise
+    return configured_engine
+
+
+def initialize_space_database(space: DataSpace) -> Engine:
+    configured_engine = connect_space_database(space)
+    try:
+        create_space_schema(configured_engine)
+        _ensure_report_graph_columns(configured_engine)
+        _ensure_auto_scan_columns(configured_engine)
+        _ensure_agent_session_columns(configured_engine)
+        _ensure_agent_message_columns(configured_engine)
+        _ensure_agent_approval_columns(configured_engine)
+        _ensure_dataset_storage_columns(configured_engine)
+        _ensure_ingestion_columns(configured_engine)
+        _ensure_instance_mount_columns(configured_engine)
+        _ensure_instance_mount_content_target_unique(configured_engine)
+    except Exception:
+        # A failed migration can leave a partially cached engine and make the
+        # next request appear healthy even though the schema is still broken.
+        invalidate_space_cache(space.id)
+        raise
     if space.status != "ready" or space.last_error:
         _set_space_status(space.id, "ready")
     return configured_engine

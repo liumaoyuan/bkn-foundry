@@ -83,6 +83,14 @@ class DataIngestionAuthTest(unittest.TestCase):
             "task_manage",
         )
         self.assertEqual(
+            required_operation(request("POST", "/api/spaces/test-connection")),
+            "task_manage",
+        )
+        self.assertEqual(
+            required_operation(request("DELETE", "/api/spaces/space-1")),
+            "delete",
+        )
+        self.assertEqual(
             required_operation(request("POST", "/api/instance-mounts")),
             "modify",
         )

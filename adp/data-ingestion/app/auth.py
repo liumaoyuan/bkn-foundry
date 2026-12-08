@@ -73,6 +73,10 @@ def required_operation(request: Request) -> str:
         return "view" if method == "GET" else "task_manage"
     if path == "/api/spaces":
         return "view" if method == "GET" else "task_manage"
+    if path == "/api/spaces/test-connection":
+        return "task_manage"
+    if path.startswith("/api/spaces/") and method == "DELETE":
+        return "delete"
     if path.startswith("/api/spaces/") and path.endswith("/test"):
         return "task_manage"
     if path.startswith("/api/spaces/") and path.endswith("/catalog-sync"):

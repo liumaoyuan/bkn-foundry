@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -33,6 +34,7 @@ from app.database import (
     list_data_spaces,
     reset_control_database,
 )
+from app.config import internal_control_database_url
 from app.models import (
     Base,
     CONTROL_TABLE_NAMES,
@@ -47,6 +49,27 @@ from app.report_graph.models import REPORT_GRAPH_TABLE_NAMES
 
 
 class ControlDatabaseBootstrapTest(unittest.TestCase):
+    def test_internal_control_database_url_uses_encoded_mariadb_credentials(
+        self,
+    ) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "DATA_INGESTION_INTERNAL_CONTROL_DATABASE": "true",
+                "MARIADB_HOST": "mariadb",
+                "MARIADB_PORT": "3306",
+                "MARIADB_USER": "jiuge-bkn",
+                "MARIADB_PASSWORD": "p@ss:/word",
+                "DATA_INGESTION_CONTROL_DATABASE_NAME": "adp",
+            },
+            clear=False,
+        ):
+            self.assertEqual(
+                internal_control_database_url(),
+                "mysql+pymysql://jiuge-bkn:p%40ss%3A%2Fword@mariadb:3306/"
+                "adp?charset=utf8mb4",
+            )
+
     def test_mysql_pool_capacity_handles_long_agent_turns(self) -> None:
         options = _engine_options("mysql+pymysql://user:secret@db/example")
 
