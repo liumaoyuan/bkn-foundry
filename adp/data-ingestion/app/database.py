@@ -294,7 +294,10 @@ def init_database() -> None:
             from .agent_batch_service import (
                 recover_interrupted_batch_plans,
             )
-            from .report_graph.service import recover_interrupted_extraction_runs
+            from .report_graph.service import (
+                recover_interrupted_extraction_runs,
+                repair_informational_report_statuses,
+            )
 
             space_db = session_factory_for_space(space.id)()
             try:
@@ -311,6 +314,7 @@ def init_database() -> None:
                 )
                 recover_interrupted_batch_plans(space_db)
                 recover_interrupted_extraction_runs(space_db)
+                repair_informational_report_statuses(space_db)
                 space_db.query(AgentSession).filter(
                     AgentSession.status == "running"
                 ).update(

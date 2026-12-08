@@ -92,6 +92,7 @@ from app.report_graph.service import (
     create_report_run,
     process_extraction_run,
     recover_interrupted_extraction_runs,
+    report_status_for_warnings,
 )
 from app.report_graph.service import (
     _find_legacy_published_assertion,
@@ -130,6 +131,29 @@ class ReportGraphTest(unittest.TestCase):
         self.db.close()
         self.engine.dispose()
         self.temporary_directory.cleanup()
+
+    def test_informational_warnings_do_not_mark_report_as_warning(self) -> None:
+        informational = [
+            {"code": "facts_require_review", "message": "review expected"},
+            {
+                "code": "non_canonical_entities_filtered",
+                "message": "attributes retained",
+            },
+            {
+                "code": "quality_gate_nonblocking",
+                "message": "quality gate is non-blocking",
+            },
+        ]
+        self.assertEqual(report_status_for_warnings(informational), "success")
+        self.assertEqual(
+            report_status_for_warnings(
+                [
+                    *informational,
+                    {"code": "model_rule_fallback", "message": "model fallback"},
+                ]
+            ),
+            "warning",
+        )
 
     def ingest(
         self,
