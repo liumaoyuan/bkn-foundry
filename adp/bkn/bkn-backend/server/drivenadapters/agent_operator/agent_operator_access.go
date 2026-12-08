@@ -212,6 +212,25 @@ func (aoa *agentOperatorAccess) GetSkillByID(ctx context.Context, skillID string
 	}, nil
 }
 
+// functionParameter is the part of a function input/output declaration the binding list shows.
+// The declaration also carries type, description and a required flag, which belong to the
+// execution factory's own UI and are not copied into a knowledge network's binding list.
+type functionParameter struct {
+	Name string `json:"name"`
+}
+
+// functionParameterNames keeps declaration order and drops blank names, which would otherwise
+// render as an empty slot between commas in the list.
+func functionParameterNames(parameters []functionParameter) []string {
+	names := make([]string, 0, len(parameters))
+	for _, parameter := range parameters {
+		if name := strings.TrimSpace(parameter.Name); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // ListBoxTools reads a tool box and its inlined tools (GET .../tool-box/{box_id}).
 //
 // A missing box is (nil, nil), on the same terms as GetSkillByID.
@@ -258,6 +277,14 @@ func (aoa *agentOperatorAccess) ListBoxTools(ctx context.Context, boxID string) 
 			Name        string `json:"name"`
 			Description string `json:"description"`
 			Status      string `json:"status"`
+			// Function content is only present for function tools; legacy functions may omit
+			// inputs/outputs entirely, in which case both parameter lists stay empty.
+			Metadata struct {
+				FunctionContent struct {
+					Inputs  []functionParameter `json:"inputs"`
+					Outputs []functionParameter `json:"outputs"`
+				} `json:"function_content"`
+			} `json:"metadata"`
 		} `json:"tools"`
 	}
 	if err = json.Unmarshal(result, &payload); err != nil {
@@ -268,15 +295,17 @@ func (aoa *agentOperatorAccess) ListBoxTools(ctx context.Context, boxID string) 
 	tools := make([]*interfaces.ToolBrief, 0, len(payload.Tools))
 	for _, tool := range payload.Tools {
 		tools = append(tools, &interfaces.ToolBrief{
-			BoxID:           payload.BoxID,
-			BoxName:         payload.BoxName,
-			BoxMetadataType: payload.MetadataType,
-			BoxStatus:       payload.Status,
-			BoxInternal:     payload.IsInternal,
-			ToolID:          tool.ToolID,
-			Name:            tool.Name,
-			Description:     tool.Description,
-			Status:          tool.Status,
+			BoxID:            payload.BoxID,
+			BoxName:          payload.BoxName,
+			BoxMetadataType:  payload.MetadataType,
+			BoxStatus:        payload.Status,
+			BoxInternal:      payload.IsInternal,
+			ToolID:           tool.ToolID,
+			Name:             tool.Name,
+			Description:      tool.Description,
+			Status:           tool.Status,
+			InputParameters:  functionParameterNames(tool.Metadata.FunctionContent.Inputs),
+			OutputParameters: functionParameterNames(tool.Metadata.FunctionContent.Outputs),
 		})
 	}
 	// make() above keeps this non-nil even for a box with no tools, which matters: nil is

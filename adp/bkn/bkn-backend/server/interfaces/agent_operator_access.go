@@ -70,6 +70,11 @@ type ToolBrief struct {
 	Name            string
 	Description     string
 	Status          string
+	// InputParameters and OutputParameters are the declared function parameter names, in
+	// declaration order. They are populated only for function tools and stay empty for openapi
+	// tools and for legacy functions whose metadata predates inputs/outputs.
+	InputParameters  []string
+	OutputParameters []string
 }
 
 // MCPToolBrief is one tool exposed by an MCP Server.

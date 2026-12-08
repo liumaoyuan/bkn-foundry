@@ -84,15 +84,17 @@ info:
 
     ## Metadata is backfilled, not stored
 
-    A binding stores only the reference. Names, descriptions and statuses are read from the
-    execution factory when the list is served, so they never go stale and the master data stays
-    in one place.
+    A binding stores only the reference. Names, descriptions, statuses and function parameter
+    names are read from the execution factory when the list is served, so they never go stale
+    and the master data stays in one place.
 
     The reads are shaped around what costs what. Function metadata comes **per tool box**, not
     per tool: the box endpoint inlines its tools, so a page of twenty function bindings across
-    three boxes costs three calls. Skill names are one call for the whole page. Only a skill's
-    description and status must be read one skill at a time, which is why they are behind
-    `with_detail=true` rather than always paid.
+    three boxes costs three calls. The same response already carries each function's declared
+    inputs and outputs, so `input_parameters` and `output_parameters` add no request of their own.
+    Skill names are one call for the whole page. Only a skill's description and status must be
+    read one skill at a time, which is why they are behind `with_detail=true` rather than always
+    paid.
 
     ## Dangling bindings are marked, never deleted
 
@@ -216,8 +218,8 @@ paths:
           in: query
         - name: with_detail
           description: >-
-            Also fill description and status. A skill's detail is read one skill at a time, so
-            this is opt-in; function detail arrives with the box response either way.
+            Also fill description, status and, for functions, the declared input and output
+            parameter names. A skill's detail is read one skill at a time, so this is opt-in.
           schema:
             type: boolean
             default: false
@@ -501,6 +503,20 @@ components:
         description:
           description: Capability description, backfilled from the execution factory
           type: string
+        input_parameters:
+          description: >-
+            Function input parameter names in declaration order, backfilled with `with_detail`.
+            Absent for skills and MCP tools, and for legacy functions that declare none.
+          type: array
+          items:
+            type: string
+        output_parameters:
+          description: >-
+            Function output parameter names in declaration order, backfilled with `with_detail`.
+            Absent for skills and MCP tools, and for legacy functions that declare none.
+          type: array
+          items:
+            type: string
         status:
           description: >-
             Capability status in the execution factory, backfilled. The value `missing` means the
