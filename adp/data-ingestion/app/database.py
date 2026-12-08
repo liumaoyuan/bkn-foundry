@@ -335,6 +335,31 @@ def init_database() -> None:
     _control_database_error = ""
 
 
+def initialize_control_database_for_worker() -> None:
+    """Initialize control metadata in a standalone worker process.
+
+    Batch workers are separate processes. They need the control schema and
+    seeded platform metadata, but must not run startup recovery for the batch
+    they were spawned to execute.
+    """
+    configured_engine = require_control_database()
+    create_control_schema(configured_engine)
+    _ensure_instance_mount_columns(configured_engine)
+    _ensure_instance_mount_content_target_unique(configured_engine)
+    from .data_source_service import migrate_plaintext_mcp_headers
+    from .seed import seed_pipeline_templates
+
+    control_db = SessionLocal()
+    try:
+        seed_pipeline_templates(control_db)
+        migrate_plaintext_mcp_headers(control_db)
+    finally:
+        control_db.close()
+    global _control_database_initialized, _control_database_error
+    _control_database_initialized = True
+    _control_database_error = ""
+
+
 def _ensure_default_space() -> None:
     # Production must not silently choose a database for the user. The
     # built-in space is kept only for isolated test fixtures.
