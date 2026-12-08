@@ -2898,6 +2898,51 @@ class ReportGraphTest(unittest.TestCase):
         self.assertNotIn(candidate.id, {item["id"] for item in default_view["nodes"]})
         self.assertIn(candidate.id, {item["id"] for item in review_view["nodes"]})
 
+    def test_rejected_graph_records_stay_hidden_even_when_unreviewed_are_included(
+        self,
+    ) -> None:
+        created = self.ingest()
+        assertion = self.db.scalar(
+            select(Assertion).where(
+                Assertion.report_version_id == created.run.report_version_id,
+                Assertion.event_id.is_not(None),
+            )
+        )
+        self.assertIsNotNone(assertion)
+        entity = self.db.get(Entity, assertion.subject_entity_id)
+        event = self.db.get(ReportEvent, assertion.event_id)
+        self.assertIsNotNone(entity)
+        self.assertIsNotNone(event)
+
+        entity.review_status = "rejected"
+        entity.status = "rejected"
+        assertion.status = "rejected"
+        event.review_status = "rejected"
+        event.status = "rejected"
+        self.db.commit()
+
+        overview = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            page_size=500,
+            include_unreviewed=True,
+            mode="evidence",
+            evidence_depth="evidence",
+        )
+        node_ids = {item["id"] for item in overview["nodes"]}
+        self.assertNotIn(entity.id, node_ids)
+        self.assertNotIn(assertion.id, node_ids)
+        self.assertNotIn(event.id, node_ids)
+        self.assertFalse(
+            any(
+                edge["id"] == assertion.id
+                or edge.get("event_id") == event.id
+                for edge in overview["edges"]
+            )
+        )
+
     def test_evidence_graph_defaults_to_summary_and_expands_on_demand(self) -> None:
         created = self.ingest()
         assertion = self.db.scalar(

@@ -102,9 +102,13 @@ def _graph_entity_is_visible(entity: Entity, *, include_unreviewed: bool) -> boo
 
 
 def _graph_event_is_visible(event: ReportEvent, *, include_unreviewed: bool) -> bool:
+    allowed_review_statuses = (
+        {"approved", "pending"} if include_unreviewed else {"approved"}
+    )
     return bool(
         event.deleted_at is None
-        and (include_unreviewed or event.review_status == "approved")
+        and event.status != "rejected"
+        and event.review_status in allowed_review_statuses
     )
 
 
@@ -3616,7 +3620,10 @@ def graph_overview(
         event = db.get(ReportEvent, event_id)
         if event is None or event.deleted_at is not None:
             continue
-        if not include_unreviewed and event.review_status != "approved":
+        if not _graph_event_is_visible(
+            event,
+            include_unreviewed=include_unreviewed,
+        ):
             continue
         nodes_by_id[event.id] = {
             "id": event.id,
