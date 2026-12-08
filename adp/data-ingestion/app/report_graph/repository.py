@@ -3055,11 +3055,7 @@ def subgraph(
         frontier = next_frontier
     event_by_id: dict[str, ReportEvent] = {}
     for assertion in selected_assertions.values():
-        if (
-            not assertion.event_id
-            or assertion.object_entity_id
-            or assertion.event_id in event_by_id
-        ):
+        if not assertion.event_id or assertion.event_id in event_by_id:
             continue
         event = db.get(ReportEvent, assertion.event_id)
         if (
@@ -3157,7 +3153,7 @@ def subgraph(
                 "event_id": assertion.event_id,
                 "kind": (
                     "event"
-                    if assertion.event_id
+                    if assertion.event_id and not assertion.object_entity_id
                     else "inferred"
                     if assertion.confidence < 0.85
                     else "direct"
@@ -3170,6 +3166,31 @@ def subgraph(
                 "status": assertion.status,
             }
         )
+        if (
+            assertion.object_entity_id
+            and assertion.event_id
+            and assertion.event_id in rendered_ids
+        ):
+            graph_edges.append(
+                {
+                    "id": f"{assertion.id}:event-context:{assertion.event_id}",
+                    "source": assertion.subject_entity_id,
+                    "target": assertion.event_id,
+                    "label": "关联事件",
+                    "predicate_id": assertion.predicate_id,
+                    "assertion_id": assertion.id,
+                    "event_id": assertion.event_id,
+                    "kind": "event",
+                    "occurred_at": _dt(assertion.occurred_at),
+                    "valid_from": _dt(assertion.valid_from),
+                    "valid_to": _dt(assertion.valid_to),
+                    "modality": assertion.modality,
+                    "confidence": assertion.confidence,
+                    "status": assertion.status,
+                    "support_count": 1,
+                    "assertion_ids": [assertion.id],
+                }
+            )
     graph_edges = _aggregate_semantic_edges(graph_edges)
 
     evidence_edges: list[dict[str, Any]] = []
@@ -3229,6 +3250,27 @@ def subgraph(
                     },
                 ]
             )
+            if assertion.object_entity_id and assertion.event_id:
+                evidence_edges.append(
+                    {
+                        "id": f"{assertion.id}:event-context:{assertion.event_id}",
+                        "source": assertion_node_id,
+                        "target": assertion.event_id,
+                        "label": "关联事件",
+                        "predicate_id": assertion.predicate_id,
+                        "assertion_id": assertion.id,
+                        "event_id": assertion.event_id,
+                        "kind": "event",
+                        "occurred_at": _dt(assertion.occurred_at),
+                        "valid_from": _dt(assertion.valid_from),
+                        "valid_to": _dt(assertion.valid_to),
+                        "modality": assertion.modality,
+                        "confidence": assertion.confidence,
+                        "status": assertion.status,
+                        "support_count": 1,
+                        "assertion_ids": [assertion.id],
+                    }
+                )
             if evidence_depth == "evidence":
                 for association in db.scalars(
                     select(AssertionEvidence).where(
@@ -3534,7 +3576,7 @@ def graph_overview(
                 "event_id": assertion.event_id,
                 "kind": (
                     "event"
-                    if assertion.event_id
+                    if assertion.event_id and not assertion.object_entity_id
                     else "inferred"
                     if assertion.confidence < 0.85
                     else "direct"
@@ -3547,18 +3589,27 @@ def graph_overview(
                 "status": assertion.status,
             }
         )
-
-    connected_ids = {
-        value
-        for edge in edges
-        for value in (edge["source"], edge["target"])
-        if value
-    }
-    nodes_by_id = {
-        node_id: node
-        for node_id, node in nodes_by_id.items()
-        if node_id in connected_ids
-    }
+        if assertion.object_entity_id and assertion.event_id:
+            edges.append(
+                {
+                    "id": f"{assertion.id}:event-context:{assertion.event_id}",
+                    "source": assertion.subject_entity_id,
+                    "target": assertion.event_id,
+                    "label": "关联事件",
+                    "predicate_id": assertion.predicate_id,
+                    "assertion_id": assertion.id,
+                    "event_id": assertion.event_id,
+                    "kind": "event",
+                    "occurred_at": _dt(assertion.occurred_at),
+                    "valid_from": _dt(assertion.valid_from),
+                    "valid_to": _dt(assertion.valid_to),
+                    "modality": assertion.modality,
+                    "confidence": assertion.confidence,
+                    "status": assertion.status,
+                    "support_count": 1,
+                    "assertion_ids": [assertion.id],
+                }
+            )
 
     if mode == "evidence" and evidence_depth != "summary":
         edges = []
@@ -3698,6 +3749,27 @@ def graph_overview(
                     },
                 ]
             )
+            if assertion.object_entity_id and assertion.event_id:
+                edges.append(
+                    {
+                        "id": f"{assertion.id}:event-context:{assertion.event_id}",
+                        "source": assertion.id,
+                        "target": assertion.event_id,
+                        "label": "关联事件",
+                        "predicate_id": assertion.predicate_id,
+                        "assertion_id": assertion.id,
+                        "event_id": assertion.event_id,
+                        "kind": "event",
+                        "occurred_at": _dt(assertion.occurred_at),
+                        "valid_from": _dt(assertion.valid_from),
+                        "valid_to": _dt(assertion.valid_to),
+                        "modality": assertion.modality,
+                        "confidence": assertion.confidence,
+                        "status": assertion.status,
+                        "support_count": 1,
+                        "assertion_ids": [assertion.id],
+                    }
+                )
             if evidence_depth == "evidence":
                 for association in db.scalars(
                     select(AssertionEvidence).where(

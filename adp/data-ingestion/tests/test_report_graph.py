@@ -2941,6 +2941,54 @@ class ReportGraphTest(unittest.TestCase):
         self.assertIn(event.id, {item["id"] for item in review_view["nodes"]})
         self.assertIn(event.id, {item["id"] for item in review_overview["nodes"]})
 
+    def test_object_relations_keep_context_event_nodes_connected(self) -> None:
+        created = self.ingest()
+        assertion = self.db.scalar(
+            select(Assertion).where(
+                Assertion.report_version_id == created.run.report_version_id,
+                Assertion.object_entity_id.is_not(None),
+                Assertion.event_id.is_not(None),
+            )
+        )
+        self.assertIsNotNone(assertion)
+        root = self.db.get(Entity, assertion.subject_entity_id)
+        self.assertIsNotNone(root)
+        neighborhood = subgraph(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            entity_id=root.id,
+            hops=1,
+            page=1,
+            page_size=100,
+        )
+        overview = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            page=1,
+            page_size=500,
+        )
+        self.assertIn(assertion.event_id, {item["id"] for item in neighborhood["nodes"]})
+        self.assertIn(assertion.event_id, {item["id"] for item in overview["nodes"]})
+        self.assertTrue(
+            any(
+                edge["assertion_id"] == assertion.id
+                and edge["target"] == assertion.event_id
+                and edge["label"] == "关联事件"
+                for edge in neighborhood["edges"]
+            )
+        )
+        self.assertTrue(
+            any(
+                edge["assertion_id"] == assertion.id
+                and edge["target"] == assertion.event_id
+                and edge["label"] == "关联事件"
+                for edge in overview["edges"]
+            )
+        )
+
     def test_subgraph_pages_keep_complete_edges_and_stable_seeds(self) -> None:
         created = self.ingest()
         assertion = self.db.scalar(
