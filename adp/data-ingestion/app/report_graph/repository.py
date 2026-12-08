@@ -3071,6 +3071,32 @@ def subgraph(
                 hop_by_id.get(assertion.subject_entity_id, 1),
                 hop_by_id.get(assertion.object_entity_id or "", 1),
             )
+    context_only_event_ids: set[str] = set()
+    for event in db.scalars(
+        select(ReportEvent).where(
+            ReportEvent.space_id == space_id,
+            ReportEvent.graph_id == entity.graph_id,
+            ReportEvent.deleted_at.is_(None),
+        )
+    ).all():
+        if event.id in event_by_id or not _graph_event_is_visible(
+            event,
+            include_unreviewed=include_unreviewed,
+        ):
+            continue
+        linked_ids = [
+            value
+            for value in [
+                event.location_entity_id,
+                *(event.participant_entity_ids or []),
+            ]
+            if value and value in entity_by_id
+        ]
+        if not linked_ids:
+            continue
+        event_by_id[event.id] = event
+        context_only_event_ids.add(event.id)
+        hop_by_id[event.id] = min(hop_by_id.get(value, 99) for value in linked_ids)
 
     node_data: dict[str, dict[str, Any]] = {}
     for item in entity_by_id.values():
@@ -3189,6 +3215,52 @@ def subgraph(
                     "status": assertion.status,
                     "support_count": 1,
                     "assertion_ids": [assertion.id],
+                }
+            )
+    for event_id in context_only_event_ids:
+        event = event_by_id.get(event_id)
+        if event is None:
+            continue
+        if event_id in seed_ids:
+            rendered_ids.update(
+                value
+                for value in [
+                    event.location_entity_id,
+                    *(event.participant_entity_ids or []),
+                ]
+                if value and value in node_data
+            )
+        if event_id not in rendered_ids:
+            continue
+        linked_ids = [
+            value
+            for value in [
+                event.location_entity_id,
+                *(event.participant_entity_ids or []),
+            ]
+            if value and value in rendered_ids
+        ]
+        for linked_id in dict.fromkeys(linked_ids):
+            graph_edges.append(
+                {
+                    "id": f"{linked_id}:event-context:{event_id}",
+                    "source": linked_id,
+                    "target": event_id,
+                    "label": (
+                        "事件地点" if linked_id == event.location_entity_id else "参与事件"
+                    ),
+                    "predicate_id": "",
+                    "assertion_id": "",
+                    "event_id": event_id,
+                    "kind": "event",
+                    "occurred_at": _dt(event.time_start),
+                    "valid_from": _dt(event.time_start),
+                    "valid_to": _dt(event.time_end),
+                    "modality": "actual",
+                    "confidence": event.confidence,
+                    "status": event.review_status,
+                    "support_count": 1,
+                    "assertion_ids": [],
                 }
             )
     graph_edges = _aggregate_semantic_edges(graph_edges)
@@ -3554,6 +3626,38 @@ def graph_overview(
             "status": event.review_status,
             "confidence": event.confidence,
         }
+    context_only_event_ids: set[str] = set()
+    for event in db.scalars(
+        select(ReportEvent).where(
+            ReportEvent.space_id == space_id,
+            ReportEvent.graph_id == graph_id,
+            ReportEvent.deleted_at.is_(None),
+        )
+    ).all():
+        if event.id in nodes_by_id or not _graph_event_is_visible(
+            event,
+            include_unreviewed=include_unreviewed,
+        ):
+            continue
+        linked_ids = [
+            value
+            for value in [
+                event.location_entity_id,
+                *(event.participant_entity_ids or []),
+            ]
+            if value and value in nodes_by_id
+        ]
+        if not linked_ids:
+            continue
+        nodes_by_id[event.id] = {
+            "id": event.id,
+            "kind": "event",
+            "label": event.title,
+            "entity_type": "Event",
+            "status": event.review_status,
+            "confidence": event.confidence,
+        }
+        context_only_event_ids.add(event.id)
 
     edges: list[dict[str, Any]] = []
     selected_assertions: list[Assertion] = []
@@ -3608,6 +3712,41 @@ def graph_overview(
                     "status": assertion.status,
                     "support_count": 1,
                     "assertion_ids": [assertion.id],
+                }
+            )
+    for event_id in context_only_event_ids:
+        event = db.get(ReportEvent, event_id)
+        if event is None:
+            continue
+        linked_ids = [
+            value
+            for value in [
+                event.location_entity_id,
+                *(event.participant_entity_ids or []),
+            ]
+            if value and value in nodes_by_id
+        ]
+        for linked_id in dict.fromkeys(linked_ids):
+            edges.append(
+                {
+                    "id": f"{linked_id}:event-context:{event_id}",
+                    "source": linked_id,
+                    "target": event_id,
+                    "label": (
+                        "事件地点" if linked_id == event.location_entity_id else "参与事件"
+                    ),
+                    "predicate_id": "",
+                    "assertion_id": "",
+                    "event_id": event_id,
+                    "kind": "event",
+                    "occurred_at": _dt(event.time_start),
+                    "valid_from": _dt(event.time_start),
+                    "valid_to": _dt(event.time_end),
+                    "modality": "actual",
+                    "confidence": event.confidence,
+                    "status": event.review_status,
+                    "support_count": 1,
+                    "assertion_ids": [],
                 }
             )
 

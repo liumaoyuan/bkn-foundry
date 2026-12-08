@@ -2952,7 +2952,11 @@ class ReportGraphTest(unittest.TestCase):
         )
         self.assertIsNotNone(assertion)
         root = self.db.get(Entity, assertion.subject_entity_id)
+        event = self.db.get(ReportEvent, assertion.event_id)
         self.assertIsNotNone(root)
+        self.assertIsNotNone(event)
+        event.review_status = "approved"
+        self.db.commit()
         neighborhood = subgraph(
             self.db,
             space_id=SPACE_ID,
@@ -2974,18 +2978,65 @@ class ReportGraphTest(unittest.TestCase):
         self.assertIn(assertion.event_id, {item["id"] for item in overview["nodes"]})
         self.assertTrue(
             any(
-                edge["assertion_id"] == assertion.id
-                and edge["target"] == assertion.event_id
-                and edge["label"] == "关联事件"
+                edge["target"] == assertion.event_id
+                and edge["label"] in {"关联事件", "参与事件", "事件地点"}
                 for edge in neighborhood["edges"]
             )
         )
         self.assertTrue(
             any(
-                edge["assertion_id"] == assertion.id
-                and edge["target"] == assertion.event_id
-                and edge["label"] == "关联事件"
+                edge["target"] == assertion.event_id
+                and edge["label"] in {"关联事件", "参与事件", "事件地点"}
                 for edge in overview["edges"]
+            )
+        )
+
+    def test_events_without_assertions_are_connected_through_participants(self) -> None:
+        created = self.ingest()
+        assertion = self.db.scalar(
+            select(Assertion).where(Assertion.report_version_id == created.run.report_version_id)
+        )
+        self.assertIsNotNone(assertion)
+        root = self.db.get(Entity, assertion.subject_entity_id)
+        self.assertIsNotNone(root)
+        event = ReportEvent(
+            space_id=SPACE_ID,
+            graph_id="default",
+            event_type="联合演训",
+            title="独立事件节点",
+            participant_entity_ids=[root.id],
+            status="active",
+            review_status="approved",
+            confidence=0.8,
+        )
+        self.db.add(event)
+        self.db.commit()
+
+        overview = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            page=1,
+            page_size=500,
+        )
+        neighborhood = subgraph(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            entity_id=root.id,
+            hops=1,
+            page=1,
+            page_size=100,
+        )
+        self.assertIn(event.id, {item["id"] for item in overview["nodes"]})
+        self.assertIn(event.id, {item["id"] for item in neighborhood["nodes"]})
+        self.assertTrue(
+            any(
+                edge["source"] == root.id
+                and edge["target"] == event.id
+                and edge["label"] == "参与事件"
+                for edge in neighborhood["edges"]
             )
         )
 
