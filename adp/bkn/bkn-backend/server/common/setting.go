@@ -42,6 +42,13 @@ type ServerSetting struct {
 	ProxySyncLeaseSeconds      int  `mapstructure:"proxySyncLeaseSeconds"`
 	ProxySyncMaxAttempts       int  `mapstructure:"proxySyncMaxAttempts"`
 	ProxyOutboxCleanupInterval int  `mapstructure:"proxyOutboxCleanupInterval"`
+	// Rule auto-trigger outbox settings. Instance create and update enqueue one event per write,
+	// and this worker executes the enabled rules whose branch subject is the written object type.
+	RuleTriggerWorkerEnabled bool `mapstructure:"ruleTriggerWorkerEnabled"`
+	RuleTriggerWorkerCount   int  `mapstructure:"ruleTriggerWorkerCount"`
+	RuleTriggerPollInterval  int  `mapstructure:"ruleTriggerPollInterval"`
+	RuleTriggerLeaseSeconds  int  `mapstructure:"ruleTriggerLeaseSeconds"`
+	RuleTriggerMaxAttempts   int  `mapstructure:"ruleTriggerMaxAttempts"`
 	// CypherExecutor chooses how a compiled Cypher query runs: "sql" sends one
 	// statement to vega-backend's raw query route, "bindjoin" reads each table
 	// through the resource data API and joins in memory. BKN_CYPHER_EXECUTOR

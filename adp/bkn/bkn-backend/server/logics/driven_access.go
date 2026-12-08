@@ -32,6 +32,7 @@ var (
 	PA             interfaces.PermissionAccess
 	RA             interfaces.RuleAccess
 	RTA            interfaces.RelationTypeAccess
+	RTrigA         interfaces.RuleTriggerAccess
 	RiskTypeAccess interfaces.RiskTypeAccess
 	UMA            interfaces.UserMgmtAccess
 	VBA            interfaces.VegaBackendAccess
@@ -108,6 +109,10 @@ func SetRelationTypeAccess(rta interfaces.RelationTypeAccess) {
 
 func SetRuleAccess(ra interfaces.RuleAccess) {
 	RA = ra
+}
+
+func SetRuleTriggerAccess(rta interfaces.RuleTriggerAccess) {
+	RTrigA = rta
 }
 
 func SetRiskTypeAccess(rta interfaces.RiskTypeAccess) {

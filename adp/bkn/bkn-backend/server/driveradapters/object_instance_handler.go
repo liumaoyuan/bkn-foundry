@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/hydra"
@@ -101,6 +102,8 @@ func (r *restHandler) UpdateObjectInstanceProperties(c *gin.Context, visitor hyd
 		rest.ReplyError(c, httpErr)
 		return
 	}
+	r.enqueueInstanceTrigger(ctx, knID, branch, otID,
+		interfaces.RULE_TRIGGER_EVENT_UPDATE, result.PrimaryKeyValues)
 
 	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
 	logger.Debug("Handler UpdateObjectInstanceProperties Success")
@@ -160,6 +163,8 @@ func (r *restHandler) CreateObjectInstance(c *gin.Context, visitor hydra.Visitor
 		rest.ReplyError(c, httpErr)
 		return
 	}
+	r.enqueueInstanceTrigger(ctx, knID, branch, otID,
+		interfaces.RULE_TRIGGER_EVENT_CREATE, result.PrimaryKeyValues)
 
 	oteltrace.AddHttpAttrs4Ok(span, http.StatusCreated)
 	logger.Debug("Handler CreateObjectInstance Success")
@@ -223,6 +228,22 @@ func (r *restHandler) DeleteObjectInstance(c *gin.Context, visitor hydra.Visitor
 	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
 	logger.Debug("Handler DeleteObjectInstance Success")
 	rest.ReplyOK(c, http.StatusOK, result)
+}
+
+// enqueueInstanceTrigger records one instance write in the rule trigger outbox. Rule evaluation is
+// asynchronous and must never fail or delay the write itself, so a failure is only logged.
+func (r *restHandler) enqueueInstanceTrigger(ctx context.Context, knID string, branch string,
+	otID string, event string, identity map[string]any) {
+	if r.ruleTriggers == nil || len(identity) == 0 {
+		return
+	}
+	// The write already succeeded; a client disconnect must not drop the trigger.
+	enqueueCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := r.ruleTriggers.EnqueueInstanceTrigger(enqueueCtx, knID, branch, otID, event, identity); err != nil {
+		logger.Warnf("Failed to enqueue rule trigger %s for object type %s in kn %s: %v",
+			event, otID, knID, err)
+	}
 }
 
 // decodeObjectInstanceBody decodes an instance write body with json.Number so large

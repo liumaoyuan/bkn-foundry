@@ -14,6 +14,13 @@ server:
   proxySyncLeaseSeconds: 60
   proxySyncMaxAttempts: 12
   proxyOutboxCleanupInterval: 3600
+  # Instance create/update events automatically run the enabled rules whose branch subject
+  # is the written object type. The lease must exceed one rule execution budget (5 minutes).
+  ruleTriggerWorkerEnabled: true
+  ruleTriggerWorkerCount: 2
+  ruleTriggerPollInterval: 1
+  ruleTriggerLeaseSeconds: 600
+  ruleTriggerMaxAttempts: 3
 log:
   logLevel: debug
   developMode: false

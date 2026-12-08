@@ -156,6 +156,66 @@ func (r *restHandler) ListRules(c *gin.Context, visitor hydra.Visitor) {
 	rest.ReplyOK(c, http.StatusOK, map[string]any{"entries": list, "total_count": total})
 }
 
+func (r *restHandler) ListRuleRunLogsByEx(c *gin.Context) {
+	visitor, err := r.verifyOAuth(rest.GetLanguageCtx(c), c)
+	if err != nil {
+		return
+	}
+	r.ListRuleRunLogs(c, visitor)
+}
+
+// ListRuleRunLogs returns the executions that instance writes triggered automatically. The caller
+// needs view permission on the knowledge network, not modify permission on the rules.
+func (r *restHandler) ListRuleRunLogs(c *gin.Context, visitor hydra.Visitor) {
+	ctx, span := oteltrace.StartServerSpan(c)
+	defer span.End()
+
+	accountInfo := interfaces.AccountInfo{ID: visitor.ID, Type: string(visitor.Type)}
+	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
+	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
+
+	knID := c.Param("kn_id")
+	branch := c.DefaultQuery("branch", interfaces.MAIN_BRANCH)
+	span.SetAttributes(attr.Key("kn_id").String(knID), attr.Key("branch").String(branch))
+
+	if !r.checkKNExists(ctx, c, knID, branch) {
+		return
+	}
+
+	offset := c.DefaultQuery("offset", interfaces.DEFAULT_OFFEST)
+	limit := c.DefaultQuery("limit", interfaces.DEFAULT_LIMIT)
+	sort := c.DefaultQuery("sort", "create_time")
+	direction := c.DefaultQuery("direction", interfaces.DESC_DIRECTION)
+	pageParam, err := validatePaginationQueryParameters(ctx, offset, limit, sort, direction, interfaces.RuleRunLogSort)
+	if err != nil {
+		httpErr := err.(*rest.HTTPError)
+		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		rest.ReplyError(c, httpErr)
+		return
+	}
+
+	query := interfaces.RuleRunLogQueryParams{
+		PaginationQueryParameters: pageParam,
+		KNID:                      knID,
+		Branch:                    branch,
+		RuleID:                    c.Query("rule_id"),
+		ObjectTypeID:              c.Query("object_type_id"),
+		TriggerEvent:              c.Query("trigger_event"),
+		Status:                    c.Query("status"),
+	}
+
+	list, total, err := r.ruleTriggers.ListRuleRunLogs(ctx, query)
+	if err != nil {
+		httpErr := err.(*rest.HTTPError)
+		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		rest.ReplyError(c, httpErr)
+		return
+	}
+
+	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
+	rest.ReplyOK(c, http.StatusOK, map[string]any{"entries": list, "total_count": total})
+}
+
 func (r *restHandler) GetRulesByEx(c *gin.Context) {
 	visitor, err := r.verifyOAuth(rest.GetLanguageCtx(c), c)
 	if err != nil {

@@ -63,6 +63,7 @@ type restHandler struct {
 	rts                     interfaces.RelationTypeService
 	rtsRisk                 interfaces.RiskTypeService
 	rules                   interfaces.RuleService
+	ruleTriggers            interfaces.RuleTriggerService
 	vts                     interfaces.ValueTypeService
 	oms                     interfaces.ObjectMetricServiceV1
 	bs                      interfaces.BKNService
@@ -104,6 +105,7 @@ func NewRestHandler(appSetting *common.AppSetting, recorder operationAuditRecord
 		rts:                     relation_type.NewRelationTypeService(appSetting),
 		rtsRisk:                 risk_type.NewRiskTypeService(appSetting),
 		rules:                   rule.NewRuleService(appSetting),
+		ruleTriggers:            rule.NewRuleTriggerService(appSetting),
 		vts:                     value_type.NewValueTypeService(appSetting),
 		bs:                      bkn.NewBKNService(appSetting),
 		projectionGrantVerifier: projectionVerifier,
@@ -207,6 +209,8 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 		apiV1.GET("/knowledge-networks/:kn_id/rules/:rule_ids", r.GetRulesByEx)
 		apiV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/run", r.RunRuleByEx)
 		apiV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/execute", r.ExecuteRuleByEx)
+		// Rule run logs record the executions that instance writes triggered automatically.
+		apiV1.GET("/knowledge-networks/:kn_id/rule-run-logs", r.ListRuleRunLogsByEx)
 
 		// Value types.
 		apiV1.POST("/knowledge-networks/:kn_id/value-types", r.verifyJsonContentType(), r.CreateValueTypesByEx)
