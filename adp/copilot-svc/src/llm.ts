@@ -5,6 +5,7 @@
  * 配置来源见 settings.ts（本地文件 > 环境变量）。
  */
 import { resolveSettings, type ModelSettings } from "./settings.js";
+import { parseChangesText, parseFirstJson, parseOpsPayload } from "./llm-parse.js";
 import { chatViaPlatform } from "./platform-model.js";
 
 export type LlmConfig = {
@@ -40,6 +41,25 @@ export function isLlmConfigured(): boolean {
   return readModelSettings() !== null;
 }
 
+/** 兼容模式：内网模型（Qwen 等）上下文与格式遵从度有限时开启（COPILOT_LLM_COMPAT=1）。 */
+export function isCompatMode(): boolean {
+  const value = (process.env.COPILOT_LLM_COMPAT ?? "").trim().toLowerCase();
+  return value === "1" || value === "true" || value === "yes";
+}
+
+/** 兼容模式下把输入压到 3 万字符，留出输出空间。 */
+function clipInput(text: string, limit: number): string {
+  const effective = isCompatMode() ? Math.min(limit, 30_000) : limit;
+  return text.slice(0, effective);
+}
+
+/** 兼容模式下在系统提示词末尾追加更严格的格式要求。 */
+function compatNote(): string {
+  return isCompatMode()
+    ? "\n\n（兼容模式）只输出要求的 JSON；不要 Markdown 代码块、不要任何解释文字、不要前后缀。"
+    : "";
+}
+
 const EXTRACT_SYSTEM_PROMPT = `你是本体建模助手。根据用户提供的业务文档，抽取知识网络本体。
 只输出 JSON（不要解释文字），结构如下：
 {
@@ -72,6 +92,8 @@ const EXTRACT_SYSTEM_PROMPT = `你是本体建模助手。根据用户提供的�
 要求：
 1. 对象 3-12 个；每个对象 3-10 个属性（必须含 id）。
 2. 对象粒度：只输出可以直接落地的**业务对象类型**（业务名词，2-6 个字，如「设备」「维修工单」「雷达车」）；不要输出抽象基类或元模型层（如「空间实体」「装备实体」「规则条件」「输入参数」「处理模型」），文档里的分类层级、继承关系不要变成对象。
+2.1 属性边界：文档里描述某个对象「包含 / 具有 / 记录」的字段（姓名、军衔、学历、经历、状态、时间、数量、编号、位置等）一律写成该对象的属性，不要拆成独立对象。判断标准：有独立业务标识、需要被单独维护并在多处引用的才是对象；只是挂在某个对象下描述其特征的，都是属性。
+2.2 名词后缀：以「记录 / 信息 / 明细 / 历史 / 日志 / 档案」结尾的名词默认作为父对象的一组属性或一段描述，不要单独建对象（例如「海军军官的学历」「经历」应作为军官的属性；只有当文档明确给出它自己的编号、状态流转和生命周期时，才升级为对象）。
 3. 关系只连接已定义对象，且必须给出 source 与 target（对象 id）。
 4. 关系命名规范：必须是**动词短语**（2-6 个汉字，如「包含部件」「发生故障」「指派人员」「部署于」），方向为主语→动词→宾语（source 是动作发出方，target 是动作承受方）；同一对对象不要输出多条同义关系；不要用「关联」「对应」这类无信息量的词除非确实描述不清。
 5. 行动类型（actionTypes）2-5 个：必须是业务上真的会执行的动作（如「创建工单」「派工」「标记故障已处理」），boundObject 填已定义对象 id；actionType 只能 add/modify/delete；高风险或需审批的动作设 riskLevel=high 且 requiresApproval=true；能从文档里找到触发条件的，填 trigger.field/operation/value。
@@ -110,20 +132,14 @@ type ChatCompletionPayload = {
 };
 
 function extractJsonObject(content: string): unknown | null {
-  const stripped = content
-    .replace(/^```(?:json)?/m, "")
-    .replace(/```\s*$/m, "")
-    .trim();
-  const start = stripped.indexOf("{");
-  const end = stripped.lastIndexOf("}");
-  if (start < 0 || end <= start) {
-    return null;
-  }
-  try {
-    return JSON.parse(stripped.slice(start, end + 1)) as unknown;
-  } catch {
-    return null;
-  }
+  return parseFirstJson(content);
+}
+
+/** 从模型文本里读出回复与操作（容忍分隔符缺失、围栏、全角标点）。 */
+function readOps(text: string): { reply: string; ops?: unknown[]; ir?: unknown } {
+  const parsed = parseChangesText(text);
+  const payload = parseOpsPayload(parsed.payload);
+  return { reply: parsed.reply, ops: payload.ops, ir: payload.ir };
 }
 
 async function postChatCompletion(
@@ -230,6 +246,55 @@ async function postChatCompletionStream(
 
 const OPS_MARKER = "@@CHANGES@@";
 
+/** 模型没输出操作时，追加一条纠正消息再试一次（只重试一次）。 */
+function buildOpsRetryMessage(firstReply: string): { role: string; content: string } {
+  return {
+    role: "user",
+    content: [
+      "你上一次的回复缺少可执行的操作，无法修改草稿。请严格按格式重试一次：",
+      "1) 先用一句话说明你将做什么；",
+      `2) 另起一行输出 ${OPS_MARKER}；`,
+      '3) 紧接着只输出 JSON 数组，每项形如 {"op":"update_object","objectId":"device","patch":{...}}。',
+      "不要输出代码块、不要输出多余解释。",
+      "",
+      "上一次回复（仅供参考）：",
+      firstReply.slice(0, 800),
+    ].join("\n"),
+  };
+}
+
+function hasOps(parsed: { ops?: unknown; ir?: unknown }): boolean {
+  return (Array.isArray(parsed.ops) && parsed.ops.length > 0) || parsed.ir !== undefined;
+}
+
+/** 重试一次：用纠错消息补问。 */
+async function retryOpsOnce(
+  config: LlmConfig,
+  systemPrompt: string,
+  history: { role: string; content: string }[],
+  firstReply: string,
+): Promise<{ ops?: unknown; ir?: unknown } | null> {
+  const result = await postChatCompletion(
+    config,
+    {
+      temperature: 0.1,
+      messages: [
+        { role: "system", content: systemPrompt },
+        ...history,
+        { role: "assistant", content: firstReply.slice(0, 2_000) },
+        buildOpsRetryMessage(firstReply),
+      ],
+    },
+    120_000,
+  );
+  if (!result.ok) {
+    return null;
+  }
+  const parsed = readOps(result.content);
+  return hasOps(parsed) ? { ops: parsed.ops, ir: parsed.ir } : null;
+}
+
+
 /**
  * 流式对话式修改草案。
  * 模型先正常说话（边生成边推给前端），说到 @@CHANGES@@ 后转到操作 JSON；
@@ -251,7 +316,7 @@ export async function chatWithDraftStream(
       role: item.role === "assistant" ? "assistant" : "user",
       content: String(item.content ?? "").slice(0, 4_000),
     }));
-  const draftText = draft ? JSON.stringify(draft).slice(0, 60_000) : "（暂无草案）";
+  const draftText = draft ? clipInput(JSON.stringify(draft), 60_000) : "（暂无草案）";
 
   let pending = "";
   let replyText = "";
@@ -270,7 +335,7 @@ export async function chatWithDraftStream(
     {
       temperature: 0.3,
       messages: [
-        { role: "system", content: `${CHAT_SYSTEM_PROMPT}\n\n当前草案：\n${draftText}` },
+        { role: "system", content: `${CHAT_SYSTEM_PROMPT}${compatNote()}\n\n当前草案：\n${draftText}` },
         ...history,
       ],
     },
@@ -302,20 +367,40 @@ export async function chatWithDraftStream(
 
   if (!markerSeen) {
     emit(pending);
-    // 模型没按格式输出：尝试把整段当 JSON 解析出 ops。
-    const parsed = extractJsonObject(replyText) as ChatParseResult | null;
-    if (parsed && Array.isArray(parsed.ops)) {
-      return { ok: true, reply: "", ops: parsed.ops, ir: parsed.ir };
+    // 模型没按格式输出：尝试从整段文本里兜底解析操作。
+    const fallback = readOps(replyText);
+    if (hasOps(fallback)) {
+      return { ok: true, reply: fallback.reply, ops: fallback.ops, ir: fallback.ir };
+    }
+    const retried = await retryOpsOnce(
+      config,
+      `${CHAT_SYSTEM_PROMPT}${compatNote()}\n\n当前草案：\n${draftText}`,
+      history,
+      replyText,
+    );
+    if (retried) {
+      return { ok: true, reply: replyText.trim() || "已按要求更新草案。", ops: retried.ops, ir: retried.ir };
     }
     return { ok: true, reply: replyText.trim() };
   }
 
-  const parsed = extractJsonObject(opsBuffer) as { ops?: unknown; ir?: unknown } | null;
+  const parsed = readOps(opsBuffer);
+  if (!hasOps(parsed)) {
+    const retried = await retryOpsOnce(
+      config,
+      `${CHAT_SYSTEM_PROMPT}${compatNote()}\n\n当前草案：\n${draftText}`,
+      history,
+      replyText,
+    );
+    if (retried) {
+      return { ok: true, reply: replyText.trim() || "已按要求更新草案。", ops: retried.ops, ir: retried.ir };
+    }
+  }
   return {
     ok: true,
     reply: replyText.trim(),
-    ops: parsed?.ops,
-    ir: parsed?.ir,
+    ops: parsed.ops,
+    ir: parsed.ir,
   };
 }
 
@@ -376,8 +461,8 @@ export async function extractIrFromSchema(
     {
       temperature: 0.2,
       messages: [
-        { role: "system", content: SCHEMA_SYSTEM_PROMPT },
-        { role: "user", content: brief.slice(0, 120_000) },
+        { role: "system", content: `${SCHEMA_SYSTEM_PROMPT}${compatNote()}` },
+        { role: "user", content: clipInput(brief, 120_000) },
       ],
     },
     180_000,
@@ -408,8 +493,8 @@ export async function extractIrWithLlm(
     {
       temperature: 0.2,
       messages: [
-        { role: "system", content: EXTRACT_SYSTEM_PROMPT },
-        { role: "user", content: text.slice(0, 60_000) },
+        { role: "system", content: `${EXTRACT_SYSTEM_PROMPT}${compatNote()}` },
+        { role: "user", content: clipInput(text, 60_000) },
       ],
     },
     120_000,
@@ -449,7 +534,7 @@ export async function chatWithDraft(
     {
       temperature: 0.3,
       messages: [
-        { role: "system", content: `${CHAT_SYSTEM_PROMPT}\n\n当前草案：\n${draftText}` },
+        { role: "system", content: `${CHAT_SYSTEM_PROMPT}${compatNote()}\n\n当前草案：\n${draftText}` },
         ...history,
       ],
     },
@@ -460,16 +545,15 @@ export async function chatWithDraft(
     return { ok: false, error: result.error };
   }
 
-  const parsed = extractJsonObject(result.content) as ChatParseResult | null;
-  if (!parsed) {
-    return { ok: true, reply: result.content.trim().slice(0, 2_000) };
+  const parsed = readOps(result.content);
+  if (!hasOps(parsed)) {
+    const retried = await retryOpsOnce(config, `${CHAT_SYSTEM_PROMPT}${compatNote()}\n\n当前草案：\n${draftText}`, history, result.content);
+    if (retried) {
+      return { ok: true, reply: parsed.reply.trim() || "已按要求更新草案。", ops: retried.ops, ir: retried.ir };
+    }
   }
-
-  const fallbackReply =
-    Array.isArray(parsed.ops) && parsed.ops.length > 0
-      ? "已按要求更新草案。"
-      : "没有识别到需要修改的内容。";
-  const reply = typeof parsed.reply === "string" && parsed.reply.trim() ? parsed.reply.trim() : fallbackReply;
+  const fallbackReply = hasOps(parsed) ? "已按要求更新草案。" : "没有识别到需要修改的内容。";
+  const reply = parsed.reply.trim() ? parsed.reply.trim() : fallbackReply;
   return { ok: true, reply, ops: parsed.ops, ir: parsed.ir };
 }
 
@@ -511,10 +595,15 @@ export async function extractIrWithPlatform(
   text: string,
 ): Promise<{ raw: unknown } | { error: string }> {
   try {
-    const content = await chatViaPlatform(token, model, [
-      { role: "system", content: EXTRACT_SYSTEM_PROMPT },
-      { role: "user", content: text.slice(0, 60_000) },
-    ]);
+    const content = await chatViaPlatform(
+      token,
+      model,
+      [
+        { role: "system", content: EXTRACT_SYSTEM_PROMPT },
+        { role: "user", content: text.slice(0, 60_000) },
+      ],
+      { modelId },
+    );
     const parsed = extractJsonObject(content);
     if (!parsed) {
       return { error: "LLM 未返回 JSON" };
@@ -564,6 +653,7 @@ export async function chatWithDraftPlatformStream(
       ],
       {
         stream: true,
+        modelId,
         onDelta: (chunk) => {
           if (markerSeen) {
             opsBuffer += chunk;
@@ -590,15 +680,15 @@ export async function chatWithDraftPlatformStream(
 
   if (!markerSeen) {
     emit(pending);
-    const parsed = extractJsonObject(replyText) as ChatParseResult | null;
-    if (parsed && Array.isArray(parsed.ops)) {
-      return { ok: true, reply: "", ops: parsed.ops, ir: parsed.ir };
+    const fallback = readOps(replyText);
+    if (fallback.ops && fallback.ops.length > 0) {
+      return { ok: true, reply: fallback.reply, ops: fallback.ops, ir: fallback.ir };
     }
     return { ok: true, reply: replyText.trim() };
   }
 
-  const parsed = extractJsonObject(opsBuffer) as { ops?: unknown; ir?: unknown } | null;
-  return { ok: true, reply: replyText.trim(), ops: parsed?.ops, ir: parsed?.ir };
+  const parsed = readOps(opsBuffer);
+  return { ok: true, reply: replyText.trim(), ops: parsed.ops, ir: parsed.ir };
 }
 
 /** 平台模式：测试连通性（发一条最小请求）。 */
@@ -610,9 +700,174 @@ export async function testPlatformConnection(
   const startedAt = Date.now();
   try {
     await chatViaPlatform(token, model, [{ role: "user", content: "ping" }], {
+      modelId,
       timeoutMs: 30_000,
     });
     return { ok: true, latencyMs: Date.now() - startedAt };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : "平台模型调用失败" };
+  }
+}
+
+const EXTRACT_CHUNK_SYSTEM_PROMPT = `你是本体建模助手。用户会分块提供一份业务文档（每块是一个片段），请只根据这一块的内容抽取本体片段。
+
+只输出 JSON（不要解释文字），结构与单轮抽取一致：networkId（可省略）、networkName（可省略）、objectTypes[{id,name,description,properties[{name,displayName,type,description}]}]、relations[{id,name,source,target,description}]、actionTypes[]、riskTypes[]、conceptGroups[]。
+
+硬性要求：
+1. source 与 target 必须是**本块中给出或你本块内定义的**对象 id，禁止引用未出现的对象。
+2. 如果用户消息里附带了「候选对象」清单，请优先按清单里的 id/名称对齐命名；清单里没有的新对象可以新增，但要在 description 里说明依据本块的哪句话。
+3. 对象 id 用英文小写下划线，关系用「动词短语」，属性名用英文小写下划线。
+4. 同一对象在块内只输出一次；不确定的信息宁可不输出，也不要编造。
+5. 本块内容不足以判断时，输出 {"objectTypes":[],"relations":[]} 也可以接受。`;
+
+type ChunkCandidateInput = { id: string; label: string; aliases?: string[] };
+
+function candidateBlock(candidates: ChunkCandidateInput[]): string {
+  if (!candidates.length) return "";
+  const lines = candidates
+    .slice(0, 80)
+    .map((candidate) => `- ${candidate.id}（${candidate.label}）`)
+    .join("\n");
+  return `\n\n候选对象（优先对齐，不要编造不存在的 id）：\n${lines}`;
+}
+
+/**
+ * 分块抽取单块片段。手工模式（OpenAI 兼容接口）。
+ */
+export async function extractIrFromChunk(
+  text: string,
+  candidates: ChunkCandidateInput[],
+): Promise<{ raw: unknown } | { error: string }> {
+  const config = readLlmConfig();
+  if (!config) return { error: "未配置 LLM" };
+  const result = await postChatCompletion(
+    config,
+    {
+      temperature: 0.2,
+      messages: [
+        { role: "system", content: `${EXTRACT_CHUNK_SYSTEM_PROMPT}${compatNote()}` },
+        { role: "user", content: `${clipInput(text, 16_000)}${candidateBlock(candidates)}` },
+      ],
+    },
+    90_000,
+  );
+  if (!result.ok) return { error: result.error };
+  const parsed = extractJsonObject(result.content);
+  if (!parsed) return { error: "LLM 未返回 JSON" };
+  return { raw: parsed };
+}
+
+/** 分块抽取单块片段。平台模式。 */
+export async function extractIrFromChunkPlatform(
+  token: string,
+  model: string,
+  modelId: string | undefined,
+  text: string,
+  candidates: ChunkCandidateInput[],
+): Promise<{ raw: unknown } | { error: string }> {
+  try {
+    const content = await chatViaPlatform(
+      token,
+      model,
+      [
+        { role: "system", content: EXTRACT_CHUNK_SYSTEM_PROMPT },
+        { role: "user", content: `${clipInput(text, 16_000)}${candidateBlock(candidates)}` },
+      ],
+      { modelId },
+    );
+    const parsed = extractJsonObject(content);
+    if (!parsed) return { error: "LLM 未返回 JSON" };
+    return { raw: parsed };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : "平台模型调用失败" };
+  }
+}
+
+const PROPOSE_CANDIDATES_SYSTEM_PROMPT = `你是本体建模助手。用户会给出一份业务文档的开头和结尾片段，请提出其中可能成为「对象类型」的业务实体名称，供后续分块抽取对齐命名。
+
+只输出 JSON（不要解释文字）：{"objects":[{"name":"设备","aliases":["装备","机器"]}]}
+
+要求：
+1. 业务实体是名词性概念（设备、部件、故障、工单、人员、库房…），不要输出属性、字段、状态值或动作。
+2. name 用文档里的业务原名（中文优先），aliases 放同一实体的其它叫法，最多 3 个。
+3. 最多 30 个对象；信不过的宁可不输出。
+4. 不要输出"数据表""日志""配置"这类技术表名，除非文档明确把它们当业务对象。`;
+
+export type ProposedCandidate = { name: string; aliases?: string[] };
+
+function parseProposedCandidates(content: string, max: number): ProposedCandidate[] {
+  const parsed = extractJsonObject(content);
+  const rawList =
+    parsed && Array.isArray((parsed as { objects?: unknown }).objects)
+      ? ((parsed as { objects: unknown[] }).objects as unknown[])
+      : [];
+  const result: ProposedCandidate[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as { name?: unknown; aliases?: unknown };
+    const name = typeof record.name === "string" ? record.name.trim() : "";
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const aliases = Array.isArray(record.aliases)
+      ? record.aliases
+          .map((alias) => (typeof alias === "string" ? alias.trim() : ""))
+          .filter((alias) => alias && alias.toLowerCase() !== key)
+          .slice(0, 3)
+      : [];
+    result.push({ name, aliases });
+    if (result.length >= max) break;
+  }
+  return result;
+}
+
+/** 用配置好的模型提出候选对象名称（手工模式）。 */
+export async function proposeCandidateNames(
+  text: string,
+  max = 30,
+): Promise<{ ok: true; candidates: ProposedCandidate[] } | { ok: false; error: string }> {
+  const config = readLlmConfig();
+  if (!config) return { ok: false, error: "未配置 LLM" };
+  const result = await postChatCompletion(
+    config,
+    {
+      temperature: 0.1,
+      messages: [
+        { role: "system", content: `${PROPOSE_CANDIDATES_SYSTEM_PROMPT}${compatNote()}` },
+        { role: "user", content: `请从下面的文档片段中提出候选对象：\n\n${clipInput(text, 12_000)}` },
+      ],
+    },
+    45_000,
+  );
+  if (!result.ok) return { ok: false, error: result.error };
+  const candidates = parseProposedCandidates(result.content, max);
+  if (!candidates.length) return { ok: false, error: "模型未提出候选对象" };
+  return { ok: true, candidates };
+}
+
+/** 用平台模型提出候选对象名称。 */
+export async function proposeCandidateNamesPlatform(
+  token: string,
+  model: string,
+  modelId: string | undefined,
+  text: string,
+  max = 30,
+): Promise<{ ok: true; candidates: ProposedCandidate[] } | { ok: false; error: string }> {
+  try {
+    const content = await chatViaPlatform(
+      token,
+      model,
+      [
+        { role: "system", content: PROPOSE_CANDIDATES_SYSTEM_PROMPT },
+        { role: "user", content: `请从下面的文档片段中提出候选对象：\n\n${clipInput(text, 12_000)}` },
+      ],
+      { modelId },
+    );
+    const candidates = parseProposedCandidates(content, max);
+    if (!candidates.length) return { ok: false, error: "模型未提出候选对象" };
+    return { ok: true, candidates };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : "平台模型调用失败" };
   }

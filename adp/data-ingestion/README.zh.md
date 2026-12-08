@@ -8,7 +8,7 @@
 ## 支持范围
 
 - CSV、XLSX/XLSM，Excel 全部工作表
-- PDF、DOCX
+- PDF（优先读取文本层，扫描页自动执行简繁中文和英文 OCR）、DOCX
 - 图片与视频资产
 - 本地上传/目录、FTP/SFTP、MySQL/PostgreSQL、HTTP API 数据源配置
 
@@ -23,12 +23,35 @@
   `data_ingestion:op` 权限。
 - 入库 Agent 直接复用 **模型管理** 的默认大模型，并沿用现有模型权限与配额。
 - MCP 服务只供平台内部使用；stdio MCP 供内置 Agent 调用。
+- 扫描 PDF 的 OCR 支持 `MAX_DOCUMENT_OCR_PAGES`、`PDF_OCR_DPI` 和
+  `PDF_OCR_LANGUAGE` 配置；默认 300 DPI、最多 50 个扫描页，
+  使用 `chi_sim+chi_tra+eng`。
 
 下游本体抽取、实体识别和知识构建功能的接入方式见
 [`docs/downstream-integration.md`](docs/downstream-integration.md)。
 
 独立数据库数据空间的配置和路由方式见
 [`docs/data-spaces.md`](docs/data-spaces.md)。
+
+## 数据目录基线与受控清理
+
+修改数据目录资源前，先使用 `scripts/catalog_reliability_audit.py` 生成快照与 dry-run：
+
+```bash
+python scripts/catalog_reliability_audit.py snapshot \
+  --database-url "$DATA_SPACE_DATABASE_URL" \
+  --database-name bkn \
+  --output artifacts/catalog-snapshot.json
+
+python scripts/catalog_reliability_audit.py dry-run \
+  --snapshot artifacts/catalog-snapshot.json \
+  --resources artifacts/vega-resources.json \
+  --output artifacts/catalog-dry-run.json
+```
+
+报告会区分内部表、失效资源、正常用户资源和未确定资源。清理只禁用报告中明确列出的资源 ID；
+不传 `--apply` 时只输出待处理资源，不执行修改。该脚本不会删除 MySQL 用户表，扫描不完整时也不会
+判定资源失效。
 
 ## 本地运行
 

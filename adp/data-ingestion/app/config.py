@@ -66,6 +66,24 @@ MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(512 * 1024 * 1024)))
 MAX_DOCUMENT_TEXT_CHARS = int(
     os.getenv("MAX_DOCUMENT_TEXT_CHARS", "1000000")
 )
+MAX_DOCUMENT_PAGES = int(os.getenv("MAX_DOCUMENT_PAGES", "500"))
+MAX_DOCUMENT_OCR_PAGES = int(os.getenv("MAX_DOCUMENT_OCR_PAGES", "50"))
+MAX_DOCUMENT_PROCESSING_SECONDS = float(
+    os.getenv("MAX_DOCUMENT_PROCESSING_SECONDS", "300")
+)
+PDF_OCR_DPI = int(os.getenv("PDF_OCR_DPI", "300"))
+PDF_OCR_LANGUAGE = os.getenv(
+    "PDF_OCR_LANGUAGE",
+    "chi_sim+chi_tra+eng",
+).strip()
+MAX_DOCUMENT_FAILED_PAGES = int(
+    os.getenv("MAX_DOCUMENT_FAILED_PAGES", "20")
+)
+MAX_TABULAR_ROWS = int(os.getenv("MAX_TABULAR_ROWS", "500000"))
+MAX_MEDIA_PIXELS = int(os.getenv("MAX_MEDIA_PIXELS", "100000000"))
+MEDIA_FFPROBE_TIMEOUT_SECONDS = int(
+    os.getenv("MEDIA_FFPROBE_TIMEOUT_SECONDS", "20")
+)
 DEDICATED_RECORD_THRESHOLD = int(
     os.getenv("DEDICATED_RECORD_THRESHOLD", "100000")
 )
@@ -84,6 +102,7 @@ HYDRA_ADMIN_URL = os.getenv(
     "http://bkn-safe-hydra-admin:4445",
 ).rstrip("/")
 BKN_SAFE_URL = os.getenv("BKN_SAFE_URL", "http://bkn-safe:3000").rstrip("/")
+BKN_GATEWAY_URL = os.getenv("BKN_GATEWAY_URL", "http://gateway").rstrip("/")
 AUTHZ_RESOURCE_TYPE = os.getenv("DATA_INGESTION_AUTHZ_RESOURCE_TYPE", "data_ingestion")
 AUTHZ_RESOURCE_ID = os.getenv("DATA_INGESTION_AUTHZ_RESOURCE_ID", "platform")
 INTERNAL_SERVICE_TOKEN = os.getenv("DATA_INGESTION_INTERNAL_TOKEN", "").strip()
@@ -118,20 +137,68 @@ DATA_SOURCE_SECRET_KEY = (
     or os.getenv("AGENT_SETTINGS_SECRET", "").strip()
     or "change-me-data-source-secret"
 )
+INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED = os.getenv(
+    "INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED",
+    "true",
+).lower() in {"1", "true", "yes"}
+MEDIA_EVIDENCE_SYNC_ENABLED = os.getenv(
+    "MEDIA_EVIDENCE_SYNC_ENABLED",
+    "true",
+).lower() in {"1", "true", "yes"}
 if APP_ENV == "production" and DATA_SOURCE_SECRET_KEY == "change-me-data-source-secret":
     raise RuntimeError(
         "生产环境必须设置独立的 DATA_SOURCE_SECRET_KEY，不能使用默认值。"
     )
-AGENT_MAX_TOOL_ROUNDS = int(os.getenv("AGENT_MAX_TOOL_ROUNDS", "8"))
+AGENT_MAX_TOOL_ROUNDS = int(os.getenv("AGENT_MAX_TOOL_ROUNDS", "20"))
 AGENT_HISTORY_LIMIT = int(os.getenv("AGENT_HISTORY_LIMIT", "60"))
+AGENT_MAX_OUTPUT_TOKENS = int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "65536"))
+AGENT_MAX_OUTPUT_CONTINUATIONS = int(
+    os.getenv("AGENT_MAX_OUTPUT_CONTINUATIONS", "1")
+)
+AGENT_MAX_ATTACHMENTS = int(os.getenv("AGENT_MAX_ATTACHMENTS", "20"))
+AGENT_MAX_ATTACHMENT_TOTAL_BYTES = int(
+    os.getenv(
+        "AGENT_MAX_ATTACHMENT_TOTAL_BYTES",
+        str(1024 * 1024 * 1024),
+    )
+)
+AGENT_BATCH_CONCURRENCY = int(os.getenv("AGENT_BATCH_CONCURRENCY", "3"))
+INGESTION_UPLOAD_WORKERS = max(
+    1,
+    int(os.getenv("INGESTION_UPLOAD_WORKERS", "2")),
+)
+INGESTION_PIPELINE_WORKERS = max(
+    1,
+    int(os.getenv("INGESTION_PIPELINE_WORKERS", "2")),
+)
+REPORT_EXTRACTION_TASK_WORKERS = max(
+    1,
+    int(os.getenv("REPORT_EXTRACTION_TASK_WORKERS", "2")),
+)
 AUTO_SCAN_ENABLED = os.getenv("AUTO_SCAN_ENABLED", "true").lower() in {
     "1",
     "true",
     "yes",
 }
 AUTO_SCAN_TICK_SECONDS = int(os.getenv("AUTO_SCAN_TICK_SECONDS", "5"))
+AUTO_SCAN_CONCURRENCY = int(os.getenv("AUTO_SCAN_CONCURRENCY", "3"))
 AUTO_SCAN_MAX_FILES_PER_RUN = int(
     os.getenv("AUTO_SCAN_MAX_FILES_PER_RUN", "20"),
+)
+AUTO_SCAN_FILE_STABILITY_SECONDS = float(
+    os.getenv("AUTO_SCAN_FILE_STABILITY_SECONDS", "0.05")
+)
+AUTO_SCAN_FULL_HASH_INTERVAL_SECONDS = int(
+    os.getenv("AUTO_SCAN_FULL_HASH_INTERVAL_SECONDS", "86400")
+)
+AUTO_SCAN_DATABASE_FULL_SNAPSHOT_INTERVAL_SECONDS = int(
+    os.getenv("AUTO_SCAN_DATABASE_FULL_SNAPSHOT_INTERVAL_SECONDS", "86400")
+)
+CATALOG_DISCOVERY_WAIT_SECONDS = float(
+    os.getenv("CATALOG_DISCOVERY_WAIT_SECONDS", "60")
+)
+REPORT_GRAPH_OUTBOX_LEASE_SECONDS = int(
+    os.getenv("REPORT_GRAPH_OUTBOX_LEASE_SECONDS", "300")
 )
 MCP_ALLOWED_ROOTS = os.getenv(
     "MCP_ALLOWED_ROOTS",

@@ -14,7 +14,12 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .agent_catalog import MCP_TOOLS
-from .database import current_space_id, get_db, require_initialized_control_database
+from .database import (
+    current_space_id,
+    get_control_db,
+    get_db,
+    require_initialized_control_database,
+)
 from .data_source_service import (
     prepare_source_config,
     prepare_source_config_update,
@@ -199,7 +204,7 @@ def _validate_pipeline_steps(
 
 
 @router.get("/mcp-tools")
-def list_custom_mcp_tools(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+def list_custom_mcp_tools(db: Session = Depends(get_control_db)) -> list[dict[str, Any]]:
     tools = db.scalars(
         select(McpToolDefinition).order_by(McpToolDefinition.created_at.asc())
     ).all()
@@ -209,7 +214,7 @@ def list_custom_mcp_tools(db: Session = Depends(get_db)) -> list[dict[str, Any]]
 @router.post("/mcp-tools", status_code=201)
 def create_mcp_tool(
     payload: McpToolCreate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_control_db),
 ) -> dict[str, Any]:
     if payload.name in BUILTIN_MCP_TOOL_NAMES:
         raise HTTPException(status_code=409, detail="不能覆盖内置 MCP 工具")
@@ -235,7 +240,7 @@ def create_mcp_tool(
 def update_mcp_tool(
     tool_id: str,
     payload: McpToolUpdate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_control_db),
 ) -> dict[str, Any]:
     tool = db.get(McpToolDefinition, tool_id)
     if tool is None:
@@ -255,7 +260,7 @@ def update_mcp_tool(
 @router.delete("/mcp-tools/{tool_id}", status_code=204)
 def delete_mcp_tool(
     tool_id: str,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_control_db),
 ) -> Response:
     tool = db.get(McpToolDefinition, tool_id)
     if tool is None:
@@ -269,7 +274,7 @@ def delete_mcp_tool(
 def execute_mcp_tool(
     tool_id: str,
     payload: McpToolExecuteRequest,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_control_db),
 ) -> dict[str, Any]:
     tool = db.get(McpToolDefinition, tool_id)
     if tool is None or not tool.enabled:
@@ -314,7 +319,7 @@ def execute_mcp_tool(
 
 
 @router.get("/skills")
-def list_custom_skills(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+def list_custom_skills(db: Session = Depends(get_control_db)) -> list[dict[str, Any]]:
     skills = db.scalars(
         select(SkillDefinition).order_by(SkillDefinition.created_at.asc())
     ).all()
@@ -324,7 +329,7 @@ def list_custom_skills(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
 @router.post("/skills", status_code=201)
 def create_skill(
     payload: SkillCreate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_control_db),
 ) -> dict[str, Any]:
     if db.scalar(select(SkillDefinition.id).where(SkillDefinition.name == payload.name)):
         raise HTTPException(status_code=409, detail="Skill 名称已存在")
@@ -345,7 +350,7 @@ def create_skill(
 def update_skill(
     skill_id: str,
     payload: SkillUpdate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_control_db),
 ) -> dict[str, Any]:
     skill = db.get(SkillDefinition, skill_id)
     if skill is None:
@@ -360,7 +365,7 @@ def update_skill(
 @router.delete("/skills/{skill_id}", status_code=204)
 def delete_skill(
     skill_id: str,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_control_db),
 ) -> Response:
     skill = db.get(SkillDefinition, skill_id)
     if skill is None:
@@ -468,7 +473,7 @@ def delete_pipeline_execution(
 @router.post("/pipelines", status_code=201)
 def create_pipeline(
     payload: PipelineTemplateCreate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_control_db),
 ) -> dict[str, Any]:
     if payload.code in BUILTIN_PIPELINE_CODES:
         raise HTTPException(status_code=409, detail="不能覆盖内置管线")
@@ -503,7 +508,7 @@ def create_pipeline(
 def update_pipeline(
     pipeline_id: str,
     payload: PipelineTemplateUpdate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_control_db),
 ) -> dict[str, Any]:
     pipeline = db.get(PipelineTemplate, pipeline_id)
     if pipeline is None:
@@ -533,7 +538,7 @@ def update_pipeline(
 @router.delete("/pipelines/{pipeline_id}", status_code=204)
 def delete_pipeline(
     pipeline_id: str,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_control_db),
 ) -> Response:
     pipeline = db.get(PipelineTemplate, pipeline_id)
     if pipeline is None:
@@ -551,8 +556,9 @@ def run_pipeline_now(
     payload: PipelineRunRequest,
     request: Request,
     db: Session = Depends(get_db),
+    control_db: Session = Depends(get_control_db),
 ) -> dict[str, Any]:
-    pipeline = db.get(PipelineTemplate, pipeline_id)
+    pipeline = control_db.get(PipelineTemplate, pipeline_id)
     if pipeline is None:
         raise HTTPException(status_code=404, detail="管线不存在")
     if not pipeline.enabled:

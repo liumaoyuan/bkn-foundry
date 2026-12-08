@@ -6,23 +6,39 @@ from __future__ import annotations
 import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from fastapi import UploadFile
+from fastapi import FastAPI, HTTPException, UploadFile
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+from starlette.testclient import TestClient
 
 from app.agent_attachments import (
     cleanup_agent_attachments,
     store_agent_attachment,
+    store_agent_attachments,
+)
+from app.agent_api import (
+    cleanup_attachments_after_failed_turn,
+    router,
+    stream_agent_turn_with_attachment_lifecycle,
+    validate_agent_attachments,
 )
 from app.agent_runtime import (
+    _approval_execution_arguments,
+    _encrypted_tool_arguments,
     _history_messages,
+    _redact_tool_arguments,
     _requires_dataset_clarification,
+    _sanitized_tool_calls,
     _user_names_dataset,
 )
-from app.models import AgentMessage, AgentSession, Base, Dataset
+from app.database import get_db
+from app.models import AgentApproval, AgentMessage, AgentSession, Base, Dataset
 
 
 class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
@@ -47,6 +63,288 @@ class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
 
                 cleanup_agent_attachments([attachment])
                 self.assertFalse(stored_path.exists())
+
+    async def test_multi_attachment_keeps_valid_files_when_one_is_invalid(self) -> None:
+        with TemporaryDirectory() as temporary:
+            uploads = [
+                UploadFile(
+                    file=io.BytesIO(b"name,amount\nbooks,20\n"),
+                    filename="valid.csv",
+                ),
+                UploadFile(file=io.BytesIO(b""), filename="empty.csv"),
+            ]
+            with patch("app.agent_attachments.MCP_ALLOWED_ROOTS", [temporary]):
+                attachments, errors = await store_agent_attachments(
+                    owner_id="alice",
+                    session_id="session-multi",
+                    uploads=uploads,
+                )
+                self.assertEqual(
+                    [item["filename"] for item in attachments], ["valid.csv"]
+                )
+                self.assertEqual(errors[0]["filename"], "empty.csv")
+                self.assertIn("为空", errors[0]["error"])
+                self.assertTrue(Path(attachments[0]["file_path"]).is_file())
+                cleanup_agent_attachments(attachments)
+
+    async def test_multi_attachment_count_limit_is_enforced(self) -> None:
+        uploads = [
+            UploadFile(file=io.BytesIO(b"a\n1\n"), filename="a.csv"),
+            UploadFile(file=io.BytesIO(b"b\n2\n"), filename="b.csv"),
+        ]
+        with patch("app.agent_attachments.AGENT_MAX_ATTACHMENTS", 1):
+            with self.assertRaises(HTTPException) as raised:
+                await store_agent_attachments(
+                    owner_id="alice",
+                    session_id="session-limit",
+                    uploads=uploads,
+                )
+        self.assertEqual(raised.exception.status_code, 413)
+
+    async def test_multi_attachment_total_size_limit_is_enforced(self) -> None:
+        with TemporaryDirectory() as temporary:
+            upload = UploadFile(
+                file=io.BytesIO(b"name,amount\nbooks,20\n"),
+                filename="large.csv",
+            )
+            with (
+                patch("app.agent_attachments.MCP_ALLOWED_ROOTS", [temporary]),
+                patch(
+                    "app.agent_attachments.AGENT_MAX_ATTACHMENT_TOTAL_BYTES",
+                    1,
+                ),
+            ):
+                with self.assertRaises(HTTPException) as raised:
+                    await store_agent_attachments(
+                        owner_id="alice",
+                        session_id="session-total-limit",
+                        uploads=[upload],
+                    )
+        self.assertEqual(raised.exception.status_code, 422)
+
+    def test_report_agent_rejects_spoofed_file_extension(self) -> None:
+        session = AgentSession(
+            owner_id="alice",
+            agent_key="marine-message-graph-agent",
+        )
+        with self.assertRaises(HTTPException) as raised:
+            validate_agent_attachments(
+                session,
+                [
+                    {
+                        "filename": "spoofed.pdf",
+                        "file_type": "image",
+                    }
+                ],
+            )
+        self.assertEqual(raised.exception.status_code, 400)
+
+    def test_report_agent_accepts_all_supported_detected_types(self) -> None:
+        session = AgentSession(
+            owner_id="alice",
+            agent_key="marine-message-graph-agent",
+        )
+        validate_agent_attachments(
+            session,
+            [
+                {"filename": "report.txt", "file_type": "txt"},
+                {"filename": "report.md", "file_type": "txt"},
+                {"filename": "report.pdf", "file_type": "pdf"},
+                {"filename": "report.docx", "file_type": "document"},
+            ],
+        )
+
+    async def test_stream_cleanup_preserves_persisted_attachment_only(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as temporary:
+            with patch("app.agent_attachments.MCP_ALLOWED_ROOTS", [temporary]):
+                failed_upload = UploadFile(
+                    file=io.BytesIO(b"name,amount\nbooks,20\n"),
+                    filename="failed.csv",
+                )
+                failed_attachment = await store_agent_attachment(
+                    owner_id="alice",
+                    session_id="session-failed",
+                    upload=failed_upload,
+                )
+
+                async def events():
+                    yield {"type": "error", "message": "model failed"}
+
+                received = [
+                    event
+                    async for event in stream_agent_turn_with_attachment_lifecycle(
+                        events(),
+                        [failed_attachment],
+                    )
+                ]
+                self.assertEqual(received[0]["type"], "error")
+                self.assertFalse(Path(failed_attachment["file_path"]).exists())
+
+                persisted_upload = UploadFile(
+                    file=io.BytesIO(b"name,amount\nbooks,20\n"),
+                    filename="persisted.csv",
+                )
+                persisted_attachment = await store_agent_attachment(
+                    owner_id="alice",
+                    session_id="session-persisted",
+                    upload=persisted_upload,
+                )
+
+                async def persisted_events():
+                    yield {
+                        "type": "user_message",
+                        "message_id": "message-1",
+                    }
+                    yield {"type": "done"}
+
+                [
+                    event
+                    async for event in stream_agent_turn_with_attachment_lifecycle(
+                        persisted_events(),
+                        [persisted_attachment],
+                    )
+                ]
+                self.assertTrue(Path(persisted_attachment["file_path"]).exists())
+                cleanup_agent_attachments([persisted_attachment])
+
+    async def test_non_stream_cleanup_respects_persisted_message(self) -> None:
+        with TemporaryDirectory() as temporary:
+            with patch("app.agent_attachments.MCP_ALLOWED_ROOTS", [temporary]):
+                upload = UploadFile(
+                    file=io.BytesIO(b"name,amount\nbooks,20\n"),
+                    filename="persisted.csv",
+                )
+                persisted = await store_agent_attachment(
+                    owner_id="alice",
+                    session_id="session-persisted",
+                    upload=upload,
+                )
+                persisted_error = RuntimeError("model failed")
+                setattr(persisted_error, "attachments_persisted", True)
+                cleanup_attachments_after_failed_turn(
+                    persisted_error,
+                    [persisted],
+                )
+                self.assertTrue(Path(persisted["file_path"]).exists())
+                cleanup_agent_attachments([persisted])
+
+                failed_upload = UploadFile(
+                    file=io.BytesIO(b"name,amount\nbooks,20\n"),
+                    filename="failed.csv",
+                )
+                failed = await store_agent_attachment(
+                    owner_id="alice",
+                    session_id="session-failed",
+                    upload=failed_upload,
+                )
+                cleanup_attachments_after_failed_turn(
+                    RuntimeError("claim failed"),
+                    [failed],
+                )
+                self.assertFalse(Path(failed["file_path"]).exists())
+
+    async def test_report_stream_route_accepts_the_seven_supported_samples(
+        self,
+    ) -> None:
+        engine = create_engine(
+            "sqlite+pysqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(engine)
+        factory = sessionmaker(bind=engine, expire_on_commit=False)
+        db = factory()
+        session = AgentSession(
+            owner_id="alice",
+            agent_key="marine-message-graph-agent",
+            title="Attachment route regression",
+        )
+        db.add(session)
+        db.commit()
+        db.refresh(session)
+        attachments = [
+            {
+                "id": f"attachment-{index}",
+                "filename": filename,
+                "file_type": file_type,
+                "file_path": f"/tmp/{filename}",
+            }
+            for index, (filename, file_type) in enumerate(
+                (
+                    ("01.txt", "txt"),
+                    ("02.md", "txt"),
+                    ("03.docx", "document"),
+                    ("04.pdf", "pdf"),
+                    ("05.pdf", "pdf"),
+                    ("README.md", "txt"),
+                    ("expected.md", "txt"),
+                )
+            )
+        ]
+
+        async def fake_store_attachments(
+            *,
+            owner_id,
+            session_id,
+            uploads,
+        ):
+            self.assertEqual(owner_id, "alice")
+            self.assertEqual(session_id, session.id)
+            self.assertEqual(len(uploads), 7)
+            return attachments, []
+
+        async def fake_stream(*args, **kwargs):
+            yield {
+                "type": "user_message",
+                "message_id": "message-1",
+            }
+            yield {"type": "done"}
+
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.caller = SimpleNamespace(
+                subject="alice",
+                access_token="test-token",
+            )
+            request.state.data_space_id = "default"
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: db
+        with (
+            patch(
+                "app.agent_api.store_agent_attachments",
+                side_effect=fake_store_attachments,
+            ),
+            patch(
+                "app.agent_api.stream_agent_turn",
+                side_effect=fake_stream,
+            ),
+        ):
+            response = TestClient(app).post(
+                f"/api/agent/sessions/{session.id}/messages/attachments/stream",
+                data={"content": "验证混合附件"},
+                files=[
+                    (
+                        "files",
+                        (
+                            item["filename"],
+                            b"x",
+                            "application/octet-stream",
+                        ),
+                    )
+                    for item in attachments
+                ],
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn('"type": "user_message"', response.text)
+        db.close()
+        engine.dispose()
 
 
 class AgentHistoryTest(unittest.TestCase):
@@ -114,6 +412,49 @@ class AgentHistoryTest(unittest.TestCase):
                 [{"id": "attachment-1"}],
             )
         )
+
+    def test_sensitive_tool_arguments_are_redacted_and_encrypted(self) -> None:
+        arguments = {
+            "name": "secure source",
+            "config": {
+                "headers": {"Authorization": "Bearer secret-token"},
+                "host": "db.internal",
+                "password": "plain-secret",
+                "private_key": "PRIVATE KEY",
+            },
+        }
+        redacted = _redact_tool_arguments(arguments)
+        self.assertEqual(
+            redacted["config"]["password"],
+            "[REDACTED]",
+        )
+        self.assertEqual(
+            redacted["config"]["headers"]["Authorization"],
+            "[REDACTED]",
+        )
+        self.assertEqual(redacted["config"]["host"], "db.internal")
+
+        tool_calls = [
+            {
+                "id": "call-1",
+                "type": "function",
+                "function": {
+                    "name": "create_source",
+                    "arguments": '{"config":{"password":"plain-secret"}}',
+                },
+            }
+        ]
+        self.assertNotIn(
+            "plain-secret",
+            _sanitized_tool_calls(tool_calls)[0]["function"]["arguments"],
+        )
+
+        approval = AgentApproval(
+            arguments=redacted,
+            arguments_encrypted=_encrypted_tool_arguments(arguments),
+        )
+        self.assertEqual(_approval_execution_arguments(approval), arguments)
+
 
 
 if __name__ == "__main__":

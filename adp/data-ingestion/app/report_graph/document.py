@@ -1,0 +1,564 @@
+from __future__ import annotations
+
+import io
+import re
+import time
+from dataclasses import dataclass, field
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+from ..config import (
+    MAX_DOCUMENT_PAGES,
+    MAX_DOCUMENT_OCR_PAGES,
+    MAX_DOCUMENT_PROCESSING_SECONDS,
+    PDF_OCR_DPI,
+    PDF_OCR_LANGUAGE,
+)
+from ..document_extraction import _pdf_tables, table_to_markdown
+from ..file_inspector import decode_text
+from ..pdf_ocr import ocr_pdf_pages
+
+REPORT_PARSER_VERSION = "report-parser-v3"
+SUPPORTED_SUFFIXES = {".txt", ".md", ".docx", ".pdf"}
+MAX_PARAGRAPH_TITLE_CHARS = 120
+
+
+class ReportParseError(ValueError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+_OCR_LINE_NORMALIZATIONS = (
+    (re.compile(r"(?m)^\s*BGT\s*[：:]\s*"), "参与方："),
+    (re.compile(r"發人布單位"), "发布单位"),
+    (re.compile(r"報文編號"), "报文编号"),
+    (re.compile(r"報文標題"), "报文标题"),
+    (re.compile(r"發布單位"), "发布单位"),
+    (re.compile(r"接收單位"), "接收单位"),
+    (re.compile(r"地點"), "地点"),
+    (re.compile(r"時間"), "时间"),
+)
+
+
+def normalize_ocr_text(text: str) -> tuple[str, list[str]]:
+    """Normalize recurring OCR label errors while retaining OCR warnings."""
+
+    normalized = text
+    changes: list[str] = []
+    for pattern, replacement in _OCR_LINE_NORMALIZATIONS:
+        updated, count = pattern.subn(replacement, normalized)
+        if count:
+            changes.append(f"{pattern.pattern} -> {replacement}")
+            normalized = updated
+    return normalized, changes
+
+
+def _table_is_redundant(page_text: str, rows: list[list[str]]) -> bool:
+    """Detect a false table that is just the page text split into columns."""
+
+    page = re.sub(r"[\W_]+", "", page_text, flags=re.UNICODE).casefold()
+    if len(page) < 80:
+        return False
+    cells = [
+        re.sub(r"[\W_]+", "", cell, flags=re.UNICODE).casefold()
+        for row in rows
+        for cell in row
+        if len(re.sub(r"[\W_]+", "", cell, flags=re.UNICODE)) >= 4
+    ]
+    if len(cells) < 4:
+        return False
+    contained = sum(1 for cell in cells if cell in page)
+    return contained / len(cells) >= 0.8
+
+
+@dataclass(frozen=True)
+class TextBlock:
+    start: int
+    end: int
+    page: int
+    paragraph: int
+    kind: str = "paragraph"
+
+
+@dataclass(frozen=True)
+class ParsedDocument:
+    text: str
+    media_type: str
+    page_count: int
+    blocks: list[TextBlock]
+    metadata: dict[str, Any] = field(default_factory=dict)
+    warnings: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ReportChunkData:
+    chunk_index: int
+    page_start: int | None
+    page_end: int | None
+    paragraph_start: int | None
+    paragraph_end: int | None
+    char_start: int
+    char_end: int
+    text: str
+    text_hash: str
+    metadata: dict[str, Any]
+
+
+def _append_block(
+    parts: list[str],
+    blocks: list[TextBlock],
+    text: str,
+    *,
+    page: int,
+    paragraph: int,
+    kind: str = "paragraph",
+) -> None:
+    normalized = text.strip()
+    if not normalized:
+        return
+    if parts:
+        parts.append("\n\n")
+    start = sum(len(item) for item in parts)
+    parts.append(normalized)
+    blocks.append(
+        TextBlock(
+            start=start,
+            end=start + len(normalized),
+            page=max(1, page),
+            paragraph=max(1, paragraph),
+            kind=kind,
+        )
+    )
+
+
+def _parse_text(content: bytes) -> ParsedDocument:
+    text = decode_text(content)
+    parts: list[str] = []
+    blocks: list[TextBlock] = []
+    paragraph = 0
+    for raw in re.split(r"\n\s*\n", text):
+        paragraph += 1
+        _append_block(
+            parts, blocks, raw.replace("\x00", ""), page=1, paragraph=paragraph
+        )
+    document_text = "".join(parts)
+    return ParsedDocument(
+        text=document_text,
+        media_type="text/plain",
+        page_count=1,
+        blocks=blocks,
+        metadata={
+            "parser": "plain-text",
+            "paragraph_count": len(blocks),
+            "character_count": len(document_text),
+        },
+    )
+
+
+def _parse_docx(content: bytes) -> ParsedDocument:
+    try:
+        from docx import Document
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
+
+        document = Document(io.BytesIO(content))
+    except Exception as error:
+        raise ReportParseError(
+            "DOCX_PARSE_FAILED",
+            f"DOCX 无法解析，文件可能已损坏或加密：{type(error).__name__}",
+        ) from error
+
+    parts: list[str] = []
+    blocks: list[TextBlock] = []
+    paragraph = 0
+    table_count = 0
+    for child in document.element.body.iterchildren():
+        if child.tag.endswith("}p"):
+            paragraph += 1
+            value = " ".join(Paragraph(child, document).text.split())
+            _append_block(parts, blocks, value, page=1, paragraph=paragraph)
+            continue
+        if not child.tag.endswith("}tbl"):
+            continue
+        paragraph += 1
+        table = Table(child, document)
+        seen_cells: set[Any] = set()
+        rows: list[list[str]] = []
+        for row in table.rows:
+            values: list[str] = []
+            for cell in row.cells:
+                marker = cell._tc
+                if marker in seen_cells:
+                    values.append("")
+                    continue
+                seen_cells.add(marker)
+                values.append(" ".join(cell.text.split()))
+            if any(values):
+                rows.append(values)
+        if len(rows) >= 2:
+            table_count += 1
+            _append_block(
+                parts,
+                blocks,
+                table_to_markdown(rows),
+                page=1,
+                paragraph=paragraph,
+                kind="table",
+            )
+    text = "".join(parts)
+    warnings = []
+    if not text:
+        warnings.append(
+            {
+                "code": "document_empty",
+                "message": "DOCX 未提取到正文或表格。",
+            }
+        )
+    return ParsedDocument(
+        text=text,
+        media_type=(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        ),
+        page_count=1,
+        blocks=blocks,
+        metadata={
+            "parser": "python-docx",
+            "paragraph_count": paragraph,
+            "table_count": table_count,
+            "character_count": len(text),
+        },
+        warnings=warnings,
+    )
+
+
+def _parse_pdf(content: bytes) -> ParsedDocument:
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(content))
+        if reader.is_encrypted:
+            try:
+                if reader.decrypt("") == 0:
+                    raise ReportParseError(
+                        "PDF_ENCRYPTED",
+                        "PDF 已加密，无法读取正文。",
+                    )
+            except ReportParseError:
+                raise
+            except Exception as error:
+                raise ReportParseError(
+                    "PDF_ENCRYPTED",
+                    "PDF 已加密，无法读取正文。",
+                ) from error
+        pages = list(reader.pages)
+    except ReportParseError:
+        raise
+    except Exception as error:
+        raise ReportParseError(
+            "PDF_PARSE_FAILED",
+            f"PDF 无法解析，文件可能已损坏：{type(error).__name__}",
+        ) from error
+
+    parts: list[str] = []
+    blocks: list[TextBlock] = []
+    paragraph = 0
+    pages_with_text = 0
+    ocr_pending_pages: list[int] = []
+    ocr_metadata: dict[str, Any] = {}
+    tables_by_page: dict[int, list[dict[str, Any]]] = {}
+    appended_table_count = 0
+    skipped_redundant_tables = 0
+    table_warning = ""
+    warnings: list[dict[str, Any]] = []
+    processing_deadline = time.monotonic() + max(
+        1.0,
+        MAX_DOCUMENT_PROCESSING_SECONDS,
+    )
+    try:
+        extracted_tables, _failed_pages, table_warnings = _pdf_tables(
+            content,
+            page_limit=min(len(pages), max(1, MAX_DOCUMENT_PAGES)),
+            deadline=processing_deadline,
+        )
+        for table in extracted_tables:
+            tables_by_page.setdefault(int(table["page"]), []).append(table)
+        table_warning = "；".join(
+            str(item) for item in table_warnings if str(item).strip()
+        )
+    except Exception as error:
+        table_warning = (
+            f"PDF 表格结构识别失败，已保留文本层内容：{type(error).__name__}"
+        )
+    page_limit = min(len(pages), max(1, MAX_DOCUMENT_PAGES))
+    processed_pages = pages[:page_limit]
+    for page_number, page in enumerate(processed_pages, start=1):
+        try:
+            page_text = (page.extract_text() or "").replace("\x00", "")
+        except Exception:
+            page_text = ""
+        if page_text.strip():
+            pages_with_text += 1
+        else:
+            ocr_pending_pages.append(page_number)
+        for raw in re.split(
+            r"\n\s*\n|\n(?=\s*(?:第[一二三四五六七八九十0-9]+[章节部分]))", page_text
+        ):
+            paragraph += 1
+            _append_block(
+                parts,
+                blocks,
+                raw,
+                page=page_number,
+                paragraph=paragraph,
+            )
+        for table in tables_by_page.get(page_number, []):
+            if _table_is_redundant(page_text, table["rows"]):
+                skipped_redundant_tables += 1
+                continue
+            paragraph += 1
+            _append_block(
+                parts,
+                blocks,
+                table_to_markdown(table["rows"]),
+                page=page_number,
+                paragraph=paragraph,
+                kind="table",
+            )
+            appended_table_count += 1
+    if ocr_pending_pages:
+        try:
+            ocr_result = ocr_pdf_pages(
+                content,
+                ocr_pending_pages,
+                deadline=processing_deadline,
+            )
+            ocr_metadata = ocr_result.metadata
+            ocr_warnings = list(ocr_result.warnings)
+            for page_number, ocr_text in sorted(ocr_result.text_by_page.items()):
+                normalized_ocr_text, normalization_changes = normalize_ocr_text(
+                    ocr_text
+                )
+                if normalization_changes:
+                    normalizations = list(
+                        ocr_metadata.get("normalizations") or []
+                    )
+                    normalizations.extend(normalization_changes)
+                    ocr_metadata["normalizations"] = normalizations
+                pages_with_text += 1
+                paragraph += 1
+                _append_block(
+                    parts,
+                    blocks,
+                    normalized_ocr_text,
+                    page=page_number,
+                    paragraph=paragraph,
+                    kind="ocr",
+                )
+            if ocr_metadata.get("recognized_pages"):
+                ocr_warnings.append(
+                    "PDF 无文本层页面已通过 OCR 识别："
+                    + "、".join(
+                        str(page)
+                        for page in ocr_metadata["recognized_pages"]
+                    )
+                    + "。"
+                )
+            elif not ocr_warnings:
+                ocr_warnings.append("PDF OCR 未识别出可用文本。")
+        # OCR failures are reported as warnings and do not hide table/text data.
+        except Exception as error:  # noqa: BLE001
+            ocr_warnings = [
+                (
+                    "PDF 无文本层页面 OCR 失败："
+                    f"{type(error).__name__}: {error}"
+                )
+            ]
+        warnings.extend({"code": "pdf_ocr", "message": item} for item in ocr_warnings)
+    text = "".join(parts)
+    if pages_with_text == 0:
+        warnings.append(
+            {
+                "code": "ocr_required",
+                "message": "PDF 无可用文本层，OCR 也未返回可用文字。",
+            }
+        )
+    if table_warning:
+        warnings.append({"code": "pdf_table_warning", "message": table_warning})
+    if skipped_redundant_tables:
+        warnings.append(
+            {
+                "code": "pdf_table_redundant",
+                "message": (
+                    "PDF 表格识别疑似把整页正文拆成表格，"
+                    f"已跳过 {skipped_redundant_tables} 个重复表格表示。"
+                ),
+            }
+        )
+    if len(pages) > page_limit:
+        warnings.append(
+            {
+                "code": "pdf_page_limit",
+                "message": (
+                    f"PDF 共 {len(pages)} 页，正文仅处理前 {page_limit} 页；"
+                    "可通过 MAX_DOCUMENT_PAGES 调整上限。"
+                ),
+            }
+        )
+    return ParsedDocument(
+        text=text,
+        media_type="application/pdf",
+        page_count=len(pages),
+        blocks=blocks,
+        metadata={
+            "parser": (
+                "pypdf+tesseract-ocr"
+                if ocr_metadata.get("recognized_pages")
+                else "pypdf"
+            ),
+            "page_count": len(pages),
+            "processed_page_count": page_limit,
+            "pages_with_text": pages_with_text,
+            "table_count": appended_table_count,
+            "skipped_redundant_tables": skipped_redundant_tables,
+            "character_count": len(text),
+            "ocr_required": pages_with_text == 0,
+            "ocr_used": bool(ocr_metadata.get("recognized_pages")),
+            "ocr": ocr_metadata,
+        },
+        warnings=warnings,
+    )
+
+
+def parse_report_file(filename: str, content: bytes) -> ParsedDocument:
+    if not content:
+        raise ReportParseError("EMPTY_FILE", "报文文件为空。")
+    suffix = Path(filename).suffix.lower()
+    if suffix not in SUPPORTED_SUFFIXES:
+        raise ReportParseError(
+            "UNSUPPORTED_REPORT_TYPE",
+            "报文首期仅支持 TXT、MD、DOCX、PDF。",
+        )
+    if suffix == ".pdf" or content.startswith(b"%PDF"):
+        parsed = _parse_pdf(content)
+    elif suffix == ".docx":
+        parsed = _parse_docx(content)
+    else:
+        parsed = _parse_text(content)
+    if parsed.page_count <= 0:
+        raise ReportParseError("PAGE_COUNT_INVALID", "报文页数无效。")
+    return parsed
+
+
+def report_parser_cache_key(
+    *,
+    filename: str,
+    file_fingerprint: str,
+    parser_version: str,
+) -> tuple[str, ...]:
+    """Include every parser/OCR setting that changes the resulting text."""
+
+    return (
+        "document",
+        filename,
+        file_fingerprint,
+        parser_version,
+        str(max(1, MAX_DOCUMENT_PAGES)),
+        str(max(1, MAX_DOCUMENT_OCR_PAGES)),
+        str(max(1, PDF_OCR_DPI)),
+        PDF_OCR_LANGUAGE,
+        f"{max(1.0, MAX_DOCUMENT_PROCESSING_SECONDS):.3f}",
+    )
+
+
+def _overlap_page(
+    blocks: list[TextBlock],
+    text: str,
+    start: int,
+    end: int,
+) -> tuple[int | None, int | None]:
+    pages = [block.page for block in blocks if block.end > start and block.start < end]
+    if not pages:
+        return None, None
+    return min(pages), max(pages)
+
+
+def _candidate_title(text: str) -> str:
+    first = next(
+        (line.strip("# ").strip() for line in text.splitlines() if line.strip()), ""
+    )
+    return first[:MAX_PARAGRAPH_TITLE_CHARS]
+
+
+def segment_document(
+    parsed: ParsedDocument,
+    *,
+    max_chars: int = 1800,
+    overlap_chars: int = 180,
+) -> list[ReportChunkData]:
+    if max_chars < 200:
+        raise ValueError("max_chars must be at least 200")
+    overlap_chars = min(max(0, overlap_chars), max_chars // 2)
+    text = parsed.text
+    if not text.strip():
+        return []
+
+    chunks: list[ReportChunkData] = []
+    blocks = parsed.blocks
+    index = 0
+    cursor = blocks[0].start if blocks else 0
+    while cursor < len(text):
+        hard_end = min(len(text), cursor + max_chars)
+        if hard_end < len(text):
+            best = max(
+                text.rfind("\n\n", cursor + max_chars // 2, hard_end),
+                text.rfind("。", cursor + max_chars // 2, hard_end),
+                text.rfind("；", cursor + max_chars // 2, hard_end),
+            )
+            if best >= cursor:
+                hard_end = best + 1
+        raw = text[cursor:hard_end]
+        if raw.strip():
+            local_start = len(raw) - len(raw.lstrip())
+            local_end = len(raw.rstrip())
+            start = cursor + local_start
+            end = cursor + local_end
+            selected_blocks = [
+                block for block in blocks if block.end > start and block.start < end
+            ]
+            page_start, page_end = _overlap_page(blocks, text, start, end)
+            paragraph_start = min(
+                (block.paragraph for block in selected_blocks),
+                default=None,
+            )
+            paragraph_end = max(
+                (block.paragraph for block in selected_blocks),
+                default=None,
+            )
+            chunk_text = text[start:end]
+            chunks.append(
+                ReportChunkData(
+                    chunk_index=index,
+                    page_start=page_start,
+                    page_end=page_end,
+                    paragraph_start=paragraph_start,
+                    paragraph_end=paragraph_end,
+                    char_start=start,
+                    char_end=end,
+                    text=chunk_text,
+                    text_hash=sha256(chunk_text.encode("utf-8")).hexdigest(),
+                    metadata={
+                        "has_table": any(
+                            block.kind == "table" for block in selected_blocks
+                        ),
+                        "overlap_chars": overlap_chars if index else 0,
+                        "title_candidate": _candidate_title(chunk_text),
+                    },
+                )
+            )
+            index += 1
+        if hard_end >= len(text):
+            break
+        cursor = max(cursor + 1, hard_end - overlap_chars)
+    return chunks

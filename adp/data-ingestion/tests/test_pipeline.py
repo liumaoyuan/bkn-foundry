@@ -15,7 +15,7 @@ class PipelineTest(unittest.TestCase):
         )
 
         self.assertEqual(text, "")
-        self.assertEqual(metadata, {"row_count": 2})
+        self.assertEqual(metadata, {"row_count": 2, "column_count": 2})
         self.assertEqual(
             rows,
             [{"name": "alice", "value": "1"}, {"name": "bob", "value": "2"}],

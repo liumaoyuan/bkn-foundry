@@ -4,6 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .models import DataSource, Dataset, PipelineTemplate
+from .report_graph.template import REPORT_GRAPH_PIPELINE_TEMPLATE
 
 
 def pipeline_step(
@@ -33,6 +34,7 @@ def pipeline_step(
 
 
 TEMPLATES = [
+    REPORT_GRAPH_PIPELINE_TEMPLATE,
     {
         "code": "tabular_standard",
         "name": "结构化表格入库",
@@ -115,7 +117,7 @@ TEMPLATES = [
     {
         "code": "document_standard",
         "name": "文档正文与表格入库",
-        "description": "适用于带正文和表格的 PDF、DOCX。DOCX 按正文顺序保留内嵌表格；PDF 按页组合文本层和原生页面表格，并转为 Markdown。随后归档原文与提取结果。扫描版 OCR 暂未启用。",
+        "description": "适用于带正文和表格的 PDF、DOCX。DOCX 按正文顺序保留内嵌表格；PDF 按页组合文本层、原生页面表格和扫描页 OCR 文本，并转为 Markdown。随后归档原文与提取结果。",
         "supported_types": ["pdf", "document"],
         "steps": [
             pipeline_step(
@@ -165,7 +167,7 @@ TEMPLATES = [
                     "docx_tables": True,
                     "pdf_tables": True,
                     "table_output": "markdown",
-                    "ocr_fallback": False,
+                    "ocr_fallback": True,
                 },
                 "artifacts/<run_id>/extracted.txt",
             ),
@@ -316,7 +318,7 @@ DATASETS = [
 ]
 
 
-def seed_database(db: Session, *, include_examples: bool = True) -> None:
+def seed_pipeline_templates(db: Session) -> None:
     existing_templates = {
         item.code: item
         for item in db.scalars(select(PipelineTemplate)).all()
@@ -331,7 +333,11 @@ def seed_database(db: Session, *, include_examples: bool = True) -> None:
             existing.enabled = True
         else:
             db.add(PipelineTemplate(**item))
+    db.commit()
 
+
+def seed_database(db: Session, *, include_examples: bool = True) -> None:
+    seed_pipeline_templates(db)
     if include_examples and not db.scalar(select(Dataset).limit(1)):
         for item in DATASETS:
             db.add(Dataset(**item))

@@ -4,6 +4,7 @@
 
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from app.file_inspector import inspect_file
 
@@ -21,6 +22,27 @@ class FileInspectorTest(unittest.TestCase):
         self.assertEqual(inspection["preview_type"], "table")
         self.assertTrue(inspection["columns"])
         self.assertTrue(inspection["rows"])
+
+    def test_rejects_tabular_files_above_configured_row_limit(self) -> None:
+        with patch("app.file_inspector.MAX_TABULAR_ROWS", 2):
+            with self.assertRaisesRegex(ValueError, "超过 2 行限制"):
+                inspect_file(
+                    "large.csv",
+                    b"id,name\n1,alpha\n2,beta\n3,gamma\n",
+                )
+
+    def test_csv_cleaning_deduplicates_headers_and_drops_blank_rows(self) -> None:
+        inspection = inspect_file(
+            "cleaning.csv",
+            b" name ,,name\n  Alice  ,   ,A\n, ,   \nBob,27,B\n",
+        )
+
+        self.assertEqual(inspection["columns"], ["name", "column_2", "name_2"])
+        self.assertEqual(inspection["metadata"]["row_count"], 2)
+        self.assertEqual(len(inspection["rows"]), 2)
+        self.assertEqual(inspection["rows"][0]["name"], "Alice")
+        self.assertEqual(inspection["rows"][0]["name_2"], "A")
+        self.assertEqual(inspection["rows"][1]["name"], "Bob")
 
     def test_inspects_all_excel_sheets(self) -> None:
         path = PROJECT_ROOT / "taiwan_marine_multi_sheet.xlsx"

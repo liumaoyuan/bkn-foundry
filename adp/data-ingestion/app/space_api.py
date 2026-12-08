@@ -7,12 +7,13 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 
 from .catalog_sync import CatalogSyncError, sync_space_catalog
 from .database import (
     SessionLocal,
+    control_database_url,
     database_label,
     initialize_space_database,
     invalidate_space_cache,
@@ -47,6 +48,11 @@ def create_data_space(payload: DataSpaceCreate) -> DataSpace:
         database_url = validate_database_url(payload.database_url)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+    if database_label(database_url) == database_label(control_database_url()):
+        raise HTTPException(
+            status_code=409,
+            detail="控制库只保存平台元数据，不能作为数据空间",
+        )
     db = SessionLocal()
     space_id = new_id()
     try:
@@ -94,6 +100,32 @@ def create_data_space(payload: DataSpaceCreate) -> DataSpace:
         db.rollback()
         invalidate_space_cache(space_id)
         raise HTTPException(status_code=500, detail="数据空间创建失败") from error
+    finally:
+        db.close()
+
+
+@router.put(
+    "/{space_id}/default",
+    response_model=DataSpaceOut,
+    dependencies=[Depends(require_initialized_control_database)],
+)
+def set_default_data_space(space_id: str) -> DataSpace:
+    db = SessionLocal()
+    try:
+        space = db.get(DataSpace, space_id)
+        if space is None:
+            raise HTTPException(status_code=404, detail="数据空间不存在")
+        if space.status != "ready":
+            raise HTTPException(status_code=409, detail="数据空间不可用，不能设为默认")
+        db.execute(
+            update(DataSpace)
+            .where(DataSpace.id != space_id)
+            .values(is_default=False)
+        )
+        space.is_default = True
+        db.commit()
+        db.refresh(space)
+        return space
     finally:
         db.close()
 

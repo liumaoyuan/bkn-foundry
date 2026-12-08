@@ -9,7 +9,8 @@ OpenBKN Studio.
 ## Supported inputs
 
 - CSV and XLSX/XLSM
-- PDF and DOCX
+- PDF (text-layer first, with automatic simplified Chinese, traditional Chinese, and English
+  OCR for scanned pages) and DOCX
 - Images and video assets
 - Local directory, FTP/SFTP, MySQL/PostgreSQL, and HTTP API source configuration
 
@@ -23,6 +24,8 @@ OpenBKN Studio.
 - Scheduled scans: one replica because the first release uses an in-process scheduler
 - Built-in Agent: the platform default large model from OpenBKN Model Management
 - MCP: stdio for the built-in Agent and optional streamable HTTP for external clients
+- Scanned-PDF OCR is configurable through `MAX_DOCUMENT_OCR_PAGES`, `PDF_OCR_DPI`, and
+  `PDF_OCR_LANGUAGE`; defaults are 300 DPI, 50 OCR pages, and `chi_sim+chi_tra+eng`.
 
 Downstream ontology extraction and other consumers should use the
 [downstream integration contract](docs/downstream-integration.md). They must not read the
@@ -30,6 +33,39 @@ Downstream ontology extraction and other consumers should use the
 
 Independent MySQL/MariaDB data-space routing is documented in
 [data spaces](docs/data-spaces.md).
+
+## Catalog baseline and controlled cleanup
+
+Use `scripts/catalog_reliability_audit.py` before changing catalog resources:
+
+```bash
+python scripts/catalog_reliability_audit.py snapshot \
+  --database-url "$DATA_SPACE_DATABASE_URL" \
+  --database-name bkn \
+  --output artifacts/catalog-snapshot.json
+
+python scripts/catalog_reliability_audit.py dry-run \
+  --snapshot artifacts/catalog-snapshot.json \
+  --resources artifacts/vega-resources.json \
+  --output artifacts/catalog-dry-run.json
+```
+
+The dry-run report separates internal tables, stale resources, active user
+resources, and unknown resources. Cleanup only disables the explicit resource
+IDs in the report:
+
+```bash
+python scripts/catalog_reliability_audit.py cleanup \
+  --report artifacts/catalog-dry-run.json \
+  --gateway-url "$BKN_GATEWAY_URL" \
+  --access-token "$ACCESS_TOKEN" \
+  --apply \
+  --output artifacts/catalog-cleanup.json
+```
+
+Omit `--apply` to inspect the exact resource IDs first. The script never deletes
+MySQL user tables and refuses to mark resources stale when discovery was
+incomplete.
 
 ## Local development
 

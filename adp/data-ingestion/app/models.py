@@ -9,6 +9,7 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     String,
@@ -89,12 +90,19 @@ class Dataset(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
+    name_normalized: Mapped[str | None] = mapped_column(
+        String(160),
+        nullable=True,
+        default=None,
+        unique=True,
+    )
     slug: Mapped[str] = mapped_column(String(120), nullable=False, unique=True)
     description: Mapped[str] = mapped_column(Text, default="")
     data_type: Mapped[str] = mapped_column(String(32), default="mixed")
     target_table: Mapped[str] = mapped_column(String(120), default="")
     storage_mode: Mapped[str] = mapped_column(String(24), default="auto")
     upsert_keys: Mapped[list[str]] = mapped_column(JSON, default=list)
+    source_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     physical_table: Mapped[str] = mapped_column(String(80), default="")
     partition_mode: Mapped[str] = mapped_column(String(24), default="")
     record_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -108,6 +116,16 @@ class Dataset(Base):
         back_populates="dataset",
         cascade="all, delete-orphan",
     )
+    publication: Mapped[DatasetPublication | None] = relationship(
+        back_populates="dataset",
+        cascade="all, delete-orphan",
+        single_parent=True,
+        uselist=False,
+    )
+
+    @property
+    def publication_status(self) -> str:
+        return self.publication.status if self.publication else "not_published"
 
 
 class DatasetPublication(Base):
@@ -132,6 +150,7 @@ class DatasetPublication(Base):
         default=utc_now,
         onupdate=utc_now,
     )
+    dataset: Mapped[Dataset] = relationship(back_populates="publication")
 
 
 class DataQualityCheck(Base):
@@ -251,11 +270,11 @@ class AutoScanJob(Base):
         nullable=False,
         index=True,
     )
-    dataset_id: Mapped[str] = mapped_column(
+    dataset_id: Mapped[str | None] = mapped_column(
         ForeignKey("datasets.id"),
-        nullable=False,
         index=True,
     )
+    routing_mode: Mapped[str] = mapped_column(String(24), default="single")
     template_code: Mapped[str] = mapped_column(
         String(64),
         default="auto",
@@ -293,6 +312,38 @@ class AutoScanJob(Base):
     )
 
     source: Mapped[DataSource] = relationship()
+    dataset: Mapped[Dataset | None] = relationship()
+
+
+class DataSourceRoute(Base):
+    __tablename__ = "data_source_routes"
+    __table_args__ = (
+        UniqueConstraint("source_id", "signature", name="uq_source_route_signature"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    source_id: Mapped[str] = mapped_column(
+        ForeignKey("data_sources.id"),
+        nullable=False,
+        index=True,
+    )
+    match: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    signature: Mapped[str] = mapped_column(String(255), nullable=False)
+    target_dataset_id: Mapped[str] = mapped_column(
+        ForeignKey("datasets.id"),
+        nullable=False,
+        index=True,
+    )
+    template_code: Mapped[str] = mapped_column(String(64), default="auto")
+    enabled: Mapped[bool] = mapped_column(default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    source: Mapped[DataSource] = relationship()
     dataset: Mapped[Dataset] = relationship()
 
 
@@ -318,6 +369,7 @@ class IngestionRun(Base):
     source_context: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     file_size: Mapped[int] = mapped_column(BigInteger, default=0)
     fingerprint: Mapped[str] = mapped_column(String(64), default="", index=True)
+    dedupe_fingerprint: Mapped[str] = mapped_column(String(64), default="", index=True)
     source_path: Mapped[str] = mapped_column(Text, default="")
     artifact_path: Mapped[str] = mapped_column(Text, default="")
     fetched_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -325,8 +377,11 @@ class IngestionRun(Base):
     updated_count: Mapped[int] = mapped_column(Integer, default=0)
     duplicate_count: Mapped[int] = mapped_column(Integer, default=0)
     error_count: Mapped[int] = mapped_column(Integer, default=0)
+    extraction_status: Mapped[str] = mapped_column(String(24), default="")
+    quality_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     incremental_cursor_before: Mapped[str] = mapped_column(String(255), default="")
     incremental_cursor_after: Mapped[str] = mapped_column(String(255), default="")
+    cancel_requested: Mapped[bool] = mapped_column(default=False, index=True)
     error_message: Mapped[str] = mapped_column(Text, default="")
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
@@ -351,9 +406,7 @@ class IngestionRun(Base):
 
 class StageRun(Base):
     __tablename__ = "stage_runs"
-    __table_args__ = (
-        UniqueConstraint("run_id", "stage_key", name="uq_run_stage_key"),
-    )
+    __table_args__ = (UniqueConstraint("run_id", "stage_key", name="uq_run_stage_key"),)
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     run_id: Mapped[str] = mapped_column(
@@ -420,11 +473,135 @@ class DatasetRecord(Base):
         ).hexdigest()[:32]
 
 
+class InstanceMount(Base):
+    """An independent link from a data record to an ontology object instance."""
+
+    __tablename__ = "instance_mounts"
+    __table_args__ = (
+        UniqueConstraint(
+            "content_fingerprint",
+            "target_kn_id",
+            "target_object_type_id",
+            "target_instance_uk",
+            name="uq_instance_mount_content_target",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    source_space_id: Mapped[str] = mapped_column(String(64), index=True)
+    source_space_name: Mapped[str] = mapped_column(String(120), default="")
+    dataset_id: Mapped[str] = mapped_column(String(32), index=True)
+    dataset_name: Mapped[str] = mapped_column(String(120), default="")
+    record_id: Mapped[str] = mapped_column(String(32), index=True)
+    stable_record_id: Mapped[str] = mapped_column(String(96), index=True)
+    content_fingerprint: Mapped[str] = mapped_column(String(96), default="", index=True)
+    run_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    source_kind: Mapped[str] = mapped_column(String(32), default="record")
+    source_title: Mapped[str] = mapped_column(String(255), default="")
+    source_object: Mapped[str] = mapped_column(String(255), default="")
+    asset_path: Mapped[str] = mapped_column(Text, default="")
+    media_type: Mapped[str] = mapped_column(String(120), default="")
+    file_size: Mapped[int] = mapped_column(BigInteger, default=0)
+    content_preview: Mapped[str] = mapped_column(Text, default="")
+
+    target_kn_id: Mapped[str] = mapped_column(String(64), index=True)
+    target_kn_name: Mapped[str] = mapped_column(String(120), default="")
+    target_object_type_id: Mapped[str] = mapped_column(String(64), index=True)
+    target_object_type_name: Mapped[str] = mapped_column(String(120), default="")
+    target_scope: Mapped[str] = mapped_column(String(24), default="instance")
+    target_instance_key: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    target_instance_uk: Mapped[str] = mapped_column(String(64), index=True)
+    target_instance_display: Mapped[str] = mapped_column(String(255), default="")
+
+    mount_kind: Mapped[str] = mapped_column(String(24), default="evidence")
+    origin: Mapped[str] = mapped_column(String(24), default="manual")
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    confidence: Mapped[float] = mapped_column(Float, default=1.0)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    media_instance_id: Mapped[str] = mapped_column(String(96), default="")
+    media_object_type_id: Mapped[str] = mapped_column(String(64), default="")
+    media_relation_type_id: Mapped[str] = mapped_column(String(64), default="")
+    media_sync_status: Mapped[str] = mapped_column(
+        String(24),
+        default="not_applicable",
+        index=True,
+    )
+    media_sync_error: Mapped[str] = mapped_column(Text, default="")
+    media_synced_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+    created_by: Mapped[str] = mapped_column(String(128), default="")
+    verified_by: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        index=True,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        onupdate=utc_now,
+    )
+    sources: Mapped[list["InstanceMountSource"]] = relationship(
+        back_populates="mount",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+        order_by="InstanceMountSource.created_at",
+    )
+
+    @property
+    def source_count(self) -> int:
+        return sum(1 for source in self.sources if source.status != "removed")
+
+
+class InstanceMountSource(Base):
+    """One ingestion source contributing content to a logical mount."""
+
+    __tablename__ = "instance_mount_sources"
+    __table_args__ = (
+        UniqueConstraint(
+            "mount_id",
+            "source_space_id",
+            "stable_record_id",
+            name="uq_instance_mount_source_record",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    mount_id: Mapped[str] = mapped_column(
+        ForeignKey("instance_mounts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    source_space_id: Mapped[str] = mapped_column(String(64), index=True)
+    source_space_name: Mapped[str] = mapped_column(String(120), default="")
+    dataset_id: Mapped[str] = mapped_column(String(32), index=True)
+    dataset_name: Mapped[str] = mapped_column(String(120), default="")
+    record_id: Mapped[str] = mapped_column(String(32), index=True)
+    stable_record_id: Mapped[str] = mapped_column(String(96), index=True)
+    content_fingerprint: Mapped[str] = mapped_column(String(96), default="", index=True)
+    run_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    source_kind: Mapped[str] = mapped_column(String(32), default="record")
+    source_title: Mapped[str] = mapped_column(String(255), default="")
+    source_object: Mapped[str] = mapped_column(String(255), default="")
+    asset_path: Mapped[str] = mapped_column(Text, default="")
+    media_type: Mapped[str] = mapped_column(String(120), default="")
+    file_size: Mapped[int] = mapped_column(BigInteger, default=0)
+    content_preview: Mapped[str] = mapped_column(Text, default="")
+    source_locator: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    last_seen_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    mount: Mapped[InstanceMount] = relationship(back_populates="sources")
+
+
 class DataAsset(Base):
     __tablename__ = "data_assets"
-    __table_args__ = (
-        UniqueConstraint("run_id", "sha256", name="uq_run_asset_sha256"),
-    )
+    __table_args__ = (UniqueConstraint("run_id", "sha256", name="uq_run_asset_sha256"),)
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     run_id: Mapped[str] = mapped_column(
@@ -438,6 +615,17 @@ class DataAsset(Base):
     size: Mapped[int] = mapped_column(BigInteger, default=0)
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     kind: Mapped[str] = mapped_column(String(32), default="source")
+    thumbnail_path: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        default="",
+    )
+    preview_path: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        default="",
+    )
+    asset_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(),
         default=utc_now,
@@ -446,11 +634,101 @@ class DataAsset(Base):
     run: Mapped[IngestionRun] = relationship(back_populates="assets")
 
 
+class AutoScanRun(Base):
+    __tablename__ = "auto_scan_runs"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    job_id: Mapped[str] = mapped_column(
+        ForeignKey("auto_scan_jobs.id"),
+        nullable=False,
+        index=True,
+    )
+    source_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    scope: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(24), default="running", index=True)
+    discovered_count: Mapped[int] = mapped_column(Integer, default=0)
+    added_count: Mapped[int] = mapped_column(Integer, default=0)
+    modified_count: Mapped[int] = mapped_column(Integer, default=0)
+    deleted_count: Mapped[int] = mapped_column(Integer, default=0)
+    renamed_count: Mapped[int] = mapped_column(Integer, default=0)
+    schema_changed_count: Mapped[int] = mapped_column(Integer, default=0)
+    unchanged_count: Mapped[int] = mapped_column(Integer, default=0)
+    skipped_count: Mapped[int] = mapped_column(Integer, default=0)
+    failed_count: Mapped[int] = mapped_column(Integer, default=0)
+    remaining_count: Mapped[int] = mapped_column(Integer, default=0)
+    error_message: Mapped[str] = mapped_column(Text, default="")
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        index=True,
+    )
+
+    events: Mapped[list[AutoScanEvent]] = relationship(
+        back_populates="scan_run",
+        cascade="all, delete-orphan",
+        order_by="AutoScanEvent.created_at",
+    )
+
+
+class AutoScanEvent(Base):
+    __tablename__ = "auto_scan_events"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    scan_run_id: Mapped[str] = mapped_column(
+        ForeignKey("auto_scan_runs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    item_type: Mapped[str] = mapped_column(String(24), default="file")
+    item_name: Mapped[str] = mapped_column(String(255), default="")
+    source_identity: Mapped[str] = mapped_column(String(512), default="", index=True)
+    previous_source_identity: Mapped[str] = mapped_column(
+        String(512),
+        default="",
+    )
+    change_type: Mapped[str] = mapped_column(
+        String(24),
+        default="unchanged",
+        index=True,
+    )
+    status: Mapped[str] = mapped_column(String(24), default="skipped")
+    ingestion_run_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    message: Mapped[str] = mapped_column(Text, default="")
+    details: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        index=True,
+    )
+
+    scan_run: Mapped[AutoScanRun] = relationship(back_populates="events")
+
+
 class AgentSession(Base):
     __tablename__ = "agent_sessions"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     owner_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    graph_id: Mapped[str] = mapped_column(String(32), default="default", index=True)
+    agent_key: Mapped[str] = mapped_column(
+        String(80),
+        default="marine-data-ingestion-agent",
+        index=True,
+    )
+    agent_type: Mapped[str] = mapped_column(
+        String(80),
+        default="ingestion",
+    )
+    tool_profile: Mapped[str] = mapped_column(
+        String(80),
+        default="data-ingestion",
+    )
+    approval_profile: Mapped[str] = mapped_column(
+        String(80),
+        default="data-ingestion-writes",
+    )
     title: Mapped[str] = mapped_column(String(200), default="新会话")
     status: Mapped[str] = mapped_column(String(32), default="idle", index=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -523,6 +801,7 @@ class AgentApproval(Base):
     tool_call_id: Mapped[str] = mapped_column(String(160), nullable=False)
     tool_name: Mapped[str] = mapped_column(String(160), nullable=False)
     arguments: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    arguments_encrypted: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
     reason: Mapped[str] = mapped_column(Text, default="")
     result: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
@@ -565,3 +844,181 @@ class AgentMemory(Base):
     )
 
     session: Mapped[AgentSession] = relationship(back_populates="memories")
+
+
+class AgentBatchPlan(Base):
+    __tablename__ = "agent_batch_plans"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey("agent_sessions.id"),
+        nullable=False,
+        index=True,
+    )
+    data_space_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="draft", index=True)
+    created_by: Mapped[str] = mapped_column(String(128), default="")
+    summary: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    warnings: Mapped[list[str]] = mapped_column(JSON, default=list)
+    approved_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        index=True,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    groups: Mapped[list[AgentBatchGroup]] = relationship(
+        back_populates="plan",
+        cascade="all, delete-orphan",
+        order_by="AgentBatchGroup.created_at",
+    )
+    items: Mapped[list[AgentBatchItem]] = relationship(
+        back_populates="plan",
+        cascade="all, delete-orphan",
+        order_by="AgentBatchItem.created_at",
+    )
+
+
+class AgentBatchGroup(Base):
+    __tablename__ = "agent_batch_groups"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    plan_id: Mapped[str] = mapped_column(
+        ForeignKey("agent_batch_plans.id"),
+        nullable=False,
+        index=True,
+    )
+    data_type_group: Mapped[str] = mapped_column(String(32), nullable=False)
+    file_types: Mapped[list[str]] = mapped_column(JSON, default=list)
+    attachment_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    template_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_dataset_id: Mapped[str | None] = mapped_column(String(32))
+    target_dataset_name: Mapped[str] = mapped_column(String(120), default="")
+    dataset_action: Mapped[str] = mapped_column(
+        String(40),
+        default="use_existing",
+    )
+    dataset_create_spec: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+
+    plan: Mapped[AgentBatchPlan] = relationship(back_populates="groups")
+    items: Mapped[list[AgentBatchItem]] = relationship(
+        back_populates="group",
+        cascade="all, delete-orphan",
+    )
+
+
+class AgentBatchItem(Base):
+    __tablename__ = "agent_batch_items"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    plan_id: Mapped[str] = mapped_column(
+        ForeignKey("agent_batch_plans.id"),
+        nullable=False,
+        index=True,
+    )
+    group_id: Mapped[str] = mapped_column(
+        ForeignKey("agent_batch_groups.id"),
+        nullable=False,
+        index=True,
+    )
+    source_kind: Mapped[str] = mapped_column(String(24), default="attachment")
+    attachment_id: Mapped[str] = mapped_column(String(64), default="")
+    file_path: Mapped[str] = mapped_column(Text, default="")
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_type: Mapped[str] = mapped_column(String(32), default="unknown")
+    template_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_dataset_id: Mapped[str | None] = mapped_column(String(32))
+    target_dataset_name: Mapped[str] = mapped_column(String(120), default="")
+    target_source: Mapped[str] = mapped_column(String(32), default="existing")
+    dataset_action: Mapped[str] = mapped_column(
+        String(40),
+        default="use_existing",
+    )
+    dataset_create_spec: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    sheet_names: Mapped[list[str]] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(24), default="queued", index=True)
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    plan: Mapped[AgentBatchPlan] = relationship(back_populates="items")
+    group: Mapped[AgentBatchGroup] = relationship(back_populates="items")
+    runs: Mapped[list[AgentBatchRun]] = relationship(
+        back_populates="item",
+        cascade="all, delete-orphan",
+        order_by="AgentBatchRun.created_at",
+    )
+
+
+class AgentBatchRun(Base):
+    __tablename__ = "agent_batch_runs"
+    __table_args__ = (
+        UniqueConstraint("item_id", "run_id", name="uq_agent_batch_item_run"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    item_id: Mapped[str] = mapped_column(
+        ForeignKey("agent_batch_items.id"),
+        nullable=False,
+        index=True,
+    )
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("ingestion_runs.id"),
+        nullable=False,
+        index=True,
+    )
+    dataset_id: Mapped[str] = mapped_column(
+        ForeignKey("datasets.id"),
+        nullable=False,
+        index=True,
+    )
+    sheet_name: Mapped[str] = mapped_column(String(160), default="")
+    status: Mapped[str] = mapped_column(String(24), default="queued", index=True)
+    inserted_count: Mapped[int] = mapped_column(Integer, default=0)
+    updated_count: Mapped[int] = mapped_column(Integer, default=0)
+    duplicate_count: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    item: Mapped[AgentBatchItem] = relationship(back_populates="runs")
+
+
+# Register report graph tables before deriving control/space table sets.
+from .report_graph import models as _report_graph_models  # noqa: E402,F401
+
+
+CONTROL_TABLE_NAMES = frozenset(
+    {
+        "data_spaces",
+        "instance_mount_sources",
+        "instance_mounts",
+        "mcp_tool_definitions",
+        "pipeline_templates",
+        "skill_definitions",
+    }
+)
+SPACE_TABLE_NAMES = frozenset(Base.metadata.tables) - CONTROL_TABLE_NAMES
+CONTROL_TABLES = tuple(
+    table for table in Base.metadata.sorted_tables if table.name in CONTROL_TABLE_NAMES
+)
+SPACE_TABLES = tuple(
+    table
+    for table in Base.metadata.sorted_tables
+    if table.name not in CONTROL_TABLE_NAMES
+)

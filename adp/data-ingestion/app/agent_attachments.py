@@ -10,7 +10,12 @@ from typing import Any
 
 from fastapi import HTTPException, UploadFile
 
-from .config import MAX_UPLOAD_BYTES, MCP_ALLOWED_ROOTS
+from .config import (
+    AGENT_MAX_ATTACHMENTS,
+    AGENT_MAX_ATTACHMENT_TOTAL_BYTES,
+    MAX_UPLOAD_BYTES,
+    MCP_ALLOWED_ROOTS,
+)
 from .file_inspector import inspect_file
 from .models import new_id
 
@@ -82,9 +87,86 @@ async def store_agent_attachment(
         "media_type": str(inspection.get("media_type") or "application/octet-stream"),
         "recommended_pipeline": str(inspection.get("recommended_pipeline") or "auto"),
         "sha256": sha256(content).hexdigest(),
+        "fingerprint": sha256(content).hexdigest(),
         "size": len(content),
         "file_path": str(stored_path),
+        "sheet_names": [
+            str(sheet.get("name") or "")
+            for sheet in inspection.get("sheets", [])
+            if isinstance(sheet, dict) and str(sheet.get("name") or "").strip()
+        ],
+        "warnings": list(inspection.get("warnings") or []),
+        "status": "ready",
     }
+
+
+async def store_agent_attachments(
+    *,
+    owner_id: str,
+    session_id: str,
+    uploads: list[UploadFile],
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    if not uploads:
+        raise HTTPException(status_code=400, detail="请选择至少一个附件")
+    if len(uploads) > AGENT_MAX_ATTACHMENTS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"单次最多上传 {AGENT_MAX_ATTACHMENTS} 个附件",
+        )
+    attachments: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    total_size = 0
+    for index, upload in enumerate(uploads):
+        declared_size = int(upload.size or 0)
+        if total_size + declared_size > AGENT_MAX_ATTACHMENT_TOTAL_BYTES:
+            errors.append(
+                {
+                    "filename": upload.filename or f"attachment-{index + 1}",
+                    "error": "附件总大小超过限制",
+                }
+            )
+            continue
+        try:
+            attachment = await store_agent_attachment(
+                owner_id=owner_id,
+                session_id=session_id,
+                upload=upload,
+            )
+            total_size += int(attachment["size"])
+            if total_size > AGENT_MAX_ATTACHMENT_TOTAL_BYTES:
+                cleanup_agent_attachments([attachment])
+                total_size -= int(attachment["size"])
+                errors.append(
+                    {
+                        "filename": attachment["filename"],
+                        "error": "附件总大小超过限制",
+                    }
+                )
+                continue
+            attachments.append(attachment)
+        except HTTPException as error:
+            errors.append(
+                {
+                    "filename": upload.filename or f"attachment-{index + 1}",
+                    "error": str(error.detail),
+                }
+            )
+        except Exception as error:
+            errors.append(
+                {
+                    "filename": upload.filename or f"attachment-{index + 1}",
+                    "error": f"{type(error).__name__}: {error}",
+                }
+            )
+    if not attachments:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "message": "全部附件校验失败",
+                "errors": errors,
+            },
+        )
+    return attachments, errors
 
 
 def cleanup_agent_attachments(attachments: list[dict[str, Any]]) -> None:

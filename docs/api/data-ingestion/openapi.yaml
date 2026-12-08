@@ -592,6 +592,596 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/instance-mounts:
+    post:
+      tags:
+      - instance-mounts
+      summary: Mount Instance
+      operationId: mount_instance_api_instance_mounts_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InstanceMountCreate'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstanceMountOut'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/instance-mounts/by-record:
+    get:
+      tags:
+      - instance-mounts
+      summary: Mounts By Record
+      operationId: mounts_by_record_api_instance_mounts_by_record_get
+      parameters:
+      - name: source_space_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Source Space Id
+      - name: dataset_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Dataset Id
+      - name: record_id
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Record Id
+      - name: stable_record_id
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Stable Record Id
+      - name: include_unhealthy
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: Include Unhealthy
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/InstanceMountOut'
+                title: Response Mounts By Record Api Instance Mounts By Record Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/instance-mounts/by-record/page:
+    get:
+      tags:
+      - instance-mounts
+      summary: Page Mounts By Record
+      operationId: page_mounts_by_record_api_instance_mounts_by_record_page_get
+      parameters:
+      - name: source_space_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Source Space Id
+      - name: dataset_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Dataset Id
+      - name: record_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Record Id
+      - name: stable_record_id
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Stable Record Id
+      - name: include_unhealthy
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: Include Unhealthy
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+          title: Page
+      - name: page_size
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 100
+          minimum: 1
+          default: 20
+          title: Page Size
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstanceMountPageOut'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/instance-mounts/by-instance:
+    get:
+      tags:
+      - instance-mounts
+      summary: Mounts By Instance
+      operationId: mounts_by_instance_api_instance_mounts_by_instance_get
+      parameters:
+      - name: target_kn_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Target Kn Id
+      - name: target_object_type_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Target Object Type Id
+      - name: target_instance_key
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 2
+          title: Target Instance Key
+      - name: include_unhealthy
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: Include Unhealthy
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/InstanceMountOut'
+                title: Response Mounts By Instance Api Instance Mounts By Instance Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/instance-mounts/by-target/page:
+    get:
+      tags:
+      - instance-mounts
+      summary: Page Mounts By Target
+      operationId: page_mounts_by_target_api_instance_mounts_by_target_page_get
+      parameters:
+      - name: target_kn_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Target Kn Id
+      - name: target_object_type_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Target Object Type Id
+      - name: target_instance_key
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Target Instance Key
+      - name: include_unhealthy
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: Include Unhealthy
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+          title: Page
+      - name: page_size
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 100
+          minimum: 1
+          default: 20
+          title: Page Size
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstanceMountPageOut'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/instance-mounts/by-object-type:
+    get:
+      tags:
+      - instance-mounts
+      summary: Mounts By Object Type
+      operationId: mounts_by_object_type_api_instance_mounts_by_object_type_get
+      parameters:
+      - name: target_kn_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Target Kn Id
+      - name: target_object_type_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Target Object Type Id
+      - name: include_unhealthy
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: Include Unhealthy
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/InstanceMountOut'
+                title: Response Mounts By Object Type Api Instance Mounts By Object Type Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/instance-mounts/reconcile:
+    post:
+      tags:
+      - instance-mounts
+      summary: Reconcile Mounts
+      operationId: reconcile_mounts_api_instance_mounts_reconcile_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InstanceMountReconcileRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstanceMountReconcileOut'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/instance-mounts/instances/delete:
+    post:
+      tags:
+      - instance-mounts
+      summary: Delete Object Instances
+      operationId: delete_object_instances_api_instance_mounts_instances_delete_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InstanceDeleteRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstanceDeleteOut'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/instance-mounts/batch:
+    post:
+      tags:
+      - instance-mounts
+      summary: Mount Instances Batch
+      operationId: mount_instances_batch_api_instance_mounts_batch_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InstanceMountBatchCreate'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstanceMountBatchOut'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/instance-mounts/media-evidence/page:
+    get:
+      tags:
+      - instance-mounts
+      summary: Page Media Evidence Mounts
+      operationId: page_media_evidence_mounts_api_instance_mounts_media_evidence_page_get
+      parameters:
+      - name: target_kn_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Target Kn Id
+      - name: include_unhealthy
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: true
+          title: Include Unhealthy
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+          title: Page
+      - name: page_size
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 100
+          minimum: 1
+          default: 20
+          title: Page Size
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstanceMountPageOut'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/instance-mounts/{mount_id}:
+    get:
+      tags:
+      - instance-mounts
+      summary: Get Instance Mount
+      operationId: get_instance_mount_api_instance_mounts__mount_id__get
+      parameters:
+      - name: mount_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Mount Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstanceMountOut'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    delete:
+      tags:
+      - instance-mounts
+      summary: Unmount Instance
+      operationId: unmount_instance_api_instance_mounts__mount_id__delete
+      parameters:
+      - name: mount_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Mount Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: boolean
+                title: Response Unmount Instance Api Instance Mounts  Mount Id  Delete
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/instance-mounts/{mount_id}/media-evidence/sync:
+    post:
+      tags:
+      - instance-mounts
+      summary: Retry Media Evidence Sync
+      operationId: retry_media_evidence_sync_api_instance_mounts__mount_id__media_evidence_sync_post
+      parameters:
+      - name: mount_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Mount Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstanceMountOut'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/instance-mounts/{mount_id}/asset:
+    get:
+      tags:
+      - instance-mounts
+      summary: Download Instance Mount Asset
+      operationId: download_instance_mount_asset_api_instance_mounts__mount_id__asset_get
+      parameters:
+      - name: mount_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Mount Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/instance-mounts/{mount_id}/asset/preview:
+    get:
+      tags:
+      - instance-mounts
+      summary: Preview Instance Mount Asset
+      operationId: preview_instance_mount_asset_api_instance_mounts__mount_id__asset_preview_get
+      parameters:
+      - name: mount_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Mount Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/data-ingestion/agent/status:
     get:
       tags:
@@ -615,38 +1205,51 @@ paths:
       - agent
       summary: List Agent Sessions
       operationId: list_agent_sessions_api_agent_sessions_get
+      parameters:
+      - name: agent_key
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Agent Key
+      - $ref: '#/components/parameters/DataIngestionSpace'
       responses:
         '200':
           description: Successful Response
           content:
             application/json:
               schema:
-                items:
-                  additionalProperties: true
-                  type: object
                 type: array
+                items:
+                  type: object
+                  additionalProperties: true
                 title: Response List Agent Sessions Api Agent Sessions Get
-      parameters:
-      - $ref: '#/components/parameters/DataIngestionSpace'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
     post:
       tags:
       - agent
       summary: Create Agent Session
       operationId: create_agent_session_api_agent_sessions_post
       requestBody:
+        required: true
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/AgentSessionCreate'
-        required: true
       responses:
         '200':
           description: Successful Response
           content:
             application/json:
               schema:
-                additionalProperties: true
                 type: object
+                additionalProperties: true
                 title: Response Create Agent Session Api Agent Sessions Post
         '422':
           description: Validation Error
@@ -818,6 +1421,42 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/agent/sessions/{session_id}/messages/attachments:
+    post:
+      tags:
+      - agent
+      summary: Send Agent Message With Attachments
+      operationId: send_agent_message_with_attachments_api_agent_sessions__session_id__messages_attachments_post
+      parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Session Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/Body_send_agent_message_with_attachments_api_agent_sessions__session_id__messages_attachments_post'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Send Agent Message With Attachments Api Agent Sessions  Session Id  Messages
+                  Attachments Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/data-ingestion/agent/sessions/{session_id}/messages/attachment/stream:
     post:
       tags:
@@ -838,6 +1477,39 @@ paths:
           multipart/form-data:
             schema:
               $ref: '#/components/schemas/Body_send_agent_message_with_attachment_stream_api_agent_sessions__session_id__messages_attachment_stream_post'
+      responses:
+        '200':
+          description: Server-sent events containing Agent progress and output
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/agent/sessions/{session_id}/messages/attachments/stream:
+    post:
+      tags:
+      - agent
+      summary: Send Agent Message With Attachments Stream
+      operationId: send_agent_message_with_attachments_stream_api_agent_sessions__session_id__messages_attachments_stream_post
+      parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Session Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/Body_send_agent_message_with_attachments_stream_api_agent_sessions__session_id__messages_attachments_stream_post'
       responses:
         '200':
           description: Server-sent events containing Agent progress and output
@@ -1084,6 +1756,340 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/agent/batches:
+    get:
+      tags:
+      - agent-batches
+      summary: List Batch Plans
+      operationId: list_batch_plans_api_agent_batches_get
+      parameters:
+      - name: session_id
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Session Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+                title: Response List Batch Plans Api Agent Batches Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    post:
+      tags:
+      - agent-batches
+      summary: Create Plan
+      operationId: create_plan_api_agent_batches_post
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentBatchPlanCreate'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Create Plan Api Agent Batches Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/agent/batches/inspect:
+    post:
+      tags:
+      - agent-batches
+      summary: Inspect Batch Attachments
+      operationId: inspect_batch_attachments_api_agent_batches_inspect_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              additionalProperties: true
+              type: object
+              title: Payload
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Inspect Batch Attachments Api Agent Batches Inspect Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/agent/batches/{plan_id}:
+    get:
+      tags:
+      - agent-batches
+      summary: Get Plan
+      operationId: get_plan_api_agent_batches__plan_id__get
+      parameters:
+      - name: plan_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Plan Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Get Plan Api Agent Batches  Plan Id  Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    put:
+      tags:
+      - agent-batches
+      summary: Update Plan
+      operationId: update_plan_api_agent_batches__plan_id__put
+      parameters:
+      - name: plan_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Plan Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentBatchPlanUpdate'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Update Plan Api Agent Batches  Plan Id  Put
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/agent/batches/{plan_id}/approve:
+    post:
+      tags:
+      - agent-batches
+      summary: Approve Plan
+      operationId: approve_plan_api_agent_batches__plan_id__approve_post
+      parameters:
+      - name: plan_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Plan Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Approve Plan Api Agent Batches  Plan Id  Approve Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/agent/batches/{plan_id}/datasets:
+    post:
+      tags:
+      - agent-batches
+      summary: Create Plan Dataset Records
+      operationId: create_plan_dataset_records_api_agent_batches__plan_id__datasets_post
+      parameters:
+      - name: plan_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Plan Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Create Plan Dataset Records Api Agent Batches  Plan Id  Datasets Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/agent/batches/{plan_id}/execute:
+    post:
+      tags:
+      - agent-batches
+      summary: Execute Plan
+      operationId: execute_plan_api_agent_batches__plan_id__execute_post
+      parameters:
+      - name: plan_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Plan Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Execute Plan Api Agent Batches  Plan Id  Execute Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/agent/batches/{plan_id}/status:
+    get:
+      tags:
+      - agent-batches
+      summary: Get Plan Status
+      operationId: get_plan_status_api_agent_batches__plan_id__status_get
+      parameters:
+      - name: plan_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Plan Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Get Plan Status Api Agent Batches  Plan Id  Status Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/agent/batches/{plan_id}/retry:
+    post:
+      tags:
+      - agent-batches
+      summary: Retry Plan Items
+      operationId: retry_plan_items_api_agent_batches__plan_id__retry_post
+      parameters:
+      - name: plan_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Plan Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentBatchRetryRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Retry Plan Items Api Agent Batches  Plan Id  Retry Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/agent/batches/{plan_id}/cancel:
+    post:
+      tags:
+      - agent-batches
+      summary: Cancel Plan
+      operationId: cancel_plan_api_agent_batches__plan_id__cancel_post
+      parameters:
+      - name: plan_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Plan Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Cancel Plan Api Agent Batches  Plan Id  Cancel Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/data-ingestion/auto-scan/status:
     get:
       tags:
@@ -1148,6 +2154,81 @@ paths:
                 $ref: '#/components/schemas/HTTPValidationError'
       parameters:
       - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/auto-scan/runs:
+    get:
+      tags:
+      - auto-scan
+      summary: List Scan Runs
+      operationId: list_scan_runs_api_auto_scan_runs_get
+      parameters:
+      - name: job_id
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Job Id
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Status
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 100
+          title: Limit
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+                title: Response List Scan Runs Api Auto Scan Runs Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/auto-scan/runs/{scan_run_id}:
+    get:
+      tags:
+      - auto-scan
+      summary: Get Scan Run
+      operationId: get_scan_run_api_auto_scan_runs__scan_run_id__get
+      parameters:
+      - name: scan_run_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Scan Run Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Get Scan Run Api Auto Scan Runs  Scan Run Id  Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/data-ingestion/auto-scan/jobs/{job_id}:
     get:
       tags:
@@ -1253,6 +2334,20 @@ paths:
         schema:
           type: string
           title: Job Id
+      - name: drain
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: Drain
+      - name: wait
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: true
+          title: Wait
       - $ref: '#/components/parameters/DataIngestionSpace'
       responses:
         '200':
@@ -1296,6 +2391,32 @@ paths:
             schema:
               $ref: '#/components/schemas/DataSpaceCreate'
         required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DataSpaceOut'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/spaces/{space_id}/default:
+    put:
+      tags:
+      - data-spaces
+      summary: Set Default Data Space
+      operationId: set_default_data_space_api_spaces__space_id__default_put
+      parameters:
+      - name: space_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Space Id
       responses:
         '200':
           description: Successful Response
@@ -1365,6 +2486,1817 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/sources/{source_id}:
+    get:
+      tags:
+      - source-routes
+      summary: Get Source
+      operationId: get_source_api_sources__source_id__get
+      parameters:
+      - name: source_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Source Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Get Source Api Sources  Source Id  Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    put:
+      summary: Update Source
+      operationId: update_source_api_sources__source_id__put
+      parameters:
+      - name: source_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Source Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DataSourceUpdate'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Update Source Api Sources  Source Id  Put
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    delete:
+      summary: Delete Source
+      operationId: delete_source_api_sources__source_id__delete
+      parameters:
+      - name: source_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Source Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '204':
+          description: Successful Response
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/sources/{source_id}/catalog:
+    get:
+      tags:
+      - source-routes
+      summary: Source Catalog
+      operationId: source_catalog_api_sources__source_id__catalog_get
+      parameters:
+      - name: source_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Source Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Source Catalog Api Sources  Source Id  Catalog Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/sources/{source_id}/tables:
+    get:
+      tags:
+      - source-routes
+      summary: Source Tables
+      operationId: source_tables_api_sources__source_id__tables_get
+      parameters:
+      - name: source_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Source Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Source Tables Api Sources  Source Id  Tables Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/source-routes:
+    get:
+      tags:
+      - source-routes
+      summary: List Source Routes
+      operationId: list_source_routes_api_source_routes_get
+      parameters:
+      - name: source_id
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Source Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+                title: Response List Source Routes Api Source Routes Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    post:
+      tags:
+      - source-routes
+      summary: Create Routes
+      operationId: create_routes_api_source_routes_post
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SourceRouteBatchCreate'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+                title: Response Create Routes Api Source Routes Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/source-routes/plan:
+    post:
+      tags:
+      - source-routes
+      summary: Plan Routes
+      operationId: plan_routes_api_source_routes_plan_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SourceRoutePlanRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Plan Routes Api Source Routes Plan Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/source-routes/{route_id}:
+    delete:
+      tags:
+      - source-routes
+      summary: Delete Route
+      operationId: delete_route_api_source_routes__route_id__delete
+      parameters:
+      - name: route_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Route Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '204':
+          description: Successful Response
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/sources/{source_id}/ingestion-plan:
+    post:
+      tags:
+      - source-routes
+      summary: Plan Source Ingestion
+      operationId: plan_source_ingestion_api_sources__source_id__ingestion_plan_post
+      parameters:
+      - name: source_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Source Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Plan Source Ingestion Api Sources  Source Id  Ingestion Plan Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/status:
+    get:
+      tags:
+      - report-graph
+      summary: Status
+      operationId: status_api_report_graph_status_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Status Api Report Graph Status Get
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/report-graph/capabilities:
+    get:
+      tags:
+      - report-graph
+      summary: Capabilities
+      operationId: capabilities_api_report_graph_capabilities_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Capabilities Api Report Graph Capabilities Get
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/report-graph/rules:
+    get:
+      tags:
+      - report-graph
+      summary: Rules
+      operationId: rules_api_report_graph_rules_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Rules Api Report Graph Rules Get
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+    post:
+      tags:
+      - report-graph
+      summary: Upload Rule
+      operationId: upload_rule_api_report_graph_rules_post
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/Body_upload_rule_api_report_graph_rules_post'
+        required: true
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Upload Rule Api Report Graph Rules Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/report-graph/rules/{profile_id}:
+    delete:
+      tags:
+      - report-graph
+      summary: Remove Rule
+      operationId: remove_rule_api_report_graph_rules__profile_id__delete
+      parameters:
+      - name: profile_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Profile Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '204':
+          description: Successful Response
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/reports:
+    post:
+      tags:
+      - report-graph
+      summary: Ingest Report
+      operationId: ingest_report_api_report_graph_reports_post
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/Body_ingest_report_api_report_graph_reports_post'
+      responses:
+        '202':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Ingest Report Api Report Graph Reports Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+    get:
+      tags:
+      - report-graph
+      summary: Reports
+      operationId: reports_api_report_graph_reports_get
+      parameters:
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+          title: Page
+      - name: page_size
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 200
+          minimum: 1
+          default: 20
+          title: Page Size
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Q
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Status
+      - name: report_type
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Report Type
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Reports Api Report Graph Reports Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/runs/{run_id}/retry:
+    post:
+      tags:
+      - report-graph
+      summary: Retry Run
+      operationId: retry_run_api_report_graph_runs__run_id__retry_post
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Run Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Retry Run Api Report Graph Runs  Run Id  Retry Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/reports/{report_id}:
+    get:
+      tags:
+      - report-graph
+      summary: Report
+      operationId: report_api_report_graph_reports__report_id__get
+      parameters:
+      - name: report_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Report Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Report Api Report Graph Reports  Report Id  Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    delete:
+      tags:
+      - report-graph
+      summary: Delete report and extraction results
+      description: >-
+        Deletes the report, source file, extraction runs, chunks, evidence,
+        report-owned facts, review records, and graph projection documents.
+        Facts and entities still referenced by another report are retained.
+      operationId: remove_report_api_report_graph_reports__report_id__delete
+      parameters:
+      - name: report_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Report Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Deletion summary
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Report deletion summary
+        '404':
+          description: Report not found
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/reports/{report_id}/timeline:
+    get:
+      tags:
+      - report-graph
+      summary: Report Timeline
+      operationId: report_timeline_api_report_graph_reports__report_id__timeline_get
+      parameters:
+      - name: report_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Report Id
+      - name: start_at
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Start At
+      - name: end_at
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: End At
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Report Timeline Api Report Graph Reports  Report Id  Timeline Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/reports/{report_id}/source:
+    get:
+      tags:
+      - report-graph
+      summary: Report Source
+      operationId: report_source_api_report_graph_reports__report_id__source_get
+      parameters:
+      - name: report_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Report Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/reports/{report_id}/runs/compare:
+    get:
+      tags:
+      - report-graph
+      summary: Compare Runs
+      operationId: compare_runs_api_report_graph_reports__report_id__runs_compare_get
+      parameters:
+      - name: report_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Report Id
+      - name: left_run_id
+        in: query
+        required: true
+        schema:
+          type: string
+          title: Left Run Id
+      - name: right_run_id
+        in: query
+        required: true
+        schema:
+          type: string
+          title: Right Run Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Compare Runs Api Report Graph Reports  Report Id  Runs Compare Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/reports/{report_id}/acl:
+    get:
+      tags:
+      - report-graph
+      summary: Get Report Acl
+      operationId: get_report_acl_api_report_graph_reports__report_id__acl_get
+      parameters:
+      - name: report_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Report Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Get Report Acl Api Report Graph Reports  Report Id  Acl Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    put:
+      tags:
+      - report-graph
+      summary: Put Report Acl
+      operationId: put_report_acl_api_report_graph_reports__report_id__acl_put
+      parameters:
+      - name: report_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Report Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReportAclRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Put Report Acl Api Report Graph Reports  Report Id  Acl Put
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/timeline:
+    get:
+      tags:
+      - report-graph
+      summary: Global Timeline
+      operationId: global_timeline_api_report_graph_timeline_get
+      parameters:
+      - name: start_at
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Start At
+      - name: end_at
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: End At
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Global Timeline Api Report Graph Timeline Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/entities:
+    get:
+      tags:
+      - report-graph
+      summary: Entities
+      operationId: entities_api_report_graph_entities_get
+      parameters:
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+          title: Page
+      - name: page_size
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 200
+          minimum: 1
+          default: 20
+          title: Page Size
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Q
+      - name: entity_type
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Entity Type
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Status
+      - name: report_id
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Report Id
+      - name: include_attributes
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: Include Attributes
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Entities Api Report Graph Entities Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/entities/{entity_id}:
+    get:
+      tags:
+      - report-graph
+      summary: Entity
+      operationId: entity_api_report_graph_entities__entity_id__get
+      parameters:
+      - name: entity_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Entity Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Entity Api Report Graph Entities  Entity Id  Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/entities/{entity_id}/subgraph:
+    get:
+      tags:
+      - report-graph
+      summary: Entity Subgraph
+      operationId: entity_subgraph_api_report_graph_entities__entity_id__subgraph_get
+      parameters:
+      - name: entity_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Entity Id
+      - name: hops
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 3
+          minimum: 1
+          default: 1
+          title: Hops
+      - name: max_nodes
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 250
+          minimum: 1
+          default: 100
+          title: Max Nodes
+      - name: include_unreviewed
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: Include Unreviewed
+      - name: mode
+        in: query
+        required: false
+        schema:
+          type: string
+          pattern: ^(canonical|evidence)$
+          default: canonical
+          title: Mode
+      - name: relation_types
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Relation Types
+      - name: start_at
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Start At
+      - name: end_at
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: End At
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Entity Subgraph Api Report Graph Entities  Entity Id  Subgraph Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/entities/merge:
+    post:
+      tags:
+      - report-graph
+      summary: Merge
+      operationId: merge_api_report_graph_entities_merge_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EntityMergeRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Merge Api Report Graph Entities Merge Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/report-graph/entities/split:
+    post:
+      tags:
+      - report-graph
+      summary: Split
+      operationId: split_api_report_graph_entities_split_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EntitySplitRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Split Api Report Graph Entities Split Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/report-graph/assertions:
+    get:
+      tags:
+      - report-graph
+      summary: Assertions
+      operationId: assertions_api_report_graph_assertions_get
+      parameters:
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+          title: Page
+      - name: page_size
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 200
+          minimum: 1
+          default: 20
+          title: Page Size
+      - name: predicate
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Predicate
+      - name: subject_entity_id
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Subject Entity Id
+      - name: object_entity_id
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Object Entity Id
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Status
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Q
+      - name: start_at
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Start At
+      - name: end_at
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: End At
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Assertions Api Report Graph Assertions Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/assertions/{assertion_id}:
+    get:
+      tags:
+      - report-graph
+      summary: Assertion
+      operationId: assertion_api_report_graph_assertions__assertion_id__get
+      parameters:
+      - name: assertion_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Assertion Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Assertion Api Report Graph Assertions  Assertion Id  Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/events:
+    get:
+      tags:
+      - report-graph
+      summary: Events
+      operationId: events_api_report_graph_events_get
+      parameters:
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+          title: Page
+      - name: page_size
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 200
+          minimum: 1
+          default: 20
+          title: Page Size
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Q
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Status
+      - name: start_at
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Start At
+      - name: end_at
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: End At
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Events Api Report Graph Events Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/events/{event_id}:
+    get:
+      tags:
+      - report-graph
+      summary: Event
+      operationId: event_api_report_graph_events__event_id__get
+      parameters:
+      - name: event_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Event Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Event Api Report Graph Events  Event Id  Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/evidence/{evidence_id}:
+    get:
+      tags:
+      - report-graph
+      summary: Evidence
+      operationId: evidence_api_report_graph_evidence__evidence_id__get
+      parameters:
+      - name: evidence_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Evidence Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Evidence Api Report Graph Evidence  Evidence Id  Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/reviews:
+    post:
+      tags:
+      - report-graph
+      summary: Review
+      operationId: review_api_report_graph_reviews_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Review Api Report Graph Reviews Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/report-graph/hard-cases:
+    get:
+      tags:
+      - report-graph
+      summary: Hard Cases
+      operationId: hard_cases_api_report_graph_hard_cases_get
+      parameters:
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Status
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+          title: Page
+      - name: page_size
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 200
+          minimum: 1
+          default: 20
+          title: Page Size
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Hard Cases Api Report Graph Hard Cases Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    post:
+      tags:
+      - report-graph
+      summary: Add Hard Case
+      operationId: add_hard_case_api_report_graph_hard_cases_post
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HardCaseRequest'
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Add Hard Case Api Report Graph Hard Cases Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/report-graph/hard-cases/{hard_case_id}/resolve:
+    post:
+      tags:
+      - report-graph
+      summary: Close Hard Case
+      operationId: close_hard_case_api_report_graph_hard_cases__hard_case_id__resolve_post
+      parameters:
+      - name: hard_case_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Hard Case Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Close Hard Case Api Report Graph Hard Cases  Hard Case Id  Resolve Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/terms:
+    get:
+      tags:
+      - report-graph
+      summary: Terms
+      operationId: terms_api_report_graph_terms_get
+      parameters:
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Q
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+          title: Page
+      - name: page_size
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 200
+          minimum: 1
+          default: 50
+          title: Page Size
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Terms Api Report Graph Terms Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    post:
+      tags:
+      - report-graph
+      summary: Create Term Entry
+      operationId: create_term_entry_api_report_graph_terms_post
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LexiconEntryInput'
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Create Term Entry Api Report Graph Terms Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/report-graph/terms/{term_id}:
+    put:
+      tags:
+      - report-graph
+      summary: Update Term Entry
+      operationId: update_term_entry_api_report_graph_terms__term_id__put
+      parameters:
+      - name: term_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Term Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LexiconEntryInput'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Update Term Entry Api Report Graph Terms  Term Id  Put
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/sync:
+    get:
+      tags:
+      - report-graph
+      summary: Sync
+      operationId: sync_api_report_graph_sync_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Sync Api Report Graph Sync Get
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/report-graph/sync/dead-letters:
+    get:
+      tags:
+      - report-graph
+      summary: Dead Letters
+      operationId: dead_letters_api_report_graph_sync_dead_letters_get
+      parameters:
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+          title: Page
+      - name: page_size
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 200
+          minimum: 1
+          default: 20
+          title: Page Size
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Dead Letters Api Report Graph Sync Dead Letters Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/sync/process:
+    post:
+      tags:
+      - report-graph
+      summary: Process Sync
+      operationId: process_sync_api_report_graph_sync_process_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OutboxProcessRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Process Sync Api Report Graph Sync Process Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/report-graph/sync/dead-letters/{dead_letter_id}/replay:
+    post:
+      tags:
+      - report-graph
+      summary: Replay
+      operationId: replay_api_report_graph_sync_dead_letters__dead_letter_id__replay_post
+      parameters:
+      - name: dead_letter_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Dead Letter Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Replay Api Report Graph Sync Dead Letters  Dead Letter Id  Replay Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/sync/reconcile:
+    post:
+      tags:
+      - report-graph
+      summary: Reconcile
+      operationId: reconcile_api_report_graph_sync_reconcile_post
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Reconcile Api Report Graph Sync Reconcile Post
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/report-graph/sync/rebuild:
+    post:
+      tags:
+      - report-graph
+      summary: Rebuild
+      operationId: rebuild_api_report_graph_sync_rebuild_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RebuildRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Rebuild Api Report Graph Sync Rebuild Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/report-graph/sync/projection-versions/{projection_id}/activate:
+    post:
+      tags:
+      - report-graph
+      summary: Activate Projection
+      operationId: activate_projection_api_report_graph_sync_projection_versions__projection_id__activate_post
+      parameters:
+      - name: projection_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Projection Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Activate Projection Api Report Graph Sync Projection Versions  Projection
+                  Id  Activate Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/report-graph/evaluation:
+    get:
+      tags:
+      - report-graph
+      summary: Evaluation Status
+      operationId: evaluation_status_api_report_graph_evaluation_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Evaluation Status Api Report Graph Evaluation Get
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/report-graph/evaluation/run:
+    post:
+      tags:
+      - report-graph
+      summary: Run Quality Evaluation
+      operationId: run_quality_evaluation_api_report_graph_evaluation_run_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EvaluationRunRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Run Quality Evaluation Api Report Graph Evaluation Run Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/report-graph/audit:
+    get:
+      tags:
+      - report-graph
+      summary: Audit Logs
+      operationId: audit_logs_api_report_graph_audit_get
+      parameters:
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+          title: Page
+      - name: page_size
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 200
+          minimum: 1
+          default: 20
+          title: Page Size
+      - name: action
+        in: query
+        required: false
+        schema:
+          type: string
+          default: ''
+          title: Action
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Audit Logs Api Report Graph Audit Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/data-ingestion/health:
     get:
       summary: Health
@@ -1379,6 +4311,24 @@ paths:
                   type: string
                 type: object
                 title: Response Health Api Health Get
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/internal-tables:
+    get:
+      summary: Internal Tables
+      operationId: internal_tables_api_internal_tables_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties:
+                  items:
+                    type: string
+                  type: array
+                type: object
+                title: Response Internal Tables Api Internal Tables Get
       parameters:
       - $ref: '#/components/parameters/DataIngestionSpace'
   /api/data-ingestion/storage/info:
@@ -1400,32 +4350,58 @@ paths:
     get:
       summary: Agent Manifest
       operationId: agent_manifest_api_agent_manifest_get
+      parameters:
+      - name: agent_key
+        in: query
+        required: false
+        schema:
+          type: string
+          default: marine-data-ingestion-agent
+          title: Agent Key
+      - $ref: '#/components/parameters/DataIngestionSpace'
       responses:
         '200':
           description: Successful Response
           content:
             application/json:
               schema:
-                additionalProperties: true
                 type: object
+                additionalProperties: true
                 title: Response Agent Manifest Api Agent Manifest Get
-      parameters:
-      - $ref: '#/components/parameters/DataIngestionSpace'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/data-ingestion/agent/skill:
     get:
       summary: Agent Skill
       operationId: agent_skill_api_agent_skill_get
+      parameters:
+      - name: agent_key
+        in: query
+        required: false
+        schema:
+          type: string
+          default: marine-data-ingestion-agent
+          title: Agent Key
+      - $ref: '#/components/parameters/DataIngestionSpace'
       responses:
         '200':
           description: Successful Response
           content:
             application/json:
               schema:
-                additionalProperties: true
                 type: object
+                additionalProperties: true
                 title: Response Agent Skill Api Agent Skill Get
-      parameters:
-      - $ref: '#/components/parameters/DataIngestionSpace'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/data-ingestion/overview:
     get:
       summary: Overview
@@ -1495,6 +4471,65 @@ paths:
                 $ref: '#/components/schemas/HTTPValidationError'
       parameters:
       - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/datasets/resolve:
+    get:
+      summary: Resolve Dataset
+      operationId: resolve_dataset_api_datasets_resolve_get
+      parameters:
+      - name: ref
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          title: Ref
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DatasetResolveOut'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/datasets/validate-name:
+    get:
+      summary: Validate Dataset Name
+      operationId: validate_dataset_name_api_datasets_validate_name_get
+      parameters:
+      - name: name
+        in: query
+        required: true
+        schema:
+          type: string
+          title: Name
+      - name: dataset_id
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Dataset Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DatasetNameValidationOut'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /api/data-ingestion/datasets/{dataset_id}:
     put:
       summary: Update Dataset
@@ -1999,59 +5034,6 @@ paths:
                 $ref: '#/components/schemas/HTTPValidationError'
       parameters:
       - $ref: '#/components/parameters/DataIngestionSpace'
-  /api/data-ingestion/sources/{source_id}:
-    put:
-      summary: Update Source
-      operationId: update_source_api_sources__source_id__put
-      parameters:
-      - name: source_id
-        in: path
-        required: true
-        schema:
-          type: string
-          title: Source Id
-      - $ref: '#/components/parameters/DataIngestionSpace'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/DataSourceUpdate'
-      responses:
-        '200':
-          description: Successful Response
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
-                title: Response Update Source Api Sources  Source Id  Put
-        '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
-    delete:
-      summary: Delete Source
-      operationId: delete_source_api_sources__source_id__delete
-      parameters:
-      - name: source_id
-        in: path
-        required: true
-        schema:
-          type: string
-          title: Source Id
-      - $ref: '#/components/parameters/DataIngestionSpace'
-      responses:
-        '204':
-          description: Successful Response
-        '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
   /api/data-ingestion/sources/{source_id}/test:
     post:
       summary: Test Source
@@ -2278,6 +5260,33 @@ paths:
                 $ref: '#/components/schemas/HTTPValidationError'
       parameters:
       - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/runs/excel-sheets:
+    post:
+      summary: Create Excel Sheet Runs
+      operationId: create_excel_sheet_runs_api_runs_excel_sheets_post
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/Body_create_excel_sheet_runs_api_runs_excel_sheets_post'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Create Excel Sheet Runs Api Runs Excel Sheets Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
   /api/data-ingestion/runs/{run_id}/retry:
     post:
       summary: Retry Run
@@ -2341,6 +5350,14 @@ paths:
           - type: string
           - type: 'null'
           title: Q
+      - name: run_id
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Run Id
       - $ref: '#/components/parameters/DataIngestionSpace'
       responses:
         '200':
@@ -2415,6 +5432,54 @@ components:
           default: ''
       type: object
       title: AgentApprovalRequest
+    AgentBatchPlanCreate:
+      properties:
+        data_space_id:
+          type: string
+          title: Data Space Id
+          default: ''
+        attachment_ids:
+          items:
+            type: string
+          type: array
+          maxItems: 500
+          minItems: 1
+          title: Attachment Ids
+        groups:
+          items:
+            $ref: '#/components/schemas/BatchGroupSpec'
+          type: array
+          maxItems: 50
+          minItems: 1
+          title: Groups
+      type: object
+      required:
+      - attachment_ids
+      - groups
+      title: AgentBatchPlanCreate
+    AgentBatchPlanUpdate:
+      properties:
+        groups:
+          items:
+            $ref: '#/components/schemas/BatchGroupPatch'
+          type: array
+          maxItems: 50
+          minItems: 1
+          title: Groups
+      type: object
+      required:
+      - groups
+      title: AgentBatchPlanUpdate
+    AgentBatchRetryRequest:
+      properties:
+        item_ids:
+          items:
+            type: string
+          type: array
+          maxItems: 500
+          title: Item Ids
+      type: object
+      title: AgentBatchRetryRequest
     AgentMemoryCreate:
       properties:
         key:
@@ -2438,6 +5503,11 @@ components:
           type: string
           title: Title
           default: 新会话
+        agent_key:
+          type: string
+          pattern: ^(marine-data-ingestion-agent|marine-message-graph-agent)$
+          title: Agent Key
+          default: marine-data-ingestion-agent
       type: object
       title: AgentSessionCreate
     AgentTurnRequest:
@@ -2455,13 +5525,22 @@ components:
       properties:
         name:
           type: string
+          maxLength: 160
+          minLength: 1
           title: Name
         source_id:
           type: string
           title: Source Id
         dataset_id:
-          type: string
+          anyOf:
+          - type: string
+          - type: 'null'
           title: Dataset Id
+        routing_mode:
+          type: string
+          pattern: ^(single|routes)$
+          title: Routing Mode
+          default: single
         template_code:
           type: string
           title: Template Code
@@ -2515,7 +5594,6 @@ components:
       required:
       - name
       - source_id
-      - dataset_id
       - scan_type
       title: AutoScanJobCreate
     AutoScanJobUpdate:
@@ -2523,6 +5601,8 @@ components:
         name:
           anyOf:
           - type: string
+            maxLength: 160
+            minLength: 1
           - type: 'null'
           title: Name
         dataset_id:
@@ -2530,6 +5610,12 @@ components:
           - type: string
           - type: 'null'
           title: Dataset Id
+        routing_mode:
+          anyOf:
+          - type: string
+            pattern: ^(single|routes)$
+          - type: 'null'
+          title: Routing Mode
         template_code:
           anyOf:
           - type: string
@@ -2590,6 +5676,80 @@ components:
           title: Enabled
       type: object
       title: AutoScanJobUpdate
+    BatchGroupPatch:
+      properties:
+        group_id:
+          type: string
+          title: Group Id
+        dataset_ref:
+          type: string
+          title: Dataset Ref
+          default: ''
+        target_dataset_id:
+          type: string
+          title: Target Dataset Id
+          default: ''
+        target_dataset_name:
+          type: string
+          title: Target Dataset Name
+          default: ''
+        dataset_action:
+          anyOf:
+          - type: string
+            pattern: ^(use_existing|create_dataset|derive_excel_sheet_datasets|skip)$
+          - type: 'null'
+          title: Dataset Action
+        dataset_create_spec:
+          anyOf:
+          - $ref: '#/components/schemas/DatasetCreateSpec'
+          - type: 'null'
+      type: object
+      required:
+      - group_id
+      title: BatchGroupPatch
+    BatchGroupSpec:
+      properties:
+        data_type_group:
+          type: string
+          pattern: ^(tabular_group|document_group|media_group)$
+          title: Data Type Group
+        template_code:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Template Code
+        attachment_ids:
+          items:
+            type: string
+          type: array
+          maxItems: 500
+          minItems: 1
+          title: Attachment Ids
+        dataset_ref:
+          type: string
+          title: Dataset Ref
+          default: ''
+        target_dataset_id:
+          type: string
+          title: Target Dataset Id
+          default: ''
+        target_dataset_name:
+          type: string
+          title: Target Dataset Name
+          default: ''
+        dataset_action:
+          type: string
+          pattern: ^(use_existing|create_dataset|derive_excel_sheet_datasets|skip)$
+          title: Dataset Action
+          default: use_existing
+        dataset_create_spec:
+          $ref: '#/components/schemas/DatasetCreateSpec'
+      type: object
+      required:
+      - data_type_group
+      - template_code
+      - attachment_ids
+      title: BatchGroupSpec
     Body_create_dataset_api_datasets_post:
       properties:
         name:
@@ -2606,15 +5766,50 @@ components:
         storage_mode:
           type: string
           title: Storage Mode
-          default: auto
+          default: dedicated
         upsert_keys:
           type: string
           title: Upsert Keys
+          default: ''
+        source_metadata:
+          type: string
+          title: Source Metadata
           default: ''
       type: object
       required:
       - name
       title: Body_create_dataset_api_datasets_post
+    Body_create_excel_sheet_runs_api_runs_excel_sheets_post:
+      properties:
+        file:
+          type: string
+          contentMediaType: application/octet-stream
+          title: File
+        dataset_id:
+          type: string
+          title: Dataset Id
+        template_code:
+          type: string
+          title: Template Code
+          default: tabular_standard
+        source_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Source Id
+        sheet_names:
+          type: string
+          title: Sheet Names
+          default: '[]'
+        sheet_plans:
+          type: string
+          title: Sheet Plans
+          default: ''
+      type: object
+      required:
+      - file
+      - dataset_id
+      title: Body_create_excel_sheet_runs_api_runs_excel_sheets_post
     Body_create_run_api_runs_post:
       properties:
         file:
@@ -2633,17 +5828,107 @@ components:
           - type: string
           - type: 'null'
           title: Source Id
+        parse_plan:
+          type: string
+          title: Parse Plan
+          default: ''
       type: object
       required:
       - file
       - dataset_id
       title: Body_create_run_api_runs_post
+    Body_ingest_report_api_report_graph_reports_post:
+      properties:
+        file:
+          type: string
+          contentMediaType: application/octet-stream
+          title: File
+        title:
+          type: string
+          title: Title
+          default: ''
+        report_type:
+          type: string
+          title: Report Type
+          default: report
+        issuer:
+          type: string
+          title: Issuer
+          default: ''
+        receiver:
+          type: string
+          title: Receiver
+          default: ''
+        issued_at:
+          type: string
+          title: Issued At
+          default: ''
+        received_at:
+          type: string
+          title: Received At
+          default: ''
+        classification:
+          type: string
+          title: Classification
+          default: internal
+        security_scope:
+          type: string
+          title: Security Scope
+          default: default
+        timezone:
+          type: string
+          title: Timezone
+          default: Asia/Shanghai
+        extraction_mode:
+          type: string
+          title: Extraction Mode
+          default: auto
+        model_id:
+          type: string
+          title: Model Id
+          default: ''
+        model_name:
+          type: string
+          title: Model Name
+          default: ''
+        rule_profile_id:
+          type: string
+          title: Rule Profile Id
+          default: ''
+        model_version:
+          type: string
+          title: Model Version
+          default: rules-report-extractor-v2
+        prompt_version:
+          type: string
+          title: Prompt Version
+          default: report-graph-prompt-v1
+        lexicon_version:
+          type: string
+          title: Lexicon Version
+          default: report-graph-lexicon-v1
+        ontology_version:
+          type: string
+          title: Ontology Version
+          default: report-graph-ontology-v1
+        wait:
+          type: boolean
+          title: Wait
+          default: false
+      type: object
+      required:
+      - file
+      title: Body_ingest_report_api_report_graph_reports_post
     Body_inspect_upload_api_uploads_inspect_post:
       properties:
         file:
           type: string
           contentMediaType: application/octet-stream
           title: File
+        sheet_plans:
+          type: string
+          title: Sheet Plans
+          default: ''
       type: object
       required:
       - file
@@ -2676,6 +5961,52 @@ components:
       required:
       - file
       title: Body_send_agent_message_with_attachment_stream_api_agent_sessions__session_id__messages_attachment_stream_post
+    Body_send_agent_message_with_attachments_api_agent_sessions__session_id__messages_attachments_post:
+      properties:
+        files:
+          items:
+            type: string
+            contentMediaType: application/octet-stream
+          type: array
+          title: Files
+        content:
+          type: string
+          title: Content
+          default: ''
+      type: object
+      required:
+      - files
+      title: Body_send_agent_message_with_attachments_api_agent_sessions__session_id__messages_attachments_post
+    Body_send_agent_message_with_attachments_stream_api_agent_sessions__session_id__messages_attachments_stream_post:
+      properties:
+        files:
+          items:
+            type: string
+            contentMediaType: application/octet-stream
+          type: array
+          title: Files
+        content:
+          type: string
+          title: Content
+          default: ''
+      type: object
+      required:
+      - files
+      title: Body_send_agent_message_with_attachments_stream_api_agent_sessions__session_id__messages_attachments_stream_post
+    Body_upload_rule_api_report_graph_rules_post:
+      properties:
+        file:
+          type: string
+          contentMediaType: application/octet-stream
+          title: File
+        name:
+          type: string
+          title: Name
+          default: ''
+      type: object
+      required:
+      - file
+      title: Body_upload_rule_api_report_graph_rules_post
     ControlDatabaseBootstrapRequest:
       properties:
         database_url:
@@ -2750,6 +6081,8 @@ components:
       properties:
         name:
           type: string
+          maxLength: 120
+          minLength: 1
           title: Name
         source_type:
           type: string
@@ -2759,7 +6092,6 @@ components:
           additionalProperties: true
           type: object
           title: Config
-          default: {}
       type: object
       required:
       - name
@@ -2769,6 +6101,8 @@ components:
         name:
           anyOf:
           - type: string
+            maxLength: 120
+            minLength: 1
           - type: 'null'
           title: Name
         source_type:
@@ -2867,6 +6201,40 @@ components:
           default: ''
       type: object
       title: DatabaseCatalogRequest
+    DatasetCreateSpec:
+      properties:
+        name:
+          type: string
+          maxLength: 120
+          title: Name
+          default: ''
+        description:
+          type: string
+          maxLength: 4000
+          title: Description
+          default: ''
+        data_type:
+          type: string
+          maxLength: 32
+          title: Data Type
+          default: mixed
+        upsert_keys:
+          items:
+            type: string
+          type: array
+          maxItems: 100
+          title: Upsert Keys
+        storage_mode:
+          type: string
+          title: Storage Mode
+          default: dedicated
+        allow_mixed_data_types:
+          type: boolean
+          title: Allow Mixed Data Types
+          default: true
+      additionalProperties: true
+      type: object
+      title: DatasetCreateSpec
     DatasetFieldSchema:
       properties:
         name:
@@ -2901,6 +6269,36 @@ components:
       - sample_values
       - primary_key
       title: DatasetFieldSchema
+    DatasetNameValidationOut:
+      properties:
+        name:
+          type: string
+          title: Name
+        normalized_name:
+          type: string
+          title: Normalized Name
+        valid:
+          type: boolean
+          title: Valid
+        available:
+          type: boolean
+          title: Available
+        conflict_dataset_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Conflict Dataset Id
+        conflict_dataset_name:
+          type: string
+          title: Conflict Dataset Name
+          default: ''
+      type: object
+      required:
+      - name
+      - normalized_name
+      - valid
+      - available
+      title: DatasetNameValidationOut
     DatasetOut:
       properties:
         id:
@@ -2909,6 +6307,9 @@ components:
         name:
           type: string
           title: Name
+        name_normalized:
+          type: string
+          title: Name Normalized
         slug:
           type: string
           title: Slug
@@ -2929,6 +6330,12 @@ components:
             type: string
           type: array
           title: Upsert Keys
+        source_metadata:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          title: Source Metadata
         physical_table:
           type: string
           title: Physical Table
@@ -2938,6 +6345,10 @@ components:
         record_count:
           type: integer
           title: Record Count
+        publication_status:
+          type: string
+          title: Publication Status
+          default: not_published
         last_ingested_at:
           anyOf:
           - type: string
@@ -2952,6 +6363,7 @@ components:
       required:
       - id
       - name
+      - name_normalized
       - slug
       - description
       - data_type
@@ -3045,6 +6457,28 @@ components:
       - stable_record_id
       - created_at
       title: DatasetRecordOut
+    DatasetResolveOut:
+      properties:
+        status:
+          type: string
+          title: Status
+        match:
+          type: string
+          title: Match
+          default: ''
+        dataset:
+          anyOf:
+          - $ref: '#/components/schemas/DatasetOut'
+          - type: 'null'
+        candidates:
+          items:
+            $ref: '#/components/schemas/DatasetOut'
+          type: array
+          title: Candidates
+      type: object
+      required:
+      - status
+      title: DatasetResolveOut
     DatasetSchemaOut:
       properties:
         schema_version:
@@ -3107,6 +6541,121 @@ components:
           title: Upsert Keys
       type: object
       title: DatasetUpdate
+    EntityMergeRequest:
+      properties:
+        source_entity_id:
+          type: string
+          maxLength: 32
+          minLength: 1
+          title: Source Entity Id
+        target_entity_id:
+          type: string
+          maxLength: 32
+          minLength: 1
+          title: Target Entity Id
+        reason:
+          type: string
+          maxLength: 4000
+          title: Reason
+          default: ''
+        redirection_alias:
+          type: string
+          maxLength: 500
+          title: Redirection Alias
+          default: ''
+      additionalProperties: false
+      type: object
+      required:
+      - source_entity_id
+      - target_entity_id
+      title: EntityMergeRequest
+    EntitySplitRequest:
+      properties:
+        source_entity_id:
+          type: string
+          title: Source Entity Id
+        mention_ids:
+          items:
+            type: string
+          type: array
+          maxItems: 500
+          minItems: 1
+          title: Mention Ids
+        canonical_name:
+          type: string
+          maxLength: 500
+          minLength: 1
+          title: Canonical Name
+        entity_type:
+          type: string
+          title: Entity Type
+        reason:
+          type: string
+          maxLength: 4000
+          title: Reason
+          default: ''
+      additionalProperties: false
+      type: object
+      required:
+      - source_entity_id
+      - mention_ids
+      - canonical_name
+      - entity_type
+      title: EntitySplitRequest
+    EvaluationRunRequest:
+      properties:
+        dataset_version:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Dataset Version
+        thresholds:
+          additionalProperties:
+            type: number
+          type: object
+          title: Thresholds
+        model_version:
+          type: string
+          maxLength: 120
+          title: Model Version
+          default: rules-report-extractor-v1
+        prompt_version:
+          type: string
+          maxLength: 120
+          title: Prompt Version
+          default: report-graph-prompt-v1
+        lexicon_version:
+          type: string
+          maxLength: 120
+          title: Lexicon Version
+          default: report-graph-lexicon-v1
+        ontology_version:
+          type: string
+          maxLength: 120
+          title: Ontology Version
+          default: report-graph-ontology-v1
+        extraction_mode:
+          type: string
+          enum:
+          - rules
+          - model
+          title: Extraction Mode
+          default: rules
+        model_id:
+          type: string
+          maxLength: 200
+          title: Model Id
+          default: ''
+        model_name:
+          type: string
+          maxLength: 200
+          title: Model Name
+          default: ''
+      additionalProperties: false
+      type: object
+      required:
+      - dataset_version
+      title: EvaluationRunRequest
     HTTPValidationError:
       properties:
         detail:
@@ -3116,6 +6665,50 @@ components:
           title: Detail
       type: object
       title: HTTPValidationError
+    HardCaseRequest:
+      properties:
+        report_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Report Id
+        target_type:
+          type: string
+          enum:
+          - entity
+          - assertion
+          - event
+          - time
+          - lexicon
+          title: Target Type
+        target_id:
+          type: string
+          maxLength: 32
+          minLength: 1
+          title: Target Id
+        reason:
+          type: string
+          maxLength: 4000
+          minLength: 1
+          title: Reason
+        notes:
+          type: string
+          maxLength: 8000
+          title: Notes
+          default: ''
+        tags:
+          items:
+            type: string
+          type: array
+          maxItems: 50
+          title: Tags
+      additionalProperties: false
+      type: object
+      required:
+      - target_type
+      - target_id
+      - reason
+      title: HardCaseRequest
     InspectionOut:
       properties:
         filename:
@@ -3161,6 +6754,52 @@ components:
             $ref: '#/components/schemas/SheetPreview'
           type: array
           title: Sheets
+        header_mode:
+          type: string
+          title: Header Mode
+          default: auto
+        header_row:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Header Row
+        data_start_row:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Data Start Row
+        sheet_title:
+          type: string
+          title: Sheet Title
+          default: ''
+        preamble_text:
+          items:
+            type: string
+          type: array
+          title: Preamble Text
+        header_candidates:
+          items:
+            additionalProperties: true
+            type: object
+          type: array
+          title: Header Candidates
+        recommended_header_row:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Recommended Header Row
+        header_confidence:
+          type: number
+          title: Header Confidence
+          default: 0
+        requires_header_confirmation:
+          type: boolean
+          title: Requires Header Confirmation
+          default: false
+        parse_plan:
+          additionalProperties: true
+          type: object
+          title: Parse Plan
       type: object
       required:
       - filename
@@ -3174,6 +6813,685 @@ components:
       - metadata
       - warnings
       title: InspectionOut
+    InstanceDeleteOut:
+      properties:
+        deleted:
+          type: integer
+          title: Deleted
+        mounts_removed:
+          type: integer
+          title: Mounts Removed
+        media_cleanup_errors:
+          items:
+            type: string
+          type: array
+          title: Media Cleanup Errors
+      type: object
+      required:
+      - deleted
+      - mounts_removed
+      title: InstanceDeleteOut
+    InstanceDeleteRequest:
+      properties:
+        target_kn_id:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Target Kn Id
+        target_object_type_id:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Target Object Type Id
+        resource_id:
+          type: string
+          maxLength: 96
+          minLength: 1
+          title: Resource Id
+        instance_ids:
+          items:
+            type: string
+          type: array
+          maxItems: 200
+          minItems: 1
+          title: Instance Ids
+        target_instance_keys:
+          items:
+            additionalProperties: true
+            type: object
+          type: array
+          maxItems: 200
+          minItems: 1
+          title: Target Instance Keys
+      type: object
+      required:
+      - target_kn_id
+      - target_object_type_id
+      - resource_id
+      - instance_ids
+      - target_instance_keys
+      title: InstanceDeleteRequest
+    InstanceMountBatchCreate:
+      properties:
+        mounts:
+          items:
+            $ref: '#/components/schemas/InstanceMountCreate'
+          type: array
+          maxItems: 200
+          minItems: 1
+          title: Mounts
+      type: object
+      required:
+      - mounts
+      title: InstanceMountBatchCreate
+    InstanceMountBatchItemOut:
+      properties:
+        index:
+          type: integer
+          title: Index
+        mount:
+          anyOf:
+          - $ref: '#/components/schemas/InstanceMountOut'
+          - type: 'null'
+        error:
+          type: string
+          title: Error
+          default: ''
+      type: object
+      required:
+      - index
+      title: InstanceMountBatchItemOut
+    InstanceMountBatchOut:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/InstanceMountBatchItemOut'
+          type: array
+          title: Items
+        succeeded:
+          type: integer
+          title: Succeeded
+        failed:
+          type: integer
+          title: Failed
+      type: object
+      required:
+      - items
+      - succeeded
+      - failed
+      title: InstanceMountBatchOut
+    InstanceMountCreate:
+      properties:
+        source_space_id:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Source Space Id
+        source_space_name:
+          type: string
+          maxLength: 120
+          title: Source Space Name
+          default: ''
+        dataset_id:
+          type: string
+          maxLength: 32
+          minLength: 1
+          title: Dataset Id
+        dataset_name:
+          type: string
+          maxLength: 120
+          title: Dataset Name
+          default: ''
+        record_id:
+          type: string
+          maxLength: 32
+          minLength: 1
+          title: Record Id
+        stable_record_id:
+          type: string
+          maxLength: 96
+          minLength: 1
+          title: Stable Record Id
+        content_fingerprint:
+          type: string
+          maxLength: 96
+          title: Content Fingerprint
+          default: ''
+        run_id:
+          type: string
+          maxLength: 32
+          title: Run Id
+          default: ''
+        source_kind:
+          type: string
+          maxLength: 32
+          title: Source Kind
+          default: record
+        source_title:
+          type: string
+          maxLength: 255
+          title: Source Title
+          default: ''
+        source_object:
+          type: string
+          maxLength: 255
+          title: Source Object
+          default: ''
+        asset_path:
+          type: string
+          title: Asset Path
+          default: ''
+        media_type:
+          type: string
+          maxLength: 120
+          title: Media Type
+          default: ''
+        file_size:
+          type: integer
+          minimum: 0.0
+          title: File Size
+          default: 0
+        content_preview:
+          type: string
+          title: Content Preview
+          default: ''
+        source_locator:
+          additionalProperties: true
+          type: object
+          title: Source Locator
+        target_kn_id:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Target Kn Id
+        target_kn_name:
+          type: string
+          maxLength: 120
+          title: Target Kn Name
+          default: ''
+        target_object_type_id:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Target Object Type Id
+        target_object_type_name:
+          type: string
+          maxLength: 120
+          title: Target Object Type Name
+          default: ''
+        target_scope:
+          type: string
+          pattern: ^(object_type|instance)$
+          title: Target Scope
+          default: instance
+        target_instance_key:
+          additionalProperties: true
+          type: object
+          title: Target Instance Key
+        target_instance_display:
+          type: string
+          maxLength: 255
+          title: Target Instance Display
+          default: ''
+        mount_kind:
+          type: string
+          pattern: ^(evidence|supporting_data|source_attachment|reference)$
+          title: Mount Kind
+          default: evidence
+        origin:
+          type: string
+          pattern: ^(manual|auto|ai)$
+          title: Origin
+          default: manual
+        confidence:
+          type: number
+          maximum: 1.0
+          minimum: 0.0
+          title: Confidence
+          default: 1.0
+        reason:
+          type: string
+          title: Reason
+          default: ''
+      type: object
+      required:
+      - source_space_id
+      - dataset_id
+      - record_id
+      - stable_record_id
+      - target_kn_id
+      - target_object_type_id
+      title: InstanceMountCreate
+    InstanceMountOut:
+      properties:
+        id:
+          type: string
+          title: Id
+        source_space_id:
+          type: string
+          title: Source Space Id
+        source_space_name:
+          type: string
+          title: Source Space Name
+        dataset_id:
+          type: string
+          title: Dataset Id
+        dataset_name:
+          type: string
+          title: Dataset Name
+        record_id:
+          type: string
+          title: Record Id
+        stable_record_id:
+          type: string
+          title: Stable Record Id
+        content_fingerprint:
+          type: string
+          title: Content Fingerprint
+        run_id:
+          type: string
+          title: Run Id
+        source_kind:
+          type: string
+          title: Source Kind
+        source_title:
+          type: string
+          title: Source Title
+        source_object:
+          type: string
+          title: Source Object
+        asset_path:
+          type: string
+          title: Asset Path
+        media_type:
+          type: string
+          title: Media Type
+        file_size:
+          type: integer
+          title: File Size
+        content_preview:
+          type: string
+          title: Content Preview
+        target_kn_id:
+          type: string
+          title: Target Kn Id
+        target_kn_name:
+          type: string
+          title: Target Kn Name
+        target_object_type_id:
+          type: string
+          title: Target Object Type Id
+        target_object_type_name:
+          type: string
+          title: Target Object Type Name
+        target_scope:
+          type: string
+          title: Target Scope
+        target_instance_key:
+          additionalProperties: true
+          type: object
+          title: Target Instance Key
+        target_instance_uk:
+          type: string
+          title: Target Instance Uk
+        target_instance_display:
+          type: string
+          title: Target Instance Display
+        mount_kind:
+          type: string
+          title: Mount Kind
+        origin:
+          type: string
+          title: Origin
+        status:
+          type: string
+          title: Status
+        confidence:
+          type: number
+          title: Confidence
+        reason:
+          type: string
+          title: Reason
+        media_instance_id:
+          type: string
+          title: Media Instance Id
+        media_object_type_id:
+          type: string
+          title: Media Object Type Id
+        media_relation_type_id:
+          type: string
+          title: Media Relation Type Id
+        media_sync_status:
+          type: string
+          title: Media Sync Status
+        media_sync_error:
+          type: string
+          title: Media Sync Error
+        media_synced_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Media Synced At
+        created_by:
+          type: string
+          title: Created By
+        verified_by:
+          type: string
+          title: Verified By
+        created_at:
+          type: string
+          format: date-time
+          title: Created At
+        updated_at:
+          type: string
+          format: date-time
+          title: Updated At
+        source_count:
+          type: integer
+          title: Source Count
+        sources:
+          items:
+            $ref: '#/components/schemas/InstanceMountSourceOut'
+          type: array
+          title: Sources
+      type: object
+      required:
+      - id
+      - source_space_id
+      - source_space_name
+      - dataset_id
+      - dataset_name
+      - record_id
+      - stable_record_id
+      - content_fingerprint
+      - run_id
+      - source_kind
+      - source_title
+      - source_object
+      - asset_path
+      - media_type
+      - file_size
+      - content_preview
+      - target_kn_id
+      - target_kn_name
+      - target_object_type_id
+      - target_object_type_name
+      - target_scope
+      - target_instance_key
+      - target_instance_uk
+      - target_instance_display
+      - mount_kind
+      - origin
+      - status
+      - confidence
+      - reason
+      - media_instance_id
+      - media_object_type_id
+      - media_relation_type_id
+      - media_sync_status
+      - media_sync_error
+      - media_synced_at
+      - created_by
+      - verified_by
+      - created_at
+      - updated_at
+      - source_count
+      - sources
+      title: InstanceMountOut
+    InstanceMountPageOut:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/InstanceMountOut'
+          type: array
+          title: Items
+        total:
+          type: integer
+          title: Total
+        page:
+          type: integer
+          title: Page
+        page_size:
+          type: integer
+          title: Page Size
+      type: object
+      required:
+      - items
+      - total
+      - page
+      - page_size
+      title: InstanceMountPageOut
+    InstanceMountReconcileIssue:
+      properties:
+        mount_id:
+          type: string
+          title: Mount Id
+        status:
+          type: string
+          title: Status
+        message:
+          type: string
+          title: Message
+      type: object
+      required:
+      - mount_id
+      - status
+      - message
+      title: InstanceMountReconcileIssue
+    InstanceMountReconcileOut:
+      properties:
+        checked:
+          type: integer
+          title: Checked
+        active:
+          type: integer
+          title: Active
+        stale:
+          type: integer
+          title: Stale
+        orphaned:
+          type: integer
+          title: Orphaned
+        missing_asset:
+          type: integer
+          title: Missing Asset
+        skipped:
+          type: integer
+          title: Skipped
+        issues:
+          items:
+            $ref: '#/components/schemas/InstanceMountReconcileIssue'
+          type: array
+          title: Issues
+      type: object
+      required:
+      - checked
+      - active
+      - stale
+      - orphaned
+      - missing_asset
+      - skipped
+      title: InstanceMountReconcileOut
+    InstanceMountReconcileRequest:
+      properties:
+        mount_ids:
+          items:
+            type: string
+          type: array
+          maxItems: 500
+          minItems: 1
+          title: Mount Ids
+      type: object
+      required:
+      - mount_ids
+      title: InstanceMountReconcileRequest
+    InstanceMountSourceOut:
+      properties:
+        id:
+          type: string
+          title: Id
+        source_space_id:
+          type: string
+          title: Source Space Id
+        source_space_name:
+          type: string
+          title: Source Space Name
+        dataset_id:
+          type: string
+          title: Dataset Id
+        dataset_name:
+          type: string
+          title: Dataset Name
+        record_id:
+          type: string
+          title: Record Id
+        stable_record_id:
+          type: string
+          title: Stable Record Id
+        content_fingerprint:
+          type: string
+          title: Content Fingerprint
+        run_id:
+          type: string
+          title: Run Id
+        source_kind:
+          type: string
+          title: Source Kind
+        source_title:
+          type: string
+          title: Source Title
+        source_object:
+          type: string
+          title: Source Object
+        asset_path:
+          type: string
+          title: Asset Path
+        media_type:
+          type: string
+          title: Media Type
+        file_size:
+          type: integer
+          title: File Size
+        content_preview:
+          type: string
+          title: Content Preview
+        source_locator:
+          additionalProperties: true
+          type: object
+          title: Source Locator
+        status:
+          type: string
+          title: Status
+        created_at:
+          type: string
+          format: date-time
+          title: Created At
+        last_seen_at:
+          type: string
+          format: date-time
+          title: Last Seen At
+      type: object
+      required:
+      - id
+      - source_space_id
+      - source_space_name
+      - dataset_id
+      - dataset_name
+      - record_id
+      - stable_record_id
+      - content_fingerprint
+      - run_id
+      - source_kind
+      - source_title
+      - source_object
+      - asset_path
+      - media_type
+      - file_size
+      - content_preview
+      - source_locator
+      - status
+      - created_at
+      - last_seen_at
+      title: InstanceMountSourceOut
+    LexiconEntryInput:
+      properties:
+        surface_form:
+          type: string
+          maxLength: 500
+          minLength: 1
+          title: Surface Form
+        canonical_meaning:
+          type: string
+          maxLength: 500
+          minLength: 1
+          title: Canonical Meaning
+        entity_type:
+          type: string
+          title: Entity Type
+          default: Other
+        aliases:
+          items:
+            type: string
+          type: array
+          title: Aliases
+        abbreviations:
+          items:
+            type: string
+          type: array
+          title: Abbreviations
+        phonetic_keys:
+          items:
+            type: string
+          type: array
+          title: Phonetic Keys
+        scope:
+          type: string
+          maxLength: 64
+          title: Scope
+          default: default
+        valid_from:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Valid From
+        valid_to:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Valid To
+        confidence:
+          type: number
+          maximum: 1.0
+          minimum: 0.0
+          title: Confidence
+          default: 1.0
+        examples:
+          items:
+            type: string
+          type: array
+          title: Examples
+        negative_examples:
+          items:
+            type: string
+          type: array
+          title: Negative Examples
+        review_status:
+          type: string
+          enum:
+          - approved
+          - pending
+          - rejected
+          title: Review Status
+          default: approved
+      additionalProperties: false
+      type: object
+      required:
+      - surface_form
+      - canonical_meaning
+      title: LexiconEntryInput
     McpToolCreate:
       properties:
         name:
@@ -3265,6 +7583,28 @@ components:
           title: Enabled
       type: object
       title: McpToolUpdate
+    OutboxProcessRequest:
+      properties:
+        limit:
+          type: integer
+          maximum: 1000.0
+          minimum: 1.0
+          title: Limit
+          default: 100
+        worker_id:
+          type: string
+          maxLength: 128
+          title: Worker Id
+          default: report-graph-worker
+        max_attempts:
+          type: integer
+          maximum: 100.0
+          minimum: 1.0
+          title: Max Attempts
+          default: 8
+      additionalProperties: false
+      type: object
+      title: OutboxProcessRequest
     PipelineExecutionCreate:
       properties:
         pipeline_code:
@@ -3408,6 +7748,92 @@ components:
           title: Enabled
       type: object
       title: PipelineTemplateUpdate
+    RebuildRequest:
+      properties:
+        projection_version:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Projection Version
+        activate:
+          type: boolean
+          title: Activate
+          default: true
+      additionalProperties: false
+      type: object
+      required:
+      - projection_version
+      title: RebuildRequest
+    ReportAclRequest:
+      properties:
+        subject:
+          type: string
+          maxLength: 128
+          minLength: 1
+          title: Subject
+        can_view:
+          type: boolean
+          title: Can View
+          default: true
+        can_review:
+          type: boolean
+          title: Can Review
+          default: false
+        can_export:
+          type: boolean
+          title: Can Export
+          default: false
+      additionalProperties: false
+      type: object
+      required:
+      - subject
+      title: ReportAclRequest
+    ReviewRequest:
+      properties:
+        target_type:
+          type: string
+          enum:
+          - entity
+          - assertion
+          - event
+          - time
+          - publish
+          title: Target Type
+        target_id:
+          type: string
+          maxLength: 32
+          minLength: 1
+          title: Target Id
+        decision:
+          type: string
+          enum:
+          - approve
+          - reject
+          - publish
+          - withdraw
+          - merge
+          - split
+          - correct_type
+          - correct_direction
+          - correct_time
+          - correct_modality
+          title: Decision
+        reason:
+          type: string
+          maxLength: 4000
+          title: Reason
+          default: ''
+        correction:
+          additionalProperties: true
+          type: object
+          title: Correction
+      additionalProperties: false
+      type: object
+      required:
+      - target_type
+      - target_id
+      - decision
+      title: ReviewRequest
     RunListItem:
       properties:
         id:
@@ -3436,6 +7862,12 @@ components:
         source_object:
           type: string
           title: Source Object
+        source_context:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          title: Source Context
         file_size:
           type: integer
           title: File Size
@@ -3454,6 +7886,16 @@ components:
         error_count:
           type: integer
           title: Error Count
+        extraction_status:
+          type: string
+          title: Extraction Status
+          default: ''
+        quality_metadata:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          title: Quality Metadata
         incremental_cursor_before:
           type: string
           title: Incremental Cursor Before
@@ -3489,6 +7931,7 @@ components:
       - original_name
       - file_type
       - source_object
+      - source_context
       - file_size
       - fetched_count
       - inserted_count
@@ -3536,6 +7979,52 @@ components:
             type: string
           type: array
           title: Warnings
+        header_mode:
+          type: string
+          title: Header Mode
+          default: auto
+        header_row:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Header Row
+        data_start_row:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Data Start Row
+        sheet_title:
+          type: string
+          title: Sheet Title
+          default: ''
+        preamble_text:
+          items:
+            type: string
+          type: array
+          title: Preamble Text
+        header_candidates:
+          items:
+            additionalProperties: true
+            type: object
+          type: array
+          title: Header Candidates
+        recommended_header_row:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Recommended Header Row
+        header_confidence:
+          type: number
+          title: Header Confidence
+          default: 0
+        requires_header_confirmation:
+          type: boolean
+          title: Requires Header Confirmation
+          default: false
+        parse_plan:
+          additionalProperties: true
+          type: object
+          title: Parse Plan
       type: object
       required:
       - name
@@ -3609,6 +8098,89 @@ components:
           title: Enabled
       type: object
       title: SkillUpdate
+    SourceRouteBatchCreate:
+      properties:
+        source_id:
+          type: string
+          title: Source Id
+        routes:
+          items:
+            $ref: '#/components/schemas/SourceRouteSpec'
+          type: array
+          maxItems: 100
+          minItems: 1
+          title: Routes
+      type: object
+      required:
+      - source_id
+      - routes
+      title: SourceRouteBatchCreate
+    SourceRouteMatch:
+      properties:
+        file_type:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: File Type
+        source_kind:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Source Kind
+        filename_pattern:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Filename Pattern
+        table_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Table Name
+      additionalProperties: false
+      type: object
+      title: SourceRouteMatch
+    SourceRoutePlanRequest:
+      properties:
+        source_id:
+          type: string
+          title: Source Id
+        routes:
+          items:
+            $ref: '#/components/schemas/SourceRouteSpec'
+          type: array
+          maxItems: 100
+          minItems: 1
+          title: Routes
+      type: object
+      required:
+      - source_id
+      - routes
+      title: SourceRoutePlanRequest
+    SourceRouteSpec:
+      properties:
+        match:
+          $ref: '#/components/schemas/SourceRouteMatch'
+        target_dataset_id:
+          type: string
+          title: Target Dataset Id
+          default: ''
+        target_dataset_ref:
+          type: string
+          title: Target Dataset Ref
+          default: ''
+        template_code:
+          type: string
+          title: Template Code
+          default: auto
+        enabled:
+          type: boolean
+          title: Enabled
+          default: true
+      type: object
+      required:
+      - match
+      title: SourceRouteSpec
     TemplateOut:
       properties:
         id:
