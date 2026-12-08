@@ -97,6 +97,13 @@ from .validation import validate_bundle, validate_chunks
 
 
 REPORT_PIPE_CODE = "report_graph_standard"
+REPORT_INFORMATIONAL_WARNING_CODES = frozenset(
+    {
+        "facts_require_review",
+        "non_canonical_entities_filtered",
+        "quality_gate_nonblocking",
+    }
+)
 EXTRACTION_WORKERS = max(
     1,
     int(os.getenv("REPORT_GRAPH_EXTRACTION_WORKERS", "4")),
@@ -109,6 +116,38 @@ class ReportRunResult:
     run: ExtractionRun
     reused: bool
     counts: dict[str, int]
+
+
+def report_status_for_warnings(warnings: list[dict[str, Any]]) -> str:
+    warning_codes = {
+        str(item.get("code") or "")
+        for item in warnings
+        if isinstance(item, dict)
+    }
+    actionable_codes = warning_codes.difference(REPORT_INFORMATIONAL_WARNING_CODES)
+    return "warning" if actionable_codes else "success"
+
+
+def repair_informational_report_statuses(db: Session) -> int:
+    repaired = 0
+    reports = db.scalars(
+        select(Report).where(Report.parse_status == "warning")
+    ).all()
+    for report in reports:
+        run = db.scalar(
+            select(ExtractionRun)
+            .where(ExtractionRun.report_id == report.id)
+            .order_by(ExtractionRun.created_at.desc(), ExtractionRun.id.desc())
+            .limit(1)
+        )
+        if run is None:
+            continue
+        if report_status_for_warnings(run.warnings or []) == "success":
+            report.parse_status = "success"
+            repaired += 1
+    if repaired:
+        db.commit()
+    return repaired
 
 
 def _media_type(filename: str) -> str:
@@ -688,7 +727,12 @@ def process_extraction_run(
             reranker=reranker,
             timezone=timezone,
         )
-        report.parse_status = "warning" if parsed.warnings or warnings else "success"
+        report.parse_status = report_status_for_warnings(
+            [
+                *parsed.warnings,
+                *warnings,
+            ]
+        )
         report.parse_error = ""
         run.status = (
             "success_with_warnings" if parsed.warnings or warnings else "success"
