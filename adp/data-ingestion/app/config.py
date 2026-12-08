@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from urllib.parse import quote
 
 from dotenv import load_dotenv
 
@@ -25,7 +26,34 @@ S3_FORCE_PATH_STYLE = os.getenv("S3_FORCE_PATH_STYLE", "true").lower() in {
     "yes",
 }
 APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
-ENV_DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+EXPLICIT_DATABASE_URL = os.getenv("DATA_INGESTION_DATABASE_URL", "").strip() or os.getenv(
+    "DATABASE_URL",
+    "",
+).strip()
+
+
+def internal_control_database_url() -> str:
+    enabled = os.getenv(
+        "DATA_INGESTION_INTERNAL_CONTROL_DATABASE",
+        "false",
+    ).strip().lower() in {"1", "true", "yes"}
+    password = os.getenv("MARIADB_PASSWORD", "").strip()
+    if not enabled or not password:
+        return ""
+    host = os.getenv("MARIADB_HOST", "mariadb").strip() or "mariadb"
+    port = os.getenv("MARIADB_PORT", "3306").strip() or "3306"
+    user = os.getenv("MARIADB_USER", "jiuge-bkn").strip() or "jiuge-bkn"
+    database = (
+        os.getenv("DATA_INGESTION_CONTROL_DATABASE_NAME", "adp").strip() or "adp"
+    )
+    return (
+        f"mysql+pymysql://{quote(user, safe='')}:{quote(password, safe='')}"
+        f"@{host}:{port}/{database}?charset=utf8mb4"
+    )
+
+
+INTERNAL_CONTROL_DATABASE_URL = internal_control_database_url()
+ENV_DATABASE_URL = INTERNAL_CONTROL_DATABASE_URL or EXPLICIT_DATABASE_URL
 DATABASE_URL = ENV_DATABASE_URL
 ALLOW_SQLITE_DATABASE = os.getenv(
     "ALLOW_SQLITE_DATABASE",
