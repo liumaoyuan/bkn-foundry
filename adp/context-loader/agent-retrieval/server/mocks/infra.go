@@ -244,6 +244,22 @@ func (mr *MockHTTPClientMockRecorder) DeleteNoUnmarshal(ctx, arg1, headers any) 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteNoUnmarshal", reflect.TypeOf((*MockHTTPClient)(nil).DeleteNoUnmarshal), ctx, arg1, headers)
 }
 
+// DeleteNoUnmarshalWithBody mocks base method.
+func (m *MockHTTPClient) DeleteNoUnmarshalWithBody(ctx context.Context, arg1 string, headers map[string]string, reqParam any) (int, []byte, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteNoUnmarshalWithBody", ctx, arg1, headers, reqParam)
+	ret0, _ := ret[0].(int)
+	ret1, _ := ret[1].([]byte)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// DeleteNoUnmarshalWithBody indicates an expected call of DeleteNoUnmarshalWithBody.
+func (mr *MockHTTPClientMockRecorder) DeleteNoUnmarshalWithBody(ctx, arg1, headers, reqParam any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteNoUnmarshalWithBody", reflect.TypeOf((*MockHTTPClient)(nil).DeleteNoUnmarshalWithBody), ctx, arg1, headers, reqParam)
+}
+
 // Get mocks base method.
 func (m *MockHTTPClient) Get(ctx context.Context, arg1 string, queryValues url.Values, headers map[string]string) (int, any, error) {
 	m.ctrl.T.Helper()

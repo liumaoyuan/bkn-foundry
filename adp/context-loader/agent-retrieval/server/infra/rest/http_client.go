@@ -152,6 +152,15 @@ func (c *httpClient) DeleteNoUnmarshal(ctx context.Context, url string, headers 
 	return c.httpDoNoUnmarshal(ctx, http.MethodDelete, url, headers, nil)
 }
 
+// DeleteNoUnmarshalWithBody sends DELETE with a JSON body and returns the raw
+// response. The object-instance delete endpoint identifies its row by
+// primary-key values, which are business data and stay out of the URL.
+func (c *httpClient) DeleteNoUnmarshalWithBody(ctx context.Context, url string,
+	headers map[string]string, reqParam interface{},
+) (respCode int, respBody []byte, err error) {
+	return c.httpDoNoUnmarshal(ctx, http.MethodDelete, url, headers, reqParam)
+}
+
 // Patch, pass in the serialized object and return the serialized object.
 func (c *httpClient) Patch(ctx context.Context, url string, headers map[string]string, reqParam interface{}) (respCode int, respData interface{}, err error) {
 	return c.httpDo(ctx, http.MethodPatch, url, headers, reqParam)

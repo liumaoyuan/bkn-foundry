@@ -912,6 +912,38 @@ type UpdateObjectInstancePropertyResult struct {
 	PreviousValues    map[string]any `json:"previous_values,omitempty"`
 }
 
+// CreateObjectInstanceReq creates one instance in an object type's dataset.
+// Every primary-key property is required; other properties are optional.
+type CreateObjectInstanceReq struct {
+	KnID           string         `json:"kn_id"`
+	OtID           string         `json:"ot_id"`
+	Branch         string         `json:"branch,omitempty"`
+	PropertyValues map[string]any `json:"property_values"`
+}
+
+// CreateObjectInstanceResult reports the created instance.
+type CreateObjectInstanceResult struct {
+	InstanceID       string         `json:"instance_id"`
+	PrimaryKeyValues map[string]any `json:"primary_key_values,omitempty"`
+	Properties       map[string]any `json:"properties,omitempty"`
+}
+
+// DeleteObjectInstanceReq physically deletes exactly one instance selected by
+// its complete primary key. There is no batch or condition-based delete.
+type DeleteObjectInstanceReq struct {
+	KnID                  string         `json:"kn_id"`
+	OtID                  string         `json:"ot_id"`
+	Branch                string         `json:"branch,omitempty"`
+	PrimaryKeyValues      map[string]any `json:"primary_key_values"`
+	ExpectedCurrentValues map[string]any `json:"expected_current_values,omitempty"`
+}
+
+// DeleteObjectInstanceResult reports the deleted instance.
+type DeleteObjectInstanceResult struct {
+	InstanceID       string         `json:"instance_id"`
+	PrimaryKeyValues map[string]any `json:"primary_key_values,omitempty"`
+}
+
 // CypherQueryReq asks bkn-backend to compile one read-only Cypher query
 // against a knowledge network and run it.
 type CypherQueryReq struct {
@@ -1035,6 +1067,18 @@ type BknBackendAccess interface {
 	// data_write on the dataset behind it.
 	UpdateObjectInstanceProperty(ctx context.Context,
 		req *UpdateObjectInstancePropertyReq) (*UpdateObjectInstancePropertyResult, error)
+
+	// CreateObjectInstance adds one instance to the object type's dataset. It
+	// needs the same modify on the object type and data_write on the dataset as
+	// the update: adding a row is a write on both.
+	CreateObjectInstance(ctx context.Context,
+		req *CreateObjectInstanceReq) (*CreateObjectInstanceResult, error)
+
+	// DeleteObjectInstance physically removes one instance selected by its
+	// complete primary key. It needs the same modify on the object type and
+	// data_write on the dataset as the update.
+	DeleteObjectInstance(ctx context.Context,
+		req *DeleteObjectInstanceReq) (*DeleteObjectInstanceResult, error)
 }
 
 // KNProxyResolver is implemented by BKN clients used on managed execution

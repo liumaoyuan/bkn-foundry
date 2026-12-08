@@ -93,6 +93,10 @@ type HTTPClient interface {
 	GetNoUnmarshal(ctx context.Context, url string, queryValues url.Values, headers map[string]string) (respCode int, respBody []byte, err error)
 	Delete(ctx context.Context, url string, headers map[string]string) (respCode int, respData interface{}, err error)
 	DeleteNoUnmarshal(ctx context.Context, url string, headers map[string]string) (respCode int, respBody []byte, err error)
+	// DeleteNoUnmarshalWithBody sends DELETE with a JSON body. The object-instance
+	// delete selects its row by primary-key values, which are business data and
+	// do not belong in a URL.
+	DeleteNoUnmarshalWithBody(ctx context.Context, url string, headers map[string]string, reqParam interface{}) (respCode int, respBody []byte, err error)
 	Post(ctx context.Context, url string, headers map[string]string, reqParam interface{}) (respCode int, respData interface{}, err error)
 	PostNoUnmarshal(ctx context.Context, url string, headers map[string]string, reqParam interface{}) (respCode int, respBody []byte, err error)
 	// PostBytes status-checks the response exactly like Post but returns the raw

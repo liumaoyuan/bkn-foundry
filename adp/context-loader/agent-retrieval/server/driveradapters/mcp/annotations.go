@@ -52,6 +52,17 @@ func instanceWriteTool() mcp.ToolAnnotation {
 	}
 }
 
+// instanceCreateTool annotates adding one instance. It writes, so it is not
+// read-only, but it removes nothing, so destructiveHint stays false -- that
+// hint is what makes a host ask before an overwrite or a delete, and asking
+// before an insert would train the caller to click through.
+func instanceCreateTool() mcp.ToolAnnotation {
+	return mcp.ToolAnnotation{
+		ReadOnlyHint: &annFalse, DestructiveHint: &annFalse,
+		IdempotentHint: &annFalse, OpenWorldHint: &annFalse,
+	}
+}
+
 // lifecycleTool annotates a managed-session transition. It writes, so it is not
 // read-only, but it destroys nothing and never leaves this deployment. Each call
 // advances the session, so it is not idempotent either.
@@ -95,8 +106,11 @@ var toolAnnotations = map[string]func() mcp.ToolAnnotation{
 	toolKeyGetRule:                  readOnlyTool,
 	toolKeyRunRule:                  readOnlyTool,
 
-	// The one instance write: it overwrites stored property values.
+	// Instance writes. Create adds a row; update overwrites stored values and
+	// delete removes the row, so both are destructive.
+	toolKeyCreateObjectInstance:   instanceCreateTool,
 	toolKeyUpdateInstanceProperty: instanceWriteTool,
+	toolKeyDeleteObjectInstance:   instanceWriteTool,
 
 	// Actions: reading what an action is and what it did is not doing it.
 	toolKeyGetActionInfo:        readOnlyTool,

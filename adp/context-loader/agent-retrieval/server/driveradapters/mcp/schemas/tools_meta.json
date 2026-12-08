@@ -786,11 +786,40 @@
     "order": 730,
     "description": "执行一个按需工具：name 是目标工具名，arguments 按 describe_native_tool 返回的可执行参数 schema 填写，不要放 bkn_context。目标可以是本入口没有直接公布的任何工具，包括会修改数据或调用外部系统的工具（执行行动、挂载函数等），执行前先确认用户的意图。参数不合法时，错误中附目标的可执行参数 schema 和出错字段，可据此修正后重试。本入口直接公布的工具请直接调用。"
   },
+  "create_object_instance": {
+    "name": "create_object_instance",
+    "title": "新建对象实例",
+    "group": "instance_write",
+    "group_title": "实例操作",
+    "order": 241,
+    "description": "在对象类的数据集里新建一个实例。property_values 给出属性名到值的映射：主键属性必须全部提供，其余属性可省略。主键已存在时返回 409，不会覆盖已有实例；属性名或值类型不合法时返回 400。调用者需要对象类的 modify 权限，底层数据集还需要 data_write 权限。写入前先用 get_object_types 确认主键属性与属性类型。",
+    "gateway": {
+      "summary": "新建一个对象实例：给出属性名到值的映射，主键必须齐全。",
+      "use_when": "用户明确要求新增一条实例数据，且已知道对象类的主键属性与要写入的值。",
+      "not_for": "修改已有实例用 update_instance_property；查询用 query_object_instance；只读操作不要用本工具。",
+      "next_step": "传 ot_id 和 property_values；主键已存在会返回 409，此时改用 update_instance_property。",
+      "keywords": [
+        "新建实例",
+        "创建实例",
+        "新增数据",
+        "create instance",
+        "insert row"
+      ],
+      "example_arguments": {
+        "kn_id": "kn_demo",
+        "ot_id": "ot_demo",
+        "property_values": {
+          "id": "1",
+          "risk_level": "low"
+        }
+      }
+    }
+  },
   "update_instance_property": {
     "name": "update_instance_property",
     "title": "更新实例属性",
     "group": "instance_write",
-    "group_title": "实例写回",
+    "group_title": "实例操作",
     "order": 265,
     "description": "把一个或多个属性值写回对象类的单个实例。用 primary_key_values（对象类主键属性名到值的映射，复合主键全部提供、按 AND 组合）定位实例，property_values 给出属性名到新值的映射；只更新给出的属性，主键属性不可更新。实例不存在时返回 404 且不会创建；主键匹配多个实例返回 409；可选 expected_current_values（必须是 property_values 的子集）与当前值不一致时返回 409 且不写入，这是尽力而为的并发保护，不是原子比较交换。调用者需要对象类的 modify 权限，底层数据集还需要 data_write 权限。典型用法：先 run_rule 得到结论，再把结论写入实例属性。",
     "gateway": {
@@ -814,6 +843,34 @@
         },
         "property_values": {
           "risk_level": "high"
+        }
+      }
+    }
+  },
+  "delete_object_instance": {
+    "name": "delete_object_instance",
+    "title": "删除对象实例",
+    "group": "instance_write",
+    "group_title": "实例操作",
+    "order": 270,
+    "description": "物理删除对象类的单个实例。用 primary_key_values（对象类主键属性名到值的映射，复合主键全部提供、按 AND 组合）定位实例，这是定位实例的唯一方式，没有批量或按条件删除。实例不存在时返回 404；可选 expected_current_values 在删除到达存储时与当前值不一致则返回 409 且不删除。删除不可撤销，调用前必须确认用户确实要删除这条实例。调用者需要对象类的 modify 权限，底层数据集还需要 data_write 权限。",
+    "gateway": {
+      "summary": "按主键物理删除一个对象实例，不可撤销。",
+      "use_when": "用户明确要求删除某一条实例数据，并且已经知道它的完整主键值。",
+      "not_for": "修改属性用 update_instance_property；只是想隐藏或用状态标记时不要删数据。",
+      "next_step": "传 ot_id 和 primary_key_values；担心并发改动时再传 expected_current_values。",
+      "keywords": [
+        "删除实例",
+        "物理删除",
+        "删数据",
+        "delete instance",
+        "remove row"
+      ],
+      "example_arguments": {
+        "kn_id": "kn_demo",
+        "ot_id": "ot_demo",
+        "primary_key_values": {
+          "id": "1"
         }
       }
     }

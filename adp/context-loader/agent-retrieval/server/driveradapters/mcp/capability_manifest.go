@@ -260,7 +260,9 @@ func capabilitySpecs() []capabilitySpec {
 		// Instance write-back is a business write on ontology data, not an
 		// evidence-producing read, so it carries the business_function role and
 		// no evidence contract.
+		{toolKeyCreateObjectInstance, "business_function", "execution_only", "none", "none"},
 		{toolKeyUpdateInstanceProperty, "business_function", "execution_only", "none", "none"},
+		{toolKeyDeleteObjectInstance, "business_function", "execution_only", "none", "none"},
 		{toolKeyListSkills, "discovery", "execution_only", "none", "none"},
 		{toolKeyGetSkillContent, "discovery", "execution_only", "none", "none"},
 		{toolKeyReadSkillFile, "discovery", "execution_only", "none", "none"},

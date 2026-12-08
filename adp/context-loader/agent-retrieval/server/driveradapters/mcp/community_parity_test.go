@@ -46,6 +46,8 @@ var communityTools = []string{
 	"bkn_finish_interaction",
 	"bkn_start_interaction",
 	// knowledge network tools.
+	"create_object_instance",
+	"delete_object_instance",
 	"drill_through_metric",
 	"execute_action",
 	"execute_tool",

@@ -1,0 +1,57 @@
+{
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "response_format": {
+        "type": "string",
+        "enum": [
+          "json",
+          "toon"
+        ],
+        "default": "toon",
+        "description": "文本格式：json 或 toon，默认 toon"
+      },
+      "kn_id": {
+        "type": "string",
+        "description": "知识网络 ID，取自 list_knowledge_networks"
+      },
+      "ot_id": {
+        "type": "string",
+        "description": "对象类 ID，取自 get_object_types"
+      },
+      "branch": {
+        "type": "string",
+        "description": "知识网络分支，默认 main"
+      },
+      "primary_key_values": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "实例主键属性名到值的映射，例如 {\"order_id\": \"o-1\"}。复合主键须全部提供，服务端按 AND 组合。这是定位实例的唯一方式。"
+      },
+      "expected_current_values": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "可选。属性名到期望当前值的映射。删除到达存储时若任一属性不再是期望值则返回 409 且不删除，这是尽力而为的并发保护，不是原子比较交换。"
+      }
+    },
+    "required": [
+      "kn_id",
+      "ot_id",
+      "primary_key_values"
+    ]
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "instance_id": {
+        "type": "string",
+        "description": "被删除实例的存储文档 ID；表类资源没有文档 ID，此处为空"
+      },
+      "primary_key_values": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "定位实例所用的主键值"
+      }
+    }
+  }
+}

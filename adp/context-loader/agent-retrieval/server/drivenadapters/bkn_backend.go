@@ -332,6 +332,130 @@ func (b *bknBackendAccess) UpdateObjectInstanceProperty(ctx context.Context,
 	return resp, nil
 }
 
+// CreateObjectInstance adds one instance to an object type's dataset.
+//
+// property_values are decoded with json.Number and written back as number
+// literals, for the same reason the update does: a large integer key or value
+// must not be rounded on the way through.
+func (b *bknBackendAccess) CreateObjectInstance(ctx context.Context,
+	req *interfaces.CreateObjectInstanceReq) (*interfaces.CreateObjectInstanceResult, error) {
+	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/object-types/%s/instances",
+		b.baseURL, url.PathEscape(req.KnID), url.PathEscape(req.OtID))
+	if req.Branch != "" {
+		src = fmt.Sprintf("%s?branch=%s", src, url.QueryEscape(req.Branch))
+	}
+	header := common.GetHeaderForChildOperation(ctx, "bkn.object_instance.create", 1)
+	header[rest.ContentTypeKey] = rest.ContentTypeJSON
+
+	body := struct {
+		Branch     string         `json:"branch,omitempty"`
+		Properties map[string]any `json:"properties"`
+	}{
+		Branch:     req.Branch,
+		Properties: req.PropertyValues,
+	}
+
+	respCode, respBody, err := b.httpClient.PostNoUnmarshal(ctx, src, header, body)
+	if err != nil {
+		b.logger.WithContext(ctx).Errorf("[BknBackendAccess] CreateObjectInstance request failed, err: %v", err)
+		return nil, infraErr.DefaultHTTPError(ctx, respCode,
+			fmt.Sprintf("[BknBackendAccess] CreateObjectInstance request failed, err: %v", err))
+	}
+
+	if (respCode < http.StatusOK) || (respCode >= http.StatusMultipleChoices) {
+		// 400 and 409 mean a bad property and a primary key that already exists,
+		// so the code and description are carried through.
+		var baseError interfaces.KnBaseError
+		if err := sonic.Unmarshal(respBody, &baseError); err != nil {
+			b.logger.Errorf("[BknBackendAccess] CreateObjectInstance unmarshal KnBaseError failed: %v\n", err)
+			return nil, infraErr.DefaultHTTPError(ctx, respCode,
+				fmt.Sprintf("[BknBackendAccess] CreateObjectInstance failed, [%s]", src))
+		}
+		return nil, &infraErr.HTTPError{
+			HTTPCode:     respCode,
+			Code:         baseError.ErrorCode,
+			Description:  baseError.Description,
+			Solution:     baseError.Solution,
+			ErrorLink:    baseError.ErrorLink,
+			ErrorDetails: baseError.ErrorDetails,
+		}
+	}
+
+	resp := &interfaces.CreateObjectInstanceResult{}
+	if len(respBody) == 0 {
+		return resp, nil
+	}
+	if err := sonic.Unmarshal(respBody, resp); err != nil {
+		b.logger.Errorf("[BknBackendAccess] CreateObjectInstance unmarshal response failed: %v\n", err)
+		return nil, err
+	}
+	return resp, nil
+}
+
+// DeleteObjectInstance physically removes one instance selected by its complete
+// primary key.
+//
+// The selection travels in the request body: primary-key values are business
+// data and do not belong in a URL. expected_current_values, when given, makes
+// the delete refuse with 409 if the row changed since it was read.
+func (b *bknBackendAccess) DeleteObjectInstance(ctx context.Context,
+	req *interfaces.DeleteObjectInstanceReq) (*interfaces.DeleteObjectInstanceResult, error) {
+	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/object-types/%s/instances",
+		b.baseURL, url.PathEscape(req.KnID), url.PathEscape(req.OtID))
+	if req.Branch != "" {
+		src = fmt.Sprintf("%s?branch=%s", src, url.QueryEscape(req.Branch))
+	}
+	header := common.GetHeaderForChildOperation(ctx, "bkn.object_instance.delete", 1)
+	header[rest.ContentTypeKey] = rest.ContentTypeJSON
+
+	body := struct {
+		Branch                string         `json:"branch,omitempty"`
+		PrimaryKeyValues      map[string]any `json:"primary_key_values"`
+		ExpectedCurrentValues map[string]any `json:"expected_current_values,omitempty"`
+	}{
+		Branch:                req.Branch,
+		PrimaryKeyValues:      req.PrimaryKeyValues,
+		ExpectedCurrentValues: req.ExpectedCurrentValues,
+	}
+
+	respCode, respBody, err := b.httpClient.DeleteNoUnmarshalWithBody(ctx, src, header, body)
+	if err != nil {
+		b.logger.WithContext(ctx).Errorf("[BknBackendAccess] DeleteObjectInstance request failed, err: %v", err)
+		return nil, infraErr.DefaultHTTPError(ctx, respCode,
+			fmt.Sprintf("[BknBackendAccess] DeleteObjectInstance request failed, err: %v", err))
+	}
+
+	if (respCode < http.StatusOK) || (respCode >= http.StatusMultipleChoices) {
+		// 404 and 409 answer different questions - no such instance, a primary
+		// key that no longer matches the expected value - so both are carried
+		// through unchanged.
+		var baseError interfaces.KnBaseError
+		if err := sonic.Unmarshal(respBody, &baseError); err != nil {
+			b.logger.Errorf("[BknBackendAccess] DeleteObjectInstance unmarshal KnBaseError failed: %v\n", err)
+			return nil, infraErr.DefaultHTTPError(ctx, respCode,
+				fmt.Sprintf("[BknBackendAccess] DeleteObjectInstance failed, [%s]", src))
+		}
+		return nil, &infraErr.HTTPError{
+			HTTPCode:     respCode,
+			Code:         baseError.ErrorCode,
+			Description:  baseError.Description,
+			Solution:     baseError.Solution,
+			ErrorLink:    baseError.ErrorLink,
+			ErrorDetails: baseError.ErrorDetails,
+		}
+	}
+
+	resp := &interfaces.DeleteObjectInstanceResult{}
+	if len(respBody) == 0 {
+		return resp, nil
+	}
+	if err := sonic.Unmarshal(respBody, resp); err != nil {
+		b.logger.Errorf("[BknBackendAccess] DeleteObjectInstance unmarshal response failed: %v\n", err)
+		return nil, err
+	}
+	return resp, nil
+}
+
 // GetKnowledgeNetworkDetail assembles the concept model of a knowledge network as the caller may
 // see it: the network record plus its concept groups, object types, relation types and action
 // types.

@@ -625,6 +625,26 @@
     "output_schema.properties.instance.properties.branch_index.description": "Matched branch index; -1 means the default branch.",
     "output_schema.properties.instance.properties.source.description": "Raw instance fields; returned only when include_source=true."
   },
+  "create_object_instance": {
+    "input_schema.properties.response_format.description": "Response format: json or toon. Defaults to toon.",
+    "input_schema.properties.kn_id.description": "Knowledge network id, from list_knowledge_networks.",
+    "input_schema.properties.ot_id.description": "Object type id, from get_object_types.",
+    "input_schema.properties.branch.description": "Knowledge network branch. Defaults to main.",
+    "input_schema.properties.property_values.description": "Property names mapped to the values of the new instance, keyed by object-model property names. Every primary-key property is required; the rest may be omitted. A primary key that already exists returns 409 and never overwrites the stored instance.",
+    "output_schema.properties.instance_id.description": "Storage document id of the new instance; empty for a table resource, which has none.",
+    "output_schema.properties.primary_key_values.description": "Normalized primary-key values of the new instance.",
+    "output_schema.properties.properties.description": "Written values after normalization to their declared types."
+  },
+  "delete_object_instance": {
+    "input_schema.properties.response_format.description": "Response format: json or toon. Defaults to toon.",
+    "input_schema.properties.kn_id.description": "Knowledge network id, from list_knowledge_networks.",
+    "input_schema.properties.ot_id.description": "Object type id, from get_object_types.",
+    "input_schema.properties.branch.description": "Knowledge network branch. Defaults to main.",
+    "input_schema.properties.primary_key_values.description": "Object primary key names mapped to values, e.g. {\"order_id\": \"o-1\"}. Supply every key of a composite key; they are combined with AND. This is the only way to select the row.",
+    "input_schema.properties.expected_current_values.description": "Optional. Property names mapped to the value they are expected to hold. A mismatch when the delete reaches the store returns 409 without deleting. This narrows the read-then-delete window; it is not an atomic compare-and-set.",
+    "output_schema.properties.instance_id.description": "Storage document id of the deleted instance; empty for a table resource, which has none.",
+    "output_schema.properties.primary_key_values.description": "Primary-key values that selected the instance."
+  },
   "update_instance_property": {
     "input_schema.properties.response_format.description": "Response format: json or toon. Defaults to toon.",
     "input_schema.properties.kn_id.description": "Knowledge network id, from list_knowledge_networks.",
