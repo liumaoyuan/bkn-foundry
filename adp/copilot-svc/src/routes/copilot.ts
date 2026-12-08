@@ -1494,6 +1494,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       let chunkTrace: ChunkTrace | null = null;
       let raw: unknown = null;
       let llmError: string | undefined;
+      let platformFallback: string | undefined;
       const settings = readModelSettings();
       const token = readToken(
         request as unknown as { headers: Record<string, unknown> },
@@ -1659,6 +1660,60 @@ export async function copilotRoutes(app: FastifyInstance) {
         });
       }
 
+      /** 平台模型链路不可达时，用直连模型兜底，避免用户拿到 0 关系的降级草案。 */
+      if (raw === null && platformAnalysis && !schemaMode && isLlmConfigured()) {
+        const label = "回退为直连模型抽取";
+        send({ type: "step", id: "llmFallback", status: "running", label });
+        const fallbackStartedAt = Date.now();
+        const fallbackCandidates = await resolveTextCandidates({
+          text: sourceText,
+          lists: [candidatesFromSchema(mergedSchema)],
+          propose: async (sample) => {
+            const proposed = await proposeCandidateNames(sample);
+            return proposed.ok ? proposed.candidates : [];
+          },
+        });
+        const fallbackChunked = await extractTextChunked(sourceText, {
+          candidates: fallbackCandidates,
+          maxCandidates: fallbackCandidates.length || undefined,
+        });
+        chunkTrace = fallbackChunked.trace
+          ? { ...fallbackChunked.trace, candidates: fallbackCandidates.length }
+          : null;
+        if (fallbackChunked.ok) {
+          raw = fallbackChunked.raw;
+          mode = "llm";
+        } else {
+          const single = await extractIrWithLlm(sourceText);
+          if ("raw" in single) {
+            raw = single.raw;
+            mode = "llm";
+          } else {
+            llmError = single.error;
+          }
+        }
+        if (raw !== null) {
+          platformFallback = `平台模型不可用（${llmError ?? "连接失败"}），已自动改用直连模型抽取`;
+          llmError = undefined;
+          send({
+            type: "step",
+            id: "objects",
+            status: "done",
+            label: "抽取对象类与属性",
+            labelKey: "copilotStepObjects",
+            detail: "平台模型不可用，已用直连模型完成抽取",
+          });
+        }
+        send({
+          type: "step",
+          id: "llmFallback",
+          status: "done",
+          label,
+          ms: Date.now() - fallbackStartedAt,
+          ...(raw === null && llmError ? { error: llmError } : {}),
+        });
+      }
+
       if (raw === null) {
         send({
           type: "step",
@@ -1779,6 +1834,7 @@ export async function copilotRoutes(app: FastifyInstance) {
         warnings: [
           ...normalized.warnings,
           ...repairWarnings,
+          ...(platformFallback ? [platformFallback] : []),
           ...(synonymMerge.decisions.length
             ? [`已合并同义对象：${synonymMerge.decisions
                 .slice(0, 5)

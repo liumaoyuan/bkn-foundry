@@ -4,7 +4,7 @@
  * 2) platform：转发到「九格多源本体构建系统 → 模型管理」里已配置的模型（需用户 token）。
  * 配置来源见 settings.ts（本地文件 > 环境变量）。
  */
-import { resolveSettings, type ModelSettings } from "./settings.js";
+import { readEnvSettings, resolveSettings, type ModelSettings } from "./settings.js";
 import { parseChangesText, parseFirstJson, parseOpsPayload } from "./llm-parse.js";
 import { chatViaPlatform } from "./platform-model.js";
 
@@ -19,13 +19,23 @@ export function readModelSettings(): ModelSettings | null {
   return resolveSettings().settings;
 }
 
-/** 仅 manual 模式返回 OpenAI 兼容配置。 */
+/** 仅 manual 模式返回 OpenAI 兼容配置；平台模式下若开启兜底（COPILOT_LLM_FALLBACK），返回环境变量里的直连模型。 */
 export function readLlmConfig(): LlmConfig | null {
   const settings = readModelSettings();
-  if (!settings || settings.mode !== "manual" || !settings.baseUrl || !settings.model) {
+  if (!settings) {
     return null;
   }
-  return { baseUrl: settings.baseUrl, apiKey: settings.apiKey ?? "", model: settings.model };
+  if (settings.mode === "manual" && settings.baseUrl && settings.model) {
+    return { baseUrl: settings.baseUrl, apiKey: settings.apiKey ?? "", model: settings.model };
+  }
+  const fallback = (process.env.COPILOT_LLM_FALLBACK ?? "").trim().toLowerCase();
+  if (settings.mode === "platform" && (fallback === "1" || fallback === "true" || fallback === "yes")) {
+    const env = readEnvSettings();
+    if (env?.baseUrl && env.model) {
+      return { baseUrl: env.baseUrl, apiKey: env.apiKey ?? "", model: env.model };
+    }
+  }
+  return null;
 }
 
 /** 平台模式返回平台模型 id。 */
