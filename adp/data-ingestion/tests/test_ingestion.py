@@ -23,7 +23,7 @@ from app.ingestion_service import (
     ingestion_dedupe_fingerprint,
 )
 from app.main import cancel_run, create_dataset, create_run
-from app.record_storage import drop_dedicated_table
+from app.record_storage import drop_dedicated_table, persist_shared_records
 from app.models import Dataset, DatasetRecord, IngestionRun, PipelineTemplate
 from app.pipeline import build_document_payload, run_pipeline
 from app.seed import seed_database
@@ -502,6 +502,129 @@ class IngestionServiceTest(unittest.TestCase):
             self.assertEqual(run.status, "success")
             self.assertEqual(run.inserted_count, 2)
             self.assertEqual(run.duplicate_count, 1)
+        finally:
+            db.close()
+
+    def test_large_tabular_ingestion_persists_in_configured_batches(self) -> None:
+        db = SessionLocal()
+        try:
+            suffix = str(time_ns())
+            dataset = Dataset(
+                name=f"Large batch test {suffix}",
+                slug=f"large-batch-test-{suffix}",
+                data_type="tabular",
+                target_table="large_batch_test",
+                storage_mode="shared",
+            )
+            db.add(dataset)
+            db.commit()
+            db.refresh(dataset)
+            run = create_ingestion_run(
+                db,
+                filename="large.csv",
+                content=(b"id,name\n1,alpha\n2,beta\n3,gamma\n2,beta\n4,delta\n"),
+                dataset_id=dataset.id,
+                template_code="tabular_standard",
+            )
+            with (
+                patch("app.pipeline.INGESTION_INSERT_BATCH_SIZE", 2),
+                patch(
+                    "app.pipeline.persist_shared_records",
+                    wraps=persist_shared_records,
+                ) as persist,
+            ):
+                run_pipeline(run.id, "default")
+
+            db.expire_all()
+            run = db.get(IngestionRun, run.id)
+            self.assertIsNotNone(run)
+            self.assertEqual(run.status, "success")
+            self.assertEqual(run.inserted_count, 4)
+            self.assertEqual(run.duplicate_count, 1)
+            self.assertEqual(run.fetched_count, 5)
+            self.assertEqual(persist.call_count, 3)
+            persist_stage = next(
+                stage for stage in run.stages if stage.stage_key == "persist"
+            )
+            self.assertEqual(persist_stage.summary["batch_size"], 2)
+            self.assertEqual(persist_stage.summary["processed"], 5)
+        finally:
+            db.close()
+
+    def test_partially_committed_batches_are_recovered_by_retry(self) -> None:
+        db = SessionLocal()
+        try:
+            suffix = str(time_ns())
+            dataset = Dataset(
+                name=f"Batch recovery test {suffix}",
+                slug=f"batch-recovery-test-{suffix}",
+                data_type="tabular",
+                target_table="batch_recovery_test",
+                storage_mode="shared",
+            )
+            db.add(dataset)
+            db.commit()
+            db.refresh(dataset)
+            content = b"id,name\n1,alpha\n2,beta\n3,gamma\n4,delta\n5,epsilon\n"
+            first = create_ingestion_run(
+                db,
+                filename="recover.csv",
+                content=content,
+                dataset_id=dataset.id,
+                template_code="tabular_standard",
+            )
+            calls = 0
+
+            def flaky_persist(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise RuntimeError("simulated database interruption")
+                return persist_shared_records(*args, **kwargs)
+
+            with (
+                patch("app.pipeline.INGESTION_INSERT_BATCH_SIZE", 2),
+                patch(
+                    "app.pipeline.persist_shared_records",
+                    side_effect=flaky_persist,
+                ),
+            ):
+                run_pipeline(first.id, "default")
+
+            db.expire_all()
+            first = db.get(IngestionRun, first.id)
+            self.assertEqual(first.status, "failed")
+            self.assertIn("已提交 2 条记录", first.error_message)
+            persist_stage = next(
+                stage for stage in first.stages if stage.stage_key == "persist"
+            )
+            self.assertEqual(persist_stage.summary["committed_records"], 2)
+            committed = db.scalar(
+                select(func.count(DatasetRecord.id)).where(
+                    DatasetRecord.dataset_id == dataset.id
+                )
+            )
+            self.assertEqual(committed, 2)
+
+            retry = create_ingestion_run(
+                db,
+                filename="recover.csv",
+                content=content,
+                dataset_id=dataset.id,
+                template_code="tabular_standard",
+            )
+            with patch("app.pipeline.INGESTION_INSERT_BATCH_SIZE", 2):
+                run_pipeline(retry.id, "default")
+
+            db.expire_all()
+            retry = db.get(IngestionRun, retry.id)
+            self.assertEqual(retry.status, "success")
+            total = db.scalar(
+                select(func.count(DatasetRecord.id)).where(
+                    DatasetRecord.dataset_id == dataset.id
+                )
+            )
+            self.assertEqual(total, 5)
         finally:
             db.close()
 

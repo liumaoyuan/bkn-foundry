@@ -588,6 +588,9 @@ def align_event(
     confidence: float,
     attributes: dict[str, Any] | None = None,
     allow_auto_merge: bool = True,
+    time_granularity: str = "range",
+    time_precision: str = "range",
+    validity_state: str | None = None,
 ) -> EventAlignmentResult:
     proposed = ReportEvent(
         space_id=space_id,
@@ -596,7 +599,12 @@ def align_event(
         title=title,
         time_start=time_start,
         time_end=time_end,
-        time_granularity="range",
+        time_granularity=time_granularity,
+        time_precision=time_precision,
+        validity_state=(
+            validity_state
+            or ("closed" if time_end is not None else "unknown")
+        ),
         location_entity_id=location_entity_id,
         participant_entity_ids=participant_entity_ids,
         attributes_json=attributes or {},
@@ -670,7 +678,11 @@ def align_event(
         _legacy_score, event, rationale = legacy_match
         event.time_start = time_start
         event.time_end = time_end
-        event.time_granularity = "range"
+        event.time_granularity = time_granularity
+        event.time_precision = time_precision
+        event.validity_state = validity_state or (
+            "closed" if time_end is not None else "unknown"
+        )
         event.location_entity_id = location_entity_id or event.location_entity_id
         event.participant_entity_ids = sorted(
             set(event.participant_entity_ids or []) | participants
@@ -765,6 +777,10 @@ def align_event(
     event.time_end = max(
         [item for item in (event.time_end, time_end) if item is not None],
         default=None,
+    )
+    event.time_precision = time_precision
+    event.validity_state = validity_state or (
+        "closed" if event.time_end is not None else "unknown"
     )
     event.attributes_json = {
         **(event.attributes_json or {}),

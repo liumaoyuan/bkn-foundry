@@ -3,6 +3,7 @@
 # Licensed under the OpenBKN License. See LICENSE-OPENBKN.txt in the project root.
 
 import unittest
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -44,6 +45,26 @@ class FileInspectorTest(unittest.TestCase):
         self.assertEqual(inspection["rows"][0]["name_2"], "A")
         self.assertEqual(inspection["rows"][1]["name"], "Bob")
 
+    def test_csv_inspection_counts_all_rows_with_bounded_sample(self) -> None:
+        content = "id,name\n" + "".join(
+            f"{index},name-{index}\n" for index in range(100)
+        )
+
+        inspection = inspect_file("large.csv", content.encode())
+
+        self.assertEqual(inspection["metadata"]["row_count"], 100)
+        self.assertEqual(inspection["metadata"]["row_limit"], 500000)
+        self.assertEqual(len(inspection["rows"]), 20)
+
+    def test_csv_inspection_warns_near_row_limit(self) -> None:
+        content = "id,name\n" + "".join(f"{index},name-{index}\n" for index in range(8))
+        with patch("app.file_inspector.MAX_TABULAR_ROWS", 10):
+            inspection = inspect_file("near-limit.csv", content.encode())
+
+        self.assertTrue(
+            any("接近单文件 10 行限制" in warning for warning in inspection["warnings"])
+        )
+
     def test_inspects_all_excel_sheets(self) -> None:
         path = PROJECT_ROOT / "taiwan_marine_multi_sheet.xlsx"
         inspection = inspect_file(path.name, path.read_bytes())
@@ -56,6 +77,26 @@ class FileInspectorTest(unittest.TestCase):
         )
         self.assertGreater(len(inspection["sheets"]), 1)
         self.assertTrue(all(sheet["columns"] for sheet in inspection["sheets"]))
+
+    def test_excel_inspection_counts_rows_without_retaining_workbook_rows(self) -> None:
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(["id", "name"])
+        for index in range(120):
+            sheet.append([index, f"name-{index}"])
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "inspection-large.xlsx"
+            try:
+                workbook.save(output)
+                inspection = inspect_file(output.name, output.read_bytes())
+            finally:
+                workbook.close()
+
+        self.assertEqual(inspection["metadata"]["total_row_count"], 120)
+        self.assertEqual(inspection["sheets"][0]["metadata"]["row_limit"], 500000)
+        self.assertEqual(len(inspection["rows"]), 20)
 
     def test_legacy_office_formats_are_rejected_with_conversion_guidance(self) -> None:
         with self.assertRaisesRegex(ValueError, r"\.xlsx"):

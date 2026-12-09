@@ -10,11 +10,13 @@ from .document_extraction import extract_document_content
 from .config import MAX_TABULAR_ROWS
 from .media_inspection import image_metadata, video_metadata
 from .tabular_plan import (
+    HEADER_SCAN_LIMIT,
     SheetParsePlan,
     parse_tabular_rows,
 )
 
 READ_ONLY_EXCEL_THRESHOLD_BYTES = 8 * 1024 * 1024
+INSPECTION_SAMPLE_ROWS = HEADER_SCAN_LIMIT + 20
 
 
 def _check_tabular_row_limit(count: int) -> None:
@@ -22,6 +24,16 @@ def _check_tabular_row_limit(count: int) -> None:
         raise ValueError(
             f"表格数据超过 {MAX_TABULAR_ROWS} 行限制，请拆分文件后分批入库"
         )
+
+
+def _tabular_capacity_warnings(row_count: int) -> list[str]:
+    warnings: list[str] = []
+    if row_count >= int(MAX_TABULAR_ROWS * 0.8):
+        warnings.append(
+            f"当前文件有 {row_count} 行，接近单文件 {MAX_TABULAR_ROWS} 行限制；"
+            "建议拆分后分批入库。"
+        )
+    return warnings
 
 
 PIPELINE_BY_TYPE = {
@@ -46,13 +58,19 @@ def detect_file_type(filename: str, content: bytes) -> tuple[str, str]:
     if suffix == ".xls":
         raise ValueError("暂不支持旧版 .xls Excel，请另存为 .xlsx 或 .xlsm 后再导入")
     if suffix in {".xlsx", ".xlsm"}:
-        return "excel", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        return (
+            "excel",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
     if suffix == ".pdf":
         return "pdf", "application/pdf"
     if suffix == ".doc":
         raise ValueError("暂不支持旧版 .doc Word，请另存为 .docx 后再导入")
     if suffix == ".docx":
-        return "document", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        return (
+            "document",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
     if media_type.startswith("image/"):
         return "image", media_type
     if media_type.startswith("video/"):
@@ -79,7 +97,11 @@ def _sheet_plans(
     if isinstance(values, dict):
         entries = values.items()
     elif isinstance(values, list):
-        entries = ((str(item.get("sheet_name") or ""), item) for item in values if isinstance(item, dict))
+        entries = (
+            (str(item.get("sheet_name") or ""), item)
+            for item in values
+            if isinstance(item, dict)
+        )
     else:
         raise ValueError("sheet_plans 必须是对象或数组")
     plans: dict[str, SheetParsePlan] = {}
@@ -92,16 +114,42 @@ def _sheet_plans(
     return plans
 
 
+def _csv_encoding(content: bytes) -> str:
+    sample = content[:65536]
+    for encoding in ("utf-8-sig", "utf-8", "gb18030", "big5"):
+        try:
+            sample.decode(encoding)
+            return encoding
+        except UnicodeDecodeError:
+            continue
+    return "utf-8"
+
+
+def _iter_csv_physical_rows(content: bytes):
+    buffer = io.BytesIO(content)
+    text = io.TextIOWrapper(
+        buffer,
+        encoding=_csv_encoding(content),
+        errors="replace",
+        newline="",
+    )
+    try:
+        reader = csv.reader(text)
+        for row_number, values in enumerate(reader, start=1):
+            if any(value.strip() for value in values):
+                yield row_number, list(values)
+    finally:
+        text.detach()
+
+
 def _parse_csv(
     content: bytes,
     plan: SheetParsePlan | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    reader = csv.reader(io.StringIO(decode_text(content)))
     physical_rows = []
-    for row_number, values in enumerate(reader, start=1):
-        if any(value.strip() for value in values):
-            physical_rows.append((row_number, list(values)))
-            _check_tabular_row_limit(len(physical_rows))
+    for row_number, values in _iter_csv_physical_rows(content):
+        physical_rows.append((row_number, values))
+        _check_tabular_row_limit(len(physical_rows))
     parsed = parse_tabular_rows(physical_rows, plan)
     warnings = list(parsed["warnings"])
     parsed_rows = parsed["rows"]
@@ -110,6 +158,7 @@ def _parse_csv(
         "preview_rows": parsed_rows[:20],
         "metadata": {
             "row_count": len(parsed_rows),
+            "row_limit": MAX_TABULAR_ROWS,
             "column_count": len(parsed["columns"]),
             "header_mode": parsed["header_mode"],
             "header_row": parsed["header_row"],
@@ -119,9 +168,7 @@ def _parse_csv(
             "recommended_header_row": parsed["recommended_header_row"],
             "header_confidence": parsed["header_confidence"],
             "header_candidates": parsed["header_candidates"],
-            "requires_header_confirmation": parsed[
-                "requires_header_confirmation"
-            ],
+            "requires_header_confirmation": parsed["requires_header_confirmation"],
             "parse_plan": parsed["parse_plan"],
         },
         "warnings": warnings,
@@ -142,13 +189,46 @@ def inspect_csv(
     *,
     plan: SheetParsePlan | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    parsed = _parse_csv(content, plan)
+    sample_rows: list[tuple[int, list[Any]]] = []
+    total_physical_rows = 0
+    for row_number, values in _iter_csv_physical_rows(content):
+        total_physical_rows += 1
+        _check_tabular_row_limit(total_physical_rows)
+        if total_physical_rows <= INSPECTION_SAMPLE_ROWS:
+            sample_rows.append((row_number, values))
+    parsed = parse_tabular_rows(sample_rows, plan)
+    header_row = parsed["header_row"]
+    prefix_count = (
+        sum(1 for number, _ in sample_rows if number <= header_row)
+        if header_row is not None
+        else 0
+    )
+    row_count = max(0, total_physical_rows - prefix_count)
+    warnings = [
+        *parsed["warnings"],
+        *_tabular_capacity_warnings(row_count),
+    ]
+    metadata = {
+        "row_count": row_count,
+        "row_limit": MAX_TABULAR_ROWS,
+        "column_count": len(parsed["columns"]),
+        "header_mode": parsed["header_mode"],
+        "header_row": parsed["header_row"],
+        "data_start_row": parsed["data_start_row"],
+        "sheet_title": parsed["sheet_title"],
+        "preamble_text": parsed["preamble_text"],
+        "recommended_header_row": parsed["recommended_header_row"],
+        "header_confidence": parsed["header_confidence"],
+        "header_candidates": parsed["header_candidates"],
+        "requires_header_confirmation": parsed["requires_header_confirmation"],
+        "parse_plan": parsed["parse_plan"],
+    }
     return {
         "preview_type": "table",
         "columns": parsed["columns"],
-        "rows": parsed["preview_rows"],
-        "metadata": parsed["metadata"],
-        "warnings": parsed["warnings"],
+        "rows": parsed["rows"][:20],
+        "metadata": metadata,
+        "warnings": warnings,
         **{
             key: parsed[key]
             for key in (
@@ -181,20 +261,37 @@ def inspect_excel(
     sheet_previews: list[dict[str, Any]] = []
     total_rows = 0
     for sheet_index, worksheet in enumerate(workbook.worksheets):
-        physical_rows = []
+        plan = plans.get(worksheet.title)
+        manual_header_row = (
+            plan.header_row if plan and plan.header_mode == "manual" else None
+        )
+        sample_rows: list[tuple[int, list[Any]]] = []
+        sampled_after_manual_header = 0
+        manual_prefix_count = 0
+        total_sheet_rows = 0
         for row_number, values in enumerate(
             worksheet.iter_rows(values_only=True),
             start=1,
         ):
-            if any(
-                value is not None and str(value).strip()
-                for value in values
-            ):
-                physical_rows.append((row_number, list(values)))
-                _check_tabular_row_limit(len(physical_rows))
+            if any(value is not None and str(value).strip() for value in values):
+                total_sheet_rows += 1
+                _check_tabular_row_limit(total_sheet_rows)
+                if manual_header_row is not None and row_number <= manual_header_row:
+                    manual_prefix_count += 1
+                if total_sheet_rows <= INSPECTION_SAMPLE_ROWS:
+                    sample_rows.append((row_number, list(values)))
+                elif manual_header_row is not None and row_number == manual_header_row:
+                    sample_rows.append((row_number, list(values)))
+                elif (
+                    manual_header_row is not None
+                    and row_number > manual_header_row
+                    and sampled_after_manual_header < 20
+                ):
+                    sample_rows.append((row_number, list(values)))
+                    sampled_after_manual_header += 1
         parsed = parse_tabular_rows(
-            physical_rows,
-            plans.get(worksheet.title),
+            sample_rows,
+            plan,
             sheet_name=worksheet.title,
             merged_ranges=(
                 [
@@ -212,17 +309,30 @@ def inspect_excel(
         )
         columns = parsed["columns"]
         raw_rows = parsed["rows"][:20]
-        row_count = len(parsed["rows"])
-        sheet_warnings = list(parsed["warnings"])
+        header_row = parsed["header_row"]
+        if manual_header_row is not None:
+            prefix_count = manual_prefix_count
+        elif header_row is not None:
+            prefix_count = sum(1 for number, _ in sample_rows if number <= header_row)
+        else:
+            prefix_count = 0
+        row_count = max(0, total_sheet_rows - prefix_count)
+        sheet_warnings = [
+            *parsed["warnings"],
+            *_tabular_capacity_warnings(row_count),
+        ]
         if not columns:
             sheet_warnings.append("工作表为空或未检测到表头。")
         if worksheet.sheet_state != "visible":
-            sheet_warnings.append("该工作表在 Excel 中被隐藏；默认不参与入库，可手动勾选。")
+            sheet_warnings.append(
+                "该工作表在 Excel 中被隐藏；默认不参与入库，可手动勾选。"
+            )
         if row_count > 100_000:
             sheet_warnings.append("工作表记录较多，正式入库将按批次处理。")
         metadata = {
             "sheet_index": sheet_index,
             "row_count": row_count,
+            "row_limit": MAX_TABULAR_ROWS,
             "column_count": len(columns),
             "header_mode": parsed["header_mode"],
             "header_row": parsed["header_row"],
@@ -233,9 +343,7 @@ def inspect_excel(
             "header_confidence": parsed["header_confidence"],
             "header_candidates": parsed["header_candidates"],
             "merged_cell_count": len(parsed["merged_cells"]),
-            "requires_header_confirmation": parsed[
-                "requires_header_confirmation"
-            ],
+            "requires_header_confirmation": parsed["requires_header_confirmation"],
             "parse_plan": parsed["parse_plan"],
         }
         sheet_previews.append(
@@ -256,9 +364,7 @@ def inspect_excel(
                 "header_candidates": parsed["header_candidates"],
                 "recommended_header_row": parsed["recommended_header_row"],
                 "header_confidence": parsed["header_confidence"],
-                "requires_header_confirmation": parsed[
-                    "requires_header_confirmation"
-                ],
+                "requires_header_confirmation": parsed["requires_header_confirmation"],
                 "parse_plan": parsed["parse_plan"],
             }
         )
@@ -275,10 +381,13 @@ def inspect_excel(
         "sheet_names": [sheet["name"] for sheet in sheet_previews],
         "active_sheet": active_preview["name"],
         "total_row_count": total_rows,
+        "row_limit": MAX_TABULAR_ROWS,
     }
     warnings = list(active_preview["warnings"])
     if len(sheet_previews) > 1:
-        warnings.append("文件包含多个工作表；全部工作表可预览，入库时按勾选的工作表拆分。")
+        warnings.append(
+            "文件包含多个工作表；全部工作表可预览，入库时按勾选的工作表拆分。"
+        )
     return {
         "preview_type": "table",
         "columns": active_preview["columns"],
@@ -294,9 +403,7 @@ def inspect_excel(
         "header_candidates": active_preview["header_candidates"],
         "recommended_header_row": active_preview["recommended_header_row"],
         "header_confidence": active_preview["header_confidence"],
-        "requires_header_confirmation": active_preview[
-            "requires_header_confirmation"
-        ],
+        "requires_header_confirmation": active_preview["requires_header_confirmation"],
         "parse_plan": active_preview["parse_plan"],
     }
 

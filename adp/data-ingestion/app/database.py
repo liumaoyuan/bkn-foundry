@@ -30,6 +30,8 @@ from .models import (
     McpToolDefinition,
     PipelineTemplate,
     SkillDefinition,
+    new_id,
+    utc_now,
 )
 from .secret_store import decrypt_secret, encrypt_secret
 
@@ -177,7 +179,17 @@ def create_control_schema(database_engine: Engine) -> None:
 
 
 def create_space_schema(database_engine: Engine) -> None:
-    Base.metadata.create_all(bind=database_engine, tables=SPACE_TABLES)
+    from .report_graph import models as _report_graph_models  # noqa: F401
+
+    tables = list(SPACE_TABLES)
+    known = {table.name for table in tables}
+    tables.extend(
+        table
+        for table in Base.metadata.sorted_tables
+        if table.name.startswith("report_graph_")
+        and table.name not in known
+    )
+    Base.metadata.create_all(bind=database_engine, tables=tables)
 
 
 def load_pipeline_template(
@@ -741,6 +753,9 @@ def _ensure_auto_scan_columns(target_engine: Engine) -> None:
 
 def _ensure_report_graph_columns(target_engine: Engine) -> None:
     """Add report-graph columns introduced after the initial schema."""
+    from .report_graph.models import FactRevision
+
+    FactRevision.__table__.create(bind=target_engine, checkfirst=True)
     inspector = inspect(target_engine)
     additions = (
         (
@@ -784,6 +799,66 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
             "fact_key",
             "VARCHAR(64) NOT NULL DEFAULT ''",
             "''",
+        ),
+        (
+            "report_graph_assertion",
+            "revision_no",
+            "INTEGER NOT NULL DEFAULT 1",
+            "1",
+        ),
+        (
+            "report_graph_assertion",
+            "validity_state",
+            "VARCHAR(24) NOT NULL DEFAULT 'unknown'",
+            "'unknown'",
+        ),
+        (
+            "report_graph_assertion",
+            "time_precision",
+            "VARCHAR(24) NOT NULL DEFAULT 'unknown'",
+            "'unknown'",
+        ),
+        (
+            "report_graph_assertion",
+            "asserted_at",
+            "DATETIME NULL",
+            "created_at",
+        ),
+        (
+            "report_graph_assertion",
+            "superseded_at",
+            "DATETIME NULL",
+            "NULL",
+        ),
+        (
+            "report_graph_event",
+            "revision_no",
+            "INTEGER NOT NULL DEFAULT 1",
+            "1",
+        ),
+        (
+            "report_graph_event",
+            "validity_state",
+            "VARCHAR(24) NOT NULL DEFAULT 'unknown'",
+            "'unknown'",
+        ),
+        (
+            "report_graph_event",
+            "time_precision",
+            "VARCHAR(24) NOT NULL DEFAULT 'unknown'",
+            "'unknown'",
+        ),
+        (
+            "report_graph_event",
+            "asserted_at",
+            "DATETIME NULL",
+            "created_at",
+        ),
+        (
+            "report_graph_event",
+            "superseded_at",
+            "DATETIME NULL",
+            "NULL",
         ),
         (
             "report_graph_event_alignment",
@@ -1045,6 +1120,178 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
             constraint_name="uq_report_graph_projection_storage_version",
             columns=("space_id", "storage_version"),
         )
+    _backfill_report_graph_fact_revisions(target_engine)
+
+
+def _backfill_report_graph_fact_revisions(target_engine: Engine) -> None:
+    """Idempotently seed revision history for facts created before migration 004."""
+
+    from .report_graph.models import Assertion, FactRevision, ReportEvent
+    from .report_graph.revisions import assertion_snapshot, event_snapshot
+
+    inspector = inspect(target_engine)
+    required_columns = {
+        "report_graph_assertion": {
+            "id",
+            "space_id",
+            "graph_id",
+            "subject_entity_id",
+            "predicate_id",
+            "object_entity_id",
+            "event_id",
+            "report_version_id",
+            "valid_from",
+            "valid_to",
+            "occurred_at",
+            "time_granularity",
+            "status",
+            "version",
+            "revision_no",
+            "validity_state",
+            "time_precision",
+            "asserted_at",
+            "superseded_at",
+            "created_at",
+            "updated_at",
+        },
+        "report_graph_event": {
+            "id",
+            "space_id",
+            "graph_id",
+            "event_type",
+            "title",
+            "time_start",
+            "time_end",
+            "time_granularity",
+            "status",
+            "review_status",
+            "version",
+            "revision_no",
+            "validity_state",
+            "time_precision",
+            "asserted_at",
+            "superseded_at",
+            "created_at",
+            "updated_at",
+        },
+    }
+    db = Session(target_engine)
+    try:
+        for model, target_type in (
+            (Assertion, "assertion"),
+            (ReportEvent, "event"),
+        ):
+            if not inspector.has_table(model.__tablename__):
+                continue
+            existing_columns = {
+                item["name"]
+                for item in inspector.get_columns(model.__tablename__)
+            }
+            if not required_columns[model.__tablename__].issubset(
+                existing_columns
+            ):
+                continue
+            last_id = ""
+            while True:
+                rows = list(
+                    db.scalars(
+                        select(model)
+                        .where(model.id > last_id)
+                        .order_by(model.id.asc())
+                        .limit(500)
+                    ).all()
+                )
+                if not rows:
+                    break
+                row_ids = [row.id for row in rows]
+                existing_ids = set(
+                    db.scalars(
+                        select(FactRevision.target_id).where(
+                            FactRevision.target_type == target_type,
+                            FactRevision.target_id.in_(row_ids),
+                        )
+                    ).all()
+                )
+                event_report_versions: dict[str, str] = {}
+                if target_type == "event":
+                    for event_id, report_version_id in db.execute(
+                        select(
+                            Assertion.event_id,
+                            Assertion.report_version_id,
+                        ).where(Assertion.event_id.in_(row_ids))
+                    ).all():
+                        if event_id:
+                            event_report_versions.setdefault(
+                                str(event_id),
+                                str(report_version_id or ""),
+                            )
+                for row in rows:
+                    if row.id in existing_ids:
+                        continue
+                    revision_no = max(1, int(row.revision_no or 1))
+                    asserted_at = (
+                        row.asserted_at or row.created_at or utc_now()
+                    )
+                    if target_type == "assertion":
+                        snapshot = assertion_snapshot(db, row)
+                        valid_from = row.valid_from
+                        valid_to = row.valid_to
+                        occurred_at = row.occurred_at
+                        event_id = row.event_id
+                        report_version_id = row.report_version_id
+                        status = row.status
+                        changed_at = (
+                            row.updated_at or row.created_at or utc_now()
+                        )
+                    else:
+                        snapshot = event_snapshot(row)
+                        valid_from = row.time_start
+                        valid_to = row.time_end
+                        occurred_at = row.time_start
+                        event_id = row.id
+                        report_version_id = event_report_versions.get(
+                            row.id,
+                            "",
+                        )
+                        status = row.review_status
+                        changed_at = (
+                            row.updated_at or row.created_at or utc_now()
+                        )
+                    db.add(
+                        FactRevision(
+                            id=new_id(),
+                            space_id=row.space_id,
+                            graph_id=row.graph_id,
+                            target_type=target_type,
+                            target_id=row.id,
+                            revision_no=revision_no,
+                            supersedes_revision_id="",
+                            replacement_target_id="",
+                            status=status,
+                            change_type="backfill",
+                            changed_fields=[],
+                            valid_from=valid_from,
+                            valid_to=valid_to,
+                            occurred_at=occurred_at,
+                            event_id=event_id,
+                            asserted_at=asserted_at,
+                            superseded_at=row.superseded_at,
+                            changed_at=changed_at,
+                            changed_by="system:migration-004",
+                            change_reason="升级前已有事实的初始快照",
+                            evidence_ids=[],
+                            report_version_id=report_version_id,
+                            before_snapshot={},
+                            after_snapshot=snapshot,
+                        )
+                    )
+                db.commit()
+                last_id = rows[-1].id
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 def _drop_unique_constraint_if_exists(

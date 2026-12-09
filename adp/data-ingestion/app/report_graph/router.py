@@ -7,7 +7,7 @@ import logging
 import mimetypes
 from pathlib import Path
 import threading
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 from fastapi import (
@@ -22,7 +22,7 @@ from fastapi import (
     UploadFile,
     Response,
 )
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
 from ..config import MAX_UPLOAD_BYTES
@@ -81,6 +81,7 @@ from .repository import (
     entity_detail,
     event_detail,
     evidence_detail,
+    fact_revisions,
     get_report,
     graph_overview,
     list_assertions,
@@ -102,6 +103,7 @@ from .repository import (
     report_detail,
     report_events_page,
     report_mentions_page,
+    replace_event_identity,
     resolve_hard_case,
     set_report_acl,
     split_entity,
@@ -112,9 +114,11 @@ from .repository import (
 )
 from .schemas import (
     ENTITY_TYPES,
+    CancelRunRequest,
     EntityAlignmentDecisionRequest,
     EntityMergeRequest,
     EntitySplitRequest,
+    EventReplacementRequest,
     EventAlignmentDecisionRequest,
     EvaluationRunRequest,
     LexiconEntryInput,
@@ -129,6 +133,7 @@ from .schemas import (
 )
 from .security import (
     audit,
+    can_review_report,
     can_view_audit,
     can_export_report,
     viewer_from_request,
@@ -154,6 +159,9 @@ router = APIRouter(prefix="/api/report-graph", tags=["report-graph"])
 logger = logging.getLogger(__name__)
 _EXTRACTION_LOCKS: dict[str, threading.Lock] = {}
 _EXTRACTION_LOCKS_GUARD = threading.Lock()
+MAX_SOURCE_TEXT_CHARS = 500_000
+MAX_SOURCE_TEXT_DEFAULT_CHARS = 200_000
+MAX_SOURCE_TEXT_CHUNKS = 200
 
 
 @contextmanager
@@ -898,6 +906,12 @@ async def retry_run(
             "status": result.run.status,
             "counts": result.counts,
             "error": result.run.error_message,
+            "execution_mode": "full_restart",
+            "checkpoint_resume": False,
+            "message": (
+                "重试会从接收报文开始重新执行完整抽取流程，"
+                "不支持从中断分块断点续跑。"
+            ),
             "model": (
                 {
                     "model_id": selection.model_id,
@@ -911,6 +925,73 @@ async def retry_run(
         }
     except Exception as error:
         raise _lookup_error(error) from error
+
+
+@router.post("/runs/{run_id}/cancel")
+def cancel_run(
+    run_id: str,
+    request: Request,
+    payload: CancelRunRequest | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    run = db.get(ExtractionRun, run_id)
+    if run is None or run.space_id != current_space_id(request):
+        raise HTTPException(status_code=404, detail="抽取运行不存在")
+    report = db.get(Report, run.report_id)
+    viewer = viewer_from_request(request)
+    if report is None:
+        raise HTTPException(status_code=404, detail="报文不存在")
+    if not can_review_report(db, report, viewer):
+        raise HTTPException(status_code=403, detail="无权取消该抽取")
+    if run.status in {
+        "success",
+        "success_with_warnings",
+        "failed",
+        "cancelled",
+        "ocr_required",
+    }:
+        raise HTTPException(status_code=409, detail="抽取运行已经结束")
+    now = utc_now()
+    reason = (payload.reason if payload is not None else "").strip()
+    stage_status = dict(run.stage_status or {})
+    stage_status["cancellation"] = {
+        "requested": True,
+        "requested_at": now.isoformat(),
+        "requested_by": viewer.subject,
+        "reason": reason,
+        "cooperative": True,
+        "checkpoint_resume": False,
+    }
+    run.stage_status = stage_status
+    if run.status == "queued":
+        run.status = "cancelled"
+        run.finished_at = now
+        report.parse_status = "cancelled"
+        report.parse_error = "抽取已按请求取消，可重新排队完整执行"
+    else:
+        run.status = "cancelling"
+    audit(
+        db,
+        space_id=current_space_id(request),
+        viewer=viewer,
+        action="report.extraction.cancel",
+        target_type="extraction_run",
+        target_id=run.id,
+        detail={
+            "reason": reason,
+            "cooperative": True,
+            "checkpoint_resume": False,
+        },
+    )
+    db.commit()
+    return {
+        "run_id": run.id,
+        "status": run.status,
+        "cancellation": stage_status["cancellation"],
+        "execution_mode": "cooperative_cancel",
+        "checkpoint_resume": False,
+        "requeue_semantics": "full_restart",
+    }
 
 
 @router.get("/reports/{report_id}")
@@ -979,6 +1060,30 @@ def report_mentions(
 
 @router.get("/reports/{report_id}/assertions")
 def report_assertions(
+    report_id: str,
+    request: Request,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    status: str = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _report_in_current_graph(request, db, report_id)
+    try:
+        return report_assertions_page(
+            db,
+            space_id=current_space_id(request),
+            report_id=report_id,
+            viewer=viewer_from_request(request),
+            page=page,
+            page_size=page_size,
+            status=status,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/reports/{report_id}/source-statements")
+def report_source_statements(
     report_id: str,
     request: Request,
     page: Annotated[int, Query(ge=1)] = 1,
@@ -1087,8 +1192,17 @@ def remove_report(
 def report_timeline(
     report_id: str,
     request: Request,
+    at: datetime | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
+    as_of_system_time: datetime | None = None,
+    include_history: bool = False,
+    include_superseded: bool = False,
+    mode: Literal["snapshot", "interval", "evolution"] = "interval",
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=1000)] = 200,
+    limit: Annotated[int | None, Query(ge=1, le=1000)] = None,
+    cursor: str = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     _report_in_current_graph(request, db, report_id)
@@ -1098,8 +1212,17 @@ def report_timeline(
             space_id=current_space_id(request),
             viewer=viewer_from_request(request),
             report_id=report_id,
+            at=at,
             start_at=start_at,
             end_at=end_at,
+            as_of_system_time=as_of_system_time,
+            include_history=include_history,
+            include_superseded=include_superseded,
+            mode=mode,
+            page=page,
+            page_size=page_size,
+            limit=limit,
+            cursor=cursor,
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -1146,6 +1269,13 @@ def report_source(
 def report_source_text(
     report_id: str,
     request: Request,
+    chunk_start: Annotated[int | None, Query(ge=0)] = None,
+    chunk_limit: Annotated[int | None, Query(ge=1, le=200)] = None,
+    char_offset: Annotated[int, Query(ge=0)] = 0,
+    max_chars: Annotated[
+        int,
+        Query(ge=1, le=MAX_SOURCE_TEXT_CHARS),
+    ] = MAX_SOURCE_TEXT_DEFAULT_CHARS,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     _report_in_current_graph(request, db, report_id)
@@ -1157,6 +1287,20 @@ def report_source_text(
             viewer=viewer_from_request(request),
         )
         version = db.get(ReportVersion, report.current_version_id)
+        total_chunks = int(
+            db.scalar(
+                select(func.count(ReportChunk.id)).where(
+                    ReportChunk.report_id == report.id,
+                    ReportChunk.report_version_id == report.current_version_id,
+                )
+            )
+            or 0
+        )
+        resolved_start = max(0, chunk_start or 0)
+        if chunk_start is None and chunk_limit is None:
+            resolved_limit = min(MAX_SOURCE_TEXT_CHUNKS, total_chunks)
+        else:
+            resolved_limit = max(1, chunk_limit or 50)
         chunks = list(
             db.scalars(
                 select(ReportChunk)
@@ -1165,19 +1309,52 @@ def report_source_text(
                     ReportChunk.report_version_id == report.current_version_id,
                 )
                 .order_by(ReportChunk.chunk_index.asc())
+                .offset(resolved_start)
+                .limit(resolved_limit)
             ).all()
         )
+        if chunks and char_offset > len(chunks[0].text):
+            raise ValueError("char_offset 超出起始分块长度")
         text_parts: list[str] = []
-        emitted_chars = 0
-        for chunk in chunks:
-            skip = max(0, emitted_chars - int(chunk.char_start))
+        emitted_chars = int(chunks[0].char_start) if chunks else 0
+        text_length = 0
+        char_limit_hit = False
+        next_chunk_start = resolved_start
+        next_char_offset = 0
+        for ordinal, chunk in enumerate(chunks):
+            skip = (
+                char_offset
+                if ordinal == 0
+                else max(0, emitted_chars - int(chunk.char_start))
+            )
             content = chunk.text[skip:]
             if not content:
+                emitted_chars = max(emitted_chars, int(chunk.char_end))
+                next_chunk_start = resolved_start + ordinal + 1
+                next_char_offset = 0
                 continue
+            separator_length = 2 if text_parts else 0
+            remaining = max_chars - text_length - separator_length
+            if remaining <= 0:
+                char_limit_hit = True
+                next_chunk_start = resolved_start + ordinal
+                next_char_offset = skip
+                break
+            take = min(len(content), remaining)
+            if take < len(content):
+                char_limit_hit = True
             if text_parts:
                 text_parts.append("\n\n")
-            text_parts.append(content)
-            emitted_chars = max(emitted_chars, int(chunk.char_end))
+            text_parts.append(content[:take])
+            text_length += separator_length + take
+            emitted_chars = int(chunk.char_start) + skip + take
+            next_chunk_start = resolved_start + ordinal + 1
+            next_char_offset = 0
+            if take < len(content):
+                next_chunk_start = resolved_start + ordinal
+                next_char_offset = skip + take
+                break
+        has_more = next_chunk_start < total_chunks or char_limit_hit
         parse_metadata = version.parse_metadata if version else {}
         ocr = (
             parse_metadata.get("ocr")
@@ -1191,6 +1368,23 @@ def report_source_text(
             "media_type": report.media_type,
             "original_name": version.original_name if version else "",
             "text": "".join(text_parts),
+            "consumed_chars": len("".join(text_parts)),
+            "total_chunks": total_chunks,
+            "chunk_start": resolved_start,
+            "chunk_limit": resolved_limit,
+            "returned_chunks": len(chunks),
+            "char_offset": char_offset,
+            "next_chunk_start": (
+                next_chunk_start
+                if has_more
+                else None
+            ),
+            "next_char_offset": (
+                next_char_offset if has_more else None
+            ),
+            "max_chars": max_chars,
+            "truncated": has_more,
+            "char_truncated": char_limit_hit,
             "page_count": report.page_count,
             "ocr_used": bool(
                 isinstance(parse_metadata, dict)
@@ -1266,8 +1460,17 @@ def put_report_acl(
 @router.get("/timeline")
 def global_timeline(
     request: Request,
+    at: datetime | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
+    as_of_system_time: datetime | None = None,
+    include_history: bool = False,
+    include_superseded: bool = False,
+    mode: Literal["snapshot", "interval", "evolution"] = "interval",
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=1000)] = 200,
+    limit: Annotated[int | None, Query(ge=1, le=1000)] = None,
+    cursor: str = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1276,8 +1479,17 @@ def global_timeline(
             space_id=current_space_id(request),
             viewer=viewer_from_request(request),
             graph_id=current_graph_id(request),
+            at=at,
             start_at=start_at,
             end_at=end_at,
+            as_of_system_time=as_of_system_time,
+            include_history=include_history,
+            include_superseded=include_superseded,
+            mode=mode,
+            page=page,
+            page_size=page_size,
+            limit=limit,
+            cursor=cursor,
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -1395,8 +1607,12 @@ def entity_subgraph(
     ] = "summary",
     relation_types: Annotated[str, Query()] = "",
     graph_id: str = "",
+    at: datetime | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
+    as_of_system_time: datetime | None = None,
+    include_history: bool = False,
+    include_superseded: bool = False,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1416,8 +1632,12 @@ def entity_subgraph(
                 item.strip() for item in relation_types.split(",") if item.strip()
             ],
             graph_id=graph_id or current_graph_id(request),
+            at=at,
             start_at=start_at,
             end_at=end_at,
+            as_of_system_time=as_of_system_time,
+            include_history=include_history,
+            include_superseded=include_superseded,
             graph_adapter=_adapter(
                 db,
                 current_space_id(request),
@@ -1443,8 +1663,12 @@ def graph_overview_route(
     ] = "summary",
     relation_types: Annotated[str, Query()] = "",
     graph_id: str = "",
+    at: datetime | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
+    as_of_system_time: datetime | None = None,
+    include_history: bool = False,
+    include_superseded: bool = False,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1462,8 +1686,12 @@ def graph_overview_route(
             relation_types=[
                 item.strip() for item in relation_types.split(",") if item.strip()
             ],
+            at=at,
             start_at=start_at,
             end_at=end_at,
+            as_of_system_time=as_of_system_time,
+            include_history=include_history,
+            include_superseded=include_superseded,
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -1516,8 +1744,13 @@ def assertions(
     status: str = "",
     q: str = "",
     graph_id: str = "",
+    cursor: str = "",
+    at: datetime | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
+    as_of_system_time: datetime | None = None,
+    include_history: bool = False,
+    include_superseded: bool = False,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1533,8 +1766,13 @@ def assertions(
             status=status,
             q=q,
             graph_id=graph_id or current_graph_id(request),
+            cursor=cursor,
+            at=at,
             start_at=start_at,
             end_at=end_at,
+            as_of_system_time=as_of_system_time,
+            include_history=include_history,
+            include_superseded=include_superseded,
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -1558,6 +1796,33 @@ def assertion(
         raise _lookup_error(error) from error
 
 
+@router.get("/assertions/{assertion_id}/revisions")
+def assertion_revisions(
+    assertion_id: str,
+    request: Request,
+    include_snapshots: bool = True,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 50,
+    cursor: str = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return fact_revisions(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            target_type="assertion",
+            target_id=assertion_id,
+            graph_id=current_graph_id(request),
+            include_snapshots=include_snapshots,
+            page=page,
+            page_size=page_size,
+            cursor=cursor,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
 @router.get("/events")
 def events(
     request: Request,
@@ -1565,9 +1830,15 @@ def events(
     page_size: Annotated[int, Query(ge=1, le=200)] = 20,
     q: str = "",
     status: str = "",
+    event_type: str = "",
     graph_id: str = "",
+    cursor: str = "",
+    at: datetime | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
+    as_of_system_time: datetime | None = None,
+    include_history: bool = False,
+    include_superseded: bool = False,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1579,9 +1850,15 @@ def events(
             page_size=page_size,
             q=q,
             status=status,
+            event_type=event_type,
             graph_id=graph_id or current_graph_id(request),
+            cursor=cursor,
+            at=at,
             start_at=start_at,
             end_at=end_at,
+            as_of_system_time=as_of_system_time,
+            include_history=include_history,
+            include_superseded=include_superseded,
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -1601,6 +1878,60 @@ def event(
             event_id=event_id,
             graph_id=current_graph_id(request),
         )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/events/{event_id}/revisions")
+def event_revisions(
+    event_id: str,
+    request: Request,
+    include_snapshots: bool = True,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 50,
+    cursor: str = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return fact_revisions(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            target_type="event",
+            target_id=event_id,
+            graph_id=current_graph_id(request),
+            include_snapshots=include_snapshots,
+            page=page,
+            page_size=page_size,
+            cursor=cursor,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.post("/events/{event_id}/replace")
+def replace_event(
+    event_id: str,
+    payload: EventReplacementRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        result = replace_event_identity(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            viewer=viewer_from_request(request),
+            event_id=event_id,
+            payload=payload,
+        )
+        sync_result = _sync_projection_now(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            access_token=_request_access_token(request),
+        )
+        return {**result, "sync": sync_result.__dict__}
     except Exception as error:
         raise _lookup_error(error) from error
 

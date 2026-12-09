@@ -28,6 +28,7 @@ from .cache import (
     TEMPORAL_CACHE,
 )
 from .document import (
+    MAX_REPORT_CHUNKS,
     REPORT_PARSER_VERSION,
     ParsedDocument,
     ReportParseError,
@@ -91,6 +92,7 @@ from .models import (
 )
 from .schemas import ReportIngestOptions
 from .security import Viewer, audit, initial_acl
+from .revisions import record_fact_revision
 from .temporal import parse_temporal_expression
 from .template import PIPELINE_VERSION
 from .validation import validate_bundle, validate_chunks
@@ -106,7 +108,14 @@ REPORT_INFORMATIONAL_WARNING_CODES = frozenset(
 )
 EXTRACTION_WORKERS = max(
     1,
-    int(os.getenv("REPORT_GRAPH_EXTRACTION_WORKERS", "4")),
+    min(16, int(os.getenv("REPORT_GRAPH_EXTRACTION_WORKERS", "4"))),
+)
+EXTRACTION_BATCH_SIZE = max(
+    1,
+    min(
+        256,
+        int(os.getenv("REPORT_GRAPH_EXTRACTION_BATCH_SIZE", "32")),
+    ),
 )
 
 
@@ -116,6 +125,28 @@ class ReportRunResult:
     run: ExtractionRun
     reused: bool
     counts: dict[str, int]
+
+
+class ExtractionCancelled(RuntimeError):
+    pass
+
+
+def _cancellation_requested(db: Session, run: ExtractionRun) -> bool:
+    row = db.execute(
+        select(ExtractionRun.status, ExtractionRun.stage_status).where(
+            ExtractionRun.id == run.id
+        )
+    ).first()
+    if row is None:
+        return False
+    stored_status, stored_metadata = row
+    metadata = (stored_metadata or {}).get("cancellation") or {}
+    return stored_status == "cancelling" or bool(metadata.get("requested"))
+
+
+def _raise_if_cancelled(db: Session, run: ExtractionRun) -> None:
+    if _cancellation_requested(db, run):
+        raise ExtractionCancelled("抽取已按请求取消")
 
 
 def report_status_for_warnings(warnings: list[dict[str, Any]]) -> str:
@@ -636,6 +667,8 @@ def process_extraction_run(
         raise LookupError("报文版本不存在")
     if run.status in {"success", "success_with_warnings"}:
         return ReportRunResult(report, run, True, run.counts or {})
+    if run.status == "cancelling":
+        raise ExtractionCancelled("抽取已按请求取消")
 
     timezone = run.timezone or timezone
     run.status = "running"
@@ -708,13 +741,34 @@ def process_extraction_run(
             raise ValueError(
                 "报文分段校验失败：" + "；".join(item.message for item in chunk_issues)
             )
+        chunk_truncated = any(
+            bool((item.metadata or {}).get("document_truncated"))
+            for item in chunks
+        )
+        segment_warnings = (
+            [
+                {
+                    "code": "chunk_limit",
+                    "message": (
+                        f"报文超过 {MAX_REPORT_CHUNKS} 个分块，"
+                        "本次仅处理前部分内容；请拆分大报文后重试。"
+                    ),
+                }
+            ]
+            if chunk_truncated
+            else []
+        )
         _set_stage(
             run,
             "segment",
             "success",
             chunk_count=len(chunks),
             overlap_chars=180,
+            max_chunks=MAX_REPORT_CHUNKS,
+            truncated=chunk_truncated,
+            warnings=segment_warnings,
         )
+        _raise_if_cancelled(db, run)
         counts, warnings = _persist_extraction(
             db,
             space_id=space_id,
@@ -768,6 +822,27 @@ def process_extraction_run(
         report.parse_status = terminal_status
         report.parse_error = run.error_message
         _set_stage(run, run.current_stage or "parse", "failed", error=run.error_message)
+        db.commit()
+        return ReportRunResult(report, run, False, {})
+    except ExtractionCancelled:
+        db.rollback()
+        run = db.get(ExtractionRun, run_id)
+        report = db.get(Report, run.report_id) if run else None
+        if run is None or report is None:
+            raise
+        run.status = "cancelled"
+        run.error_message = "抽取已按请求取消，可重新排队完整执行"
+        run.finished_at = utc_now()
+        report.parse_status = "cancelled"
+        report.parse_error = run.error_message
+        _set_stage(
+            run,
+            run.current_stage or "extract_relations_events",
+            "cancelled",
+            error=run.error_message,
+            execution_mode="full_restart",
+            checkpoint_resume=False,
+        )
         db.commit()
         return ReportRunResult(report, run, False, {})
     except Exception as error:
@@ -885,7 +960,10 @@ def recover_interrupted_extraction_runs(db: Session) -> int:
     ).all()
     if not runs:
         return 0
-    message = "服务重启导致报文抽取中断，可安全重试。"
+    message = (
+        "服务重启导致报文抽取中断；重试会从报文接收阶段完整重新执行，"
+        "不支持从已处理分块断点续跑。"
+    )
     finished_at = utc_now()
     for run in runs:
         run.status = "failed"
@@ -895,8 +973,11 @@ def recover_interrupted_extraction_runs(db: Session) -> int:
         stage = dict(stage_status.get(run.current_stage) or {})
         stage["status"] = "failed"
         stage["error"] = message
+        stage["execution_mode"] = "full_restart"
+        stage["checkpoint_resume"] = False
         stage_status[run.current_stage] = stage
         run.stage_status = stage_status
+        run.error_message = message
         report = db.get(Report, run.report_id)
         if report is not None:
             report.parse_status = "failed"
@@ -925,6 +1006,9 @@ def _persist_extraction(
     )
     rule_profile = (run.stage_status or {}).get("rule_profile") or {}
     extraction_warnings: list[dict[str, Any]] = []
+    extraction_warnings.extend(
+        (run.stage_status or {}).get("segment", {}).get("warnings") or []
+    )
     fallback_reason = str(rule_profile.get("fallback_reason") or "").strip()
     if fallback_reason:
         extraction_warnings.append(
@@ -979,58 +1063,6 @@ def _persist_extraction(
                 "chunks": len(chunks),
             },
         )
-    chunk_rows: dict[int, ReportChunk] = {}
-    for chunk in chunks:
-        row = ReportChunk(
-            space_id=space_id,
-            report_id=report.id,
-            report_version_id=version.id,
-            extraction_run_id=run.id,
-            chunk_index=chunk.chunk_index,
-            page_start=chunk.page_start,
-            page_end=chunk.page_end,
-            paragraph_start=chunk.paragraph_start,
-            paragraph_end=chunk.paragraph_end,
-            char_start=chunk.char_start,
-            char_end=chunk.char_end,
-            text=chunk.text,
-            text_hash=chunk.text_hash,
-            chunk_metadata=chunk.metadata,
-        )
-        db.add(row)
-        db.flush()
-        chunk_rows[chunk.chunk_index] = row
-        _queue_projection(
-            db,
-            outbox_event(
-                space_id=space_id,
-                projection_version=projection_version,
-                aggregate_type="report_chunk",
-                aggregate_id=row.id,
-                operation="upsert",
-                version=1,
-                payload=chunk_projection_payload(
-                    row,
-                    graph_id=report.graph_id,
-                ),
-            ),
-        )
-    _queue_projection(
-        db,
-        outbox_event(
-            space_id=space_id,
-            projection_version=projection_version,
-            aggregate_type="report",
-            aggregate_id=report.id,
-            operation="upsert",
-            version=version.version_number,
-            payload=report_projection_payload(
-                report,
-                version_number=version.version_number,
-            ),
-        ),
-    )
-
     def extract_chunk(chunk) -> ExtractionBundle:
         bundle = EXTRACTION_CACHE.get_or_create(
             (
@@ -1104,15 +1136,93 @@ def _persist_extraction(
             )
         return bundle
 
+    _set_stage(
+        run,
+        "extract_relations_events",
+        "running",
+        completed_chunks=0,
+        total_chunks=len(chunks),
+        workers=min(EXTRACTION_WORKERS, max(1, len(chunks))),
+        batch_size=EXTRACTION_BATCH_SIZE,
+    )
+    _raise_if_cancelled(db, run)
     with ThreadPoolExecutor(
         max_workers=min(EXTRACTION_WORKERS, max(1, len(chunks))),
         thread_name_prefix="report-graph-extract",
     ) as executor:
-        extracted = list(executor.map(extract_chunk, chunks))
+        extracted: list[ExtractionBundle] = []
+        for batch_start in range(0, len(chunks), EXTRACTION_BATCH_SIZE):
+            _raise_if_cancelled(db, run)
+            batch = chunks[
+                batch_start : batch_start + EXTRACTION_BATCH_SIZE
+            ]
+            extracted.extend(executor.map(extract_chunk, batch))
+            completed = len(extracted)
+            _set_stage(
+                run,
+                "extract_relations_events",
+                "running",
+                completed_chunks=completed,
+                total_chunks=len(chunks),
+                progress=round(completed / max(1, len(chunks)), 4),
+            )
+            db.commit()
+    _raise_if_cancelled(db, run)
     bundles = {
         chunk.chunk_index: bundle
         for chunk, bundle in zip(chunks, extracted, strict=True)
     }
+    chunk_rows: dict[int, ReportChunk] = {}
+    for chunk in chunks:
+        row = ReportChunk(
+            space_id=space_id,
+            report_id=report.id,
+            report_version_id=version.id,
+            extraction_run_id=run.id,
+            chunk_index=chunk.chunk_index,
+            page_start=chunk.page_start,
+            page_end=chunk.page_end,
+            paragraph_start=chunk.paragraph_start,
+            paragraph_end=chunk.paragraph_end,
+            char_start=chunk.char_start,
+            char_end=chunk.char_end,
+            text=chunk.text,
+            text_hash=chunk.text_hash,
+            chunk_metadata=chunk.metadata,
+        )
+        db.add(row)
+        db.flush()
+        chunk_rows[chunk.chunk_index] = row
+        _queue_projection(
+            db,
+            outbox_event(
+                space_id=space_id,
+                projection_version=projection_version,
+                aggregate_type="report_chunk",
+                aggregate_id=row.id,
+                operation="upsert",
+                version=1,
+                payload=chunk_projection_payload(
+                    row,
+                    graph_id=report.graph_id,
+                ),
+            ),
+        )
+    _queue_projection(
+        db,
+        outbox_event(
+            space_id=space_id,
+            projection_version=projection_version,
+            aggregate_type="report",
+            aggregate_id=report.id,
+            operation="upsert",
+            version=version.version_number,
+            payload=report_projection_payload(
+                report,
+                version_number=version.version_number,
+            ),
+        ),
+    )
     _set_stage(run, "extract_mentions", "success", chunks=len(chunks))
     _set_stage(
         run,
@@ -1401,6 +1511,9 @@ def _persist_extraction(
                 evidence_id=evidence.id,
                 confidence=event_candidate.confidence,
                 attributes=event_candidate.attributes,
+                time_granularity=time.granularity,
+                time_precision=time.time_precision,
+                validity_state=time.validity_state,
                 allow_auto_merge=all(
                     item.review_status == "approved"
                     for item in participant_entities
@@ -1410,6 +1523,17 @@ def _persist_extraction(
                     or location_entity.review_status == "approved"
                 ),
             )
+            if not aligned_event.merged:
+                record_fact_revision(
+                    db,
+                    target=aligned_event.event,
+                    change_type="initial",
+                    changed_fields=("time_start", "time_end", "event_type", "title"),
+                    changed_by="system:report-graph",
+                    change_reason="事件首次抽取",
+                    report_version_id=version.id,
+                    initial=True,
+                )
             if any(
                 item.review_status != "approved"
                 for item in participant_entities
@@ -1591,6 +1715,8 @@ def _persist_extraction(
                     processed_at=time.processed_at,
                     lower_bound=time.lower_bound,
                     upper_bound=time.upper_bound,
+                    validity_state=time.validity_state,
+                    time_precision=time.time_precision,
                     time_granularity=time.granularity,
                     timezone=time.timezone,
                     time_raw_text=time.raw_text,
@@ -1627,6 +1753,25 @@ def _persist_extraction(
                 )
                 db.add(assertion)
                 db.flush()
+                record_fact_revision(
+                    db,
+                    target=assertion,
+                    change_type="initial",
+                    changed_fields=(
+                        "subject_entity_id",
+                        "predicate_id",
+                        "object_entity_id",
+                        "event_id",
+                        "valid_from",
+                        "valid_to",
+                        "occurred_at",
+                    ),
+                    changed_by=(
+                        report.owner_subject or "system:report-graph"
+                    ),
+                    change_reason="关系首次抽取",
+                    initial=True,
+                )
                 assertion_count += 1
             else:
                 assertion.evidence_count += 1
@@ -2021,6 +2166,11 @@ def _queue_event(
                 "title": event.title,
                 "time_start": event.time_start,
                 "time_end": event.time_end,
+                "validity_state": event.validity_state,
+                "time_precision": event.time_precision,
+                "asserted_at": event.asserted_at,
+                "superseded_at": event.superseded_at,
+                "revision_no": event.revision_no,
                 "location_entity_id": event.location_entity_id,
                 "participant_entity_ids": event.participant_entity_ids or [],
                 "confidence": event.confidence,

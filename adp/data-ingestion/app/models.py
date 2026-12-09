@@ -1013,12 +1013,23 @@ CONTROL_TABLE_NAMES = frozenset(
         "skill_definitions",
     }
 )
-SPACE_TABLE_NAMES = frozenset(Base.metadata.tables) - CONTROL_TABLE_NAMES
-CONTROL_TABLES = tuple(
-    table for table in Base.metadata.sorted_tables if table.name in CONTROL_TABLE_NAMES
-)
-SPACE_TABLES = tuple(
-    table
-    for table in Base.metadata.sorted_tables
-    if table.name not in CONTROL_TABLE_NAMES
-)
+
+
+def refresh_space_table_sets() -> None:
+    """Recompute space tables after optional model modules finish loading."""
+
+    global SPACE_TABLE_NAMES, CONTROL_TABLES, SPACE_TABLES
+    SPACE_TABLE_NAMES = frozenset(Base.metadata.tables) - CONTROL_TABLE_NAMES
+    CONTROL_TABLES = tuple(
+        table
+        for table in Base.metadata.sorted_tables
+        if table.name in CONTROL_TABLE_NAMES
+    )
+    SPACE_TABLES = tuple(
+        table
+        for table in Base.metadata.sorted_tables
+        if table.name not in CONTROL_TABLE_NAMES
+    )
+
+
+refresh_space_table_sets()

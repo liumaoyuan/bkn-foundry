@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -22,6 +23,10 @@ from ..pdf_ocr import ocr_pdf_pages
 REPORT_PARSER_VERSION = "report-parser-v3"
 SUPPORTED_SUFFIXES = {".txt", ".md", ".docx", ".pdf"}
 MAX_PARAGRAPH_TITLE_CHARS = 120
+MAX_REPORT_CHUNKS = max(
+    1,
+    min(10_000, int(os.getenv("REPORT_GRAPH_MAX_CHUNKS", "2000"))),
+)
 
 
 class ReportParseError(ValueError):
@@ -496,6 +501,7 @@ def segment_document(
     *,
     max_chars: int = 1800,
     overlap_chars: int = 180,
+    max_chunks: int = MAX_REPORT_CHUNKS,
 ) -> list[ReportChunkData]:
     if max_chars < 200:
         raise ValueError("max_chars must be at least 200")
@@ -505,10 +511,11 @@ def segment_document(
         return []
 
     chunks: list[ReportChunkData] = []
+    max_chunks = max(1, min(10_000, max_chunks))
     blocks = parsed.blocks
     index = 0
     cursor = blocks[0].start if blocks else 0
-    while cursor < len(text):
+    while cursor < len(text) and index < max_chunks:
         hard_end = min(len(text), cursor + max_chars)
         if hard_end < len(text):
             best = max(
@@ -561,4 +568,7 @@ def segment_document(
         if hard_end >= len(text):
             break
         cursor = max(cursor + 1, hard_end - overlap_chars)
+    if cursor < len(text) and chunks:
+        chunks[-1].metadata["document_truncated"] = True
+        chunks[-1].metadata["max_chunks"] = max_chunks
     return chunks

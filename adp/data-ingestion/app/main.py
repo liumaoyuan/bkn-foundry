@@ -124,6 +124,7 @@ from .auto_scan import auto_scan_scheduler
 from .auto_scan_api import router as auto_scan_router
 from .bootstrap_api import router as bootstrap_router
 from .capability_api import router as capability_router
+from .data_asset_api import router as data_asset_router
 from .instance_mount_api import router as instance_mount_router
 from .report_graph.router import router as report_graph_router
 from .report_graph.security import viewer_from_request
@@ -464,6 +465,7 @@ app.include_router(instance_mount_router)
 app.include_router(agent_router)
 app.include_router(agent_batch_router)
 app.include_router(auto_scan_router)
+app.include_router(data_asset_router)
 app.include_router(space_router)
 app.include_router(source_route_router)
 app.include_router(report_graph_router)

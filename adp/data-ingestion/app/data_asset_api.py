@@ -1,0 +1,296 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated, Any
+from uuid import uuid4
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
+from sqlalchemy.orm import Session
+
+from .config import MAX_UPLOAD_BYTES, REPORT_EXTRACTION_TASK_WORKERS
+from .data_asset_service import (
+    MAX_REPORT_BATCH_FILES,
+    DataAssetPageOut,
+    UnifiedTaskPageOut,
+    list_data_assets,
+    list_unified_tasks,
+)
+from .data_asset_batch_service import (
+    cancel_no_agent_task,
+    create_no_agent_report_run,
+    prepare_resume_no_agent_task,
+    submit_tracked_report_extraction,
+    validate_graph_id,
+)
+from .database import current_space_id, get_db, resolve_data_space
+from .report_graph.schemas import CancelRunRequest
+from .report_graph.security import viewer_from_request
+
+
+REPORT_SUFFIXES = {".txt", ".md", ".docx", ".pdf"}
+
+
+router = APIRouter(prefix="/api/data-assets", tags=["data-assets"])
+
+
+async def _read_upload(file: UploadFile) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while chunk := await file.read(1024 * 1024):
+        total += len(chunk)
+        if total > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="文件超过上传大小限制")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@router.get("", response_model=DataAssetPageOut)
+def data_assets(
+    request: Request,
+    q: Annotated[str, Query()] = "",
+    asset_type: Annotated[str, Query()] = "",
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 50,
+    db: Session = Depends(get_db),
+) -> dict:
+    space_id = current_space_id(request)
+    space = resolve_data_space(space_id)
+    return list_data_assets(
+        db,
+        space_id=space.id,
+        space_name=space.name,
+        database_label=space.database_label,
+        q=q,
+        asset_type=asset_type,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/tasks", response_model=UnifiedTaskPageOut)
+def unified_tasks(
+    request: Request,
+    q: Annotated[str, Query()] = "",
+    task_type: Annotated[str, Query()] = "",
+    status: Annotated[str, Query()] = "",
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 50,
+    db: Session = Depends(get_db),
+) -> dict:
+    return list_unified_tasks(
+        db,
+        space_id=current_space_id(request),
+        q=q,
+        task_type=task_type,
+        status=status,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post("/report-extraction-batches", status_code=202)
+async def create_report_extraction_batch(
+    request: Request,
+    files: Annotated[list[UploadFile], File()],
+    graph_id: Annotated[str, Form()],
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    if not files:
+        raise HTTPException(status_code=400, detail="请选择至少一份报文")
+    if len(files) > MAX_REPORT_BATCH_FILES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"单次最多提交 {MAX_REPORT_BATCH_FILES} 份报文",
+        )
+    space_id = current_space_id(request)
+    try:
+        validate_graph_id(db, space_id=space_id, graph_id=graph_id)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+    batch_id = uuid4().hex
+    viewer = viewer_from_request(request)
+    items: list[dict[str, Any]] = []
+    for index, upload in enumerate(files, start=1):
+        filename = Path(upload.filename or f"report-{index}.txt").name
+        if Path(filename).suffix.lower() not in REPORT_SUFFIXES:
+            items.append(
+                {
+                    "index": index,
+                    "filename": filename,
+                    "status": "rejected",
+                    "report_id": "",
+                    "run_id": "",
+                    "reused": False,
+                    "error": "仅支持 TXT、MD、DOCX 或 PDF 报文",
+                }
+            )
+            continue
+        try:
+            content = await _read_upload(upload)
+            created = await create_no_agent_report_run(
+                db,
+                space_id=space_id,
+                graph_id=graph_id,
+                filename=filename,
+                content=content,
+                viewer=viewer,
+                batch_id=batch_id,
+                batch_index=index,
+                batch_size=len(files),
+            )
+            if not created.reused:
+                from .report_graph.router import _run_background
+
+                submit_tracked_report_extraction(
+                    _run_background,
+                    tracking_run_id=created.run.id,
+                    space_id=space_id,
+                    run_id=created.run.id,
+                    timezone=created.run.timezone,
+                    access_token=str(
+                        getattr(
+                            getattr(request.state, "caller", None),
+                            "access_token",
+                            "",
+                        )
+                        or ""
+                    ),
+                )
+            items.append(
+                {
+                    "index": index,
+                    "filename": filename,
+                    "status": "accepted",
+                    "report_id": created.report.id,
+                    "run_id": created.run.id,
+                    "reused": created.reused,
+                    "error": "",
+                }
+            )
+        except Exception as error:
+            db.rollback()
+            items.append(
+                {
+                    "index": index,
+                    "filename": filename,
+                    "status": "failed",
+                    "report_id": "",
+                    "run_id": "",
+                    "reused": False,
+                    "error": f"{type(error).__name__}: {error}",
+                }
+            )
+    accepted = sum(item["status"] == "accepted" for item in items)
+    return {
+        "batch_id": batch_id,
+        "status": "accepted" if accepted == len(files) else "partial",
+        "max_files": MAX_REPORT_BATCH_FILES,
+        "concurrency": REPORT_EXTRACTION_TASK_WORKERS,
+        "items": items,
+    }
+
+
+@router.post("/tasks/report_extraction/{run_id}/cancel")
+def cancel_report_extraction_task(
+    run_id: str,
+    request: Request,
+    payload: CancelRunRequest | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        run = cancel_no_agent_task(
+            db,
+            space_id=current_space_id(request),
+            run_id=run_id,
+            reason=payload.reason if payload is not None else "",
+        )
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {
+        "run_id": run.id,
+        "status": run.status,
+        "cooperative": True,
+        "checkpoint_resume": False,
+        "requeue_semantics": "full_restart",
+        "reason": payload.reason if payload is not None else "",
+    }
+
+
+@router.post("/tasks/report_extraction/{run_id}/requeue", status_code=202)
+def requeue_report_extraction_task(
+    run_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return _requeue_report_extraction_task(
+        run_id,
+        request,
+        db,
+    )
+
+
+@router.post("/tasks/report_extraction/{run_id}/resume", status_code=202)
+def resume_report_extraction_task(
+    run_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return _requeue_report_extraction_task(
+        run_id,
+        request,
+        db,
+    )
+
+
+def _requeue_report_extraction_task(
+    run_id: str,
+    request: Request,
+    db: Session,
+) -> dict[str, Any]:
+    try:
+        run = prepare_resume_no_agent_task(
+            db,
+            space_id=current_space_id(request),
+            run_id=run_id,
+        )
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    from .report_graph.router import _run_background
+
+    submit_tracked_report_extraction(
+        _run_background,
+        tracking_run_id=run.id,
+        space_id=current_space_id(request),
+        run_id=run.id,
+        timezone=run.timezone,
+        access_token=str(
+            getattr(
+                getattr(request.state, "caller", None),
+                "access_token",
+                "",
+            )
+            or ""
+        ),
+    )
+    return {
+        "run_id": run.id,
+        "status": run.status,
+        "execution_mode": "full_restart",
+        "checkpoint_resume": False,
+        "requeued": True,
+        "message": "任务已重新排队，将从报文接收阶段完整重新执行",
+    }

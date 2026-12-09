@@ -11,14 +11,14 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
-from sqlalchemy import and_, inspect, or_, select, text
+from sqlalchemy import inspect, select, text
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from .config import DEDICATED_RECORD_THRESHOLD
+from .config import DEDICATED_RECORD_THRESHOLD, INGESTION_INSERT_BATCH_SIZE
 from .models import Dataset, DatasetRecord, new_id
 
 
@@ -48,9 +48,7 @@ def business_record_key(keys: list[str], payload: dict[str, Any]) -> str:
 def scope_record_key(record_key: str, scope: str) -> str:
     if not record_key or not scope:
         return record_key
-    return hashlib.sha256(
-        f"{scope}:{record_key}".encode("utf-8")
-    ).hexdigest()
+    return hashlib.sha256(f"{scope}:{record_key}".encode("utf-8")).hexdigest()
 
 
 def _chunks(values: list[_T], size: int = _LOOKUP_CHUNK_SIZE) -> Iterator[list[_T]]:
@@ -60,11 +58,7 @@ def _chunks(values: list[_T], size: int = _LOOKUP_CHUNK_SIZE) -> Iterator[list[_
 
 def lock_dataset_for_write(db: Session, dataset_id: str) -> Dataset | None:
     """Serialize writes for one dataset without blocking unrelated datasets."""
-    return db.scalar(
-        select(Dataset)
-        .where(Dataset.id == dataset_id)
-        .with_for_update()
-    )
+    return db.scalar(select(Dataset).where(Dataset.id == dataset_id).with_for_update())
 
 
 def _existing_shared_fingerprints(
@@ -95,20 +89,22 @@ def _insert_shared_ignore(
     for chunk in _chunks(records, _LOOKUP_CHUNK_SIZE):
         rows = [{**record, "dataset_id": dataset_id} for record in chunk]
         if dialect == "sqlite":
-            statement = sqlite_insert(table).values(rows).on_conflict_do_nothing(
-                index_elements=["dataset_id", "fingerprint"]
+            statement = (
+                sqlite_insert(table)
+                .values(rows)
+                .on_conflict_do_nothing(index_elements=["dataset_id", "fingerprint"])
             )
         elif dialect == "postgresql":
-            statement = postgresql_insert(table).values(
-                rows
-            ).on_conflict_do_nothing(
-                index_elements=["dataset_id", "fingerprint"]
+            statement = (
+                postgresql_insert(table)
+                .values(rows)
+                .on_conflict_do_nothing(index_elements=["dataset_id", "fingerprint"])
             )
         elif dialect in {"mysql", "mariadb"}:
             # The dataset row lock prevents this path from racing. The no-op
             # conflict clause is a second guard for legacy callers.
-            statement = mysql_insert(table).values(rows).on_duplicate_key_update(
-                id=table.c.id
+            statement = (
+                mysql_insert(table).values(rows).on_duplicate_key_update(id=table.c.id)
             )
         else:
             statement = table.insert().values(rows)
@@ -142,20 +138,14 @@ def persist_shared_records(
             _insert_shared_ignore(db, dataset_id, pending)
         return len(pending), 0, len(records) - len(pending)
 
-    incoming_fingerprints = list(
-        {str(record["fingerprint"]) for record in records}
-    )
+    incoming_fingerprints = list({str(record["fingerprint"]) for record in records})
     existing_fingerprints = _existing_shared_fingerprints(
         db,
         dataset_id,
         incoming_fingerprints,
     )
     record_keys = sorted(
-        {
-            str(record["record_key"])
-            for record in records
-            if record.get("record_key")
-        }
+        {str(record["record_key"]) for record in records if record.get("record_key")}
     )
     existing_by_key: dict[str, DatasetRecord] = {}
     for chunk in _chunks(record_keys):
@@ -189,9 +179,7 @@ def persist_shared_records(
             existing.payload = item["payload"]
             existing.asset_path = str(item.get("asset_path") or "")
             existing.source_id = (
-                str(item["source_id"])
-                if item.get("source_id") is not None
-                else None
+                str(item["source_id"]) if item.get("source_id") is not None else None
             )
             existing.source_object = str(item.get("source_object") or "")
             existing.source_locator = item.get("source_locator") or {}
@@ -211,9 +199,7 @@ def persist_shared_records(
             payload=item["payload"],
             asset_path=str(item.get("asset_path") or ""),
             source_id=(
-                str(item["source_id"])
-                if item.get("source_id") is not None
-                else None
+                str(item["source_id"]) if item.get("source_id") is not None else None
             ),
             source_object=str(item.get("source_object") or ""),
             source_locator=item.get("source_locator") or {},
@@ -248,7 +234,9 @@ def _next_month(value: datetime) -> datetime:
 
 def _utc_value(value: datetime | str) -> datetime:
     parsed = datetime.fromisoformat(value) if isinstance(value, str) else value
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    return (
+        parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    )
 
 
 def _partition_clause(value: datetime) -> str:
@@ -269,9 +257,7 @@ def ensure_dataset_table(
     table_name = dedicated_table_name(dataset)
     quoted = _quote_table(table_name, engine)
     dialect = engine.dialect.name
-    payload_type = (
-        "JSON" if dialect in {"mysql", "mariadb", "postgresql"} else "TEXT"
-    )
+    payload_type = "JSON" if dialect in {"mysql", "mariadb", "postgresql"} else "TEXT"
     timestamp_type = "TIMESTAMP" if dialect == "postgresql" else "DATETIME(6)"
     partition_sql = ""
     if dialect in {"mysql", "mariadb"}:
@@ -296,15 +282,11 @@ def ensure_dataset_table(
         f"created_at {timestamp_type} NOT NULL, "
         "PRIMARY KEY (id, created_at), "
         "UNIQUE (run_id, fingerprint, created_at)"
-        ")"
-        + partition_sql
+        ")" + partition_sql
     )
     with engine.begin() as connection:
         connection.execute(text(ddl))
-    existing = {
-        column["name"]
-        for column in inspect(engine).get_columns(table_name)
-    }
+    existing = {column["name"] for column in inspect(engine).get_columns(table_name)}
     additions = {
         "record_key": "VARCHAR(96) NOT NULL DEFAULT ''",
         "source_id": "VARCHAR(32) NULL",
@@ -316,10 +298,7 @@ def ensure_dataset_table(
             if column in existing:
                 continue
             connection.execute(
-                text(
-                    f"ALTER TABLE {quoted} "
-                    f"ADD COLUMN {column} {definition}"
-                )
+                text(f"ALTER TABLE {quoted} ADD COLUMN {column} {definition}")
             )
     if dialect in {"mysql", "mariadb"}:
         ensure_month_partition(engine, table_name, at or datetime.now(UTC))
@@ -383,32 +362,47 @@ def materialize_dataset(
         select(DatasetRecord)
         .where(DatasetRecord.dataset_id == dataset.id)
         .order_by(DatasetRecord.created_at.asc(), DatasetRecord.id.asc())
-    ).all()
-    if shared:
+        .execution_options(yield_per=INGESTION_INSERT_BATCH_SIZE)
+    )
+    batch: list[dict[str, Any]] = []
+    row_index = 0
+
+    def flush_batch() -> None:
+        nonlocal batch
+        if not batch:
+            return
         insert_dedicated_records(
             engine,
             table_name,
-            [
-                {
-                    "id": item.id,
-                    "run_id": item.run_id,
-                    "fingerprint": item.fingerprint,
-                    "record_key": item.record_key,
-                    "data_type": item.data_type,
-                    "asset_path": item.asset_path,
-                    "source_id": item.source_id,
-                    "source_object": item.source_object,
-                    "source_locator": item.source_locator or {},
-                    "row_index": index,
-                    "payload": item.payload,
-                    "created_at": item.created_at,
-                }
-                for index, item in enumerate(shared)
-            ],
+            batch,
         )
-        db.query(DatasetRecord).filter(
-            DatasetRecord.dataset_id == dataset.id
-        ).delete(synchronize_session=False)
+        batch = []
+
+    for item in shared:
+        batch.append(
+            {
+                "id": item.id,
+                "run_id": item.run_id,
+                "fingerprint": item.fingerprint,
+                "record_key": item.record_key,
+                "data_type": item.data_type,
+                "asset_path": item.asset_path,
+                "source_id": item.source_id,
+                "source_object": item.source_object,
+                "source_locator": item.source_locator or {},
+                "row_index": row_index,
+                "payload": item.payload,
+                "created_at": item.created_at,
+            }
+        )
+        row_index += 1
+        if len(batch) >= INGESTION_INSERT_BATCH_SIZE:
+            flush_batch()
+    flush_batch()
+    if row_index:
+        db.query(DatasetRecord).filter(DatasetRecord.dataset_id == dataset.id).delete(
+            synchronize_session=False
+        )
     return table_name
 
 
@@ -423,9 +417,7 @@ def prepare_dataset_storage(
         table_name = ensure_dataset_table(db.get_bind(), dataset, at=at)
         dataset.physical_table = table_name
         dataset.partition_mode = (
-            "month"
-            if db.get_bind().dialect.name in {"mysql", "mariadb"}
-            else ""
+            "month" if db.get_bind().dialect.name in {"mysql", "mariadb"} else ""
         )
         return table_name
     if (
@@ -491,7 +483,9 @@ def insert_dedicated_records(
                     ensure_ascii=False,
                     default=str,
                 ),
-                "payload": json.dumps(record["payload"], ensure_ascii=False, default=str),
+                "payload": json.dumps(
+                    record["payload"], ensure_ascii=False, default=str
+                ),
             }
             for record in unique_records
         ]
@@ -503,18 +497,14 @@ def insert_dedicated_records(
             if dialect == "postgresql"
             else "INSERT IGNORE"
         )
-        conflict_sql = (
-            " ON CONFLICT DO NOTHING" if dialect == "postgresql" else ""
-        )
+        conflict_sql = " ON CONFLICT DO NOTHING" if dialect == "postgresql" else ""
         source_locator_bind = (
             "CAST(:source_locator AS JSON)"
             if dialect == "postgresql"
             else ":source_locator"
         )
         payload_bind = (
-            "CAST(:payload AS JSON)"
-            if dialect == "postgresql"
-            else ":payload"
+            "CAST(:payload AS JSON)" if dialect == "postgresql" else ":payload"
         )
         connection.execute(
             text(
@@ -565,16 +555,9 @@ def upsert_dedicated_records(
                     for index, record_key in enumerate(chunk)
                 },
             ).mappings()
-            existing_by_key.update(
-                {
-                    str(row["record_key"]): dict(row)
-                    for row in rows
-                }
-            )
+            existing_by_key.update({str(row["record_key"]): dict(row) for row in rows})
 
-        fingerprints = sorted(
-            {str(record["fingerprint"]) for record in records}
-        )
+        fingerprints = sorted({str(record["fingerprint"]) for record in records})
         existing_fingerprints: set[str] = set()
         for chunk in _chunks(fingerprints):
             placeholders = ", ".join(
@@ -664,9 +647,7 @@ def upsert_dedicated_records(
                 else ":source_locator"
             )
             payload_bind = (
-                "CAST(:payload AS JSON)"
-                if dialect == "postgresql"
-                else ":payload"
+                "CAST(:payload AS JSON)" if dialect == "postgresql" else ":payload"
             )
             connection.execute(
                 text(
@@ -689,18 +670,14 @@ def upsert_dedicated_records(
                 if dialect == "postgresql"
                 else "INSERT IGNORE"
             )
-            conflict_sql = (
-                " ON CONFLICT DO NOTHING" if dialect == "postgresql" else ""
-            )
+            conflict_sql = " ON CONFLICT DO NOTHING" if dialect == "postgresql" else ""
             source_locator_bind = (
                 "CAST(:source_locator AS JSON)"
                 if dialect == "postgresql"
                 else ":source_locator"
             )
             payload_bind = (
-                "CAST(:payload AS JSON)"
-                if dialect == "postgresql"
-                else ":payload"
+                "CAST(:payload AS JSON)" if dialect == "postgresql" else ":payload"
             )
             connection.execute(
                 text(
@@ -746,11 +723,13 @@ def backfill_dedicated_record_keys(
     quoted = _quote_table(table_name, engine)
     changed = 0
     with engine.begin() as connection:
-        rows = connection.execute(
-            text(
-                f"SELECT id, source_id, source_object, payload FROM {quoted}"
+        rows = (
+            connection.execute(
+                text(f"SELECT id, source_id, source_object, payload FROM {quoted}")
             )
-        ).mappings().all()
+            .mappings()
+            .all()
+        )
         for row in rows:
             payload = (
                 json.loads(row["payload"])
@@ -767,10 +746,7 @@ def backfill_dedicated_record_keys(
                     str(row.get("source_object") or ""),
                 )
             connection.execute(
-                text(
-                    f"UPDATE {quoted} SET record_key = :record_key "
-                    "WHERE id = :id"
-                ),
+                text(f"UPDATE {quoted} SET record_key = :record_key WHERE id = :id"),
                 {"id": row["id"], "record_key": record_key},
             )
             changed += 1
@@ -785,9 +761,7 @@ def count_dedicated_records(engine: Engine, table_name: str) -> int:
     with engine.connect() as connection:
         return int(
             connection.scalar(
-                text(
-                    f"SELECT COUNT(*) FROM {_quote_table(table_name, engine)}"
-                )
+                text(f"SELECT COUNT(*) FROM {_quote_table(table_name, engine)}")
             )
             or 0
         )
@@ -831,13 +805,17 @@ def dedicated_record_identity(
 ) -> dict[str, str] | None:
     """Return the fields needed to validate one mount's source record."""
     with engine.connect() as connection:
-        row = connection.execute(
-            text(
-                f"SELECT id, fingerprint, record_key "
-                f"FROM {_quote_table(table_name, engine)} WHERE id = :record_id"
-            ),
-            {"record_id": record_id},
-        ).mappings().first()
+        row = (
+            connection.execute(
+                text(
+                    f"SELECT id, fingerprint, record_key "
+                    f"FROM {_quote_table(table_name, engine)} WHERE id = :record_id"
+                ),
+                {"record_id": record_id},
+            )
+            .mappings()
+            .first()
+        )
     if row is None:
         return None
     return {
@@ -854,14 +832,18 @@ def dedicated_record_snapshot(
 ) -> dict[str, Any] | None:
     """Return authoritative source fields for a mount relation."""
     with engine.connect() as connection:
-        row = connection.execute(
-            text(
-                f"SELECT id, run_id, fingerprint, record_key, data_type, "
-                f"asset_path, source_id, source_object, source_locator, payload "
-                f"FROM {_quote_table(table_name, engine)} WHERE id = :record_id"
-            ),
-            {"record_id": record_id},
-        ).mappings().first()
+        row = (
+            connection.execute(
+                text(
+                    f"SELECT id, run_id, fingerprint, record_key, data_type, "
+                    f"asset_path, source_id, source_object, source_locator, payload "
+                    f"FROM {_quote_table(table_name, engine)} WHERE id = :record_id"
+                ),
+                {"record_id": record_id},
+            )
+            .mappings()
+            .first()
+        )
     if row is None:
         return None
     return {
@@ -893,9 +875,7 @@ def iter_dedicated_payloads(
     batch_size: int = 1000,
 ):
     with engine.connect() as connection:
-        result = connection.execution_options(
-            stream_results=True
-        ).execute(
+        result = connection.execution_options(stream_results=True).execute(
             text(
                 f"SELECT payload FROM {_quote_table(table_name, engine)} "
                 "ORDER BY created_at ASC, id ASC"
@@ -921,12 +901,16 @@ def backfill_dedicated_provenance(
     quoted = _quote_table(table_name, engine)
     changed = 0
     with engine.begin() as connection:
-        rows = connection.execute(
-            text(
-                f"SELECT id, run_id, source_object, source_locator "
-                f"FROM {quoted} ORDER BY created_at ASC, id ASC"
+        rows = (
+            connection.execute(
+                text(
+                    f"SELECT id, run_id, source_object, source_locator "
+                    f"FROM {quoted} ORDER BY created_at ASC, id ASC"
+                )
             )
-        ).mappings().all()
+            .mappings()
+            .all()
+        )
         for index, row in enumerate(rows, start=1):
             existing_locator = (
                 json.loads(row["source_locator"])
@@ -981,12 +965,8 @@ def page_dedicated_records(
     conditions: list[str] = []
     params: dict[str, Any] = {}
     if query.strip():
-        payload_text_type = (
-            "TEXT" if engine.dialect.name == "postgresql" else "CHAR"
-        )
-        conditions.append(
-            f"LOWER(CAST(payload AS {payload_text_type})) LIKE :query"
-        )
+        payload_text_type = "TEXT" if engine.dialect.name == "postgresql" else "CHAR"
+        conditions.append(f"LOWER(CAST(payload AS {payload_text_type})) LIKE :query")
         params["query"] = f"%{query.strip().lower()}%"
     if run_id.strip():
         conditions.append("run_id = :run_id")
@@ -1034,8 +1014,7 @@ def delete_dedicated_run(engine: Engine, table_name: str, run_id: str) -> None:
     with engine.begin() as connection:
         connection.execute(
             text(
-                f"DELETE FROM {_quote_table(table_name, engine)} "
-                "WHERE run_id = :run_id"
+                f"DELETE FROM {_quote_table(table_name, engine)} WHERE run_id = :run_id"
             ),
             {"run_id": run_id},
         )
@@ -1099,8 +1078,7 @@ def prune_dedicated_source_records(
             )
             return
         placeholders = ", ".join(
-            f":source_object_{index}"
-            for index in range(len(active_source_objects))
+            f":source_object_{index}" for index in range(len(active_source_objects))
         )
         connection.execute(
             text(
@@ -1112,9 +1090,7 @@ def prune_dedicated_source_records(
                 "source_id": source_id,
                 **{
                     f"source_object_{index}": value
-                    for index, value in enumerate(
-                        sorted(active_source_objects)
-                    )
+                    for index, value in enumerate(sorted(active_source_objects))
                 },
             },
         )
@@ -1125,7 +1101,5 @@ def drop_dedicated_table(engine: Engine, table_name: str) -> None:
         return
     with engine.begin() as connection:
         connection.execute(
-            text(
-                f"DROP TABLE IF EXISTS {_quote_table(table_name, engine)}"
-            )
+            text(f"DROP TABLE IF EXISTS {_quote_table(table_name, engine)}")
         )

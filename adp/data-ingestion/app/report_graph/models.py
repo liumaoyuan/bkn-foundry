@@ -653,6 +653,23 @@ class ReportEvent(Base, TimestampMixin):
     status: Mapped[str] = mapped_column(String(24), default="candidate", index=True)
     confidence: Mapped[float] = mapped_column(Float, default=0.0)
     version: Mapped[int] = mapped_column(Integer, default=1)
+    revision_no: Mapped[int] = mapped_column(Integer, default=1)
+    validity_state: Mapped[str] = mapped_column(
+        String(24),
+        default="unknown",
+        index=True,
+    )
+    time_precision: Mapped[str] = mapped_column(String(24), default="unknown")
+    asserted_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        nullable=False,
+        index=True,
+    )
+    superseded_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        index=True,
+    )
     review_status: Mapped[str] = mapped_column(String(24), default="pending")
     deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), index=True)
 
@@ -768,6 +785,23 @@ class Assertion(Base, TimestampMixin):
     )
     relation_role_digest: Mapped[str] = mapped_column(String(64), default="")
     version: Mapped[int] = mapped_column(Integer, default=1)
+    revision_no: Mapped[int] = mapped_column(Integer, default=1)
+    validity_state: Mapped[str] = mapped_column(
+        String(24),
+        default="unknown",
+        index=True,
+    )
+    time_precision: Mapped[str] = mapped_column(String(24), default="unknown")
+    asserted_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        nullable=False,
+        index=True,
+    )
+    superseded_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        index=True,
+    )
     graph_sync_status: Mapped[str] = mapped_column(
         String(24),
         default="pending",
@@ -853,6 +887,93 @@ class ReviewDecision(Base):
         nullable=False,
         index=True,
     )
+
+
+class FactRevision(Base):
+    """Immutable version chain for an assertion or event business identity."""
+
+    __tablename__ = "report_graph_fact_revision"
+    __table_args__ = (
+        UniqueConstraint(
+            "space_id",
+            "target_type",
+            "target_id",
+            "revision_no",
+            name="uq_report_graph_fact_revision_number",
+        ),
+        Index(
+            "ix_report_graph_fact_revision_target",
+            "space_id",
+            "target_type",
+            "target_id",
+            "asserted_at",
+        ),
+        Index(
+            "ix_report_graph_fact_revision_asserted",
+            "space_id",
+            "asserted_at",
+            "superseded_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
+    target_type: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    target_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    revision_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    supersedes_revision_id: Mapped[str] = mapped_column(
+        String(32),
+        default="",
+        index=True,
+    )
+    replacement_target_id: Mapped[str] = mapped_column(
+        String(32),
+        default="",
+        index=True,
+    )
+    status: Mapped[str] = mapped_column(String(24), default="candidate", index=True)
+    change_type: Mapped[str] = mapped_column(
+        String(48),
+        default="initial",
+        index=True,
+    )
+    changed_fields: Mapped[list[str]] = mapped_column(JSON, default=list)
+    valid_from: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    valid_to: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    occurred_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    event_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    asserted_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        nullable=False,
+        index=True,
+    )
+    superseded_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        index=True,
+    )
+    changed_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        nullable=False,
+        index=True,
+    )
+    changed_by: Mapped[str] = mapped_column(String(128), default="")
+    change_reason: Mapped[str] = mapped_column(Text, default="")
+    evidence_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    report_version_id: Mapped[str] = mapped_column(
+        String(32),
+        default="",
+        index=True,
+    )
+    before_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    after_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
 
 
 class EventAlignment(Base):
@@ -1432,3 +1553,9 @@ REPORT_GRAPH_TABLE_NAMES = frozenset(
     for table in Base.metadata.tables.values()
     if table.name.startswith("report_graph_")
 )
+
+
+from .. import models as _space_models  # noqa: E402
+
+if hasattr(_space_models, "refresh_space_table_sets"):
+    _space_models.refresh_space_table_sets()

@@ -2369,7 +2369,8 @@ class ReportGraphTest(unittest.TestCase):
             "relations": [],
             "events": [],
         }
-        runner = lambda _text, _schema: payload
+        def runner(_text, _schema):
+            return payload
         with (
             patch.object(storage, "save_bytes", side_effect=save_bytes),
             patch.object(

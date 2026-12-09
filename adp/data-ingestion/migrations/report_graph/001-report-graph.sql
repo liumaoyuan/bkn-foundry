@@ -345,6 +345,11 @@ CREATE TABLE IF NOT EXISTS report_graph_event (
   status VARCHAR(24) NOT NULL,
   confidence FLOAT NOT NULL,
   version INTEGER NOT NULL,
+  revision_no INTEGER NOT NULL DEFAULT 1,
+  validity_state VARCHAR(24) NOT NULL DEFAULT 'unknown',
+  time_precision VARCHAR(24) NOT NULL DEFAULT 'unknown',
+  asserted_at DATETIME NOT NULL,
+  superseded_at DATETIME NULL,
   review_status VARCHAR(24) NOT NULL,
   deleted_at DATETIME NULL,
   created_at DATETIME NOT NULL,
@@ -414,6 +419,11 @@ CREATE TABLE IF NOT EXISTS report_graph_assertion (
   fact_key VARCHAR(64) NOT NULL,
   relation_role_digest VARCHAR(64) NOT NULL,
   version INTEGER NOT NULL,
+  revision_no INTEGER NOT NULL DEFAULT 1,
+  validity_state VARCHAR(24) NOT NULL DEFAULT 'unknown',
+  time_precision VARCHAR(24) NOT NULL DEFAULT 'unknown',
+  asserted_at DATETIME NOT NULL,
+  superseded_at DATETIME NULL,
   graph_sync_status VARCHAR(24) NOT NULL,
   deleted_at DATETIME NULL,
   created_at DATETIME NOT NULL,
@@ -447,6 +457,36 @@ CREATE TABLE IF NOT EXISTS report_graph_assertion_role (
     FOREIGN KEY (assertion_id) REFERENCES report_graph_assertion (id),
   CONSTRAINT fk_report_graph_assertion_role_entity
     FOREIGN KEY (entity_id) REFERENCES report_graph_entity (id)
+);
+
+CREATE TABLE IF NOT EXISTS report_graph_fact_revision (
+  id VARCHAR(32) NOT NULL,
+  space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
+  target_type VARCHAR(24) NOT NULL,
+  target_id VARCHAR(32) NOT NULL,
+  revision_no INTEGER NOT NULL,
+  supersedes_revision_id VARCHAR(32) NOT NULL,
+  replacement_target_id VARCHAR(32) NOT NULL,
+  status VARCHAR(24) NOT NULL,
+  change_type VARCHAR(48) NOT NULL,
+  changed_fields JSON NOT NULL,
+  valid_from DATETIME NULL,
+  valid_to DATETIME NULL,
+  occurred_at DATETIME NULL,
+  event_id VARCHAR(32) NULL,
+  asserted_at DATETIME NOT NULL,
+  superseded_at DATETIME NULL,
+  changed_at DATETIME NOT NULL,
+  changed_by VARCHAR(128) NOT NULL,
+  change_reason TEXT NOT NULL,
+  evidence_ids JSON NOT NULL,
+  report_version_id VARCHAR(32) NOT NULL,
+  before_snapshot JSON NOT NULL,
+  after_snapshot JSON NOT NULL,
+  PRIMARY KEY (id),
+  CONSTRAINT uq_report_graph_fact_revision_number
+    UNIQUE (space_id, target_type, target_id, revision_no)
 );
 
 CREATE TABLE IF NOT EXISTS report_graph_assertion_evidence (
@@ -849,6 +889,13 @@ CREATE INDEX IF NOT EXISTS ix_report_graph_assertion_fact_key
   ON report_graph_assertion (space_id, graph_id, fact_key);
 CREATE INDEX IF NOT EXISTS ix_report_graph_event_space_time
   ON report_graph_event (space_id, time_start);
+
+CREATE INDEX IF NOT EXISTS ix_report_graph_fact_revision_target
+  ON report_graph_fact_revision
+  (space_id, target_type, target_id, asserted_at);
+
+CREATE INDEX IF NOT EXISTS ix_report_graph_fact_revision_asserted
+  ON report_graph_fact_revision (space_id, asserted_at, superseded_at);
 CREATE INDEX IF NOT EXISTS ix_report_graph_outbox_due
   ON report_graph_outbox (status, next_retry_at);
 CREATE INDEX IF NOT EXISTS ix_report_graph_audit_space_action
