@@ -212,6 +212,25 @@ func (aoa *agentOperatorAccess) GetSkillByID(ctx context.Context, skillID string
 	}, nil
 }
 
+// functionParameter is the part of a function input/output declaration the binding list shows.
+// The declaration also carries type, description and a required flag, which belong to the
+// execution factory's own UI and are not copied into a knowledge network's binding list.
+type functionParameter struct {
+	Name string `json:"name"`
+}
+
+// functionParameterNames keeps declaration order and drops blank names, which would otherwise
+// render as an empty slot between commas in the list.
+func functionParameterNames(parameters []functionParameter) []string {
+	names := make([]string, 0, len(parameters))
+	for _, parameter := range parameters {
+		if name := strings.TrimSpace(parameter.Name); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // ListBoxTools reads a tool box and its inlined tools (GET .../tool-box/{box_id}).
 //
 // A missing box is (nil, nil), on the same terms as GetSkillByID.
@@ -258,6 +277,14 @@ func (aoa *agentOperatorAccess) ListBoxTools(ctx context.Context, boxID string) 
 			Name        string `json:"name"`
 			Description string `json:"description"`
 			Status      string `json:"status"`
+			// Function content is only present for function tools; legacy functions may omit
+			// inputs/outputs entirely, in which case both parameter lists stay empty.
+			Metadata struct {
+				FunctionContent struct {
+					Inputs  []functionParameter `json:"inputs"`
+					Outputs []functionParameter `json:"outputs"`
+				} `json:"function_content"`
+			} `json:"metadata"`
 		} `json:"tools"`
 	}
 	if err = json.Unmarshal(result, &payload); err != nil {
@@ -268,15 +295,17 @@ func (aoa *agentOperatorAccess) ListBoxTools(ctx context.Context, boxID string) 
 	tools := make([]*interfaces.ToolBrief, 0, len(payload.Tools))
 	for _, tool := range payload.Tools {
 		tools = append(tools, &interfaces.ToolBrief{
-			BoxID:           payload.BoxID,
-			BoxName:         payload.BoxName,
-			BoxMetadataType: payload.MetadataType,
-			BoxStatus:       payload.Status,
-			BoxInternal:     payload.IsInternal,
-			ToolID:          tool.ToolID,
-			Name:            tool.Name,
-			Description:     tool.Description,
-			Status:          tool.Status,
+			BoxID:            payload.BoxID,
+			BoxName:          payload.BoxName,
+			BoxMetadataType:  payload.MetadataType,
+			BoxStatus:        payload.Status,
+			BoxInternal:      payload.IsInternal,
+			ToolID:           tool.ToolID,
+			Name:             tool.Name,
+			Description:      tool.Description,
+			Status:           tool.Status,
+			InputParameters:  functionParameterNames(tool.Metadata.FunctionContent.Inputs),
+			OutputParameters: functionParameterNames(tool.Metadata.FunctionContent.Outputs),
 		})
 	}
 	// make() above keeps this non-nil even for a box with no tools, which matters: nil is
@@ -534,6 +563,65 @@ func (aoa *agentOperatorAccess) ListMCPTools(ctx context.Context, mcpID string) 
 		})
 	}
 	return tools, nil
+}
+
+// ExecuteTool runs a mounted tool through the tool proxy (POST .../tool-box/{box_id}/proxy/{tool_id}).
+// The proxy answers with its own status_code and body; only a 1xx-2xx status_code means the tool
+// actually succeeded.
+func (aoa *agentOperatorAccess) ExecuteTool(ctx context.Context, boxID string, toolID string,
+	request interfaces.ToolExecutionRequest) (any, error) {
+	ctx, span := oteltrace.StartNamedClientSpan(ctx, "ExecuteTool")
+	defer span.End()
+
+	if boxID == "" || toolID == "" {
+		return nil, interfaces.NewDependencyError("execution-factory", "execute_tool",
+			interfaces.DependencyInvalidBinding, 0)
+	}
+	url := fmt.Sprintf("%s/tool-box/%s/proxy/%s", aoa.agentOperatorURL, boxID, toolID)
+	oteltrace.AddAttrs4InternalHttp(span, oteltrace.TraceAttrs{
+		HttpUrl:         url,
+		HttpMethod:      http.MethodPost,
+		HttpContentType: rest.ContentTypeJson,
+	})
+
+	start := time.Now().UnixMilli()
+	respCode, result, err := aoa.httpClient.PostNoUnmarshal(ctx, url, aoa.execFactoryHeaders(ctx), request)
+	logger.Debugf("tool execution [%s/%s] finished with status [%d] in %dms",
+		boxID, toolID, respCode, time.Now().UnixMilli()-start)
+	if err != nil {
+		oteltrace.AddHttpAttrs4Error(span, respCode, "InternalError", "Http execute tool failed")
+		common.LogSafeError(ctx, "Tool execution request failed", err)
+		return nil, executionDependencyTransportError("execute_tool", respCode, err)
+	}
+	if respCode != http.StatusOK {
+		common.LogSafeError(ctx, "Tool execution failed",
+			fmt.Errorf("tool execution returned HTTP %d", respCode))
+		oteltrace.AddHttpAttrs4Error(span, respCode, "DependencyError", "Tool execution failed")
+		return nil, interfaces.NewDependencyError("execution-factory", "execute_tool",
+			executionDependencyKindForStatus(respCode), respCode)
+	}
+
+	var payload struct {
+		StatusCode int `json:"status_code"`
+		Body       any `json:"body"`
+	}
+	if len(result) == 0 {
+		common.LogSafeError(ctx, "Tool execution returned an empty response",
+			fmt.Errorf("empty proxy response"))
+		return nil, interfaces.NewDependencyError("execution-factory", "execute_tool",
+			interfaces.DependencyInvalidResponse, respCode)
+	}
+	if err = json.Unmarshal(result, &payload); err != nil {
+		common.LogSafeError(ctx, "Unmarshal tool execution result failed", err)
+		return nil, interfaces.NewDependencyError("execution-factory", "execute_tool",
+			interfaces.DependencyInvalidResponse, respCode)
+	}
+	if payload.StatusCode < http.StatusContinue || payload.StatusCode >= http.StatusMultipleChoices {
+		oteltrace.AddHttpAttrs4Error(span, payload.StatusCode, "DependencyError", "Tool returned failure")
+		return nil, fmt.Errorf("tool execution failed with status %d", payload.StatusCode)
+	}
+	oteltrace.AddHttpAttrs4Ok(span, respCode)
+	return payload.Body, nil
 }
 
 func executionDependencyTransportError(operation string, status int, err error) error {

@@ -800,6 +800,92 @@ func (c *OpenSearchConnector) UpsertDocuments(ctx context.Context, indexName str
 	return successDocIDs, nil
 }
 
+// UpdateDocuments applies partial updates to documents that already exist. A
+// missing document fails its bulk item instead of being created, so callers can
+// rely on this operation never adding data.
+func (c *OpenSearchConnector) UpdateDocuments(ctx context.Context, indexName string, updateRequests []map[string]any) ([]string, error) {
+	if err := c.Connect(ctx); err != nil {
+		return nil, err
+	}
+
+	var bulkBody bytes.Buffer
+	for _, updateReq := range updateRequests {
+		docID, ok := updateReq["id"].(string)
+		if !ok || docID == "" {
+			return nil, fmt.Errorf("update document: id is required")
+		}
+		document, ok := updateReq["document"].(map[string]any)
+		if !ok || len(document) == 0 {
+			return nil, fmt.Errorf("update document %q: non-empty document is required", docID)
+		}
+
+		metadata := map[string]map[string]string{
+			"update": {
+				"_index": indexName,
+				"_id":    docID,
+			},
+		}
+		if err := sonic.ConfigDefault.NewEncoder(&bulkBody).Encode(metadata); err != nil {
+			return nil, err
+		}
+		// Only "doc" is sent: without "upsert" OpenSearch rejects a missing document.
+		if err := sonic.ConfigDefault.NewEncoder(&bulkBody).Encode(map[string]any{"doc": document}); err != nil {
+			return nil, err
+		}
+	}
+
+	req := opensearchapi.BulkRequest{
+		Body:    &bulkBody,
+		Refresh: "true",
+	}
+
+	resp, err := req.Do(ctx, c.client)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.IsError() {
+		return nil, fmt.Errorf("failed to update documents: %s", resp.String())
+	}
+
+	var result struct {
+		Items []map[string]struct {
+			Status int            `json:"status"`
+			Error  map[string]any `json:"error"`
+		} `json:"items"`
+	}
+	if err := common.DecodePreciseJSON(resp.Body, &result); err != nil {
+		return nil, err
+	}
+	if len(result.Items) != len(updateRequests) {
+		return nil, fmt.Errorf("bulk update returned %d items for %d requests", len(result.Items), len(updateRequests))
+	}
+
+	successDocIDs := make([]string, 0, len(updateRequests))
+	var errMsg string
+	for i, item := range result.Items {
+		updateResult, ok := item["update"]
+		if !ok {
+			continue
+		}
+		docID, _ := updateRequests[i]["id"].(string)
+		if updateResult.Status < http.StatusBadRequest {
+			successDocIDs = append(successDocIDs, docID)
+			continue
+		}
+		if errMsg == "" {
+			errMsg = fmt.Sprintf("document %q update failed with status %d: type: %v, reason: %v",
+				docID, updateResult.Status, updateResult.Error["type"], updateResult.Error["reason"])
+		}
+	}
+	if errMsg != "" {
+		return successDocIDs, fmt.Errorf("%s", errMsg)
+	}
+
+	return successDocIDs, nil
+}
+
 // Delete Documents
 func (c *OpenSearchConnector) DeleteDocuments(ctx context.Context, indexName string, docIDs []string) error {
 	if err := c.Connect(ctx); err != nil {

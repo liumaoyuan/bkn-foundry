@@ -254,6 +254,55 @@ func (ds *datasetService) ReplaceDocument(ctx context.Context, res *interfaces.R
 	return nil
 }
 
+// UpdateDocument applies a partial document update. Fields absent from patch
+// keep their stored values, and a missing document is rejected instead of
+// created.
+func (ds *datasetService) UpdateDocument(ctx context.Context, res *interfaces.Resource, docID string, patch map[string]any) error {
+	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "Update dataset document")
+	defer span.End()
+
+	if err := ds.rs.CheckResourcePermission(ctx, res.ID, interfaces.OPERATION_TYPE_DATA_WRITE); err != nil {
+		span.SetStatus(codes.Error, "Permission denied")
+		return err
+	}
+	if len(patch) == 0 {
+		return invalidDocumentError(ctx, "patch must contain at least one field")
+	}
+	if _, exists := patch["_id"]; exists {
+		return invalidDocumentError(ctx, "document id is taken from the path and cannot be patched")
+	}
+	existing, err := ds.lim.GetDocument(ctx, res.LocalIndexName, docID)
+	if err != nil {
+		span.SetStatus(codes.Error, "Get dataset document failed")
+		return rest.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError).
+			WithErrorDetails(err.Error())
+	}
+	if existing == nil {
+		return rest.NewHTTPError(ctx, http.StatusNotFound, verrors.VegaBackend_Resource_NotFound).
+			WithErrorDetails(fmt.Sprintf("document %s not found", docID))
+	}
+	// Only the patched fields are materialized: deriving embeddings from a
+	// partial document would otherwise overwrite stored values with gaps.
+	materialized, err := ds.materializeDocument(ctx, res, patch)
+	if err != nil {
+		span.SetStatus(codes.Error, "Materialize dataset document failed")
+		return err
+	}
+	docIDs, err := ds.lim.UpdateDocuments(ctx, res.LocalIndexName, []map[string]any{{"id": docID, "document": materialized}})
+	if err != nil {
+		span.SetStatus(codes.Error, "Update dataset document failed")
+		return rest.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError_UpdateFailed).
+			WithErrorDetails(err.Error())
+	}
+	if len(docIDs) != 1 {
+		span.SetStatus(codes.Error, "Update dataset document returned no id")
+		return rest.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError_UpdateFailed).
+			WithErrorDetails("local index did not confirm the document update")
+	}
+	span.SetStatus(codes.Ok, "")
+	return nil
+}
+
 // DeleteDocuments authorizes, validates existence, and deletes Dataset documents.
 func (ds *datasetService) DeleteDocuments(ctx context.Context, res *interfaces.Resource, docIDs []string, ignoreMissing bool) error {
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "Delete dataset documents")

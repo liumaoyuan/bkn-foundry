@@ -67,8 +67,13 @@ type CapabilityBinding struct {
 	// metadata_available says so, and a reader must not take the blank for "function".
 	MetadataType string `json:"metadata_type,omitempty" mapstructure:"-"`
 	Description  string `json:"description,omitempty" mapstructure:"-"`
-	Status       string `json:"status,omitempty" mapstructure:"-"`
-	OwnerName    string `json:"owner_name,omitempty" mapstructure:"-"`
+	// InputParameters and OutputParameters are the function parameter names in declaration
+	// order, also detail-only. Absent means the capability declares none, is not a function, or
+	// was written before function content carried parameter names.
+	InputParameters  []string `json:"input_parameters,omitempty" mapstructure:"-"`
+	OutputParameters []string `json:"output_parameters,omitempty" mapstructure:"-"`
+	Status           string   `json:"status,omitempty" mapstructure:"-"`
+	OwnerName        string   `json:"owner_name,omitempty" mapstructure:"-"`
 
 	// Sources says why this capability is in the network: mounted explicitly, expanded from a
 	// box, or used by an object type's logic property or an action type.

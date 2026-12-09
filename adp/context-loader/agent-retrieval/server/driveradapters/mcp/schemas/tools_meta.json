@@ -349,6 +349,91 @@
       }
     }
   },
+  "list_rules": {
+    "name": "list_rules",
+    "title": "规则列表",
+    "group": "rule",
+    "group_title": "规则",
+    "order": 160,
+    "description": "列出知识网络中定义在某个分支上的规则（规则 ID、名称、结论枚举、级别、状态）。规则把对象实例映射到枚举结论：按顺序判定分支条件，第一个命中的分支决定结论，全部未命中时使用默认结论。先用本工具找到规则 ID，再用 get_rule 读完整定义或 run_rule 运行指定实例。只有 status=enabled 的规则可以运行。",
+    "gateway": {
+      "summary": "列出知识网络中规则的分支、对象类、结论枚举与状态，用于找到规则 ID。",
+      "use_when": "用户问「有哪些规则」「规则都判断什么」，或需要规则 ID 再做详情与测试。",
+      "not_for": "判断某些实例的结论用 run_rule；查看分支条件与模板用 get_rule。",
+      "next_step": "把返回的 id 传给 get_rule 查看完整定义，或传给 run_rule 用实例验证。",
+      "keywords": [
+        "规则",
+        "规则列表",
+        "规则查询",
+        "rule",
+        "rules",
+        "list rules",
+        "policy"
+      ],
+      "example_arguments": {
+        "kn_id": "kn_demo"
+      }
+    }
+  },
+  "get_rule": {
+    "name": "get_rule",
+    "title": "规则详情",
+    "group": "rule",
+    "group_title": "规则",
+    "order": 170,
+    "description": "按 ID 获取一条规则的完整定义：可选结论枚举（value/label）、有序分支条件（按顺序判定，第一个命中生效）、默认结论、规则级前置条件与标题/消息模板。用于解释一条规则如何得出结论，或确认 run_rule 需要的实例主键。条件树结构为 {field, operation, value, value_from, sub_conditions}。",
+    "gateway": {
+      "summary": "按 ID 读取一条规则的完整定义：结论枚举、有序分支条件、默认结论与模板。",
+      "use_when": "需要解释规则为何得出某个结论，或查看分支条件与模板文案。",
+      "not_for": "只想知道有哪些规则先用 list_rules；用实例验证结论用 run_rule。",
+      "next_step": "用 branches[].condition 与 enum_options 解释结论，或调用 run_rule 传入实例主键验证。",
+      "keywords": [
+        "规则详情",
+        "规则定义",
+        "分支条件",
+        "rule detail",
+        "rule definition",
+        "branch"
+      ],
+      "example_arguments": {
+        "kn_id": "kn_demo",
+        "rule_id": "rule_demo"
+      }
+    }
+  },
+  "run_rule": {
+    "name": "run_rule",
+    "title": "规则运行",
+    "group": "rule",
+    "group_title": "规则",
+    "order": 180,
+    "description": "用指定的对象实例运行一条规则，只读、不落库、不产生执行记录；规则须为 enabled。instance_identities 列出要运行的实例（每项是对象类主键属性名到值的映射，复合主键全部提供、按 AND 组合），重复实例只运行一次；任一所列实例不存在时整次运行返回 404。结果返回 scanned/matched、按结论与按分支的分布统计，以及最多 trace_limit 条判定明细；只传入一个实例时还返回该实例的结论与可选原始 source。",
+    "gateway": {
+      "summary": "对一条规则做只读运行：按主键列出实例，返回每个实例命中的分支与结论统计。",
+      "use_when": "用户给出一个或多个对象实例（主键）想知道规则结论，或需要这些实例的结论分布。",
+      "not_for": "读取规则定义用 get_rule；查询实例本身用 query_object_instance。",
+      "next_step": "在 instance_identities 中传入一个或多个实例主键；结果含 branch_index 与 trace。",
+      "keywords": [
+        "规则运行",
+        "规则测试",
+        "规则评估",
+        "命中分支",
+        "rule run",
+        "rule test",
+        "rule evaluation",
+        "primary key"
+      ],
+      "example_arguments": {
+        "kn_id": "kn_demo",
+        "rule_id": "rule_demo",
+        "instance_identities": [
+          {
+            "id": "1"
+          }
+        ]
+      }
+    }
+  },
   "run_sql": {
     "name": "run_sql",
     "title": "SQL 查询",
@@ -700,5 +785,94 @@
     "group_title": "按需查询",
     "order": 730,
     "description": "执行一个按需工具：name 是目标工具名，arguments 按 describe_native_tool 返回的可执行参数 schema 填写，不要放 bkn_context。目标可以是本入口没有直接公布的任何工具，包括会修改数据或调用外部系统的工具（执行行动、挂载函数等），执行前先确认用户的意图。参数不合法时，错误中附目标的可执行参数 schema 和出错字段，可据此修正后重试。本入口直接公布的工具请直接调用。"
+  },
+  "create_object_instance": {
+    "name": "create_object_instance",
+    "title": "新建对象实例",
+    "group": "instance_write",
+    "group_title": "实例操作",
+    "order": 241,
+    "description": "在对象类的数据集里新建一个实例。property_values 给出属性名到值的映射：主键属性必须全部提供，其余属性可省略。主键已存在时返回 409，不会覆盖已有实例；属性名或值类型不合法时返回 400。调用者需要对象类的 modify 权限，底层数据集还需要 data_write 权限。写入前先用 get_object_types 确认主键属性与属性类型。",
+    "gateway": {
+      "summary": "新建一个对象实例：给出属性名到值的映射，主键必须齐全。",
+      "use_when": "用户明确要求新增一条实例数据，且已知道对象类的主键属性与要写入的值。",
+      "not_for": "修改已有实例用 update_instance_property；查询用 query_object_instance；只读操作不要用本工具。",
+      "next_step": "传 ot_id 和 property_values；主键已存在会返回 409，此时改用 update_instance_property。",
+      "keywords": [
+        "新建实例",
+        "创建实例",
+        "新增数据",
+        "create instance",
+        "insert row"
+      ],
+      "example_arguments": {
+        "kn_id": "kn_demo",
+        "ot_id": "ot_demo",
+        "property_values": {
+          "id": "1",
+          "risk_level": "low"
+        }
+      }
+    }
+  },
+  "update_instance_property": {
+    "name": "update_instance_property",
+    "title": "更新实例属性",
+    "group": "instance_write",
+    "group_title": "实例操作",
+    "order": 265,
+    "description": "把一个或多个属性值写回对象类的单个实例。用 primary_key_values（对象类主键属性名到值的映射，复合主键全部提供、按 AND 组合）定位实例，property_values 给出属性名到新值的映射；只更新给出的属性，主键属性不可更新。实例不存在时返回 404 且不会创建；主键匹配多个实例返回 409；可选 expected_current_values（必须是 property_values 的子集）与当前值不一致时返回 409 且不写入，这是尽力而为的并发保护，不是原子比较交换。调用者需要对象类的 modify 权限，底层数据集还需要 data_write 权限。典型用法：先 run_rule 得到结论，再把结论写入实例属性。",
+    "gateway": {
+      "summary": "把工具结果写回对象实例的属性：按主键定位一个实例，只更新给出的属性。",
+      "use_when": "已经得到要写入的值（例如规则测试结论、查询结果），需要把它保存到某个实例的属性上。",
+      "not_for": "读取实例或规则结论用 query_object_instance 与 run_rule；只读操作不要用本工具。",
+      "next_step": "传 ot_id、primary_key_values 和 property_values；若担心并发覆盖，再传 expected_current_values。",
+      "keywords": [
+        "更新实例属性",
+        "写回属性",
+        "属性写入",
+        "update instance",
+        "write property",
+        "write back"
+      ],
+      "example_arguments": {
+        "kn_id": "kn_demo",
+        "ot_id": "ot_demo",
+        "primary_key_values": {
+          "id": "1"
+        },
+        "property_values": {
+          "risk_level": "high"
+        }
+      }
+    }
+  },
+  "delete_object_instance": {
+    "name": "delete_object_instance",
+    "title": "删除对象实例",
+    "group": "instance_write",
+    "group_title": "实例操作",
+    "order": 270,
+    "description": "物理删除对象类的单个实例。用 primary_key_values（对象类主键属性名到值的映射，复合主键全部提供、按 AND 组合）定位实例，这是定位实例的唯一方式，没有批量或按条件删除。实例不存在时返回 404；可选 expected_current_values 在删除到达存储时与当前值不一致则返回 409 且不删除。删除不可撤销，调用前必须确认用户确实要删除这条实例。调用者需要对象类的 modify 权限，底层数据集还需要 data_write 权限。",
+    "gateway": {
+      "summary": "按主键物理删除一个对象实例，不可撤销。",
+      "use_when": "用户明确要求删除某一条实例数据，并且已经知道它的完整主键值。",
+      "not_for": "修改属性用 update_instance_property；只是想隐藏或用状态标记时不要删数据。",
+      "next_step": "传 ot_id 和 primary_key_values；担心并发改动时再传 expected_current_values。",
+      "keywords": [
+        "删除实例",
+        "物理删除",
+        "删数据",
+        "delete instance",
+        "remove row"
+      ],
+      "example_arguments": {
+        "kn_id": "kn_demo",
+        "ot_id": "ot_demo",
+        "primary_key_values": {
+          "id": "1"
+        }
+      }
+    }
   }
 }

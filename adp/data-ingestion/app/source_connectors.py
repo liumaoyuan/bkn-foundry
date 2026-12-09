@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 from datetime import UTC, datetime
@@ -15,6 +16,8 @@ from urllib.parse import quote_plus, urljoin
 import httpx
 from sqlalchemy import create_engine, inspect as sqlalchemy_inspect, text
 from sqlalchemy.engine import Engine
+
+from .config import MAX_UPLOAD_BYTES
 
 
 _DATE_TYPE_MARKERS = ("DATE", "TIME")
@@ -68,7 +71,15 @@ def database_query_mode(config: dict[str, Any]) -> str:
 def configured_table_names(config: dict[str, Any]) -> list[str]:
     table_name = str(config.get("table_name") or "").strip()
     if table_name:
-        return [table_name]
+        names = [table_name]
+        extra = config.get("table_names")
+        if isinstance(extra, list):
+            names.extend(
+                str(value).strip()
+                for value in extra
+                if isinstance(value, str) and value.strip()
+            )
+        return list(dict.fromkeys(names))
     values = config.get("table_names")
     if isinstance(values, list):
         names = list(
@@ -78,8 +89,6 @@ def configured_table_names(config: dict[str, Any]) -> list[str]:
                 if isinstance(value, str) and value.strip()
             )
         )
-        if len(names) > 1:
-            raise ValueError("一个数据库数据源只能绑定一张表")
         if names:
             return names
     return []
@@ -233,6 +242,46 @@ def database_source_query(engine: Engine, config: dict[str, Any]) -> str:
     return query
 
 
+def database_incremental_query(
+    engine: Engine,
+    config: dict[str, Any],
+    *,
+    cursor: str,
+) -> str:
+    table_name = str(config.get("table_name") or "").strip()
+    watermark_column = str(config.get("watermark_column") or "").strip()
+    if not table_name or not watermark_column:
+        raise ValueError("增量同步必须配置数据表和更新字段")
+    inspector = sqlalchemy_inspect(engine)
+    schema_name = str(config.get("schema_name") or "").strip() or None
+    available_tables = {
+        *inspector.get_table_names(schema=schema_name),
+        *inspector.get_view_names(schema=schema_name),
+    }
+    if table_name not in available_tables:
+        raise ValueError(f"数据库中不存在表或视图：{table_name}")
+    columns = {
+        str(column["name"])
+        for column in inspector.get_columns(table_name, schema=schema_name)
+    }
+    if watermark_column not in columns:
+        raise ValueError(f"更新字段不存在：{watermark_column}")
+    quote = engine.dialect.identifier_preparer.quote
+    qualified_table = (
+        f"{quote(schema_name)}.{quote(table_name)}"
+        if schema_name
+        else quote(table_name)
+    )
+    predicate = ""
+    if cursor.strip():
+        escaped = cursor.replace("'", "''")
+        predicate = f" WHERE {quote(watermark_column)} > '{escaped}'"
+    return (
+        f"SELECT * FROM {qualified_table}{predicate} "
+        f"ORDER BY {quote(watermark_column)}"
+    )
+
+
 def _path_value(value: Any, path: str) -> Any:
     current = value
     for token in [part for part in path.split(".") if part]:
@@ -307,6 +356,7 @@ def request_api_source(
     config: dict[str, Any],
     *,
     source_name: str = "api",
+    response_metadata: dict[str, Any] | None = None,
 ) -> tuple[str, bytes, int]:
     url = str(config.get("url") or "").strip()
     if not url:
@@ -341,13 +391,29 @@ def request_api_source(
                 payload_body[page_param] = page_number
                 payload_body[page_size_param] = page_size
             kwargs["json"] = payload_body
-        response = httpx.request(
+        response = _limited_api_response(
             method,
             current_url,
             timeout=float(config.get("timeout_seconds") or 30),
-            follow_redirects=True,
             **kwargs,
         )
+        if response.status_code == 304:
+            if response_metadata is not None:
+                response_metadata.update(
+                    {
+                        "not_modified": True,
+                        "etag": response.headers.get("etag", ""),
+                        "last_modified": response.headers.get(
+                            "last-modified",
+                            "",
+                        ),
+                    }
+                )
+            return (
+                f"{Path(source_name).stem or 'api'}_{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}.csv",
+                b"",
+                -1,
+            )
         response.raise_for_status()
         content_type = response.headers.get("content-type", "").lower()
         if "json" not in content_type and not content_type.endswith("+json"):
@@ -355,6 +421,18 @@ def request_api_source(
                 raise ValueError("HTTP API 分页目前只支持 JSON 响应")
             if "csv" in content_type:
                 rows = list(csv.DictReader(io.StringIO(response.text)))
+                if response_metadata is not None:
+                    response_metadata.update(
+                        {
+                            "etag": response.headers.get("etag", ""),
+                            "last_modified": response.headers.get(
+                                "last-modified",
+                                "",
+                            ),
+                            "final_url": str(response.url),
+                            "schema_digest": _record_schema_digest(rows),
+                        }
+                    )
                 return (
                     f"{Path(source_name).stem or 'api'}_{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}.csv",
                     records_to_csv(rows),
@@ -367,6 +445,17 @@ def request_api_source(
             )
 
         response_payload = response.json()
+        if response_metadata is not None:
+            response_metadata.update(
+                {
+                    "etag": response.headers.get("etag", ""),
+                    "last_modified": response.headers.get(
+                        "last-modified",
+                        "",
+                    ),
+                    "final_url": str(response.url),
+                }
+            )
         page_digest = json.dumps(
             response_payload,
             ensure_ascii=False,
@@ -401,11 +490,88 @@ def request_api_source(
             continue
         raise ValueError(f"不支持的 API 分页方式：{pagination_type}")
 
+    if response_metadata is not None:
+        response_metadata["schema_digest"] = _record_schema_digest(records)
     return (
         f"{Path(source_name).stem or 'api'}_{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}.csv",
         records_to_csv(records),
         len(records),
     )
+
+
+def _limited_api_response(
+    method: str,
+    url: str,
+    *,
+    timeout: float,
+    **kwargs: Any,
+) -> httpx.Response:
+    with httpx.stream(
+        method,
+        url,
+        timeout=timeout,
+        follow_redirects=True,
+        **kwargs,
+    ) as response:
+        if response.status_code == 304:
+            return httpx.Response(
+                response.status_code,
+                headers=response.headers,
+                content=b"",
+                request=response.request,
+            )
+        declared = response.headers.get("content-length", "").strip()
+        if declared:
+            try:
+                if int(declared) > MAX_UPLOAD_BYTES:
+                    raise ValueError(
+                        f"API 响应声明大小 {int(declared)} 字节，"
+                        f"超过上限 {MAX_UPLOAD_BYTES} 字节"
+                    )
+            except ValueError as error:
+                if "超过上限" in str(error):
+                    raise
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in response.iter_bytes():
+            total += len(chunk)
+            if total > MAX_UPLOAD_BYTES:
+                raise ValueError(
+                    f"API 响应超过上限 {MAX_UPLOAD_BYTES} 字节"
+                )
+            chunks.append(chunk)
+        return httpx.Response(
+            response.status_code,
+            headers=response.headers,
+            content=b"".join(chunks),
+            request=response.request,
+        )
+
+
+def _record_schema_digest(records: list[dict[str, Any]]) -> str:
+    schema = {
+        key: sorted(
+            {
+                type(record.get(key)).__name__
+                for record in records
+                if key in record
+            }
+        )
+        for key in sorted(
+            {
+                str(key)
+                for record in records
+                for key in record
+            }
+        )
+    }
+    return hashlib.sha256(
+        json.dumps(
+            schema,
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()[:16]
 
 
 def _test_ftp(
@@ -464,18 +630,41 @@ def _test_database(
         with engine.connect() as connection:
             table_names = configured_table_names(config)
             if table_names:
-                available = False
+                table_results: list[dict[str, Any]] = []
                 for table_name in table_names:
-                    query = database_source_query(
-                        engine,
-                        {**config, "table_name": table_name},
-                    )
-                    if connection.execute(text(query)).fetchone() is not None:
-                        available = True
+                    try:
+                        query = database_source_query(
+                            engine,
+                            {**config, "table_name": table_name},
+                        )
+                        sample_available = (
+                            connection.execute(text(query)).fetchone()
+                            is not None
+                        )
+                        table_results.append(
+                            {
+                                "table": table_name,
+                                "status": "available",
+                                "sample_available": sample_available,
+                            }
+                        )
+                    except Exception as error:
+                        table_results.append(
+                            {
+                                "table": table_name,
+                                "status": "failed",
+                                "sample_available": False,
+                                "error": f"{type(error).__name__}: {error}",
+                            }
+                        )
                 return {
                     "connected": True,
-                    "sample_available": available,
+                    "sample_available": any(
+                        item["status"] == "available"
+                        for item in table_results
+                    ),
                     "tables": table_names,
+                    "table_results": table_results,
                 }
             raise ValueError("数据库数据源必须选择数据表")
     finally:

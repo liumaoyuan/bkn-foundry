@@ -152,7 +152,9 @@ components:
     Forbidden:
       description: |
         cursor 所属调用方无权限，资源 / Catalog 权限已变更，或数据源账号无法读取被查询资源。
-        数据源读取权限不足时返回 `VegaBackend.Resource.SourceReadForbidden`，不暴露驱动原始错误。
+        数据源读取权限不足时返回 `VegaBackend.Resource.SourceReadForbidden`；`error_details`
+        只包含分类原因与源端错误号（如 `read privilege denied (source error 1142)`），
+        不包含账号、主机、SQL 语句或驱动原始错误。
       content:
         application/json:
           schema:

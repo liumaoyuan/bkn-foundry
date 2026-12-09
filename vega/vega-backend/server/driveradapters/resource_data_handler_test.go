@@ -9,6 +9,7 @@ package driveradapters
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -810,6 +811,43 @@ func Test_ResourceDataRestHandler_PutResourceDataDoc(t *testing.T) {
 	})
 }
 
+func Test_ResourceDataRestHandler_PatchResourceDataDoc(t *testing.T) {
+	restoreGinMode := setGinMode()
+	defer restoreGinMode()
+
+	t.Run("patches document with path id", func(t *testing.T) {
+		engine, rs, ds, _ := setupResourceDataHandlerTest(t)
+		resource := sampleDatasetResource()
+		rs.EXPECT().GetByID(gomock.Any(), "res-1").Return(resource, nil)
+		ds.EXPECT().UpdateDocument(gomock.Any(), resource, "doc-1", map[string]any{"title": "two"}).Return(nil)
+
+		req := httptest.NewRequest(http.MethodPatch, "/api/vega-backend/in/v1/resources/res-1/data/doc-1", strings.NewReader(`{"title":"two"}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusOK, w.Result().StatusCode)
+		assert.Contains(t, w.Body.String(), `"id":"doc-1"`)
+	})
+
+	t.Run("returns an internal error when the update fails", func(t *testing.T) {
+		engine, rs, ds, _ := setupResourceDataHandlerTest(t)
+		resource := sampleDatasetResource()
+		rs.EXPECT().GetByID(gomock.Any(), "res-1").Return(resource, nil)
+		ds.EXPECT().UpdateDocument(gomock.Any(), resource, "doc-1", map[string]any{"title": "two"}).
+			Return(errors.New("index unavailable"))
+
+		req := httptest.NewRequest(http.MethodPatch, "/api/vega-backend/in/v1/resources/res-1/data/doc-1", strings.NewReader(`{"title":"two"}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusInternalServerError, w.Result().StatusCode)
+	})
+}
+
 func Test_ResourceDataRestHandler_DeleteResourceData(t *testing.T) {
 	restoreGinMode := setGinMode()
 	defer restoreGinMode()
@@ -889,6 +927,183 @@ func Test_ResourceDataRestHandler_RequireDatasetResource(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, w.Result().StatusCode)
 		assert.Contains(t, w.Body.String(), "operation requires resource category=dataset")
 	})
+}
+
+func Test_ResourceDataRestHandler_CreateTableRow(t *testing.T) {
+	restoreGinMode := setGinMode()
+	defer restoreGinMode()
+
+	t.Run("creates one row and returns its identity", func(t *testing.T) {
+		engine, _, _, rds := setupResourceDataHandlerTest(t)
+		rds.EXPECT().CreateTableRow(gomock.Any(), "res-1", gomock.AssignableToTypeOf(&interfaces.TableRowCreateRequest{})).
+			DoAndReturn(func(ctx context.Context, _ string, request *interfaces.TableRowCreateRequest) (*interfaces.TableRowWriteResult, error) {
+				assert.True(t, interfaces.IsS2SInternalAccess(ctx))
+				assert.Equal(t, map[string]any{"kind": "ship", "id": json.Number("7")}, request.Values)
+				return &interfaces.TableRowWriteResult{
+					AffectedRows: 1,
+					Identity:     map[string]any{"id": json.Number("7")},
+				}, nil
+			})
+
+		req := httptest.NewRequest(http.MethodPost, "/api/vega-backend/in/v1/resources/res-1/rows",
+			strings.NewReader(`{"values":{"kind":"ship","id":7}}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusCreated, w.Result().StatusCode)
+		assert.Contains(t, w.Body.String(), `"affected_rows":1`)
+		assert.Contains(t, w.Body.String(), `"identity":{"id":7}`)
+	})
+
+	t.Run("rejects a malformed body before calling the service", func(t *testing.T) {
+		engine, _, _, _ := setupResourceDataHandlerTest(t)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/vega-backend/in/v1/resources/res-1/rows",
+			strings.NewReader(`{"values":`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusBadRequest, w.Result().StatusCode)
+		assert.Contains(t, w.Body.String(), "VegaBackend.InvalidParameter.RequestBody")
+	})
+}
+
+func Test_ResourceDataRestHandler_UpdateTableRow(t *testing.T) {
+	restoreGinMode := setGinMode()
+	defer restoreGinMode()
+
+	t.Run("updates one row and returns affected rows", func(t *testing.T) {
+		engine, _, _, rds := setupResourceDataHandlerTest(t)
+		rds.EXPECT().UpdateTableRow(gomock.Any(), "res-1", gomock.AssignableToTypeOf(&interfaces.TableRowUpdateRequest{})).
+			DoAndReturn(func(_ context.Context, _ string, request *interfaces.TableRowUpdateRequest) (*interfaces.TableRowWriteResult, error) {
+				assert.Equal(t, map[string]any{"id": json.Number("11")}, request.Identity)
+				assert.Equal(t, map[string]any{"kind": "test"}, request.Patch)
+				assert.Equal(t, map[string]any{"kind": "ship"}, request.Expected)
+				return &interfaces.TableRowWriteResult{AffectedRows: 1}, nil
+			})
+
+		req := httptest.NewRequest(http.MethodPatch, "/api/vega-backend/in/v1/resources/res-1/rows",
+			strings.NewReader(`{"identity":{"id":11},"patch":{"kind":"test"},"expected":{"kind":"ship"}}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusOK, w.Result().StatusCode)
+		assert.Contains(t, w.Body.String(), `"affected_rows":1`)
+	})
+
+	t.Run("passes through row conflicts", func(t *testing.T) {
+		engine, _, _, rds := setupResourceDataHandlerTest(t)
+		rds.EXPECT().UpdateTableRow(gomock.Any(), "res-1", gomock.Any()).
+			Return(nil, rest.NewHTTPError(context.Background(), http.StatusConflict, verrors.VegaBackend_Resource_RowConflict).
+				WithErrorDetails("expected field kind mismatch"))
+
+		req := httptest.NewRequest(http.MethodPatch, "/api/vega-backend/in/v1/resources/res-1/rows",
+			strings.NewReader(`{"identity":{"id":11},"patch":{"kind":"test"},"expected":{"kind":"ship"}}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusConflict, w.Result().StatusCode)
+		assert.Contains(t, w.Body.String(), "VegaBackend.Resource.RowConflict")
+	})
+
+	t.Run("returns an internal error for unexpected failures", func(t *testing.T) {
+		engine, _, _, rds := setupResourceDataHandlerTest(t)
+		rds.EXPECT().UpdateTableRow(gomock.Any(), "res-1", gomock.Any()).
+			Return(nil, errors.New("source database unavailable"))
+
+		req := httptest.NewRequest(http.MethodPatch, "/api/vega-backend/in/v1/resources/res-1/rows",
+			strings.NewReader(`{"identity":{"id":11},"patch":{"kind":"test"}}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusInternalServerError, w.Result().StatusCode)
+		assert.Contains(t, w.Body.String(), "VegaBackend.Resource.InternalError.UpdateFailed")
+	})
+}
+
+func Test_ResourceDataRestHandler_DeleteTableRow(t *testing.T) {
+	restoreGinMode := setGinMode()
+	defer restoreGinMode()
+
+	t.Run("deletes one row by its complete primary key", func(t *testing.T) {
+		engine, _, _, rds := setupResourceDataHandlerTest(t)
+		rds.EXPECT().DeleteTableRow(gomock.Any(), "res-1", gomock.AssignableToTypeOf(&interfaces.TableRowDeleteRequest{})).
+			DoAndReturn(func(ctx context.Context, _ string, request *interfaces.TableRowDeleteRequest) (*interfaces.TableRowWriteResult, error) {
+				assert.True(t, interfaces.IsS2SInternalAccess(ctx))
+				assert.Equal(t, map[string]any{"id": json.Number("11")}, request.Identity)
+				assert.Nil(t, request.Expected)
+				return &interfaces.TableRowWriteResult{AffectedRows: 1}, nil
+			})
+
+		req := httptest.NewRequest(http.MethodDelete, "/api/vega-backend/in/v1/resources/res-1/rows",
+			strings.NewReader(`{"identity":{"id":11}}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusOK, w.Result().StatusCode)
+		assert.Contains(t, w.Body.String(), `"affected_rows":1`)
+	})
+
+	t.Run("returns not found when the row disappeared", func(t *testing.T) {
+		engine, _, _, rds := setupResourceDataHandlerTest(t)
+		rds.EXPECT().DeleteTableRow(gomock.Any(), "res-1", gomock.Any()).
+			Return(nil, rest.NewHTTPError(context.Background(), http.StatusNotFound, verrors.VegaBackend_Resource_RowNotFound).
+				WithErrorDetails("row no longer exists"))
+
+		req := httptest.NewRequest(http.MethodDelete, "/api/vega-backend/in/v1/resources/res-1/rows",
+			strings.NewReader(`{"identity":{"id":11}}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusNotFound, w.Result().StatusCode)
+		assert.Contains(t, w.Body.String(), "VegaBackend.Resource.RowNotFound")
+	})
+}
+
+// Test_ResourceDataRestHandler_TableRowExternalDoesNotMarkS2S 验证外部入口的鉴权语义：
+// 行写接口在外部与内网各注册一组，外部入口不得替调用方加上 S2S 标记。
+func Test_ResourceDataRestHandler_TableRowExternalDoesNotMarkS2S(t *testing.T) {
+	restoreGinMode := setGinMode()
+	defer restoreGinMode()
+
+	engine := gin.New()
+	ctrl := gomock.NewController(t)
+	rds := vmock.NewMockResourceDataService(ctrl)
+	handler := MockNewRestHandler(&common.AppSetting{}, nil, nil, nil, nil, nil, nil, nil, nil, rds)
+	engine.PATCH("/ex/resources/:id/rows", func(c *gin.Context) {
+		handler.updateTableRow(c, hydra.Visitor{ID: "user-1"}, false)
+	})
+
+	var gotS2S bool
+	rds.EXPECT().UpdateTableRow(gomock.Any(), "res-1", gomock.Any()).
+		DoAndReturn(func(ctx context.Context, _ string, _ *interfaces.TableRowUpdateRequest) (*interfaces.TableRowWriteResult, error) {
+			gotS2S = interfaces.IsS2SInternalAccess(ctx)
+			return &interfaces.TableRowWriteResult{AffectedRows: 1}, nil
+		})
+
+	req := httptest.NewRequest(http.MethodPatch, "/ex/resources/res-1/rows",
+		strings.NewReader(`{"identity":{"id":11},"patch":{"kind":"test"}}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+
+	engine.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Result().StatusCode)
+	assert.False(t, gotS2S, "external endpoint must keep per-account authorization")
 }
 
 // Test_ResourceDataRestHandler_S2SInternalAccessMarker 锁定 /in/ 与外部端点的鉴权语义差异：

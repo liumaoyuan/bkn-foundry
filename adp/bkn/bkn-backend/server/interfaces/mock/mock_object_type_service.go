@@ -10,11 +10,11 @@
 package mock_interfaces
 
 import (
-	interfaces "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	context "context"
 	sql "database/sql"
 	reflect "reflect"
 
+	interfaces "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	gomock "go.uber.org/mock/gomock"
 )
 
@@ -74,6 +74,21 @@ func (mr *MockObjectTypeServiceMockRecorder) CheckObjectTypeExistByName(ctx, knI
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CheckObjectTypeExistByName", reflect.TypeOf((*MockObjectTypeService)(nil).CheckObjectTypeExistByName), ctx, knID, branch, otName)
 }
 
+// CreateObjectInstance mocks base method.
+func (m *MockObjectTypeService) CreateObjectInstance(ctx context.Context, knID, branch, otID string, request *interfaces.ObjectInstanceCreateRequest) (*interfaces.ObjectInstanceCreateResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreateObjectInstance", ctx, knID, branch, otID, request)
+	ret0, _ := ret[0].(*interfaces.ObjectInstanceCreateResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CreateObjectInstance indicates an expected call of CreateObjectInstance.
+func (mr *MockObjectTypeServiceMockRecorder) CreateObjectInstance(ctx, knID, branch, otID, request any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateObjectInstance", reflect.TypeOf((*MockObjectTypeService)(nil).CreateObjectInstance), ctx, knID, branch, otID, request)
+}
+
 // CreateObjectTypes mocks base method.
 func (m *MockObjectTypeService) CreateObjectTypes(ctx context.Context, tx *sql.Tx, objectTypes []*interfaces.ObjectType, mode string, needCreateConceptGroupRelation, strictMode bool) ([]string, error) {
 	m.ctrl.T.Helper()
@@ -87,6 +102,21 @@ func (m *MockObjectTypeService) CreateObjectTypes(ctx context.Context, tx *sql.T
 func (mr *MockObjectTypeServiceMockRecorder) CreateObjectTypes(ctx, tx, objectTypes, mode, needCreateConceptGroupRelation, strictMode any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateObjectTypes", reflect.TypeOf((*MockObjectTypeService)(nil).CreateObjectTypes), ctx, tx, objectTypes, mode, needCreateConceptGroupRelation, strictMode)
+}
+
+// DeleteObjectInstance mocks base method.
+func (m *MockObjectTypeService) DeleteObjectInstance(ctx context.Context, knID, branch, otID string, request *interfaces.ObjectInstanceDeleteRequest) (*interfaces.ObjectInstanceDeleteResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteObjectInstance", ctx, knID, branch, otID, request)
+	ret0, _ := ret[0].(*interfaces.ObjectInstanceDeleteResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DeleteObjectInstance indicates an expected call of DeleteObjectInstance.
+func (mr *MockObjectTypeServiceMockRecorder) DeleteObjectInstance(ctx, knID, branch, otID, request any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteObjectInstance", reflect.TypeOf((*MockObjectTypeService)(nil).DeleteObjectInstance), ctx, knID, branch, otID, request)
 }
 
 // DeleteObjectTypesByIDs mocks base method.
@@ -295,6 +325,21 @@ func (m *MockObjectTypeService) UpdateDataProperties(ctx context.Context, object
 func (mr *MockObjectTypeServiceMockRecorder) UpdateDataProperties(ctx, objectType, dataProperties any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateDataProperties", reflect.TypeOf((*MockObjectTypeService)(nil).UpdateDataProperties), ctx, objectType, dataProperties)
+}
+
+// UpdateObjectInstanceProperties mocks base method.
+func (m *MockObjectTypeService) UpdateObjectInstanceProperties(ctx context.Context, knID, branch, otID string, request *interfaces.ObjectInstancePropertyUpdateRequest) (*interfaces.ObjectInstancePropertyUpdateResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateObjectInstanceProperties", ctx, knID, branch, otID, request)
+	ret0, _ := ret[0].(*interfaces.ObjectInstancePropertyUpdateResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateObjectInstanceProperties indicates an expected call of UpdateObjectInstanceProperties.
+func (mr *MockObjectTypeServiceMockRecorder) UpdateObjectInstanceProperties(ctx, knID, branch, otID, request any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateObjectInstanceProperties", reflect.TypeOf((*MockObjectTypeService)(nil).UpdateObjectInstanceProperties), ctx, knID, branch, otID, request)
 }
 
 // UpdateObjectType mocks base method.

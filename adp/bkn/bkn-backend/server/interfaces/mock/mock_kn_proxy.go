@@ -10,11 +10,11 @@
 package mock_interfaces
 
 import (
-	interfaces "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	context "context"
 	sql "database/sql"
 	reflect "reflect"
 
+	interfaces "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	gomock "go.uber.org/mock/gomock"
 )
 
@@ -117,6 +117,21 @@ func (mr *MockKNProxyAccessMockRecorder) ListProxyConflicts(ctx any) *gomock.Cal
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListProxyConflicts", reflect.TypeOf((*MockKNProxyAccess)(nil).ListProxyConflicts), ctx)
 }
 
+// ListPublishedSources mocks base method.
+func (m *MockKNProxyAccess) ListPublishedSources(ctx context.Context, knID string, bindings []interfaces.KNProxyBindingRef) ([]interfaces.ProxyGrantSourceSpec, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListPublishedSources", ctx, knID, bindings)
+	ret0, _ := ret[0].([]interfaces.ProxyGrantSourceSpec)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListPublishedSources indicates an expected call of ListPublishedSources.
+func (mr *MockKNProxyAccessMockRecorder) ListPublishedSources(ctx, knID, bindings any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListPublishedSources", reflect.TypeOf((*MockKNProxyAccess)(nil).ListPublishedSources), ctx, knID, bindings)
+}
+
 // MarkSyncFailed mocks base method.
 func (m *MockKNProxyAccess) MarkSyncFailed(ctx context.Context, knID string, generation int64, lockOwner, lastError string, updatedAt int64) (bool, error) {
 	m.ctrl.T.Helper()
@@ -161,35 +176,6 @@ func (mr *MockKNProxyAccessMockRecorder) RenewLock(ctx, knID, owner, now, lockUn
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RenewLock", reflect.TypeOf((*MockKNProxyAccess)(nil).RenewLock), ctx, knID, owner, now, lockUntil)
 }
 
-// ReplacePublishedSnapshotAndMarkReady mocks base method.
-func (m *MockKNProxyAccess) ReplacePublishedSnapshotAndMarkReady(ctx context.Context, knID string, generation int64, lockOwner, snapshotVersion string, sources []interfaces.ProxyGrantSourceSpec, updatedAt int64) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ReplacePublishedSnapshotAndMarkReady", ctx, knID, generation, lockOwner, snapshotVersion, sources, updatedAt)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// ReplacePublishedSnapshotAndMarkReady indicates an expected call of ReplacePublishedSnapshotAndMarkReady.
-func (mr *MockKNProxyAccessMockRecorder) ReplacePublishedSnapshotAndMarkReady(ctx, knID, generation, lockOwner, snapshotVersion, sources, updatedAt any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReplacePublishedSnapshotAndMarkReady", reflect.TypeOf((*MockKNProxyAccess)(nil).ReplacePublishedSnapshotAndMarkReady), ctx, knID, generation, lockOwner, snapshotVersion, sources, updatedAt)
-}
-
-// ListPublishedSources mocks base method.
-func (m *MockKNProxyAccess) ListPublishedSources(ctx context.Context, knID string, bindings []interfaces.KNProxyBindingRef) ([]interfaces.ProxyGrantSourceSpec, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ListPublishedSources", ctx, knID, bindings)
-	ret0, _ := ret[0].([]interfaces.ProxyGrantSourceSpec)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// ListPublishedSources indicates an expected call of ListPublishedSources.
-func (mr *MockKNProxyAccessMockRecorder) ListPublishedSources(ctx, knID, bindings any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListPublishedSources", reflect.TypeOf((*MockKNProxyAccess)(nil).ListPublishedSources), ctx, knID, bindings)
-}
-
 // ReplacePublishedBindingsAndMarkReady mocks base method.
 func (m *MockKNProxyAccess) ReplacePublishedBindingsAndMarkReady(ctx context.Context, knID string, generation int64, lockOwner, snapshotVersion string, bindings []interfaces.KNProxyBindingRef, sources []interfaces.ProxyGrantSourceSpec, updatedAt int64) error {
 	m.ctrl.T.Helper()
@@ -202,6 +188,20 @@ func (m *MockKNProxyAccess) ReplacePublishedBindingsAndMarkReady(ctx context.Con
 func (mr *MockKNProxyAccessMockRecorder) ReplacePublishedBindingsAndMarkReady(ctx, knID, generation, lockOwner, snapshotVersion, bindings, sources, updatedAt any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReplacePublishedBindingsAndMarkReady", reflect.TypeOf((*MockKNProxyAccess)(nil).ReplacePublishedBindingsAndMarkReady), ctx, knID, generation, lockOwner, snapshotVersion, bindings, sources, updatedAt)
+}
+
+// ReplacePublishedSnapshotAndMarkReady mocks base method.
+func (m *MockKNProxyAccess) ReplacePublishedSnapshotAndMarkReady(ctx context.Context, knID string, generation int64, lockOwner, snapshotVersion string, sources []interfaces.ProxyGrantSourceSpec, updatedAt int64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ReplacePublishedSnapshotAndMarkReady", ctx, knID, generation, lockOwner, snapshotVersion, sources, updatedAt)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ReplacePublishedSnapshotAndMarkReady indicates an expected call of ReplacePublishedSnapshotAndMarkReady.
+func (mr *MockKNProxyAccessMockRecorder) ReplacePublishedSnapshotAndMarkReady(ctx, knID, generation, lockOwner, snapshotVersion, sources, updatedAt any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReplacePublishedSnapshotAndMarkReady", reflect.TypeOf((*MockKNProxyAccess)(nil).ReplacePublishedSnapshotAndMarkReady), ctx, knID, generation, lockOwner, snapshotVersion, sources, updatedAt)
 }
 
 // ReserveSyncGeneration mocks base method.
@@ -291,6 +291,148 @@ func (m *MockKNProxyAccess) TryAcquireLock(ctx context.Context, knID, owner stri
 func (mr *MockKNProxyAccessMockRecorder) TryAcquireLock(ctx, knID, owner, now, lockUntil any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TryAcquireLock", reflect.TypeOf((*MockKNProxyAccess)(nil).TryAcquireLock), ctx, knID, owner, now, lockUntil)
+}
+
+// MockKNProxyOutboxAccess is a mock of KNProxyOutboxAccess interface.
+type MockKNProxyOutboxAccess struct {
+	ctrl     *gomock.Controller
+	recorder *MockKNProxyOutboxAccessMockRecorder
+	isgomock struct{}
+}
+
+// MockKNProxyOutboxAccessMockRecorder is the mock recorder for MockKNProxyOutboxAccess.
+type MockKNProxyOutboxAccessMockRecorder struct {
+	mock *MockKNProxyOutboxAccess
+}
+
+// NewMockKNProxyOutboxAccess creates a new mock instance.
+func NewMockKNProxyOutboxAccess(ctrl *gomock.Controller) *MockKNProxyOutboxAccess {
+	mock := &MockKNProxyOutboxAccess{ctrl: ctrl}
+	mock.recorder = &MockKNProxyOutboxAccessMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockKNProxyOutboxAccess) EXPECT() *MockKNProxyOutboxAccessMockRecorder {
+	return m.recorder
+}
+
+// ClaimNext mocks base method.
+func (m *MockKNProxyOutboxAccess) ClaimNext(ctx context.Context, owner string, now, leaseUntil int64) (*interfaces.KNProxyOutboxEvent, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ClaimNext", ctx, owner, now, leaseUntil)
+	ret0, _ := ret[0].(*interfaces.KNProxyOutboxEvent)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ClaimNext indicates an expected call of ClaimNext.
+func (mr *MockKNProxyOutboxAccessMockRecorder) ClaimNext(ctx, owner, now, leaseUntil any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClaimNext", reflect.TypeOf((*MockKNProxyOutboxAccess)(nil).ClaimNext), ctx, owner, now, leaseUntil)
+}
+
+// CleanupTerminal mocks base method.
+func (m *MockKNProxyOutboxAccess) CleanupTerminal(ctx context.Context, updatedBefore int64, limit int) (int64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CleanupTerminal", ctx, updatedBefore, limit)
+	ret0, _ := ret[0].(int64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CleanupTerminal indicates an expected call of CleanupTerminal.
+func (mr *MockKNProxyOutboxAccessMockRecorder) CleanupTerminal(ctx, updatedBefore, limit any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CleanupTerminal", reflect.TypeOf((*MockKNProxyOutboxAccess)(nil).CleanupTerminal), ctx, updatedBefore, limit)
+}
+
+// Complete mocks base method.
+func (m *MockKNProxyOutboxAccess) Complete(ctx context.Context, event *interfaces.KNProxyOutboxEvent, owner string, completedAt int64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Complete", ctx, event, owner, completedAt)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Complete indicates an expected call of Complete.
+func (mr *MockKNProxyOutboxAccessMockRecorder) Complete(ctx, event, owner, completedAt any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Complete", reflect.TypeOf((*MockKNProxyOutboxAccess)(nil).Complete), ctx, event, owner, completedAt)
+}
+
+// ListPlannedSnapshot mocks base method.
+func (m *MockKNProxyOutboxAccess) ListPlannedSnapshot(ctx context.Context, knID string) ([]interfaces.ProxyGrantSourceSpec, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListPlannedSnapshot", ctx, knID)
+	ret0, _ := ret[0].([]interfaces.ProxyGrantSourceSpec)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListPlannedSnapshot indicates an expected call of ListPlannedSnapshot.
+func (mr *MockKNProxyOutboxAccessMockRecorder) ListPlannedSnapshot(ctx, knID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListPlannedSnapshot", reflect.TypeOf((*MockKNProxyOutboxAccess)(nil).ListPlannedSnapshot), ctx, knID)
+}
+
+// ListPlannedSources mocks base method.
+func (m *MockKNProxyOutboxAccess) ListPlannedSources(ctx context.Context, knID string, bindings []interfaces.KNProxyBindingRef) ([]interfaces.ProxyGrantSourceSpec, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListPlannedSources", ctx, knID, bindings)
+	ret0, _ := ret[0].([]interfaces.ProxyGrantSourceSpec)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListPlannedSources indicates an expected call of ListPlannedSources.
+func (mr *MockKNProxyOutboxAccessMockRecorder) ListPlannedSources(ctx, knID, bindings any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListPlannedSources", reflect.TypeOf((*MockKNProxyOutboxAccess)(nil).ListPlannedSources), ctx, knID, bindings)
+}
+
+// RenewLease mocks base method.
+func (m *MockKNProxyOutboxAccess) RenewLease(ctx context.Context, eventID, owner string, now, leaseUntil int64) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RenewLease", ctx, eventID, owner, now, leaseUntil)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// RenewLease indicates an expected call of RenewLease.
+func (mr *MockKNProxyOutboxAccessMockRecorder) RenewLease(ctx, eventID, owner, now, leaseUntil any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RenewLease", reflect.TypeOf((*MockKNProxyOutboxAccess)(nil).RenewLease), ctx, eventID, owner, now, leaseUntil)
+}
+
+// Retry mocks base method.
+func (m *MockKNProxyOutboxAccess) Retry(ctx context.Context, eventID, owner, lastError string, nextRetryAt, updatedAt int64, dead, safeApplied bool) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Retry", ctx, eventID, owner, lastError, nextRetryAt, updatedAt, dead, safeApplied)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Retry indicates an expected call of Retry.
+func (mr *MockKNProxyOutboxAccessMockRecorder) Retry(ctx, eventID, owner, lastError, nextRetryAt, updatedAt, dead, safeApplied any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Retry", reflect.TypeOf((*MockKNProxyOutboxAccess)(nil).Retry), ctx, eventID, owner, lastError, nextRetryAt, updatedAt, dead, safeApplied)
+}
+
+// StageDelta mocks base method.
+func (m *MockKNProxyOutboxAccess) StageDelta(ctx context.Context, tx *sql.Tx, event *interfaces.KNProxyOutboxEvent, lockOwner string, bindings []interfaces.KNProxyBindingRef, planned []interfaces.ProxyGrantSourceSpec, updatedAt int64) (int64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "StageDelta", ctx, tx, event, lockOwner, bindings, planned, updatedAt)
+	ret0, _ := ret[0].(int64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// StageDelta indicates an expected call of StageDelta.
+func (mr *MockKNProxyOutboxAccessMockRecorder) StageDelta(ctx, tx, event, lockOwner, bindings, planned, updatedAt any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StageDelta", reflect.TypeOf((*MockKNProxyOutboxAccess)(nil).StageDelta), ctx, tx, event, lockOwner, bindings, planned, updatedAt)
 }
 
 // MockKNProxyBindingResolver is a mock of KNProxyBindingResolver interface.
@@ -478,21 +620,6 @@ func (mr *MockManagedProxyAccessMockRecorder) Restore(ctx, proxyAccountID any) *
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Restore", reflect.TypeOf((*MockManagedProxyAccess)(nil).Restore), ctx, proxyAccountID)
 }
 
-// SyncGrants mocks base method.
-func (m *MockManagedProxyAccess) SyncGrants(ctx context.Context, proxyAccountID, grantorID string, syncGeneration int64, snapshotVersion string, sources []interfaces.ProxyGrantSourceSpec) (interfaces.ProxyGrantSyncResult, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SyncGrants", ctx, proxyAccountID, grantorID, syncGeneration, snapshotVersion, sources)
-	ret0, _ := ret[0].(interfaces.ProxyGrantSyncResult)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// SyncGrants indicates an expected call of SyncGrants.
-func (mr *MockManagedProxyAccessMockRecorder) SyncGrants(ctx, proxyAccountID, grantorID, syncGeneration, snapshotVersion, sources any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncGrants", reflect.TypeOf((*MockManagedProxyAccess)(nil).SyncGrants), ctx, proxyAccountID, grantorID, syncGeneration, snapshotVersion, sources)
-}
-
 // SyncGrantDelta mocks base method.
 func (m *MockManagedProxyAccess) SyncGrantDelta(ctx context.Context, proxyAccountID, grantorID string, syncGeneration int64, baseSnapshotVersion, targetSnapshotVersion string, upserts, removals []interfaces.ProxyGrantSourceSpec) (interfaces.ProxyGrantSyncResult, error) {
 	m.ctrl.T.Helper()
@@ -506,4 +633,19 @@ func (m *MockManagedProxyAccess) SyncGrantDelta(ctx context.Context, proxyAccoun
 func (mr *MockManagedProxyAccessMockRecorder) SyncGrantDelta(ctx, proxyAccountID, grantorID, syncGeneration, baseSnapshotVersion, targetSnapshotVersion, upserts, removals any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncGrantDelta", reflect.TypeOf((*MockManagedProxyAccess)(nil).SyncGrantDelta), ctx, proxyAccountID, grantorID, syncGeneration, baseSnapshotVersion, targetSnapshotVersion, upserts, removals)
+}
+
+// SyncGrants mocks base method.
+func (m *MockManagedProxyAccess) SyncGrants(ctx context.Context, proxyAccountID, grantorID string, syncGeneration int64, snapshotVersion string, sources []interfaces.ProxyGrantSourceSpec) (interfaces.ProxyGrantSyncResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SyncGrants", ctx, proxyAccountID, grantorID, syncGeneration, snapshotVersion, sources)
+	ret0, _ := ret[0].(interfaces.ProxyGrantSyncResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// SyncGrants indicates an expected call of SyncGrants.
+func (mr *MockManagedProxyAccessMockRecorder) SyncGrants(ctx, proxyAccountID, grantorID, syncGeneration, snapshotVersion, sources any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncGrants", reflect.TypeOf((*MockManagedProxyAccess)(nil).SyncGrants), ctx, proxyAccountID, grantorID, syncGeneration, snapshotVersion, sources)
 }

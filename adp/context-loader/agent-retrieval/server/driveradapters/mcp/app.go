@@ -67,6 +67,12 @@ const (
 	toolKeyExecuteSkill             = "execute_skill"
 	toolKeySearchCapabilities       = "search_capabilities"
 	toolKeyExecuteTool              = "execute_tool"
+	toolKeyListRules                = "list_rules"
+	toolKeyGetRule                  = "get_rule"
+	toolKeyRunRule                  = "run_rule"
+	toolKeyUpdateInstanceProperty   = "update_instance_property"
+	toolKeyCreateObjectInstance     = "create_object_instance"
+	toolKeyDeleteObjectInstance     = "delete_object_instance"
 	// Bounds the lifetime of mcp-go's in-memory session state.
 	mcpSessionIdleTTL = 30 * time.Minute
 )
@@ -211,6 +217,16 @@ func newMCPServerForProfile(
 		permission.NewKnowledgeNetworkAuthorizer(config.NewConfigLoader())))
 	b.add(toolKeyGetObjectTypes, handleGetObjectTypes(bknBackend, metricsService, schemaAccess))
 	b.add(toolKeyGetRelationTypes, handleGetRelationTypes(bknBackend))
+	b.add(toolKeyListRules, handleListRules(bknBackend))
+	b.add(toolKeyGetRule, handleGetRule(bknBackend))
+	b.add(toolKeyRunRule, handleRunRule(bknBackend))
+	// Instance write-back: the three writes on this surface. Each runs under the
+	// caller's own identity, so bkn-backend requires modify on the object type and
+	// data_write on its dataset. The read half of the same CRUD is
+	// query_object_instance above; there is deliberately no second update tool.
+	b.add(toolKeyCreateObjectInstance, handleCreateObjectInstance(bknBackend))
+	b.add(toolKeyUpdateInstanceProperty, handleUpdateInstanceProperty(bknBackend))
+	b.add(toolKeyDeleteObjectInstance, handleDeleteObjectInstance(bknBackend))
 
 	runSQLService := knrunsql.NewKnRunSQLService()
 	b.add(toolKeyRunSQL, handleRunSQL(runSQLService))

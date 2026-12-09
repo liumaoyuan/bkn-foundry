@@ -112,6 +112,350 @@ func (b *bknBackendAccess) ListKnowledgeNetworks(ctx context.Context, req *inter
 	return resp, nil
 }
 
+// ListRules lists one page of the rules defined on a knowledge network branch.
+//
+// The list endpoint answers with full definitions, but a caller without rule ids
+// needs something to choose by and then name; the ordered branches would turn a
+// page of rules into the network's whole rule book. Each entry is therefore
+// reduced to a summary here, and get_rule returns the definition.
+func (b *bknBackendAccess) ListRules(ctx context.Context, req *interfaces.ListRulesReq) (*interfaces.ListRulesResp, error) {
+	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/rules", b.baseURL, url.PathEscape(req.KnID))
+
+	query := url.Values{}
+	if req.Branch != "" {
+		query.Set("branch", req.Branch)
+	}
+	if req.NamePattern != "" {
+		query.Set("name_pattern", req.NamePattern)
+	}
+	if req.ObjectTypeID != "" {
+		query.Set("object_type_id", req.ObjectTypeID)
+	}
+	if req.Status != "" {
+		query.Set("status", req.Status)
+	}
+	if req.Sort != "" {
+		query.Set("sort", req.Sort)
+	}
+	if req.Direction != "" {
+		query.Set("direction", req.Direction)
+	}
+	query.Set("offset", strconv.Itoa(req.Offset))
+	query.Set("limit", strconv.Itoa(req.Limit))
+
+	page := &knPagedEnvelope[*interfaces.RuleDefinition]{}
+	if err := b.getKnowledgeNetworkJSON(ctx, src, "bkn.rule.list", query, page); err != nil {
+		return nil, err
+	}
+	resp := &interfaces.ListRulesResp{KnID: req.KnID, TotalCount: page.TotalCount}
+	for _, rule := range page.Entries {
+		if rule != nil {
+			resp.Entries = append(resp.Entries, ruleSummaryFrom(rule))
+		}
+	}
+	return resp, nil
+}
+
+// ruleSummaryFrom reduces a definition to the fields list_rules publishes.
+func ruleSummaryFrom(rule *interfaces.RuleDefinition) *interfaces.RuleSummary {
+	return &interfaces.RuleSummary{
+		ID:             rule.ID,
+		Name:           rule.Name,
+		Comment:        rule.Comment,
+		Tags:           rule.Tags,
+		ObjectTypeID:   rule.ObjectTypeID,
+		ConclusionType: rule.ConclusionType,
+		EnumOptions:    rule.EnumOptions,
+		DefaultResult:  rule.DefaultResult,
+		Level:          rule.Level,
+		Status:         rule.Status,
+		RuleVersion:    rule.RuleVersion,
+		UpdateTime:     rule.UpdateTime,
+	}
+}
+
+// GetRuleDetail reads one rule's full definition, including its ordered
+// branches. bkn-backend answers a missing rule with 404, which is carried
+// through as its own error rather than an empty definition.
+func (b *bknBackendAccess) GetRuleDetail(ctx context.Context, req *interfaces.GetRuleReq) (*interfaces.RuleDefinition, error) {
+	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/rules/%s",
+		b.baseURL, url.PathEscape(req.KnID), url.PathEscape(req.RuleID))
+
+	query := url.Values{}
+	if req.Branch != "" {
+		query.Set("branch", req.Branch)
+	}
+
+	envelope := &knListEnvelope[*interfaces.RuleDefinition]{}
+	if err := b.getKnowledgeNetworkJSON(ctx, src, "bkn.rule.get", query, envelope); err != nil {
+		return nil, err
+	}
+	if len(envelope.Entries) == 0 || envelope.Entries[0] == nil {
+		return nil, infraErr.DefaultHTTPError(ctx, http.StatusNotFound,
+			fmt.Sprintf("[BknBackendAccess] rule %s not found in knowledge network %s", req.RuleID, req.KnID))
+	}
+	return envelope.Entries[0], nil
+}
+
+// RunRule asks bkn-backend to evaluate one rule over explicitly named
+// instances. The caller's identity travels in the forwarded headers, so the
+// rule's view authorization is the caller's own; a run reads data but writes
+// nothing.
+//
+// instance_identities keeps whatever precision arrived: the MCP argument binder
+// decodes it with json.Number, and the body is written back as a number literal,
+// so a large numeric key still matches the row it names.
+func (b *bknBackendAccess) RunRule(ctx context.Context, req *interfaces.RunRuleReq) (*interfaces.RuleRunResult, error) {
+	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/rules/%s/run",
+		b.baseURL, url.PathEscape(req.KnID), url.PathEscape(req.RuleID))
+	if req.Branch != "" {
+		src = fmt.Sprintf("%s?branch=%s", src, url.QueryEscape(req.Branch))
+	}
+	header := common.GetHeaderForChildOperation(ctx, "bkn.rule.run", 1)
+	header[rest.ContentTypeKey] = rest.ContentTypeJSON
+
+	body := struct {
+		Branch             string           `json:"branch,omitempty"`
+		InstanceIdentities []map[string]any `json:"instance_identities"`
+		TraceLimit         *int             `json:"trace_limit,omitempty"`
+		IncludeSource      bool             `json:"include_source,omitempty"`
+	}{
+		Branch:             req.Branch,
+		InstanceIdentities: req.InstanceIdentities,
+		TraceLimit:         req.TraceLimit,
+		IncludeSource:      req.IncludeSource,
+	}
+
+	respCode, respBody, err := b.httpClient.PostNoUnmarshal(ctx, src, header, body)
+	if err != nil {
+		b.logger.WithContext(ctx).Errorf("[BknBackendAccess] RunRule request failed, err: %v", err)
+		return nil, infraErr.DefaultHTTPError(ctx, respCode,
+			fmt.Sprintf("[BknBackendAccess] RunRule request failed, err: %v", err))
+	}
+
+	if (respCode < http.StatusOK) || (respCode >= http.StatusMultipleChoices) {
+		// A 404 names the instance that was not found, and a 400 names the
+		// invalid parameter, so the code and description are carried through:
+		// "instance not found" and "invalid primary key" are different answers.
+		var baseError interfaces.KnBaseError
+		if err := sonic.Unmarshal(respBody, &baseError); err != nil {
+			b.logger.Errorf("[BknBackendAccess] RunRule unmarshal KnBaseError failed: %v\n", err)
+			return nil, infraErr.DefaultHTTPError(ctx, respCode,
+				fmt.Sprintf("[BknBackendAccess] RunRule failed, [%s]", src))
+		}
+		return nil, &infraErr.HTTPError{
+			HTTPCode:     respCode,
+			Code:         baseError.ErrorCode,
+			Description:  baseError.Description,
+			Solution:     baseError.Solution,
+			ErrorLink:    baseError.ErrorLink,
+			ErrorDetails: baseError.ErrorDetails,
+		}
+	}
+
+	resp := &interfaces.RuleRunResult{}
+	if len(respBody) == 0 {
+		return resp, nil
+	}
+	if err := sonic.Unmarshal(respBody, resp); err != nil {
+		b.logger.Errorf("[BknBackendAccess] RunRule unmarshal response failed: %v\n", err)
+		return nil, err
+	}
+	return resp, nil
+}
+
+// UpdateObjectInstanceProperty writes property values back into one instance.
+// It is the only write on this client: the caller's identity travels in the
+// forwarded headers, so bkn-backend authorizes modify on the object type and
+// vega-backend authorizes data_write on the dataset as the same caller.
+//
+// Values keep whatever precision arrived: primary_key_values and property_values
+// are decoded with json.Number and written back as number literals, so a large
+// numeric key or value is not rounded on the way through.
+func (b *bknBackendAccess) UpdateObjectInstanceProperty(ctx context.Context,
+	req *interfaces.UpdateObjectInstancePropertyReq) (*interfaces.UpdateObjectInstancePropertyResult, error) {
+	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/object-types/%s/instances",
+		b.baseURL, url.PathEscape(req.KnID), url.PathEscape(req.OtID))
+	if req.Branch != "" {
+		src = fmt.Sprintf("%s?branch=%s", src, url.QueryEscape(req.Branch))
+	}
+	header := common.GetHeaderForChildOperation(ctx, "bkn.object_instance.update_property", 1)
+	header[rest.ContentTypeKey] = rest.ContentTypeJSON
+
+	body := struct {
+		Branch                string         `json:"branch,omitempty"`
+		PrimaryKeyValues      map[string]any `json:"primary_key_values"`
+		Properties            map[string]any `json:"properties"`
+		ExpectedCurrentValues map[string]any `json:"expected_current_values,omitempty"`
+	}{
+		Branch:                req.Branch,
+		PrimaryKeyValues:      req.PrimaryKeyValues,
+		Properties:            req.PropertyValues,
+		ExpectedCurrentValues: req.ExpectedCurrentValues,
+	}
+
+	respCode, respBody, err := b.httpClient.PatchNoUnmarshal(ctx, src, header, body)
+	if err != nil {
+		b.logger.WithContext(ctx).Errorf("[BknBackendAccess] UpdateObjectInstanceProperty request failed, err: %v", err)
+		return nil, infraErr.DefaultHTTPError(ctx, respCode,
+			fmt.Sprintf("[BknBackendAccess] UpdateObjectInstanceProperty request failed, err: %v", err))
+	}
+
+	if (respCode < http.StatusOK) || (respCode >= http.StatusMultipleChoices) {
+		// 400, 404 and 409 each answer a different question - a bad property,
+		// an instance that does not exist, a primary key that no longer matches
+		// the expected value - so the code and description are carried through.
+		var baseError interfaces.KnBaseError
+		if err := sonic.Unmarshal(respBody, &baseError); err != nil {
+			b.logger.Errorf("[BknBackendAccess] UpdateObjectInstanceProperty unmarshal KnBaseError failed: %v\n", err)
+			return nil, infraErr.DefaultHTTPError(ctx, respCode,
+				fmt.Sprintf("[BknBackendAccess] UpdateObjectInstanceProperty failed, [%s]", src))
+		}
+		return nil, &infraErr.HTTPError{
+			HTTPCode:     respCode,
+			Code:         baseError.ErrorCode,
+			Description:  baseError.Description,
+			Solution:     baseError.Solution,
+			ErrorLink:    baseError.ErrorLink,
+			ErrorDetails: baseError.ErrorDetails,
+		}
+	}
+
+	resp := &interfaces.UpdateObjectInstancePropertyResult{}
+	if len(respBody) == 0 {
+		return resp, nil
+	}
+	if err := sonic.Unmarshal(respBody, resp); err != nil {
+		b.logger.Errorf("[BknBackendAccess] UpdateObjectInstanceProperty unmarshal response failed: %v\n", err)
+		return nil, err
+	}
+	return resp, nil
+}
+
+// CreateObjectInstance adds one instance to an object type's dataset.
+//
+// property_values are decoded with json.Number and written back as number
+// literals, for the same reason the update does: a large integer key or value
+// must not be rounded on the way through.
+func (b *bknBackendAccess) CreateObjectInstance(ctx context.Context,
+	req *interfaces.CreateObjectInstanceReq) (*interfaces.CreateObjectInstanceResult, error) {
+	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/object-types/%s/instances",
+		b.baseURL, url.PathEscape(req.KnID), url.PathEscape(req.OtID))
+	if req.Branch != "" {
+		src = fmt.Sprintf("%s?branch=%s", src, url.QueryEscape(req.Branch))
+	}
+	header := common.GetHeaderForChildOperation(ctx, "bkn.object_instance.create", 1)
+	header[rest.ContentTypeKey] = rest.ContentTypeJSON
+
+	body := struct {
+		Branch     string         `json:"branch,omitempty"`
+		Properties map[string]any `json:"properties"`
+	}{
+		Branch:     req.Branch,
+		Properties: req.PropertyValues,
+	}
+
+	respCode, respBody, err := b.httpClient.PostNoUnmarshal(ctx, src, header, body)
+	if err != nil {
+		b.logger.WithContext(ctx).Errorf("[BknBackendAccess] CreateObjectInstance request failed, err: %v", err)
+		return nil, infraErr.DefaultHTTPError(ctx, respCode,
+			fmt.Sprintf("[BknBackendAccess] CreateObjectInstance request failed, err: %v", err))
+	}
+
+	if (respCode < http.StatusOK) || (respCode >= http.StatusMultipleChoices) {
+		// 400 and 409 mean a bad property and a primary key that already exists,
+		// so the code and description are carried through.
+		var baseError interfaces.KnBaseError
+		if err := sonic.Unmarshal(respBody, &baseError); err != nil {
+			b.logger.Errorf("[BknBackendAccess] CreateObjectInstance unmarshal KnBaseError failed: %v\n", err)
+			return nil, infraErr.DefaultHTTPError(ctx, respCode,
+				fmt.Sprintf("[BknBackendAccess] CreateObjectInstance failed, [%s]", src))
+		}
+		return nil, &infraErr.HTTPError{
+			HTTPCode:     respCode,
+			Code:         baseError.ErrorCode,
+			Description:  baseError.Description,
+			Solution:     baseError.Solution,
+			ErrorLink:    baseError.ErrorLink,
+			ErrorDetails: baseError.ErrorDetails,
+		}
+	}
+
+	resp := &interfaces.CreateObjectInstanceResult{}
+	if len(respBody) == 0 {
+		return resp, nil
+	}
+	if err := sonic.Unmarshal(respBody, resp); err != nil {
+		b.logger.Errorf("[BknBackendAccess] CreateObjectInstance unmarshal response failed: %v\n", err)
+		return nil, err
+	}
+	return resp, nil
+}
+
+// DeleteObjectInstance physically removes one instance selected by its complete
+// primary key.
+//
+// The selection travels in the request body: primary-key values are business
+// data and do not belong in a URL. expected_current_values, when given, makes
+// the delete refuse with 409 if the row changed since it was read.
+func (b *bknBackendAccess) DeleteObjectInstance(ctx context.Context,
+	req *interfaces.DeleteObjectInstanceReq) (*interfaces.DeleteObjectInstanceResult, error) {
+	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/object-types/%s/instances",
+		b.baseURL, url.PathEscape(req.KnID), url.PathEscape(req.OtID))
+	if req.Branch != "" {
+		src = fmt.Sprintf("%s?branch=%s", src, url.QueryEscape(req.Branch))
+	}
+	header := common.GetHeaderForChildOperation(ctx, "bkn.object_instance.delete", 1)
+	header[rest.ContentTypeKey] = rest.ContentTypeJSON
+
+	body := struct {
+		Branch                string         `json:"branch,omitempty"`
+		PrimaryKeyValues      map[string]any `json:"primary_key_values"`
+		ExpectedCurrentValues map[string]any `json:"expected_current_values,omitempty"`
+	}{
+		Branch:                req.Branch,
+		PrimaryKeyValues:      req.PrimaryKeyValues,
+		ExpectedCurrentValues: req.ExpectedCurrentValues,
+	}
+
+	respCode, respBody, err := b.httpClient.DeleteNoUnmarshalWithBody(ctx, src, header, body)
+	if err != nil {
+		b.logger.WithContext(ctx).Errorf("[BknBackendAccess] DeleteObjectInstance request failed, err: %v", err)
+		return nil, infraErr.DefaultHTTPError(ctx, respCode,
+			fmt.Sprintf("[BknBackendAccess] DeleteObjectInstance request failed, err: %v", err))
+	}
+
+	if (respCode < http.StatusOK) || (respCode >= http.StatusMultipleChoices) {
+		// 404 and 409 answer different questions - no such instance, a primary
+		// key that no longer matches the expected value - so both are carried
+		// through unchanged.
+		var baseError interfaces.KnBaseError
+		if err := sonic.Unmarshal(respBody, &baseError); err != nil {
+			b.logger.Errorf("[BknBackendAccess] DeleteObjectInstance unmarshal KnBaseError failed: %v\n", err)
+			return nil, infraErr.DefaultHTTPError(ctx, respCode,
+				fmt.Sprintf("[BknBackendAccess] DeleteObjectInstance failed, [%s]", src))
+		}
+		return nil, &infraErr.HTTPError{
+			HTTPCode:     respCode,
+			Code:         baseError.ErrorCode,
+			Description:  baseError.Description,
+			Solution:     baseError.Solution,
+			ErrorLink:    baseError.ErrorLink,
+			ErrorDetails: baseError.ErrorDetails,
+		}
+	}
+
+	resp := &interfaces.DeleteObjectInstanceResult{}
+	if len(respBody) == 0 {
+		return resp, nil
+	}
+	if err := sonic.Unmarshal(respBody, resp); err != nil {
+		b.logger.Errorf("[BknBackendAccess] DeleteObjectInstance unmarshal response failed: %v\n", err)
+		return nil, err
+	}
+	return resp, nil
+}
+
 // GetKnowledgeNetworkDetail assembles the concept model of a knowledge network as the caller may
 // see it: the network record plus its concept groups, object types, relation types and action
 // types.

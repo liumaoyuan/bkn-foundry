@@ -697,7 +697,7 @@ func (c *MariaDBConnector) CountRows(ctx context.Context, sourceIdentifier strin
 	}
 	var count int64
 	if err := c.db.QueryRowContext(ctx, sqlStr, args...).Scan(&count); err != nil {
-		return 0, fmt.Errorf("failed to read row count: %w", err)
+		return 0, fmt.Errorf("failed to read row count: %w", sourceForbiddenError("read", err))
 	}
 	if count < 0 {
 		return 0, fmt.Errorf("invalid negative row count")

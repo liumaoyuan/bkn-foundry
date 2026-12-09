@@ -51,6 +51,11 @@ func connectorInitializationError(ctx context.Context, err error) error {
 	if errors.Is(err, factory.ErrConnectorEntitlementDenied) {
 		return rest.NewHTTPError(ctx, http.StatusForbidden, verrors.VegaBackend_Connector_EntitlementDenied).WithErrorDetails(err.Error())
 	}
+	var sourceForbidden *interfaces.SourceForbiddenError
+	if errors.As(err, &sourceForbidden) {
+		return rest.NewHTTPError(ctx, http.StatusForbidden, verrors.VegaBackend_Resource_SourceReadForbidden).
+			WithErrorDetails(sourceForbidden.Detail)
+	}
 	if errors.Is(err, factory.ErrConnectorDisabled) {
 		return rest.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Connector_Disabled).WithErrorDetails(err.Error())
 	}
@@ -1047,9 +1052,10 @@ func (rqs *rawQueryService) executeSQL(ctx context.Context, catalog *interfaces.
 	result, err := tableConnector.ExecuteRawSQL(ctx, sql)
 	if err != nil {
 		otellog.LogError(ctx, "Execute SQL failed", err)
-		var sourceReadForbidden *interfaces.SourceReadForbiddenError
-		if errors.As(err, &sourceReadForbidden) {
-			return nil, rest.NewHTTPError(ctx, http.StatusForbidden, verrors.VegaBackend_Resource_SourceReadForbidden)
+		var sourceForbidden *interfaces.SourceForbiddenError
+		if errors.As(err, &sourceForbidden) {
+			return nil, rest.NewHTTPError(ctx, http.StatusForbidden, verrors.VegaBackend_Resource_SourceReadForbidden).
+				WithErrorDetails(sourceForbidden.Detail)
 		}
 		if detail, ok := interfaces.RequestSideQueryError(err); ok {
 			return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Query_InvalidParameter).

@@ -93,6 +93,24 @@ type TableConnector interface {
 	ExecuteRawSQL(ctx context.Context, sqlStr string) (*RawQueryResponse, error)
 }
 
+// TableWriteConnector defines optional row write capability for relational tables.
+// A connector that does not implement it is read-only; callers must reject writes
+// instead of degrading silently.
+type TableWriteConnector interface {
+	Connector
+
+	// UpdateRow updates at most one row selected by the complete primary key and
+	// returns the affected row count. identity and patch use logical field names
+	// declared by resource.SchemaDefinition. Primary key fields cannot be patched.
+	UpdateRow(ctx context.Context, resource *Resource, identity, patch map[string]any) (int64, error)
+	// InsertRow inserts one row and returns the inserted primary key values when
+	// they can be derived from the input or the driver-generated identifier.
+	InsertRow(ctx context.Context, resource *Resource, values map[string]any) (map[string]any, error)
+	// DeleteRow deletes at most one row selected by the complete primary key and
+	// returns the affected row count.
+	DeleteRow(ctx context.Context, resource *Resource, identity map[string]any) (int64, error)
+}
+
 // FileConnector defines the interface for file/document storage connectors.
 // Implementations: s3, hdfs, minio, feishu, notion, etc.
 type FileConnector interface {
@@ -167,6 +185,8 @@ type IndexConnector interface {
 	DeleteDocument(ctx context.Context, indexName string, docID string) error
 	// UpsertDocuments updates documents using the id and document in each request, creating missing documents and returning successfully processed IDs.
 	UpsertDocuments(ctx context.Context, indexName string, updateRequests []map[string]any) ([]string, error)
+	// UpdateDocuments applies partial updates using the id and document in each request, never creating missing documents.
+	UpdateDocuments(ctx context.Context, indexName string, updateRequests []map[string]any) ([]string, error)
 	// DeleteDocuments deletes documents identified by docIDs from the specified index.
 	DeleteDocuments(ctx context.Context, indexName string, docIDs []string) error
 	// DeleteDocumentsByQuery deletes matching documents from the specified index using the query parameters and field definitions.

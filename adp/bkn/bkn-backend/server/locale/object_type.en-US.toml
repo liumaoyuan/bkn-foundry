@@ -213,3 +213,54 @@ ErrorLink = ""
 Description = "This overwrite would clear existing property declarations"
 Solution = "The error details list the declarations it would clear. Submit again with confirm_clear_declarations=true to clear them, or keep them in the file."
 ErrorLink = ""
+
+InstancePropertiesRequired = "At least one data property to update is required."
+InstancePrimaryKeyRequired = "Object type {{.objectType}} requires a value for primary key {{.key}}."
+InstancePrimaryKeyUnknown = "Primary key {{.key}} does not exist on object type {{.objectType}}."
+InstancePrimaryKeyUnsupported = "Object type {{.objectType}} defines no primary key, so an instance cannot be selected."
+InstancePrimaryKeyInvalid = "The value of primary key {{.key}} on object type {{.objectType}} is invalid."
+InstancePrimaryKeyImmutable = "Primary key {{.property}} on object type {{.objectType}} cannot be updated."
+InstancePropertyNotFound = "Data property {{.property}} does not exist on object type {{.objectType}}."
+InstancePropertyValueInvalid = "The value of property {{.property}} on object type {{.objectType}} does not match its type {{.type}}."
+InstanceDataSourceNotSupported = "Object type {{.objectType}} uses unsupported data-source type {{.type}} for instance writes; only resource is supported."
+InstanceNotWritable = "The instance data of object type {{.objectType}} is not in a writable dataset."
+InstanceExpectedPropertyMismatch = "Expected value property {{.property}} is not in the properties being updated."
+InstanceCreatePropertiesRequired = "Creating an instance requires property values."
+InstanceResourceCategoryUnsupported = "Object type {{.objectType}} uses data-source resource category {{.category}}, which does not support instance reads or writes; only dataset and table are supported."
+InstancePrimaryKeyMetadataUnavailable = "The source table {{.resource}} of object type {{.objectType}} has no primary-key metadata, so instances cannot be written."
+InstanceWriteRejected = "The data source of object type {{.objectType}} rejected this write; check whether the resource schema has changed."
+InstanceDeleteRequestRequired = "Deleting an instance requires a request body."
+
+[BknBackend.ObjectType.InstanceNotFound]
+Description = "Object instance not found"
+Solution = "Check the primary-key values, or confirm the instance has been written into the object type data source."
+ErrorLink = ""
+
+[BknBackend.ObjectType.InstanceNotFound.Detail]
+InstanceMissing = "No instance with primary key {{.key}} exists for object type {{.objectType}}."
+
+[BknBackend.ObjectType.InstanceConflict]
+Description = "Object instance update conflict"
+Solution = "Read the current instance values and submit again; remove duplicate rows from the data source when the primary key is duplicated."
+ErrorLink = ""
+
+[BknBackend.ObjectType.InstanceConflict.Detail]
+InstanceDuplicated = "Primary key {{.key}} of object type {{.objectType}} matched {{.count}} instances, so the update target is ambiguous."
+InstanceExists = "An instance with primary key {{.key}} already exists for object type {{.objectType}} and cannot be created again."
+InstanceExpectedValueMismatch = "Property {{.property}} of object type {{.objectType}} currently holds {{.current}}, which does not match the expected value {{.expected}}."
+InstanceWriteConflict = "Instance {{.key}} of object type {{.objectType}} matched multiple rows during the write, so the target is ambiguous."
+
+[BknBackend.ObjectType.InternalError.UpdateInstancePropertyFailed]
+Description = "Update Object Instance Property Failed"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""
+
+[BknBackend.ObjectType.InternalError.CreateInstanceFailed]
+Description = "Create Object Instance Failed"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""
+
+[BknBackend.ObjectType.InternalError.DeleteInstanceFailed]
+Description = "Delete Object Instance Failed"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""

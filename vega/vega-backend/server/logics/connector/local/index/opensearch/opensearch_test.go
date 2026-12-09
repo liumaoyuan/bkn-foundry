@@ -461,6 +461,54 @@ func TestIndexDocumentsRequiresDocumentID(t *testing.T) {
 	require.ErrorContains(t, err, "id is required")
 }
 
+func TestUpdateDocumentsSendsPartialUpdateWithoutUpsert(t *testing.T) {
+	var bulkBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		bulkBody = body
+		w.Header().Set("Content-Type", "application/json")
+		_, err = w.Write([]byte(`{"errors":false,"items":[{"update":{"_id":"doc-1","status":200}}]}`))
+		require.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := opensearch.NewClient(opensearch.Config{Addresses: []string{server.URL}})
+	require.NoError(t, err)
+	connector := &OpenSearchConnector{client: client}
+
+	ids, err := connector.UpdateDocuments(context.Background(), "index-1", []map[string]any{
+		{"id": "doc-1", "document": map[string]any{"status": "closed"}},
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"doc-1"}, ids)
+	lines := splitBulkLines(t, bulkBody)
+	require.Len(t, lines, 2)
+	assert.JSONEq(t, `{"update":{"_index":"index-1","_id":"doc-1"}}`, string(lines[0]))
+	assert.JSONEq(t, `{"doc":{"status":"closed"}}`, string(lines[1]))
+}
+
+func TestUpdateDocumentsReturnsBulkItemFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, err := w.Write([]byte(`{"errors":true,"items":[{"update":{"_id":"doc-1","status":404,"error":{"type":"document_missing_exception","reason":"missing"}}}]}`))
+		require.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := opensearch.NewClient(opensearch.Config{Addresses: []string{server.URL}})
+	require.NoError(t, err)
+	connector := &OpenSearchConnector{client: client}
+
+	_, err = connector.UpdateDocuments(context.Background(), "index-1", []map[string]any{
+		{"id": "doc-1", "document": map[string]any{"status": "closed"}},
+	})
+
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "document_missing_exception")
+}
+
 func TestDeleteDocumentsReturnsBulkItemFailure(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

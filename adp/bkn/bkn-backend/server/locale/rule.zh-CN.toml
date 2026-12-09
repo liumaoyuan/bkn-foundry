@@ -1,0 +1,191 @@
+# Rule
+[BknBackend.Rule.Duplicated.IDInFile]
+Description = "存在重复的规则ID"
+Solution = "请检查参数是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.Duplicated.Name]
+Description = "存在重复的规则名称"
+Solution = "请检查参数是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.InvalidParameter]
+Description = "请求参数无效"
+Solution = "请检查参数是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.InvalidParameter.Detail]
+ModuleType = "规则模块类型必须为 'rule'。"
+DuplicatedIDInFile = "请求体中已存在规则 ID '{{.ruleID}}'。"
+DuplicatedNameInFile = "请求体中已存在规则名称 '{{.ruleName}}'。"
+EntriesRequired = "请求体 entries 不能为空。"
+RequestBindingFailed = "请求体格式不正确。"
+NameRequired = "规则名称不能为空。"
+ConditionInvalid = "规则条件树不合法：{{.reason}}"
+ConclusionTypeInvalid = "结论类型只能为 action。"
+BranchRequired = "规则至少需要一个条件分支。"
+BranchInvalid = "分支不能为空。"
+BranchObjectTypeRequired = "每个分支都必须选择一个对象类。"
+BranchSubjectAnchorRequired = "每个分支都必须有主体对象类，且由首个条件确定。"
+BranchFirstConditionMustBeSubject = "分支的首个条件必须属于主体对象类，不能是关联对象。"
+BranchSubjectMismatch = "条件 '{{.field}}' 的对象类与分支主体 '{{.objectTypeID}}' 不一致。"
+BranchConditionRequired = "每个分支都必须配置条件。"
+ConditionObjectTypeRequired = "每个条件行都必须选择对象类。"
+ConditionGroupInvalid = "条件分组只能包含逻辑关系和子条件。"
+ConditionRelationRequired = "跨对象条件必须选择关系和方向。"
+ConditionRelationNotFound = "关系 '{{.relationTypeID}}' 不存在。"
+ConditionRelationNotDirect = "关系 '{{.relationTypeID}}' 不是直连关系，规则条件只支持 direct 关系。"
+ConditionRelationDirectionInvalid = "关系方向只能为 forward 或 backward。"
+ConditionRelationEndpointMismatch = "关系 '{{.relationTypeID}}' 的 {{.direction}} 端点不是对象类 '{{.objectTypeID}}'。"
+ConditionScopeDuplicate = "关系 '{{.relationTypeID}}' 的方向 '{{.direction}}' 只能对应一个对象类。"
+ConditionEmpty = "条件不能为空。"
+ActionRequired = "每个分支都必须配置动作。"
+ActionKindInvalid = "动作类型只能为 text、create_object、execute_operation 或 update_property。"
+ActionTextRequired = "返回文本动作必须填写文本模板。"
+ActionTemplatePropertyInvalid = "模板引用了不存在的属性：{{.properties}}。"
+ActionObjectTypeRequired = "创建对象动作必须选择目标对象类。"
+ActionPropertyRequired = "创建对象动作的属性不能为空。"
+ActionPropertyInvalid = "属性 '{{.property}}' 不属于目标对象类。"
+ActionPropertyDuplicated = "属性 '{{.property}}' 重复。"
+ActionValueRequired = "动作取值不能为空。"
+ActionValuePropertyRequired = "引用实例属性时必须选择一个属性。"
+ActionValuePropertyInvalid = "属性 '{{.property}}' 不属于分支主体对象类。"
+ActionValueTargetPropertyInvalid = "属性 '{{.property}}' 不属于被更新的目标对象类。"
+ActionValueInvalid = "常量 '{{.value}}' 无法转换为目标属性的类型。"
+ActionValueSourceInvalid = "动作取值来源只能为 const、instance_property 或 target_property。"
+ActionValueTargetPropertyForbidden = "target_property 只能用于 update_property 动作。"
+ActionTypeRequired = "执行行动类操作时必须选择一个行动类。"
+ActionTargetTypeInvalid = "执行操作的目标类型只能为 action_type 或 function。"
+ActionFunctionRequired = "执行函数操作时必须选择一个函数。"
+ActionParameterNameRequired = "执行操作的参数名不能为空。"
+ActionParameterInvalid = "参数 '{{.name}}' 不属于所选行动类。"
+ActionParameterDuplicated = "参数 '{{.name}}' 重复。"
+ConditionFieldInvalid = "条件字段 '{{.field}}' 不属于对象类 '{{.objectTypeID}}'。"
+ActionUpdateTargetRequired = "修改属性动作必须选择目标对象类。"
+ActionUpdateTargetSubjectMismatch = "修改目标对象类 {{.objectTypeID}} 必须与分支主体一致。"
+ActionUpdatePropertyInvalid = "属性 '{{.property}}' 不属于修改目标对象类。"
+ActionUpdatePrimaryKeyForbidden = "不能修改主键属性 '{{.property}}'。"
+RunObjectTypeRequired = "规则涉及多个对象类，请通过 object_type_id 指定本次试执行的对象类。"
+RunObjectTypeNotUsed = "object_type_id '{{.objectTypeID}}' 未出现在任何分支中。"
+StatusInvalid = "规则状态只能为 draft、enabled 或 disabled。"
+LevelInvalid = "预警等级只能为 low、medium、high 或 critical。"
+RuleNotEnabled = "规则未启用，无法执行。"
+ExecuteWriteLimitExceeded = "本次执行需要写入 {{.total}} 个目标，超过上限 {{.max}}，已取消执行。"
+ObjectTypeIndexNotFound = "对象类尚未建立数据索引，无法运行。"
+InstanceIdentitiesRequired = "instance_identities 不能为空，请至少提供一个实例主键。"
+InstanceIdentitiesLimitExceeded = "instance_identities 最多支持 {{.max}} 个实例。"
+PrimaryKeyRequired = "必须提供主键 '{{.key}}' 的值。"
+PrimaryKeyInvalid = "主键 '{{.key}}' 无效或不属于该对象类。"
+PrimaryKeyUnsupported = "对象类未定义主键，无法按实例运行。"
+MultipleRuleIDsNotSupported = "运行接口一次只能运行一条规则。"
+TraceLimitInvalid = "trace_limit 必须为非负整数。"
+
+[BknBackend.Rule.RuleIDExisted]
+Description = "规则ID已存在"
+Solution = "请检查参数是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.RuleNameExisted]
+Description = "规则名称已存在"
+Solution = "请检查参数是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.RuleNotEnabled]
+Description = "规则未启用"
+Solution = "请先将规则状态设置为 enabled。"
+ErrorLink = ""
+
+[BknBackend.Rule.ObjectTypeNotFound]
+Description = "对象类不存在"
+Solution = "请检查 object_type_id 是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.ObjectTypeIndexNotFound]
+Description = "对象类数据索引不可用"
+Solution = "请确认对象类已绑定数据资源并完成索引构建。"
+ErrorLink = ""
+
+[BknBackend.Rule.ActionTypeNotFound]
+Description = "行动类不存在"
+Solution = "请检查 action_type_id 是否属于当前知识网络。"
+ErrorLink = ""
+
+[BknBackend.Rule.FunctionNotFound]
+Description = "函数不存在"
+Solution = "请检查函数所在工具箱与函数 ID 是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.ConditionInvalid]
+Description = "规则条件不合法"
+Solution = "请检查条件树中的字段、算子与取值。"
+ErrorLink = ""
+
+[BknBackend.Rule.NullParameter.Name]
+Description = "规则名称为空"
+Solution = "请检查参数是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.LengthExceeded.Name]
+Description = "规则名称长度超出限制"
+Solution = "请检查参数是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.RelationMappingInvalid]
+Description = "关系 '{{.relationTypeID}}' 的映射规则不可用：{{.reason}}"
+Solution = "请检查关系的源/目标属性是否存在且属于对应对象类。"
+ErrorLink = ""
+
+[BknBackend.Rule.RelatedInstancesLimitExceeded]
+Description = "关系 '{{.relationTypeID}}' 的关联实例超过 {{.max}} 个，无法完成试执行。"
+Solution = "请缩小试执行实例范围或拆分规则条件。"
+ErrorLink = ""
+
+[BknBackend.Rule.BindingsLimitExceeded]
+Description = "本次试执行的主体-关联实例组合超过 {{.max}} 个。"
+Solution = "请缩小试执行实例范围或简化关联条件。"
+ErrorLink = ""
+
+[BknBackend.Rule.ExecuteWriteLimitExceeded]
+Description = "本次执行需要写入 {{.total}} 个目标，超过上限 {{.max}} 个。"
+Solution = "请缩小执行实例范围或简化更新目标。"
+ErrorLink = ""
+
+[BknBackend.Rule.RelatedObjectTypeIndexNotFound]
+Description = "关联对象类 '{{.objectTypeID}}' 的数据索引不可用。"
+Solution = "请确认关联对象类已绑定数据资源并完成索引构建。"
+ErrorLink = ""
+
+[BknBackend.Rule.RuleNotFound]
+Description = "规则不存在"
+Solution = "请检查规则ID是否正确。"
+ErrorLink = ""
+
+[BknBackend.Rule.InstanceNotFound]
+Description = "{{.count}} 个实例不存在：{{.identities}}"
+Solution = "请确认主键取值对应的对象实例存在。"
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError]
+Description = "内部错误"
+Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.CheckRuleIfExistFailed]
+Description = "检查规则存在性失败"
+Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.GetRulesByIDsFailed]
+Description = "按ID获取规则失败"
+Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.RunFailed]
+Description = "规则试执行失败"
+Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.ExecuteFailed]
+Description = "规则执行失败"
+Solution = "请重试。若问题持续，请提交工单或联系技术支持。"
+ErrorLink = ""

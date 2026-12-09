@@ -46,6 +46,8 @@ var communityTools = []string{
 	"bkn_finish_interaction",
 	"bkn_start_interaction",
 	// knowledge network tools.
+	"create_object_instance",
+	"delete_object_instance",
 	"drill_through_metric",
 	"execute_action",
 	"execute_tool",
@@ -56,9 +58,11 @@ var communityTools = []string{
 	"get_logic_properties_values",
 	"get_object_types",
 	"get_relation_types",
+	"get_rule",
 	"get_skill_content",
 	"list_action_executions",
 	"list_knowledge_networks",
+	"list_rules",
 	"list_skills",
 	"query_instance_subgraph",
 	"query_metric",
@@ -69,11 +73,17 @@ var communityTools = []string{
 	"run_code",
 	// Cypher over the model, compiled by bkn-backend.
 	"run_cypher",
+	// Rule tools: read-only listing, detail, and run. They join the community
+	// baseline because rule Q&A is core, not a licensed extension.
+	"run_rule",
 	"run_shell",
 	// One ranking over all four kinds; the two narrow tools below are it with types pinned (#1388).
 	"search_capabilities",
 	"search_instance",
 	"search_schema",
+	// Instance write-back is core too: a rule conclusion is only useful once it
+	// can be written back, and the write is authorized per caller.
+	"update_instance_property",
 	// execute_skill is not configured by default (MCP_EXECUTE_SKILL_ENABLED), so it is not included in this baseline.
 	// Watched by TestExecuteSkillOnlyAppearsWhenEnabled alone.
 }

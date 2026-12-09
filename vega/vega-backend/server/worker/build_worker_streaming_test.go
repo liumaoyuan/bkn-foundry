@@ -17,6 +17,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 	vmock "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces/mock"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/local_index"
 )
 
 func TestStreamingBuildWorkerRun(t *testing.T) {
@@ -182,7 +183,7 @@ func TestHandleCreateOperationExcludesUnsupportedFields(t *testing.T) {
 			IndexConfigContract: interfaces.IndexConfigContract{PrimaryKeyFields: []string{"id"}},
 		},
 	}
-	docID, err := generateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 2}})
+	docID, err := local_index.GenerateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 2}})
 	require.NoError(t, err)
 	lim.EXPECT().IndexDocuments(gomock.Any(), "index-1", map[string]map[string]any{
 		docID: {"id": 2, "title": "created"},
@@ -212,9 +213,9 @@ func TestHandleUpdateOperationWritesReplacementBeforeDeletingOldDocument(t *test
 			},
 		},
 	}
-	oldID, err := generateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 1}})
+	oldID, err := local_index.GenerateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 1}})
 	require.NoError(t, err)
-	newID, err := generateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 2}})
+	newID, err := local_index.GenerateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 2}})
 	require.NoError(t, err)
 
 	gomock.InOrder(
@@ -243,9 +244,9 @@ func TestHandleUpdateOperationExcludesUnsupportedFields(t *testing.T) {
 			IndexConfigContract: interfaces.IndexConfigContract{PrimaryKeyFields: []string{"id"}},
 		},
 	}
-	newID, err := generateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 2}})
+	newID, err := local_index.GenerateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 2}})
 	require.NoError(t, err)
-	oldID, err := generateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 1}})
+	oldID, err := local_index.GenerateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 1}})
 	require.NoError(t, err)
 
 	gomock.InOrder(
@@ -277,7 +278,7 @@ func TestHandleUpdateOperationKeepsOldDocumentWhenReplacementWriteFails(t *testi
 			},
 		},
 	}
-	newID, err := generateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 2}})
+	newID, err := local_index.GenerateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 2}})
 	require.NoError(t, err)
 
 	lim.EXPECT().IndexDocuments(gomock.Any(), "index-1", map[string]map[string]any{newID: {"id": 2}}).Return(nil, errors.New("write failed"))
@@ -334,7 +335,7 @@ func TestStreamingHandlersNormalizeDocuments(t *testing.T) {
 					lim := vmock.NewMockLocalIndexManager(gomock.NewController(t))
 					worker := &streamingBuildWorker{lim: lim}
 					task := &interfaces.BuildTask{IndexConfig: &interfaces.BuildTaskIndexConfig{IndexConfigContract: interfaces.IndexConfigContract{PrimaryKeyFields: []string{"id"}}}}
-					id, err := generateDocumentID([]interfaces.KeyValue{{Key: "id", Value: json.Number("2")}})
+					id, err := local_index.GenerateDocumentID([]interfaces.KeyValue{{Key: "id", Value: json.Number("2")}})
 					require.NoError(t, err)
 					lim.EXPECT().IndexDocuments(gomock.Any(), "index", map[string]map[string]any{id: {"id": json.Number("2"), "clock": tc.want, "day": "2026-10-19"}}).Return(nil, nil)
 					fields := []*interfaces.Property{{Name: "clock", Type: interfaces.DataType_Time}, {Name: "day", Type: interfaces.DataType_Date}}
@@ -380,11 +381,11 @@ func TestStreamingHandlersNormalizeDocuments(t *testing.T) {
 				schema := []*interfaces.Property{{Name: "payload", Type: tc.fieldType}}
 				after := map[string]any{"id": 2, "payload": tc.value}
 				if !tc.invalid {
-					docID, err := generateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 2}})
+					docID, err := local_index.GenerateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 2}})
 					require.NoError(t, err)
 					lim.EXPECT().IndexDocuments(gomock.Any(), "index", map[string]map[string]any{docID: {"id": 2, "payload": tc.want}}).Return(nil, nil)
 					if operation == "update" {
-						oldID, err := generateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 1}})
+						oldID, err := local_index.GenerateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 1}})
 						require.NoError(t, err)
 						lim.EXPECT().DeleteDocument(gomock.Any(), "index", oldID).Return(nil)
 					}
@@ -408,7 +409,7 @@ func TestStreamingHandlersNormalizeDocuments(t *testing.T) {
 		lim := vmock.NewMockLocalIndexManager(gomock.NewController(t))
 		worker := &streamingBuildWorker{lim: lim}
 		task := &interfaces.BuildTask{IndexConfig: &interfaces.BuildTaskIndexConfig{IndexConfigContract: interfaces.IndexConfigContract{PrimaryKeyFields: []string{"clock"}}}}
-		id, err := generateDocumentID([]interfaces.KeyValue{{Key: "clock", Value: "12:00:00.100"}})
+		id, err := local_index.GenerateDocumentID([]interfaces.KeyValue{{Key: "clock", Value: "12:00:00.100"}})
 		require.NoError(t, err)
 		lim.EXPECT().IndexDocuments(gomock.Any(), "index", map[string]map[string]any{id: {"clock": "12:00:00.1"}}).Return(nil, nil)
 		after := map[string]any{"clock": "12:00:00.100"}

@@ -42,6 +42,13 @@ type ServerSetting struct {
 	ProxySyncLeaseSeconds      int  `mapstructure:"proxySyncLeaseSeconds"`
 	ProxySyncMaxAttempts       int  `mapstructure:"proxySyncMaxAttempts"`
 	ProxyOutboxCleanupInterval int  `mapstructure:"proxyOutboxCleanupInterval"`
+	// Rule auto-trigger outbox settings. Instance create and update enqueue one event per write,
+	// and this worker executes the enabled rules whose branch subject is the written object type.
+	RuleTriggerWorkerEnabled bool `mapstructure:"ruleTriggerWorkerEnabled"`
+	RuleTriggerWorkerCount   int  `mapstructure:"ruleTriggerWorkerCount"`
+	RuleTriggerPollInterval  int  `mapstructure:"ruleTriggerPollInterval"`
+	RuleTriggerLeaseSeconds  int  `mapstructure:"ruleTriggerLeaseSeconds"`
+	RuleTriggerMaxAttempts   int  `mapstructure:"ruleTriggerMaxAttempts"`
 	// CypherExecutor chooses how a compiled Cypher query runs: "sql" sends one
 	// statement to vega-backend's raw query route, "bindjoin" reads each table
 	// through the resource data API and joins in memory. BKN_CYPHER_EXECUTOR
@@ -118,14 +125,22 @@ func NewSetting() *AppSetting {
 	return appSetting
 }
 
+// applySettingDefaults keeps the newly introduced switches enabled when an older
+// external configuration file does not contain them. An explicit false still
+// disables a worker, which the stopped upgrade procedure relies on.
+func applySettingDefaults(vp *viper.Viper) {
+	vp.SetDefault("server.proxySyncWorkerEnabled", true)
+	// A mounted configuration rendered from an older template omits the rule
+	// trigger switch; without this default the missing key unmarshals to false
+	// and every instance write silently skips rule evaluation.
+	vp.SetDefault("server.ruleTriggerWorkerEnabled", true)
+	vp.SetDefault("server.cypherExecutor", CypherExecutorSQL)
+}
+
 // Initialize configuration.
 func initSetting(vp *viper.Viper) {
 	logger.Infof("Init Setting From File %s%s.%s", configPath, configName, configType)
-	// Keep the worker enabled when an older external configuration file does not
-	// contain the newly introduced switch. An explicit false still disables it
-	// for the stopped upgrade procedure.
-	vp.SetDefault("server.proxySyncWorkerEnabled", true)
-	vp.SetDefault("server.cypherExecutor", CypherExecutorSQL)
+	applySettingDefaults(vp)
 	_ = vp.BindEnv("server.cypherExecutor", "BKN_CYPHER_EXECUTOR")
 
 	vp.AddConfigPath(configPath)

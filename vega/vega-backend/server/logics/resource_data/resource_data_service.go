@@ -653,6 +653,11 @@ func (rds *resourceDataService) QueryData(ctx context.Context, catalog *interfac
 
 	if err := connector.Connect(ctx); err != nil {
 		otellog.LogError(ctx, "Connect to data source failed", err)
+		var sourceForbidden *interfaces.SourceForbiddenError
+		if errors.As(err, &sourceForbidden) {
+			return nil, 0, rest.NewHTTPError(ctx, http.StatusForbidden, verrors.VegaBackend_Resource_SourceReadForbidden).
+				WithErrorDetails(sourceForbidden.Detail)
+		}
 		return nil, 0, rest.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError).
 			WithErrorDetails(fmt.Sprintf("failed to connect to data source: %v", err))
 	}
@@ -670,9 +675,10 @@ func (rds *resourceDataService) QueryData(ctx context.Context, catalog *interfac
 		result, err := tableConnector.ExecuteQuery(ctx, resource, params)
 		if err != nil {
 			otellog.LogError(ctx, "Execute query failed", err)
-			var sourceReadForbidden *interfaces.SourceReadForbiddenError
-			if errors.As(err, &sourceReadForbidden) {
-				return nil, 0, rest.NewHTTPError(ctx, http.StatusForbidden, verrors.VegaBackend_Resource_SourceReadForbidden)
+			var sourceForbidden *interfaces.SourceForbiddenError
+			if errors.As(err, &sourceForbidden) {
+				return nil, 0, rest.NewHTTPError(ctx, http.StatusForbidden, verrors.VegaBackend_Resource_SourceReadForbidden).
+					WithErrorDetails(sourceForbidden.Detail)
 			}
 			var stored *interfaces.StoredConditionBuildError
 			if errors.As(err, &stored) {
@@ -707,9 +713,10 @@ func (rds *resourceDataService) QueryData(ctx context.Context, catalog *interfac
 		result, err := indexConnector.ExecuteQuery(ctx, resource.SourceIdentifier, resource, params)
 		if err != nil {
 			otellog.LogError(ctx, "Execute query failed", err)
-			var sourceReadForbidden *interfaces.SourceReadForbiddenError
-			if errors.As(err, &sourceReadForbidden) {
-				return nil, 0, rest.NewHTTPError(ctx, http.StatusForbidden, verrors.VegaBackend_Resource_SourceReadForbidden)
+			var sourceForbidden *interfaces.SourceForbiddenError
+			if errors.As(err, &sourceForbidden) {
+				return nil, 0, rest.NewHTTPError(ctx, http.StatusForbidden, verrors.VegaBackend_Resource_SourceReadForbidden).
+					WithErrorDetails(sourceForbidden.Detail)
 			}
 			var stored *interfaces.StoredConditionBuildError
 			if errors.As(err, &stored) {
@@ -746,9 +753,10 @@ func (rds *resourceDataService) QueryData(ctx context.Context, catalog *interfac
 		result, err := fc.ExecuteQuery(ctx, resource, params)
 		if err != nil {
 			otellog.LogError(ctx, "Fileset query failed", err)
-			var sourceReadForbidden *interfaces.SourceReadForbiddenError
-			if errors.As(err, &sourceReadForbidden) {
-				return nil, 0, rest.NewHTTPError(ctx, http.StatusForbidden, verrors.VegaBackend_Resource_SourceReadForbidden)
+			var sourceForbidden *interfaces.SourceForbiddenError
+			if errors.As(err, &sourceForbidden) {
+				return nil, 0, rest.NewHTTPError(ctx, http.StatusForbidden, verrors.VegaBackend_Resource_SourceReadForbidden).
+					WithErrorDetails(sourceForbidden.Detail)
 			}
 			// The same typing as the table/index branches: The unimplemented operators of anyshare are problems on the request side
 			// The caller can pass by simply changing the operator. If everything is uniformly packaged as 500, ontology-query will be judged as a dependency fault.

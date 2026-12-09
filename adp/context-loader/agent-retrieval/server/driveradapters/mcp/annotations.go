@@ -42,6 +42,27 @@ func arbitraryEffectTool() mcp.ToolAnnotation {
 	}
 }
 
+// instanceWriteTool annotates a write to one object instance's properties. It
+// overwrites stored values, so it is not read-only and it is destructive; it
+// never leaves the object type's dataset, so the world stays closed.
+func instanceWriteTool() mcp.ToolAnnotation {
+	return mcp.ToolAnnotation{
+		ReadOnlyHint: &annFalse, DestructiveHint: &annTrue,
+		IdempotentHint: &annFalse, OpenWorldHint: &annFalse,
+	}
+}
+
+// instanceCreateTool annotates adding one instance. It writes, so it is not
+// read-only, but it removes nothing, so destructiveHint stays false -- that
+// hint is what makes a host ask before an overwrite or a delete, and asking
+// before an insert would train the caller to click through.
+func instanceCreateTool() mcp.ToolAnnotation {
+	return mcp.ToolAnnotation{
+		ReadOnlyHint: &annFalse, DestructiveHint: &annFalse,
+		IdempotentHint: &annFalse, OpenWorldHint: &annFalse,
+	}
+}
+
 // lifecycleTool annotates a managed-session transition. It writes, so it is not
 // read-only, but it destroys nothing and never leaves this deployment. Each call
 // advances the session, so it is not idempotent either.
@@ -81,6 +102,15 @@ var toolAnnotations = map[string]func() mcp.ToolAnnotation{
 	toolKeyDrillThroughMetric:       readOnlyTool,
 	toolKeyListResources:            readOnlyTool,
 	toolKeyDescribeResource:         readOnlyTool,
+	toolKeyListRules:                readOnlyTool,
+	toolKeyGetRule:                  readOnlyTool,
+	toolKeyRunRule:                  readOnlyTool,
+
+	// Instance writes. Create adds a row; update overwrites stored values and
+	// delete removes the row, so both are destructive.
+	toolKeyCreateObjectInstance:   instanceCreateTool,
+	toolKeyUpdateInstanceProperty: instanceWriteTool,
+	toolKeyDeleteObjectInstance:   instanceWriteTool,
 
 	// Actions: reading what an action is and what it did is not doing it.
 	toolKeyGetActionInfo:        readOnlyTool,

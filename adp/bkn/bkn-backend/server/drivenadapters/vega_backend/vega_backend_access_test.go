@@ -411,6 +411,37 @@ func TestWriteDatasetDocumentUsesExplicitDocumentID(t *testing.T) {
 	require.NoError(t, access.WriteDatasetDocument(context.Background(), "dataset-1", "document-1", document))
 }
 
+func TestPatchDatasetDocumentSendsOnlyThePatchedFields(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockHTTPClient := rmock.NewMockHTTPClient(mockCtrl)
+	access := &vegaBackendAccess{baseUrl: "http://vega", httpClient: mockHTTPClient}
+	patch := map[string]any{"order_status": "closed"}
+
+	mockHTTPClient.EXPECT().
+		PatchNoUnmarshal(gomock.Any(), "http://vega/resources/dataset-1/data/document-1", gomock.Any(), patch).
+		Return(http.StatusOK, []byte(`{}`), nil)
+
+	require.NoError(t, access.PatchDatasetDocument(context.Background(), "dataset-1", "document-1", patch))
+}
+
+func TestPatchDatasetDocumentReportsNonOKStatus(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockHTTPClient := rmock.NewMockHTTPClient(mockCtrl)
+	access := &vegaBackendAccess{baseUrl: "http://vega", httpClient: mockHTTPClient}
+
+	mockHTTPClient.EXPECT().
+		PatchNoUnmarshal(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(http.StatusForbidden, []byte(`{}`), nil)
+
+	err := access.PatchDatasetDocument(context.Background(), "dataset-1", "document-1",
+		map[string]any{"order_status": "closed"})
+
+	var statusErr *interfaces.VegaStatusError
+	require.ErrorAs(t, err, &statusErr)
+	assert.Equal(t, http.StatusForbidden, statusErr.HTTPStatus)
+	assert.Equal(t, "PatchDatasetDocument", statusErr.Operation)
+}
+
 // The admin fallback in buildHeaders would authorize a read as the platform
 // instead of as the caller, turning vega's per-resource check off without any
 // signal. Raw query must refuse before reaching the network.

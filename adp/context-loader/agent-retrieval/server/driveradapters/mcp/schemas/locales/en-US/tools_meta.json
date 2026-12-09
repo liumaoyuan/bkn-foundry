@@ -150,6 +150,39 @@
       "next_step": "Once the path is confirmed, fetch instances with query_instance_subgraph."
     }
   },
+  "list_rules": {
+    "title": "Rules",
+    "group_title": "Rules",
+    "description": "List the rules defined on a knowledge network branch (id, name, conclusion options, level, status). A rule maps an object instance to an enum conclusion: its branches are checked in order, the first match decides the conclusion, and the default conclusion applies when none matches. Use this to find a rule id, then get_rule for its definition or run_rule to run it against instances. Only status=enabled rules can be run.",
+    "gateway": {
+      "summary": "List the rules on a network branch with their object type, conclusions, and status, plus the ids get_rule and run_rule need.",
+      "use_when": "The user asks which rules exist or what they judge, or you need a rule id to read details or run a test.",
+      "not_for": "Judging listed instances belongs to run_rule; branch conditions and templates belong to get_rule.",
+      "next_step": "Pass the returned id to get_rule for the full definition, or to run_rule to verify instances."
+    }
+  },
+  "get_rule": {
+    "title": "Rule Detail",
+    "group_title": "Rules",
+    "description": "Fetch one rule's full definition by id: the enum options (value/label), ordered branch conditions (checked in order, first match wins), the default conclusion, the rule-level precondition and the title/message templates. Use it to explain how a rule decides, or to confirm what run_rule needs. A condition tree is {field, operation, value, value_from, sub_conditions}.",
+    "gateway": {
+      "summary": "Read one rule's full definition: conclusion options, ordered branch conditions, default conclusion, and templates.",
+      "use_when": "You need to explain why a rule concludes what it does, or inspect its branch conditions and template text.",
+      "not_for": "Listing rules starts with list_rules; verifying instances against the rule belongs to run_rule.",
+      "next_step": "Explain the conclusion from branches[].condition and enum_options, or call run_rule with the instance primary keys."
+    }
+  },
+  "run_rule": {
+    "title": "Run Rule",
+    "group_title": "Rules",
+    "description": "Run one rule against explicitly named object instances. Read-only: nothing is persisted and no execution record is created. The rule must be enabled. instance_identities lists the instances, each mapping the object type's primary key names to values (supply every key of a composite key, combined with AND); duplicate identities run once, and if any listed instance does not exist the whole run answers 404. The result carries scanned/matched counts, conclusion and branch distributions, and a trace of at most trace_limit entries; with exactly one identity it also carries that instance's conclusion and optionally its raw source.",
+    "gateway": {
+      "summary": "Run one rule read-only against listed instances and return each instance's matched branch and conclusion statistics.",
+      "use_when": "The user gives one or more object instances (primary keys) and wants the rule's conclusion, or wants the conclusion distribution over them.",
+      "not_for": "Reading a rule definition belongs to get_rule; querying the instances themselves belongs to query_object_instance.",
+      "next_step": "Pass one or more instances in instance_identities (primary key name to value); results include branch_index and trace."
+    }
+  },
   "run_sql": {
     "title": "Run SQL",
     "group_title": "Instance Queries",
@@ -316,5 +349,38 @@
     "title": "Run On-demand Tool",
     "group_title": "On-demand Queries",
     "description": "Run one on-demand tool: name is the target tool, and arguments follows the executable arguments schema returned by describe_native_tool, without bkn_context. The target may be any tool this entry does not publish directly, including tools that change data or call external systems (actions, mounted functions and so on), so confirm the user's intent before running one. When the arguments are invalid, the error carries the target's executable arguments schema and the failing fields, so you can fix them and retry. Call the tools this entry publishes directly yourself."
+  },
+  "create_object_instance": {
+    "title": "Create Object Instance",
+    "group_title": "Instance Operations",
+    "description": "Create one instance in the object type's dataset. property_values maps property names to values: every primary-key property is required and the rest may be omitted. A primary key that already exists answers 409 and never overwrites the stored instance; an unknown property or a value of the wrong type answers 400. The caller needs modify on the object type and data_write on the dataset. Read the object type with get_object_types first to confirm its primary keys and property types.",
+    "gateway": {
+      "summary": "Create one object instance from a property-name to value map; every primary key must be supplied.",
+      "use_when": "The user explicitly asks for a new instance row and the object type's primary keys and values are already known.",
+      "not_for": "Changing an existing instance belongs to update_instance_property, reading to query_object_instance; read-only work must not call this tool.",
+      "next_step": "Pass ot_id and property_values; a primary key that already exists answers 409, and update_instance_property fits that case."
+    }
+  },
+  "update_instance_property": {
+    "title": "Update Instance Property",
+    "group_title": "Instance Operations",
+    "description": "Write one or more property values back into a single instance of an object type. Locate the instance with primary_key_values (object primary key names to values; supply every key of a composite key, combined with AND) and give the new values in property_values. Only the listed properties change and primary-key properties cannot be updated. A key that matches no instance answers 404 and never creates one; a key matching several instances answers 409; optional expected_current_values (each also in property_values) answering a different current value returns 409 without writing, a best-effort concurrency guard rather than an atomic compare-and-set. The caller needs modify on the object type and data_write on the dataset. Typical use: run_rule produces a conclusion, then that conclusion is written into an instance property.",
+    "gateway": {
+      "summary": "Write tool results back into an object instance's properties: locate one instance by primary key and update only the listed properties.",
+      "use_when": "A value to store is already known (a rule conclusion, a query result) and must be saved into one instance's property.",
+      "not_for": "Reading instances or rule conclusions belongs to query_object_instance and run_rule; read-only work must not call this tool.",
+      "next_step": "Pass ot_id, primary_key_values and property_values; add expected_current_values when overwriting must not clobber a concurrent change."
+    }
+  },
+  "delete_object_instance": {
+    "title": "Delete Object Instance",
+    "group_title": "Instance Operations",
+    "description": "Physically delete a single instance of an object type. Locate it with primary_key_values (object primary key names to values; supply every key of a composite key, combined with AND) -- that is the only way to select the row, and there is no batch or condition-based delete. A key that matches no instance answers 404; optional expected_current_values makes the delete answer 409 without deleting when the stored value changed before the delete reached the store. Deletion cannot be undone, so confirm with the user that this exact instance is meant to be removed. The caller needs modify on the object type and data_write on the dataset.",
+    "gateway": {
+      "summary": "Physically delete one object instance by primary key; cannot be undone.",
+      "use_when": "The user explicitly asks to delete one instance row and its complete primary-key values are known.",
+      "not_for": "Changing properties belongs to update_instance_property; hiding or flagging a row must not delete data.",
+      "next_step": "Pass ot_id and primary_key_values; add expected_current_values when a concurrent change must abort the delete."
+    }
   }
 }

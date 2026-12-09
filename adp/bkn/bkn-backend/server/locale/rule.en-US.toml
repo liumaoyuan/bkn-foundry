@@ -1,0 +1,191 @@
+# Rule
+[BknBackend.Rule.Duplicated.IDInFile]
+Description = "Same Rule ID Existed"
+Solution = "Please check whether the parameter is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.Duplicated.Name]
+Description = "Same Rule Name Existed"
+Solution = "Please check whether the parameter is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.InvalidParameter]
+Description = "Invalid Request Parameter"
+Solution = "Please check whether the parameter is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.InvalidParameter.Detail]
+ModuleType = "Rule module type must be 'rule'."
+DuplicatedIDInFile = "Rule ID '{{.ruleID}}' already exists in the request body."
+DuplicatedNameInFile = "Rule name '{{.ruleName}}' already exists in the request body."
+EntriesRequired = "The entries field must not be empty."
+RequestBindingFailed = "The request body is malformed."
+NameRequired = "The rule name must not be empty."
+ConditionInvalid = "The rule condition tree is invalid: {{.reason}}"
+ConclusionTypeInvalid = "Conclusion type must be action."
+BranchRequired = "A rule requires at least one condition branch."
+BranchInvalid = "A branch must not be empty."
+BranchObjectTypeRequired = "Every branch must select an object type."
+BranchSubjectAnchorRequired = "Every branch requires a subject object type derived from its first condition."
+BranchFirstConditionMustBeSubject = "The first branch condition must address the subject object type, not a related one."
+BranchSubjectMismatch = "Condition '{{.field}}' addresses an object type other than the branch subject '{{.objectTypeID}}'."
+BranchConditionRequired = "Every branch must have a condition."
+ConditionObjectTypeRequired = "Every condition row must select an object type."
+ConditionGroupInvalid = "A condition group may only contain a logical operation and sub-conditions."
+ConditionRelationRequired = "A cross-object condition must select a relation and direction."
+ConditionRelationNotFound = "Relation '{{.relationTypeID}}' does not exist."
+ConditionRelationNotDirect = "Relation '{{.relationTypeID}}' is not a direct relation; rule conditions only support direct relations."
+ConditionRelationDirectionInvalid = "Relation direction must be forward or backward."
+ConditionRelationEndpointMismatch = "The {{.direction}} endpoint of relation '{{.relationTypeID}}' is not object type '{{.objectTypeID}}'."
+ConditionScopeDuplicate = "Relation '{{.relationTypeID}}' with direction '{{.direction}}' may address only one object type."
+ConditionEmpty = "The condition must not be empty."
+ActionRequired = "Every branch must have an action."
+ActionKindInvalid = "Action kind must be one of: text, create_object, execute_operation, update_property."
+ActionTextRequired = "A text action requires a text template."
+ActionTemplatePropertyInvalid = "The template references unknown properties: {{.properties}}."
+ActionObjectTypeRequired = "A create_object action requires a target object type."
+ActionPropertyRequired = "A create_object action property must not be empty."
+ActionPropertyInvalid = "Property '{{.property}}' does not belong to the target object type."
+ActionPropertyDuplicated = "Property '{{.property}}' is duplicated."
+ActionValueRequired = "An action value must not be empty."
+ActionValuePropertyRequired = "An instance property must be selected."
+ActionValuePropertyInvalid = "Property '{{.property}}' does not belong to the branch subject object type."
+ActionValueTargetPropertyInvalid = "Property '{{.property}}' does not belong to the update target object type."
+ActionValueInvalid = "Constant '{{.value}}' cannot be converted to the target property type."
+ActionValueSourceInvalid = "Action value source must be one of: const, instance_property, target_property."
+ActionValueTargetPropertyForbidden = "target_property is only allowed in an update_property action."
+ActionTypeRequired = "Running an action type requires selecting one."
+ActionTargetTypeInvalid = "Operation target type must be one of: action_type, function."
+ActionFunctionRequired = "Running a function requires selecting one."
+ActionParameterNameRequired = "An operation parameter name must not be empty."
+ActionParameterInvalid = "Parameter '{{.name}}' does not belong to the selected action type."
+ActionParameterDuplicated = "Parameter '{{.name}}' is duplicated."
+ConditionFieldInvalid = "Condition field '{{.field}}' does not belong to object type '{{.objectTypeID}}'."
+ActionUpdateTargetRequired = "An update_property action must select a target object type."
+ActionUpdateTargetSubjectMismatch = "Update target object type {{.objectTypeID}} must equal the branch subject."
+ActionUpdatePropertyInvalid = "Property '{{.property}}' does not belong to the update target object type."
+ActionUpdatePrimaryKeyForbidden = "Primary key property '{{.property}}' cannot be updated."
+RunObjectTypeRequired = "The rule spans several object types; select one with object_type_id."
+RunObjectTypeNotUsed = "object_type_id '{{.objectTypeID}}' does not appear in any branch."
+StatusInvalid = "Rule status must be one of: draft, enabled, disabled."
+LevelInvalid = "Alert level must be one of: low, medium, high, critical."
+RuleNotEnabled = "The rule is not enabled and cannot be executed."
+ObjectTypeIndexNotFound = "The object type has no data index and cannot be executed."
+ExecuteWriteLimitExceeded = "This execution would write {{.total}} targets, exceeding the limit of {{.max}}; execution was cancelled."
+InstanceIdentitiesRequired = "instance_identities must not be empty; provide at least one instance identity."
+InstanceIdentitiesLimitExceeded = "instance_identities supports at most {{.max}} instances."
+PrimaryKeyRequired = "The primary key '{{.key}}' is required."
+PrimaryKeyInvalid = "Primary key '{{.key}}' is invalid or does not belong to the object type."
+PrimaryKeyUnsupported = "The object type has no primary key, so named instances cannot be run."
+MultipleRuleIDsNotSupported = "The run endpoint accepts exactly one rule ID."
+TraceLimitInvalid = "trace_limit must be a non-negative integer."
+
+[BknBackend.Rule.RuleIDExisted]
+Description = "Same Rule ID Existed"
+Solution = "Please check whether the parameter is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.RuleNameExisted]
+Description = "Same Rule Name Existed"
+Solution = "Please check whether the parameter is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.RuleNotEnabled]
+Description = "The Rule Is Not Enabled"
+Solution = "Set the rule status to enabled first."
+ErrorLink = ""
+
+[BknBackend.Rule.ObjectTypeNotFound]
+Description = "The Object Type Does Not Exist"
+Solution = "Check whether object_type_id is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.ObjectTypeIndexNotFound]
+Description = "The Object Type Data Index Is Unavailable"
+Solution = "Verify the object type has a bound data resource and a built index."
+ErrorLink = ""
+
+[BknBackend.Rule.ActionTypeNotFound]
+Description = "The Action Type Does Not Exist"
+Solution = "Verify action_type_id belongs to the current knowledge network."
+ErrorLink = ""
+
+[BknBackend.Rule.FunctionNotFound]
+Description = "The Function Does Not Exist"
+Solution = "Verify the toolbox and function ID are correct."
+ErrorLink = ""
+
+[BknBackend.Rule.ConditionInvalid]
+Description = "Invalid Rule Condition"
+Solution = "Check the fields, operations, and values in the condition tree."
+ErrorLink = ""
+
+[BknBackend.Rule.NullParameter.Name]
+Description = "Rule Name Is Empty"
+Solution = "Please check whether the parameter is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.LengthExceeded.Name]
+Description = "The Length of Rule Name Out of Limit"
+Solution = "Please check whether the parameter is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.RelationMappingInvalid]
+Description = "The mapping rules of relation '{{.relationTypeID}}' are unusable: {{.reason}}"
+Solution = "Verify the source/target properties exist and belong to the corresponding object types."
+ErrorLink = ""
+
+[BknBackend.Rule.RelatedInstancesLimitExceeded]
+Description = "Relation '{{.relationTypeID}}' has more than {{.max}} related instances, so the trial run cannot complete."
+Solution = "Narrow the instances being run or simplify the rule condition."
+ErrorLink = ""
+
+[BknBackend.Rule.BindingsLimitExceeded]
+Description = "This trial run materializes more than {{.max}} subject-related pairs."
+Solution = "Narrow the instances being run or simplify the associated conditions."
+ErrorLink = ""
+
+[BknBackend.Rule.ExecuteWriteLimitExceeded]
+Description = "This execution would write {{.total}} targets, exceeding the limit of {{.max}}."
+Solution = "Narrow the instances being executed or simplify the update targets."
+ErrorLink = ""
+
+[BknBackend.Rule.RelatedObjectTypeIndexNotFound]
+Description = "The data index of related object type '{{.objectTypeID}}' is unavailable."
+Solution = "Verify the related object type has a bound data resource and a built index."
+ErrorLink = ""
+
+[BknBackend.Rule.RuleNotFound]
+Description = "The Rule Does Not Exist"
+Solution = "Check whether the rule ID is correct."
+ErrorLink = ""
+
+[BknBackend.Rule.InstanceNotFound]
+Description = "{{.count}} instance(s) do not exist: {{.identities}}"
+Solution = "Verify that an object instance matches the supplied primary key values."
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError]
+Description = "Internal Error"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.CheckRuleIfExistFailed]
+Description = "Check Rule Exist Failed"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.GetRulesByIDsFailed]
+Description = "Get Rules By IDs Failed"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.RunFailed]
+Description = "Trial Run of Rule Failed"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""
+
+[BknBackend.Rule.InternalError.ExecuteFailed]
+Description = "Execute Rule Failed"
+Solution = "Please try again. If the error occurs again, please submit the work order or contact technical support."
+ErrorLink = ""

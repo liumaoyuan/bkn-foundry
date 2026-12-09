@@ -37,6 +37,7 @@ type LocalIndexManager interface {
 	CreateDocuments(ctx context.Context, indexName string, documents []map[string]any) ([]string, error)
 	IndexDocuments(ctx context.Context, indexName string, documents map[string]map[string]any) ([]string, error)
 	UpsertDocuments(ctx context.Context, indexName string, updateRequests []map[string]any) ([]string, error)
+	UpdateDocuments(ctx context.Context, indexName string, updateRequests []map[string]any) ([]string, error)
 	DeleteDocument(ctx context.Context, indexName string, docID string) error
 	DeleteDocuments(ctx context.Context, indexName string, docIDs []string) error
 	DeleteDocumentsByQuery(ctx context.Context, indexName string, res *Resource, params *ResourceDataQueryParams) error

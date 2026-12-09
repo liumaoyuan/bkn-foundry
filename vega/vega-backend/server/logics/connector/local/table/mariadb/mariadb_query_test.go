@@ -34,6 +34,26 @@ func TestMariaDBConnectorExecuteRawSQL(t *testing.T) {
 	assert.True(t, errors.Is(err, driverErr))
 	assert.ErrorContains(t, err, "failed to execute raw query")
 	require.NoError(t, mock.ExpectationsWereMet())
+
+	t.Run("classifies a read privilege refusal without exposing driver text", func(t *testing.T) {
+		db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		connector := &MariaDBConnector{db: db, connected: true}
+		cause := &mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'app'@'10.0.0.1' for table 'orders'"}
+		mock.ExpectQuery("SELECT * FROM orders").WillReturnError(cause)
+
+		result, err := connector.ExecuteRawSQL(context.Background(), "SELECT * FROM orders")
+
+		assert.Nil(t, result)
+		var forbidden *interfaces.SourceForbiddenError
+		require.ErrorAs(t, err, &forbidden)
+		assert.Equal(t, "read privilege denied (source error 1142)", forbidden.Detail)
+		assert.ErrorIs(t, err, cause)
+		assert.NotContains(t, err.Error(), "10.0.0.1")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
 	t.Run("raw rows retain column types, NULLs, and returned row count", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)

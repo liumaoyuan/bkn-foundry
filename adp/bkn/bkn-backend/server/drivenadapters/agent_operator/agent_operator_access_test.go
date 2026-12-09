@@ -84,6 +84,42 @@ func TestGetToolByIDAcceptsMatchingToolResponse(t *testing.T) {
 	require.NoError(t, access.GetToolByID(t.Context(), "box-1", "tool-1"))
 }
 
+func TestListBoxToolsReadsFunctionParameters(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	httpClient := rmock.NewMockHTTPClient(ctrl)
+	httpClient.EXPECT().GetNoUnmarshal(gomock.Any(), "http://execution/tool-box/box-1", nil, gomock.Any()).
+		Return(http.StatusOK, []byte(`{
+			"box_id": "box-1",
+			"box_name": "inventory",
+			"metadata_type": "function",
+			"status": "published",
+			"tools": [
+				{
+					"tool_id": "t1",
+					"name": "query_stock",
+					"status": "enabled",
+					"metadata": {"function_content": {
+						"inputs": [{"name": "sku"}, {"name": ""}, {"name": "warehouse"}],
+						"outputs": [{"name": "count"}]
+					}}
+				},
+				{"tool_id": "t2", "name": "legacy", "status": "enabled"}
+			]
+		}`), nil)
+	access := &agentOperatorAccess{agentOperatorURL: "http://execution", httpClient: httpClient}
+
+	tools, err := access.ListBoxTools(t.Context(), "box-1")
+
+	require.NoError(t, err)
+	require.Len(t, tools, 2)
+	assert.Equal(t, []string{"sku", "warehouse"}, tools[0].InputParameters)
+	assert.Equal(t, []string{"count"}, tools[0].OutputParameters)
+	// A legacy function carries no function content; the parameter lists stay empty rather than
+	// gaining a blank entry from the missing metadata.
+	assert.Empty(t, tools[1].InputParameters)
+	assert.Empty(t, tools[1].OutputParameters)
+}
+
 func TestGetMcpToolByNameClassifiesServerLookupErrors(t *testing.T) {
 	tests := []struct {
 		name       string

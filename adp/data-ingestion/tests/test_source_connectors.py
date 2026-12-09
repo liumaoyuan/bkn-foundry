@@ -4,6 +4,11 @@
 from __future__ import annotations
 
 import unittest
+import sqlite3
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import httpx
@@ -24,11 +29,44 @@ from app.source_connectors import (
     _database_catalog_data,
     configured_table_names,
     database_source_query,
+    database_incremental_query,
     request_api_source,
 )
 
 
+@contextmanager
+def stream_response(response: httpx.Response):
+    yield response
+
+
 class SourceConnectorTest(unittest.TestCase):
+    def test_database_incremental_query_uses_exact_watermark(self) -> None:
+        source_path = Path(tempfile.mkdtemp()) / "incremental-query.db"
+        connection = sqlite3.connect(source_path)
+        try:
+            connection.execute(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, updated_at TEXT)"
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        engine = create_engine(f"sqlite+pysqlite:///{source_path.as_posix()}")
+        try:
+            query = database_incremental_query(
+                engine,
+                {
+                    "table_name": "items",
+                    "watermark_column": "updated_at",
+                },
+                cursor="2026-01-01T00:00:00",
+            )
+        finally:
+            engine.dispose()
+
+        self.assertIn("FROM items", query)
+        self.assertIn("updated_at > '2026-01-01T00:00:00'", query)
+        self.assertTrue(query.endswith("ORDER BY updated_at"))
+
     def test_api_json_records_are_converted_to_csv(self) -> None:
         request = httpx.Request("GET", "https://api.example.test/items")
         response = httpx.Response(
@@ -37,7 +75,10 @@ class SourceConnectorTest(unittest.TestCase):
             headers={"content-type": "application/json"},
             json={"data": {"items": [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]}},
         )
-        with patch("app.source_connectors.httpx.request", return_value=response):
+        with patch(
+            "app.source_connectors.httpx.stream",
+            return_value=stream_response(response),
+        ):
             filename, content, count = request_api_source(
                 {
                     "url": "https://api.example.test/items",
@@ -53,21 +94,23 @@ class SourceConnectorTest(unittest.TestCase):
         self.assertEqual(count, 2)
 
     def test_api_page_pagination_collects_all_pages(self) -> None:
-        def request(_method: str, _url: str, **kwargs):
+        def stream(_method: str, _url: str, **kwargs):
             page = kwargs["params"]["page"]
             payload = (
                 {"data": [{"id": 1}, {"id": 2}]}
                 if page == 1
                 else {"data": [{"id": 3}]}
             )
-            return httpx.Response(
-                200,
-                request=httpx.Request("GET", _url),
-                headers={"content-type": "application/json"},
-                json=payload,
+            return stream_response(
+                httpx.Response(
+                    200,
+                    request=httpx.Request("GET", _url),
+                    headers={"content-type": "application/json"},
+                    json=payload,
+                )
             )
 
-        with patch("app.source_connectors.httpx.request", side_effect=request):
+        with patch("app.source_connectors.httpx.stream", side_effect=stream):
             _, content, count = request_api_source(
                 {
                     "url": "https://api.example.test/items",
@@ -87,16 +130,18 @@ class SourceConnectorTest(unittest.TestCase):
             [{"name": "beta", "id": 2}, {"name": "alpha", "id": 1}],
         ]
 
-        def request(_method: str, _url: str, **_kwargs):
+        def stream(_method: str, _url: str, **_kwargs):
             payload = responses.pop(0)
-            return httpx.Response(
-                200,
-                request=httpx.Request("GET", _url),
-                headers={"content-type": "application/json"},
-                json={"data": payload},
+            return stream_response(
+                httpx.Response(
+                    200,
+                    request=httpx.Request("GET", _url),
+                    headers={"content-type": "application/json"},
+                    json={"data": payload},
+                )
             )
 
-        with patch("app.source_connectors.httpx.request", side_effect=request):
+        with patch("app.source_connectors.httpx.stream", side_effect=stream):
             _, first, _ = request_api_source(
                 {
                     "url": "https://api.example.test/items",
@@ -111,6 +156,53 @@ class SourceConnectorTest(unittest.TestCase):
             )
 
         self.assertEqual(first, second)
+
+    def test_api_scan_records_etag_schema_digest_and_not_modified(self) -> None:
+        request = httpx.Request("GET", "https://api.example.test/items")
+        response = httpx.Response(
+            200,
+            request=request,
+            headers={
+                "content-type": "application/json",
+                "etag": '"v1"',
+                "last-modified": "Thu, 04 Dec 2026 10:00:00 GMT",
+            },
+            json={"data": [{"id": 1, "name": "alpha"}]},
+        )
+        metadata: dict[str, object] = {}
+        with patch(
+            "app.source_connectors.httpx.stream",
+            return_value=stream_response(response),
+        ):
+            request_api_source(
+                {
+                    "url": "https://api.example.test/items",
+                    "record_path": "data",
+                },
+                response_metadata=metadata,
+            )
+
+        self.assertEqual(metadata["etag"], '"v1"')
+        self.assertEqual(metadata["last_modified"], "Thu, 04 Dec 2026 10:00:00 GMT")
+        self.assertTrue(metadata["schema_digest"])
+
+        not_modified = httpx.Response(
+            304,
+            request=request,
+            headers={"etag": '"v1"'},
+        )
+        metadata = {}
+        with patch(
+            "app.source_connectors.httpx.stream",
+            return_value=stream_response(not_modified),
+        ):
+            _, content, row_count = request_api_source(
+                {"url": "https://api.example.test/items"},
+                response_metadata=metadata,
+            )
+        self.assertEqual(content, b"")
+        self.assertEqual(row_count, -1)
+        self.assertTrue(metadata["not_modified"])
 
     def test_update_keeps_existing_encrypted_password_when_blank(self) -> None:
         current = {"password_encrypted": "encrypted-value", "query": "select 1"}
@@ -202,7 +294,7 @@ class SourceConnectorTest(unittest.TestCase):
         )
         validate_scan_requirements(source, "database", "")
 
-    def test_database_source_binds_exactly_one_table(self) -> None:
+    def test_database_source_binds_an_explicit_multi_table_set(self) -> None:
         config = {
             "query_mode": "table",
             "table_name": "customers",
@@ -214,8 +306,22 @@ class SourceConnectorTest(unittest.TestCase):
             "query_mode": "table",
             "table_names": ["customers", "orders", "customers"],
         }
-        with self.assertRaisesRegex(ValueError, "只能绑定一张表"):
-            validate_source_config("mysql", config)
+        validate_source_config("mysql", config)
+        self.assertEqual(
+            configured_table_names(config),
+            ["customers", "orders"],
+        )
+
+    def test_database_incremental_config_requires_watermark(self) -> None:
+        with self.assertRaisesRegex(ValueError, "增量同步"):
+            validate_source_config(
+                "mysql",
+                {
+                    "query_mode": "table",
+                    "table_name": "customers",
+                    "sync_mode": "incremental",
+                },
+            )
 
     def test_unsupported_source_and_custom_sql_are_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "不支持的数据源类型"):
@@ -231,6 +337,22 @@ class SourceConnectorTest(unittest.TestCase):
                 "mysql",
                 {"query_mode": "custom", "query": "SELECT 1"},
             )
+
+    def test_local_source_path_must_be_inside_allowed_roots(self) -> None:
+        with TemporaryDirectory() as allowed, TemporaryDirectory() as outside:
+            with patch(
+                "app.data_source_service.MCP_ALLOWED_ROOTS",
+                [allowed],
+            ):
+                validate_source_config(
+                    "local_dir",
+                    {"path": str(Path(allowed) / "documents")},
+                )
+                with self.assertRaisesRegex(ValueError, "允许根目录"):
+                    validate_source_config(
+                        "local_dir",
+                        {"path": str(Path(outside) / "documents")},
+                    )
 
     def test_table_mode_requires_a_table(self) -> None:
         with self.assertRaisesRegex(ValueError, "请选择需要同步的数据表"):

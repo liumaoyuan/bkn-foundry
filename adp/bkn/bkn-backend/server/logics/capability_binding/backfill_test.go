@@ -439,6 +439,65 @@ func TestAPIFunctionSplit(t *testing.T) {
 	})
 }
 
+// TestBackfillFunctionParameters covers the function list's input/output columns. The names come
+// from the box detail already fetched for tool names, and are detail-only so the default list
+// payload stays as small as before.
+func TestBackfillFunctionParameters(t *testing.T) {
+	Convey("函数参数随详情回填", t, func() {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		Convey("with_detail 时按声明顺序带出输入输出参数，legacy 函数留空", func() {
+			service, cba, aoa := newTestServiceWithFactory(t, ctrl)
+			cba.EXPECT().ListBindings(gomock.Any(), gomock.Any()).Return([]*interfaces.CapabilityBinding{
+				{ID: "b1", CapabilityType: interfaces.CAPABILITY_TYPE_FUNCTION, OwnerID: "box-1", CapabilityID: "t1"},
+				{ID: "b2", CapabilityType: interfaces.CAPABILITY_TYPE_FUNCTION, OwnerID: "box-1", CapabilityID: "t2"},
+			}, nil).AnyTimes()
+			cba.EXPECT().GetBindingsTotal(gomock.Any(), gomock.Any()).Return(2, nil).AnyTimes()
+			aoa.EXPECT().ListBoxTools(gomock.Any(), "box-1").Return([]*interfaces.ToolBrief{
+				{
+					BoxID: "box-1", BoxName: "库存函数箱", ToolID: "t1", Name: "查库存",
+					Status:          interfaces.EXEC_TOOL_STATUS_ENABLED,
+					InputParameters: []string{"sku", "warehouse"}, OutputParameters: []string{"count"},
+				},
+				// A legacy function predates function_content inputs/outputs.
+				{BoxID: "box-1", BoxName: "库存函数箱", ToolID: "t2", Name: "旧函数",
+					Status: interfaces.EXEC_TOOL_STATUS_ENABLED},
+			}, nil)
+
+			query := listQuery()
+			query.WithDetail = true
+			list, err := service.ListCapabilities(context.Background(), query)
+
+			So(err, ShouldBeNil)
+			So(list.Entries[0].InputParameters, ShouldResemble, []string{"sku", "warehouse"})
+			So(list.Entries[0].OutputParameters, ShouldResemble, []string{"count"})
+			// Absent rather than an empty-strings entry: the list renders "-" for both cases, and
+			// a fake parameter name would be worse than none.
+			So(list.Entries[1].InputParameters, ShouldBeEmpty)
+			So(list.Entries[1].OutputParameters, ShouldBeEmpty)
+		})
+
+		Convey("默认列表不带参数，参数只在详情时付出", func() {
+			service, cba, aoa := newTestServiceWithFactory(t, ctrl)
+			cba.EXPECT().ListBindings(gomock.Any(), gomock.Any()).Return([]*interfaces.CapabilityBinding{
+				{ID: "b1", CapabilityType: interfaces.CAPABILITY_TYPE_FUNCTION, OwnerID: "box-1", CapabilityID: "t1"},
+			}, nil).AnyTimes()
+			cba.EXPECT().GetBindingsTotal(gomock.Any(), gomock.Any()).Return(1, nil).AnyTimes()
+			aoa.EXPECT().ListBoxTools(gomock.Any(), "box-1").Return([]*interfaces.ToolBrief{
+				{BoxID: "box-1", ToolID: "t1", Status: interfaces.EXEC_TOOL_STATUS_ENABLED,
+					InputParameters: []string{"sku"}, OutputParameters: []string{"count"}},
+			}, nil)
+
+			list, err := service.ListCapabilities(context.Background(), listQuery())
+
+			So(err, ShouldBeNil)
+			So(list.Entries[0].InputParameters, ShouldBeEmpty)
+			So(list.Entries[0].OutputParameters, ShouldBeEmpty)
+		})
+	})
+}
+
 // TestMetadataTypeFilterReachesSQL pins where the filter runs. Filtering the fetched page would
 // paginate over rows the filter then discards: with the default page of ten, a network whose ten
 // newest bindings all belong to the other kind would answer "none bound" while holding plenty.

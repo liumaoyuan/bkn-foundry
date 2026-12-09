@@ -171,4 +171,130 @@ describe("copilot routes", () => {
     expect(lines.at(-1)).toContain('"type":"done"');
     expect(res.body).toContain("模型连接");
   });
+
+  it("analyze/stream tries the env configured model before falling back to rules", async () => {    // Regression: the streaming endpoint used to ignore env-configured models and jump
+    // straight to the heuristic extractor, while POST /analyze used the model.
+    process.env.COPILOT_LLM_BASE_URL = "http://127.0.0.1:1/v1";
+    process.env.COPILOT_LLM_MODEL = "test-model";
+    process.env.COPILOT_LLM_API_KEY = "sk-test";
+    try {
+      const app = buildApp();
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/copilot/analyze/stream",
+        payload: { text: sampleText, networkName: "设备运维网络" },
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toContain('"id":"llm"');
+      const resultLine = res.body
+        .split("\n")
+        .filter((line) => line.includes('"type":"result"'))
+        .pop();
+      expect(resultLine).toBeTruthy();
+      const result = JSON.parse(resultLine ?? "{}");
+      expect(result.mode).toBe("heuristic");
+      expect(result.llmError).toBeTruthy();
+      expect(result.ir.objectTypes.length).toBeGreaterThan(0);
+    } finally {
+      delete process.env.COPILOT_LLM_BASE_URL;
+      delete process.env.COPILOT_LLM_MODEL;
+      delete process.env.COPILOT_LLM_API_KEY;
+    }
+  });
+
+  it("ir/synonyms tolerates an empty draft instead of failing", async () => {
+    // Regression: the drawer can call this while the draft is still empty; it should
+    // return no groups rather than a 422 "没有解析出任何对象类型".
+    const app = buildApp();
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/copilot/ir/synonyms",
+      payload: { ir: { networkId: "empty", networkName: "空草案", objectTypes: [], relations: [] } },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ ok: true, groups: [] });
+  });
+
+  it("ir/merge-material keeps the draft when incoming material has no objects", async () => {
+    // Regression: absorbing material that yields nothing must not error out.
+    const app = buildApp();
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/copilot/ir/merge-material",
+      payload: {
+        base: {
+          networkId: "merge_net",
+          networkName: "合并测试",
+          objectTypes: [
+            {
+              id: "device",
+              name: "设备",
+              properties: [{ name: "id", displayName: "ID", type: "string" }],
+            },
+          ],
+          relations: [],
+        },
+        incoming: { networkId: "incoming", networkName: "空材料", objectTypes: [], relations: [] },
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { ok: boolean; ir: { objectTypes: unknown[] }; summary: { addedObjects: number } };
+    expect(body.ok).toBe(true);
+    expect(body.ir.objectTypes.length).toBe(1);
+    expect(body.summary.addedObjects).toBe(0);
+  });
+
+  it("introspect/stream reports validation errors as an ndjson error event", async () => {
+    const app = buildApp();
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/copilot/introspect/stream",
+      payload: { dialect: "mysql", host: "", database: "erp", user: "reader" },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["content-type"]).toContain("application/x-ndjson");
+    const events = res.body
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as { type: string; errors?: string[] });
+    const errorEvent = events.find((event) => event.type === "error");
+    expect(errorEvent?.errors?.length).toBeGreaterThan(0);
+    expect(errorEvent?.errors?.join("；")).toContain("请填写");
+  });
+
+  it("ir/audit reports the verdict for an existing draft", async () => {
+    const app = buildApp();
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/copilot/ir/audit",
+      payload: {
+        ir: {
+          networkId: "kn_audit",
+          networkName: "审计",
+          objectTypes: [
+            { id: "device", name: "设备", properties: Array.from({ length: 6 }, (_, i) => ({ name: `p${i}`, type: "string" })) },
+            { id: "fault", name: "故障", properties: Array.from({ length: 6 }, (_, i) => ({ name: `q${i}`, type: "string" })) },
+            { id: "order", name: "工单", properties: Array.from({ length: 6 }, (_, i) => ({ name: `r${i}`, type: "string" })) },
+            { id: "part", name: "部件", properties: Array.from({ length: 6 }, (_, i) => ({ name: `s${i}`, type: "string" })) },
+          ],
+          relations: [
+            { id: "r1", name: "包含部件", source: "device", target: "part" },
+            { id: "r2", name: "发生故障", source: "part", target: "fault" },
+            { id: "r3", name: "生成工单", source: "fault", target: "order" },
+          ],
+        },
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { ok: boolean; audit: { verdict: string; metrics: { objects: number } } };
+    expect(body.ok).toBe(true);
+    expect(body.audit.metrics.objects).toBe(4);
+    expect(["fine", "too-fine", "too-coarse"]).toContain(body.audit.verdict);
+  });
+
 });

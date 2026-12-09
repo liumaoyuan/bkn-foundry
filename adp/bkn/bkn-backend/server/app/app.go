@@ -53,11 +53,13 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/drivenadapters/permission"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/drivenadapters/relation_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/drivenadapters/risk_type"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/drivenadapters/rule"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/drivenadapters/user_mgmt"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/drivenadapters/value_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/drivenadapters/vega_backend"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/driveradapters"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics"
+	rulelogic "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/rule"
 	vega_backend_service "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/vega_backend"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/worker"
 )
@@ -69,22 +71,23 @@ type Options struct{}
 // Application is a booted bkn-backend process that has not started serving yet.
 // Extension assembly belongs between Boot and Run.
 type Application struct {
-	appSetting       *common.AppSetting
-	db               *sql.DB
-	otelProviders    *otel.Providers
-	restHandler      driveradapters.RestHandler
-	conceptSyncer    *worker.ConceptSyncer
-	scheduleWorker   *worker.ScheduleWorker
-	proxySyncWorker  *worker.ProxySyncWorker
-	evidenceRuntime  *evidencepublisher.PublisherRuntime
-	evidenceProducer interface{ Close() error }
-	auditRuntime     *operationaudit.KafkaRuntime
-	auditTelemetry   *operationaudit.PublishTelemetry
-	refresh          func(stop <-chan struct{})
-	stop             chan struct{}
-	extensionMu      sync.Mutex
-	extensionsFrozen bool
-	routeExtensions  map[string]func(*gin.Engine)
+	appSetting        *common.AppSetting
+	db                *sql.DB
+	otelProviders     *otel.Providers
+	restHandler       driveradapters.RestHandler
+	conceptSyncer     *worker.ConceptSyncer
+	scheduleWorker    *worker.ScheduleWorker
+	proxySyncWorker   *worker.ProxySyncWorker
+	ruleTriggerWorker *worker.RuleTriggerWorker
+	evidenceRuntime   *evidencepublisher.PublisherRuntime
+	evidenceProducer  interface{ Close() error }
+	auditRuntime      *operationaudit.KafkaRuntime
+	auditTelemetry    *operationaudit.PublishTelemetry
+	refresh           func(stop <-chan struct{})
+	stop              chan struct{}
+	extensionMu       sync.Mutex
+	extensionsFrozen  bool
+	routeExtensions   map[string]func(*gin.Engine)
 }
 
 // Setting exposes immutable boot configuration to explicitly assembled extensions.
@@ -169,6 +172,7 @@ func (server *Application) Run() {
 	go server.conceptSyncer.Start()
 	go server.scheduleWorker.Start()
 	server.proxySyncWorker.Start()
+	server.ruleTriggerWorker.Start()
 
 	// Listen for interrupt signals (SIGINT and SIGTERM).
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -223,6 +227,7 @@ func (server *Application) Run() {
 	// outbox workers are canceled. Otherwise a request can enqueue work after
 	// every local worker has already exited.
 	server.proxySyncWorker.Stop()
+	server.ruleTriggerWorker.Stop()
 	if server.evidenceRuntime != nil {
 		if _, err := server.evidenceRuntime.Close(ctx); err != nil {
 			logger.Warnf("Evidence publisher runtime close failed: %v", err)
@@ -363,6 +368,14 @@ func Boot(_ Options) *Application {
 	logics.SetObjectTypeAccess(object_type.NewObjectTypeAccess(appSetting))
 	logics.SetRelationTypeAccess(relation_type.NewRelationTypeAccess(appSetting))
 	logics.SetRiskTypeAccess(risk_type.NewRiskTypeAccess(appSetting))
+	logics.SetRuleAccess(rule.NewRuleAccess(appSetting))
+	ruleTriggerAccess := rule.NewRuleTriggerAccess(appSetting)
+	if appSetting.ServerSetting.RuleTriggerWorkerEnabled {
+		logics.SetRuleTriggerAccess(ruleTriggerAccess)
+	} else {
+		// A disabled consumer must not accept writes into an undrained queue.
+		logics.SetRuleTriggerAccess(nil)
+	}
 	logics.SetValueTypeAccess(value_type.NewValueTypeAccess(appSetting))
 	logics.SetVegaBackendAccess(vega_backend.NewVegaBackendAccess(appSetting))
 
@@ -386,6 +399,8 @@ func Boot(_ Options) *Application {
 		conceptSyncer:   worker.NewConceptSyncer(appSetting),
 		scheduleWorker:  worker.NewScheduleWorker(appSetting),
 		proxySyncWorker: worker.NewProxySyncWorker(appSetting, proxyOutboxAccess, logics.MPA),
+		ruleTriggerWorker: worker.NewRuleTriggerWorker(appSetting, ruleTriggerAccess,
+			rulelogic.NewRuleTriggerProcessor(appSetting)),
 	}
 	if publisherRuntime != nil {
 		server.evidenceRuntime = publisherRuntime.Runtime

@@ -114,9 +114,22 @@ type VegaBackendAccess interface {
 	// WriteDatasetDocument writes one document to a dataset.
 	WriteDatasetDocument(ctx context.Context, datasetID, docID string, document map[string]any) error
 
+	// PatchDatasetDocument applies a partial update to one dataset document. Fields absent from
+	// the patch keep their stored values, and a missing document is not created.
+	PatchDatasetDocument(ctx context.Context, datasetID, docID string, patch map[string]any) error
+
 	// DeleteDatasetDocumentByID deletes a document by ID from dataset
 	DeleteDatasetDocumentByID(ctx context.Context, datasetID string, docID string) error
 
 	// DeleteDatasetDocumentsByQuery deletes documents by query condition from dataset
 	DeleteDatasetDocumentsByQuery(ctx context.Context, datasetID string, filterCondition map[string]any) error
+
+	// CreateTableRow inserts one row into a table resource's source database.
+	CreateTableRow(ctx context.Context, resourceID string, req *TableRowCreateRequest) (*TableRowWriteResult, error)
+
+	// UpdateTableRow updates one row selected by its complete primary-key identity.
+	UpdateTableRow(ctx context.Context, resourceID string, req *TableRowUpdateRequest) (*TableRowWriteResult, error)
+
+	// DeleteTableRow deletes one row selected by its complete primary-key identity.
+	DeleteTableRow(ctx context.Context, resourceID string, req *TableRowDeleteRequest) (*TableRowWriteResult, error)
 }

@@ -114,6 +114,10 @@ func (m *mockHTTPClient) DeleteNoUnmarshal(ctx context.Context, url string, head
 	return 200, nil, nil
 }
 
+func (m *mockHTTPClient) DeleteNoUnmarshalWithBody(ctx context.Context, rawURL string, header map[string]string, body interface{}) (int, []byte, error) {
+	return m.doBytes(ctx, "DELETE", rawURL, header, body)
+}
+
 func (m *mockHTTPClient) Patch(ctx context.Context, url string, header map[string]string, body interface{}) (statusCode int, resp interface{}, err error) {
 	return m.handlerFunc(ctx, "PATCH", url, header, body)
 }

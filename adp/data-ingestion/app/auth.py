@@ -73,6 +73,10 @@ def required_operation(request: Request) -> str:
         return "view" if method == "GET" else "task_manage"
     if path == "/api/spaces":
         return "view" if method == "GET" else "task_manage"
+    if path == "/api/spaces/test-connection":
+        return "task_manage"
+    if path.startswith("/api/spaces/") and method == "DELETE":
+        return "delete"
     if path.startswith("/api/spaces/") and path.endswith("/test"):
         return "task_manage"
     if path.startswith("/api/spaces/") and path.endswith("/catalog-sync"):
@@ -85,18 +89,58 @@ def required_operation(request: Request) -> str:
         return "delete"
     if path.startswith("/api/runs/") and method == "DELETE":
         return "delete"
+    if path.startswith("/api/agent/batches"):
+        if method == "GET":
+            return "agent_use"
+        if path.endswith("/datasets") or path.endswith("/execute"):
+            return "create"
+        if (
+            path.endswith("/approve")
+            or path.endswith("/retry")
+            or path.endswith("/cancel")
+        ):
+            return "task_manage"
+        return "agent_use"
     if path.startswith("/api/agent"):
         return "agent_use"
-    if path.startswith("/api/auto-scan/jobs"):
+    if path.startswith("/api/report-graph"):
+        if method == "GET":
+            return "view"
+        if path == "/api/report-graph/reports" and method == "POST":
+            return "create"
+        if any(
+            marker in path
+            for marker in (
+                "/sync",
+                "/evaluation",
+            )
+        ):
+            return "task_manage"
+        return "modify"
+    if path.startswith("/api/auto-scan"):
         return "view" if method == "GET" else "task_manage"
+    if path.startswith("/api/instance-mounts"):
+        return "view" if method == "GET" else "modify"
+    if path.startswith("/api/source-routes"):
+        if path.endswith("/plan"):
+            return "view"
+        return "view" if method == "GET" else "modify"
     if path == "/api/runs" and method == "POST":
         return "create"
-    if path.startswith("/api/runs/") and path.endswith("/retry"):
+    if path == "/api/runs/excel-sheets" and method == "POST":
+        return "create"
+    if path.startswith("/api/runs/") and (
+        path.endswith("/retry") or path.endswith("/cancel")
+    ):
         return "task_manage"
+    if path == "/api/uploads/inspect":
+        return "view"
     if path.startswith("/api/uploads"):
         return "create"
     if path.startswith("/api/sources"):
         if method == "GET":
+            return "view"
+        if path.endswith("/ingestion-plan"):
             return "view"
         if method == "POST" and path == "/api/sources":
             return "create"
@@ -113,7 +157,9 @@ async def introspect_token(token: str) -> tuple[str, str]:
             data={"token": token},
         )
     if response.status_code != 200:
-        raise RuntimeError(f"Hydra introspection failed with HTTP {response.status_code}")
+        raise RuntimeError(
+            f"Hydra introspection failed with HTTP {response.status_code}"
+        )
     data = response.json()
     if not isinstance(data, dict) or data.get("active") is not True:
         raise PermissionError("access token is inactive")
@@ -143,7 +189,9 @@ async def check_permission(subject: str, operation: str) -> bool:
             json=payload,
         )
     if response.status_code != 200:
-        raise RuntimeError(f"bkn-safe authorization check failed with HTTP {response.status_code}")
+        raise RuntimeError(
+            f"bkn-safe authorization check failed with HTTP {response.status_code}"
+        )
     data = response.json()
     if not isinstance(data, dict) or not isinstance(data.get("allowed"), bool):
         raise RuntimeError("bkn-safe returned an invalid authorization response")
@@ -175,15 +223,27 @@ class PlatformAuthMiddleware(BaseHTTPMiddleware):
             return response
 
         internal_token = request.headers.get("x-data-ingestion-internal-token", "")
-        if self._allowed_internal_token and internal_token and compare_digest(
-            internal_token,
-            self._allowed_internal_token,
+        if (
+            self._allowed_internal_token
+            and internal_token
+            and compare_digest(
+                internal_token,
+                self._allowed_internal_token,
+            )
         ):
+            actor_subject = request.headers.get(
+                "x-data-ingestion-actor-subject", ""
+            ).strip()[:128]
+            actor_access_token = request.headers.get(
+                "x-data-ingestion-actor-access-token",
+                "",
+            ).strip()
             request.state.caller = CallerIdentity(
-                subject="internal:data-ingestion",
+                subject=actor_subject or "internal:data-ingestion",
                 client_id="data-ingestion",
-                account_type="app",
+                account_type="user" if actor_subject else "app",
                 trace_id=trace_id,
+                access_token=actor_access_token,
             )
             response = await call_next(request)
             response.headers["x-trace-id"] = trace_id

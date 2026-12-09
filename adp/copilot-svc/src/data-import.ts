@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
@@ -10,13 +11,25 @@ import { extractRecords } from "./extract.js";
  * - 落地：在平台创建 dataset 资源（catalog_id = data-ingestion）-> 写入文档 -> 绑定对象类型 data_source
  */
 
-const DATA_BASE = (process.env.COPILOT_DATA_INGESTION_URL ?? "http://data-ingestion:8000").replace(/\/+$/, "");
-const GATEWAY_BASE = (process.env.COPILOT_PLATFORM_GATEWAY_URL ?? "http://gateway").replace(/\/+$/, "");
-const HISTORY_PATH = process.env.COPILOT_IMPORT_HISTORY_PATH ?? resolve(process.cwd(), "data", "data-imports.json");
+const DATA_BASE = (
+  process.env.COPILOT_DATA_INGESTION_URL ?? "http://data-ingestion:8000"
+).replace(/\/+$/, "");
+const GATEWAY_BASE = (
+  process.env.COPILOT_PLATFORM_GATEWAY_URL ?? "http://gateway"
+).replace(/\/+$/, "");
+const HISTORY_PATH =
+  process.env.COPILOT_IMPORT_HISTORY_PATH ??
+  resolve(process.cwd(), "data", "data-imports.json");
 const MAX_RECORDS = Number(process.env.COPILOT_IMPORT_MAX_RECORDS ?? 20000);
-const DATASET_CATALOG_ID = process.env.COPILOT_DATASET_CATALOG_ID ?? "copilot_import_catalog";
+const DATASET_CATALOG_ID =
+  process.env.COPILOT_DATASET_CATALOG_ID ?? "copilot_import_catalog";
 
-export type DataSpace = { id: string; name: string; databaseLabel: string; isDefault: boolean };
+export type DataSpace = {
+  id: string;
+  name: string;
+  databaseLabel: string;
+  isDefault: boolean;
+};
 
 export type DataDataset = {
   id: string;
@@ -57,6 +70,7 @@ export type ObjectMapping = {
 };
 
 export type ImportMapping = {
+  identityMode?: "system" | "business";
   objects: ObjectMapping[];
 };
 
@@ -135,7 +149,11 @@ export type ImportReport = {
     objectTypeId: string;
     objectTypeName: string;
     primaryKeyProperty?: string;
-    fields: Array<{ sourceColumn: string; propertyName: string; type?: string }>;
+    fields: Array<{
+      sourceColumn: string;
+      propertyName: string;
+      type?: string;
+    }>;
   }>;
   error?: string;
 };
@@ -144,14 +162,23 @@ function authHeaders(token: string): Record<string, string> {
   return { authorization: `Bearer ${token}` };
 }
 
-async function getJson<T>(url: string, token: string, timeoutMs = 60000): Promise<T> {
+async function getJson<T>(
+  url: string,
+  token: string,
+  timeoutMs = 60000,
+): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { headers: authHeaders(token), signal: controller.signal });
+    const res = await fetch(url, {
+      headers: authHeaders(token),
+      signal: controller.signal,
+    });
     const text = await res.text();
     if (!res.ok) {
-      throw new Error(`GET ${url} 失败（HTTP ${res.status}）：${text.slice(0, 300)}`);
+      throw new Error(
+        `GET ${url} 失败（HTTP ${res.status}）：${text.slice(0, 300)}`,
+      );
     }
     return JSON.parse(text) as T;
   } finally {
@@ -177,7 +204,9 @@ async function sendJson<T>(
     });
     const text = await res.text();
     if (!res.ok) {
-      throw new Error(`${method} ${url} 失败（HTTP ${res.status}）：${text.slice(0, 300)}`);
+      throw new Error(
+        `${method} ${url} 失败（HTTP ${res.status}）：${text.slice(0, 300)}`,
+      );
     }
     return text ? (JSON.parse(text) as T) : ({} as T);
   } finally {
@@ -186,7 +215,11 @@ async function sendJson<T>(
 }
 
 export async function listDataSpaces(token: string): Promise<DataSpace[]> {
-  const raw = await getJson<Array<Record<string, unknown>>>(`${DATA_BASE}/api/spaces`, token, 20000);
+  const raw = await getJson<Array<Record<string, unknown>>>(
+    `${DATA_BASE}/api/spaces`,
+    token,
+    20000,
+  );
   return (Array.isArray(raw) ? raw : []).map((item) => ({
     id: String(item.id ?? ""),
     name: String(item.name ?? item.id ?? ""),
@@ -195,7 +228,10 @@ export async function listDataSpaces(token: string): Promise<DataSpace[]> {
   }));
 }
 
-export async function listDataDatasets(token: string, spaceId: string): Promise<DataDataset[]> {
+export async function listDataDatasets(
+  token: string,
+  spaceId: string,
+): Promise<DataDataset[]> {
   const url = `${DATA_BASE}/api/datasets?space_id=${encodeURIComponent(spaceId)}`;
   const raw = await getJson<Array<Record<string, unknown>>>(url, token, 30000);
   return (Array.isArray(raw) ? raw : []).map((item) => ({
@@ -205,11 +241,15 @@ export async function listDataDatasets(token: string, spaceId: string): Promise<
     description: String(item.description ?? ""),
     recordCount: Number(item.record_count ?? 0),
     targetTable: String(item.target_table ?? ""),
-    lastIngestedAt: item.last_ingested_at ? String(item.last_ingested_at) : undefined,
+    lastIngestedAt: item.last_ingested_at
+      ? String(item.last_ingested_at)
+      : undefined,
   }));
 }
 
-function normalizeRecord(raw: Record<string, unknown>): Record<string, unknown> {
+function normalizeRecord(
+  raw: Record<string, unknown>,
+): Record<string, unknown> {
   const payload = raw.payload;
   let flattened: Record<string, unknown> | null = null;
   if (payload && typeof payload === "object" && !Array.isArray(payload)) {
@@ -217,13 +257,19 @@ function normalizeRecord(raw: Record<string, unknown>): Record<string, unknown> 
   } else if (typeof payload === "string" && payload.trim().startsWith("{")) {
     try {
       const parsed = JSON.parse(payload);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) flattened = parsed as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+        flattened = parsed as Record<string, unknown>;
     } catch {
       flattened = null;
     }
   }
-  if (!flattened) return raw;
-  return { ...flattened };
+  const normalized = flattened ? { ...flattened } : { ...raw };
+  const stableRecordId =
+    raw.stable_record_id === null || raw.stable_record_id === undefined
+      ? ""
+      : String(raw.stable_record_id);
+  if (stableRecordId) normalized.__stable_record_id = stableRecordId;
+  return normalized;
 }
 
 export async function fetchDatasetRecords(
@@ -236,8 +282,13 @@ export async function fetchDatasetRecords(
   const url = `${DATA_BASE}/api/datasets/${encodeURIComponent(datasetId)}/records?space_id=${encodeURIComponent(
     spaceId,
   )}&page=${page}&page_size=${Math.min(pageSize, 200)}`;
-  const raw = await getJson<{ total?: number; items?: Array<Record<string, unknown>> }>(url, token, 60000);
-  const items = (Array.isArray(raw.items) ? raw.items : []).map((item) => normalizeRecord(item));
+  const raw = await getJson<{
+    total?: number;
+    items?: Array<Record<string, unknown>>;
+  }>(url, token, 60000);
+  const items = (Array.isArray(raw.items) ? raw.items : []).map((item) =>
+    normalizeRecord(item),
+  );
   return { total: Number(raw.total ?? 0), items };
 }
 
@@ -272,7 +323,13 @@ export async function collectDatasetRecords(
   const limit = options.maxRecords ?? MAX_RECORDS;
   const collected: Array<Record<string, unknown>> = [];
   for (let page = 1; page <= 100; page += 1) {
-    const chunk = await fetchDatasetRecords(token, spaceId, datasetId, page, 200);
+    const chunk = await fetchDatasetRecords(
+      token,
+      spaceId,
+      datasetId,
+      page,
+      200,
+    );
     if (chunk.items.length === 0) break;
     collected.push(...filterRecordsBySheet(chunk.items, options.sheetName));
     if (collected.length >= limit) break;
@@ -290,7 +347,10 @@ export async function listDatasetSheets(
   const grouped = new Map<string, { rowCount: number; columns: Set<string> }>();
   for (const item of items) {
     const name = sheetNameOf(item);
-    const entry = grouped.get(name) ?? { rowCount: 0, columns: new Set<string>() };
+    const entry = grouped.get(name) ?? {
+      rowCount: 0,
+      columns: new Set<string>(),
+    };
     entry.rowCount += 1;
     for (const [key, value] of Object.entries(item)) {
       if (key.startsWith("__")) continue;
@@ -327,7 +387,8 @@ function inferValueType(values: unknown[]): ImportFieldProfile["type"] {
     }
     const text = String(value).trim();
     if (/^-?\d+(\.\d+)?$/.test(text)) numbers += 1;
-    else if (/^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?)?/.test(text)) dates += 1;
+    else if (/^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?)?/.test(text))
+      dates += 1;
     else if (/^(true|false|是|否|yes|no)$/i.test(text)) booleans += 1;
   }
   const base = Math.max(filled, 1);
@@ -339,12 +400,15 @@ function inferValueType(values: unknown[]): ImportFieldProfile["type"] {
   return "string";
 }
 
-export function profileRecords(items: Array<Record<string, unknown>>): ImportFieldProfile[] {
+export function profileRecords(
+  items: Array<Record<string, unknown>>,
+): ImportFieldProfile[] {
   const fieldNames: string[] = [];
   const seen = new Set<string>();
   for (const item of items) {
     for (const key of Object.keys(item)) {
       if (key === "dataset_id") continue;
+      if (key.startsWith("__")) continue;
       if (seen.has(key)) continue;
       seen.add(key);
       fieldNames.push(key);
@@ -352,14 +416,21 @@ export function profileRecords(items: Array<Record<string, unknown>>): ImportFie
   }
   return fieldNames.map((name) => {
     const values = items.map((item) => item[name]);
-    const filled = values.filter((value) => value !== null && value !== undefined && value !== "");
+    const filled = values.filter(
+      (value) => value !== null && value !== undefined && value !== "",
+    );
     const distinct = new Set(filled.map((value) => JSON.stringify(value)));
     return {
       name,
       type: inferValueType(values),
       distinctCount: distinct.size,
       nullRate: items.length === 0 ? 0 : 1 - filled.length / items.length,
-      samples: filled.slice(0, 3).map((value) => (typeof value === "string" ? value : JSON.stringify(value))).slice(0, 3),
+      samples: filled
+        .slice(0, 3)
+        .map((value) =>
+          typeof value === "string" ? value : JSON.stringify(value),
+        )
+        .slice(0, 3),
     };
   });
 }
@@ -370,7 +441,13 @@ export async function profileDataset(
   dataset: DataDataset,
   pageSize = 200,
 ): Promise<DatasetProfile> {
-  const page = await fetchDatasetRecords(token, spaceId, dataset.id, 1, pageSize);
+  const page = await fetchDatasetRecords(
+    token,
+    spaceId,
+    dataset.id,
+    1,
+    pageSize,
+  );
   return {
     dataset,
     total: page.total,
@@ -383,7 +460,10 @@ function coerceValue(value: unknown, type: FieldMapping["type"]): unknown {
   if (value === null || value === undefined || value === "") return null;
   switch (type) {
     case "number": {
-      const parsed = typeof value === "number" ? value : Number(String(value).replace(/,/g, "").trim());
+      const parsed =
+        typeof value === "number"
+          ? value
+          : Number(String(value).replace(/,/g, "").trim());
       return Number.isFinite(parsed) ? parsed : null;
     }
     case "boolean": {
@@ -402,7 +482,11 @@ function coerceValue(value: unknown, type: FieldMapping["type"]): unknown {
   }
 }
 
-export function transformRecords(items: Array<Record<string, unknown>>, mapping: ImportMapping): TransformResult {
+export function transformRecords(
+  items: Array<Record<string, unknown>>,
+  mapping: ImportMapping,
+): TransformResult {
+  const identityMode = mapping.identityMode ?? "business";
   const documents: Record<string, Array<Record<string, unknown>>> = {};
   const issues: TransformIssue[] = [];
   const byObjectType: Record<string, number> = {};
@@ -415,7 +499,8 @@ export function transformRecords(items: Array<Record<string, unknown>>, mapping:
   };
 
   for (const objectMapping of mapping.objects) {
-    documents[objectMapping.objectTypeId] = documents[objectMapping.objectTypeId] ?? [];
+    documents[objectMapping.objectTypeId] =
+      documents[objectMapping.objectTypeId] ?? [];
     byObjectType[objectMapping.objectTypeId] = 0;
   }
 
@@ -426,11 +511,20 @@ export function transformRecords(items: Array<Record<string, unknown>>, mapping:
       for (const field of objectMapping.fields) {
         if (/^ref$/i.test(field.propertyName)) continue;
         const value = row[field.sourceColumn];
-        if (value !== undefined && value !== null && String(value).trim() !== "") score += 1;
+        if (
+          value !== undefined &&
+          value !== null &&
+          String(value).trim() !== ""
+        )
+          score += 1;
       }
-      const pkValue = objectMapping.primaryKeyColumn ? row[objectMapping.primaryKeyColumn] : undefined;
+      const pkValue = objectMapping.primaryKeyColumn
+        ? row[objectMapping.primaryKeyColumn]
+        : undefined;
       const hasPrimaryKey =
-        pkValue !== undefined && pkValue !== null && String(pkValue).trim() !== "";
+        pkValue !== undefined &&
+        pkValue !== null &&
+        String(pkValue).trim() !== "";
       return { objectMapping, score, hasPrimaryKey };
     });
 
@@ -440,7 +534,8 @@ export function transformRecords(items: Array<Record<string, unknown>>, mapping:
       ? ranked
           .filter((item) => item.score > 0)
           .sort((left, right) => {
-            if (left.hasPrimaryKey !== right.hasPrimaryKey) return left.hasPrimaryKey ? -1 : 1;
+            if (left.hasPrimaryKey !== right.hasPrimaryKey)
+              return left.hasPrimaryKey ? -1 : 1;
             return right.score - left.score;
           })[0]
       : ranked[0];
@@ -454,19 +549,41 @@ export function transformRecords(items: Array<Record<string, unknown>>, mapping:
     const objectMapping = selected.objectMapping;
     const doc: Record<string, unknown> = {};
     for (const field of objectMapping.fields) {
-      doc[field.propertyName] = coerceValue(row[field.sourceColumn], field.type);
+      doc[field.propertyName] = coerceValue(
+        row[field.sourceColumn],
+        field.type,
+      );
     }
-    const pk = objectMapping.primaryKeyColumn ? row[objectMapping.primaryKeyColumn] : undefined;
-    if (pk !== undefined && pk !== null && pk !== "") {
+    const pk = objectMapping.primaryKeyColumn
+      ? row[objectMapping.primaryKeyColumn]
+      : undefined;
+    if (identityMode === "business" && objectMapping.primaryKeyColumn) {
+      if (pk === undefined || pk === null || String(pk).trim() === "") {
+        issues.push({ row: index + 1, message: "缺少主键值，已跳过该行" });
+        skipped += 1;
+        noteSkip("missing_primary_key");
+        return;
+      }
       doc.id = String(pk);
     } else {
-      doc.id = `${objectMapping.objectTypeName || objectMapping.objectTypeId}_${index + 1}`.replace(/\s+/g, "_");
-    }
-    if (doc.id === undefined || doc.id === "") {
-      issues.push({ row: index + 1, message: "缺少主键值，已跳过该行" });
-      skipped += 1;
-      noteSkip("missing_primary_key");
-      return;
+      const stableRecordId =
+        typeof row.__stable_record_id === "string"
+          ? row.__stable_record_id.trim()
+          : "";
+      doc.id = stableRecordId
+        ? `auto_${stableRecordId}`
+        : `auto_${createHash("sha256")
+            .update(
+              JSON.stringify(
+                Object.fromEntries(
+                  Object.entries(row)
+                    .filter(([name]) => !name.startsWith("__"))
+                    .sort(([left], [right]) => left.localeCompare(right)),
+                ),
+              ),
+            )
+            .digest("hex")
+            .slice(0, 24)}`;
     }
     const bucket = documents[objectMapping.objectTypeId] ?? [];
     bucket.push(doc);
@@ -517,7 +634,90 @@ type PlatformObjectType = {
   [key: string]: unknown;
 };
 
-async function listObjectTypes(token: string, networkId: string): Promise<PlatformObjectType[]> {
+export function validateImportMapping(
+  mapping: ImportMapping,
+  objectTypes: PlatformObjectType[],
+  items: Array<Record<string, unknown>>,
+): string[] {
+  const identityMode = mapping.identityMode ?? "business";
+  const objectTypeMap = new Map(objectTypes.map((item) => [item.id, item]));
+  const sourceColumns = new Set(items.flatMap((item) => Object.keys(item)));
+  const errors: string[] = [];
+  const seenObjectTypes = new Set<string>();
+  for (const objectMapping of mapping.objects) {
+    if (seenObjectTypes.has(objectMapping.objectTypeId)) {
+      errors.push(
+        `对象类型 ${objectMapping.objectTypeName || objectMapping.objectTypeId} 重复`,
+      );
+      continue;
+    }
+    seenObjectTypes.add(objectMapping.objectTypeId);
+    const objectType = objectTypeMap.get(objectMapping.objectTypeId);
+    if (!objectType) {
+      errors.push(`对象类型不存在：${objectMapping.objectTypeId}`);
+      continue;
+    }
+    if (objectMapping.fields.length === 0) {
+      errors.push(
+        `对象类型 ${objectType.name || objectType.id} 没有配置字段映射`,
+      );
+      continue;
+    }
+    const properties = new Set(
+      (objectType.data_properties ?? [])
+        .map((property) => String(property.name ?? ""))
+        .filter(Boolean),
+    );
+    const targetProperties = new Set<string>();
+    for (const field of objectMapping.fields) {
+      if (!sourceColumns.has(field.sourceColumn)) {
+        errors.push(`源字段不存在：${field.sourceColumn}`);
+      }
+      if (!properties.has(field.propertyName) && field.propertyName !== "ref") {
+        errors.push(
+          `对象类型 ${objectType.name || objectType.id} 不存在属性 ${field.propertyName}`,
+        );
+      }
+      if (
+        field.propertyName !== "ref" &&
+        targetProperties.has(field.propertyName)
+      ) {
+        errors.push(`属性 ${field.propertyName} 被多个源字段重复映射`);
+      }
+      targetProperties.add(field.propertyName);
+    }
+    const primaryKeys = Array.isArray(objectType.primary_keys)
+      ? objectType.primary_keys.map(String)
+      : [];
+    const requiredPrimaryKey = primaryKeys[0];
+    if (identityMode === "business" && requiredPrimaryKey) {
+      const primaryField = objectMapping.fields.find(
+        (field) => field.propertyName === requiredPrimaryKey,
+      );
+      if (!primaryField) {
+        errors.push(
+          `对象类型 ${objectType.name || objectType.id} 必须映射主键属性 ${requiredPrimaryKey}`,
+        );
+      } else if (objectMapping.primaryKeyColumn !== primaryField.sourceColumn) {
+        errors.push(`主键列必须映射到属性 ${requiredPrimaryKey}`);
+      }
+    } else if (
+      identityMode === "business" &&
+      objectMapping.primaryKeyColumn &&
+      !objectMapping.fields.some(
+        (field) => field.sourceColumn === objectMapping.primaryKeyColumn,
+      )
+    ) {
+      errors.push("主键列没有对应的目标属性映射");
+    }
+  }
+  return [...new Set(errors)];
+}
+
+async function listObjectTypes(
+  token: string,
+  networkId: string,
+): Promise<PlatformObjectType[]> {
   const raw = await getJson<{ entries?: PlatformObjectType[] }>(
     `${GATEWAY_BASE}/api/bkn-backend/v1/knowledge-networks/${encodeURIComponent(networkId)}/object-types`,
     token,
@@ -525,7 +725,11 @@ async function listObjectTypes(token: string, networkId: string): Promise<Platfo
   return Array.isArray(raw.entries) ? raw.entries : [];
 }
 
-async function getObjectType(token: string, networkId: string, objectTypeId: string): Promise<PlatformObjectType> {
+async function getObjectType(
+  token: string,
+  networkId: string,
+  objectTypeId: string,
+): Promise<PlatformObjectType> {
   const raw = await getJson<{ entries?: PlatformObjectType[] }>(
     `${GATEWAY_BASE}/api/bkn-backend/v1/knowledge-networks/${encodeURIComponent(
       networkId,
@@ -539,10 +743,16 @@ async function getObjectType(token: string, networkId: string, objectTypeId: str
 
 type VegaResource = { id?: string; name?: string };
 
-async function readCatalogBuiltIn(token: string, catalogId: string): Promise<boolean> {
-  const res = await fetch(`${GATEWAY_BASE}/api/vega-backend/v1/catalogs/${encodeURIComponent(catalogId)}`, {
-    headers: { authorization: `Bearer ${token}` },
-  });
+async function readCatalogBuiltIn(
+  token: string,
+  catalogId: string,
+): Promise<boolean> {
+  const res = await fetch(
+    `${GATEWAY_BASE}/api/vega-backend/v1/catalogs/${encodeURIComponent(catalogId)}`,
+    {
+      headers: { authorization: `Bearer ${token}` },
+    },
+  );
   if (!res.ok) return true;
   const data = (await res.json()) as {
     built_in?: boolean;
@@ -555,13 +765,18 @@ async function readCatalogBuiltIn(token: string, catalogId: string): Promise<boo
 
 async function ensureImportCatalog(token: string): Promise<string> {
   const catalogId = DATASET_CATALOG_ID;
-  const res = await fetch(`${GATEWAY_BASE}/api/vega-backend/v1/catalogs/${encodeURIComponent(catalogId)}`, {
-    headers: { authorization: `Bearer ${token}` },
-  });
+  const res = await fetch(
+    `${GATEWAY_BASE}/api/vega-backend/v1/catalogs/${encodeURIComponent(catalogId)}`,
+    {
+      headers: { authorization: `Bearer ${token}` },
+    },
+  );
   if (res.ok) return catalogId;
   if (res.status !== 404) {
     const text = await res.text();
-    throw new Error(`读取导入目录失败（HTTP ${res.status}）：${text.slice(0, 200)}`);
+    throw new Error(
+      `读取导入目录失败（HTTP ${res.status}）：${text.slice(0, 200)}`,
+    );
   }
   await sendJson(
     "POST",
@@ -571,7 +786,8 @@ async function ensureImportCatalog(token: string): Promise<string> {
       id: catalogId,
       name: catalogId,
       tags: [],
-      description: "智能构建「导入数据」使用的资源目录（非内置，供知识网络托管代理读取）",
+      description:
+        "智能构建「导入数据」使用的资源目录（非内置，供知识网络托管代理读取）",
       enabled: true,
       connector_type: "",
       connector_config: {},
@@ -602,7 +818,10 @@ function vegaFieldType(type?: string): string {
   }
 }
 
-function extraSchemaFields(fields: FieldMapping[], objectType: PlatformObjectType) {
+function extraSchemaFields(
+  fields: FieldMapping[],
+  objectType: PlatformObjectType,
+) {
   const mapped = new Set(["id", ...fields.map((field) => field.propertyName)]);
   const usedColumns = new Set(mapped);
   const usedDisplayNames = new Set(["ID"]);
@@ -613,7 +832,8 @@ function extraSchemaFields(fields: FieldMapping[], objectType: PlatformObjectTyp
     usedColumns.add(column);
     let displayName = property.display_name ?? column;
     if (usedDisplayNames.has(displayName)) displayName = column;
-    if (usedDisplayNames.has(displayName)) displayName = column + "_" + result.length;
+    if (usedDisplayNames.has(displayName))
+      displayName = column + "_" + result.length;
     usedDisplayNames.add(displayName);
     result.push({
       name: column,
@@ -648,7 +868,12 @@ async function createDatasetResource(
     schema_definition: (() => {
       const seen = new Set<string>();
       const list: Array<Record<string, unknown>> = [];
-      const push = (name: string, displayName: string, type: string, originalName: string) => {
+      const push = (
+        name: string,
+        displayName: string,
+        type: string,
+        originalName: string,
+      ) => {
         const key = name.trim();
         if (!key || seen.has(key)) return;
         seen.add(key);
@@ -667,7 +892,13 @@ async function createDatasetResource(
         push(
           field.propertyName,
           field.propertyName,
-          field.type === "number" ? "float" : field.type === "datetime" ? "datetime" : field.type === "boolean" ? "boolean" : "string",
+          field.type === "number"
+            ? "float"
+            : field.type === "datetime"
+              ? "datetime"
+              : field.type === "boolean"
+                ? "boolean"
+                : "string",
           field.sourceColumn,
         );
       }
@@ -682,11 +913,23 @@ async function createDatasetResource(
       return list;
     })(),
   };
-  return sendJson<VegaResource>("POST", `${GATEWAY_BASE}/api/vega-backend/v1/resources`, token, body, 60000);
+  return sendJson<VegaResource>(
+    "POST",
+    `${GATEWAY_BASE}/api/vega-backend/v1/resources`,
+    token,
+    body,
+    60000,
+  );
 }
 
-async function deleteDocumentsByKeys(token: string, resourceId: string, ids: string[]): Promise<void> {
-  const unique = Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean)));
+async function deleteDocumentsByKeys(
+  token: string,
+  resourceId: string,
+  ids: string[],
+): Promise<void> {
+  const unique = Array.from(
+    new Set(ids.map((id) => id.trim()).filter(Boolean)),
+  );
   if (unique.length === 0) return;
   for (let index = 0; index < unique.length; index += 100) {
     const chunk = unique.slice(index, index + 100);
@@ -698,16 +941,24 @@ async function deleteDocumentsByKeys(token: string, resourceId: string, ids: str
         "content-type": "application/json",
         "x-http-method-override": "DELETE",
       },
-      body: JSON.stringify({ filter_condition: { field: "id", operation: "in", value: chunk } }),
+      body: JSON.stringify({
+        filter_condition: { field: "id", operation: "in", value: chunk },
+      }),
     });
     if (!res.ok && res.status !== 404 && res.status !== 204) {
       const text = await res.text();
-      throw new Error(`按主键清理旧文档失败（HTTP ${res.status}）：${text.slice(0, 300)}`);
+      throw new Error(
+        `按主键清理旧文档失败（HTTP ${res.status}）：${text.slice(0, 300)}`,
+      );
     }
   }
 }
 
-async function writeDocument(token: string, resourceId: string, doc: Record<string, unknown>): Promise<void> {
+async function writeDocument(
+  token: string,
+  resourceId: string,
+  doc: Record<string, unknown>,
+): Promise<void> {
   const url = `${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(resourceId)}/data`;
   const res = await fetch(url, {
     method: "POST",
@@ -720,7 +971,9 @@ async function writeDocument(token: string, resourceId: string, doc: Record<stri
   });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(`写入文档失败（HTTP ${res.status}）：${text.slice(0, 300)}`);
+    throw new Error(
+      `写入文档失败（HTTP ${res.status}）：${text.slice(0, 300)}`,
+    );
   }
 }
 
@@ -731,8 +984,12 @@ async function bindObjectType(
   resource: VegaResource,
   fields: FieldMapping[],
 ): Promise<void> {
-  const fieldTypes = new Map(fields.map((field) => [field.propertyName, field.type]));
-  const properties = Array.isArray(objectType.data_properties) ? objectType.data_properties : [];
+  const fieldTypes = new Map(
+    fields.map((field) => [field.propertyName, field.type]),
+  );
+  const properties = Array.isArray(objectType.data_properties)
+    ? objectType.data_properties
+    : [];
   const nextProperties = properties.map((property) => ({
     ...property,
     mapped_field: {
@@ -786,11 +1043,14 @@ export async function suggestMappingByProfile(
     const properties = Array.isArray(raw.data_properties)
       ? (raw.data_properties as Array<Record<string, unknown>>)
       : [];
-    const primaryKeys = Array.isArray(raw.primary_keys) ? (raw.primary_keys as unknown[]) : [];
+    const primaryKeys = Array.isArray(raw.primary_keys)
+      ? (raw.primary_keys as unknown[])
+      : [];
     detailed.push({
       id: objectType.id,
       name: objectType.name,
-      primaryKey: primaryKeys.length > 0 ? String(primaryKeys[0] ?? "") : undefined,
+      primaryKey:
+        primaryKeys.length > 0 ? String(primaryKeys[0] ?? "") : undefined,
       properties: properties.map((property) => ({
         name: String(property.name ?? ""),
         displayName: String(property.display_name ?? property.name ?? ""),
@@ -799,12 +1059,20 @@ export async function suggestMappingByProfile(
     });
   }
   const warnings: string[] = [];
-  const normalized = (value: string) => value.toLowerCase().replace(/[\s_\-()（）:：]/g, "");
+  const normalized = (value: string) =>
+    value.toLowerCase().replace(/[\s_\-()（）:：]/g, "");
   const looseKey = (value: string) =>
-    normalized(value).replace(/提取|原文|文本|吨|数量|条|代码|说明|路径|时间|日期|名称|号/g, "");
+    normalized(value).replace(
+      /提取|原文|文本|吨|数量|条|代码|说明|路径|时间|日期|名称|号/g,
+      "",
+    );
   const columns = profile.fields;
 
-  type Candidate = { objectType: (typeof detailed)[number]; fields: FieldMapping[]; score: number };
+  type Candidate = {
+    objectType: (typeof detailed)[number];
+    fields: FieldMapping[];
+    score: number;
+  };
   const candidates: Candidate[] = [];
   for (const candidate of detailed) {
     const fields: FieldMapping[] = [];
@@ -833,11 +1101,19 @@ export async function suggestMappingByProfile(
       fields.push({
         sourceColumn: match.name,
         propertyName: property.name,
-        type: match.type === "number" ? "number" : match.type === "datetime" ? "datetime" : match.type === "boolean" ? "boolean" : "string",
+        type:
+          match.type === "number"
+            ? "number"
+            : match.type === "datetime"
+              ? "datetime"
+              : match.type === "boolean"
+                ? "boolean"
+                : "string",
       });
     }
     const matchesPrimaryKey =
-      Boolean(candidate.primaryKey) && fields.some((field) => field.propertyName === candidate.primaryKey);
+      Boolean(candidate.primaryKey) &&
+      fields.some((field) => field.propertyName === candidate.primaryKey);
     if (fields.length >= 3 || (fields.length >= 2 && matchesPrimaryKey)) {
       candidates.push({ objectType: candidate, fields, score: fields.length });
     }
@@ -847,28 +1123,54 @@ export async function suggestMappingByProfile(
 
   if (picked.length === 0) {
     if (options.allowFallback === false) {
-      warnings.push("该工作表未匹配到对象类型，请手动选择字段映射或跳过此工作表");
-      return { profile, objectTypes: detailed, mapping: { objects: [] }, warnings };
+      warnings.push(
+        "该工作表未匹配到对象类型，请手动选择字段映射或跳过此工作表",
+      );
+      return {
+        profile,
+        objectTypes: detailed,
+        mapping: { objects: [] },
+        warnings,
+      };
     }
     const fallback = detailed[0];
     if (!fallback) {
-      return { profile, objectTypes: detailed, mapping: { objects: [] }, warnings: ["目标知识网络没有对象类型"] };
+      return {
+        profile,
+        objectTypes: detailed,
+        mapping: { objects: [] },
+        warnings: ["目标知识网络没有对象类型"],
+      };
     }
     const fields: FieldMapping[] = [];
-    for (const field of columns.slice(0, Math.min(columns.length, fallback.properties.length))) {
+    for (const field of columns.slice(
+      0,
+      Math.min(columns.length, fallback.properties.length),
+    )) {
       const property = fallback.properties[fields.length];
       if (!property) break;
       fields.push({
         sourceColumn: field.name,
         propertyName: property.name,
-        type: field.type === "number" ? "number" : field.type === "datetime" ? "datetime" : "string",
+        type:
+          field.type === "number"
+            ? "number"
+            : field.type === "datetime"
+              ? "datetime"
+              : "string",
       });
     }
     const primaryKeyColumn =
-      profile.fields.find((field) => /(^id$|_id$|_code$|编号|编码|代码)/i.test(field.name) && field.distinctCount === profile.sampled)?.name ??
       profile.fields.find(
         (field) =>
-          field.distinctCount === profile.sampled && field.type !== "datetime" && field.type !== "number",
+          /(^id$|_id$|_code$|编号|编码|代码)/i.test(field.name) &&
+          field.distinctCount === profile.sampled,
+      )?.name ??
+      profile.fields.find(
+        (field) =>
+          field.distinctCount === profile.sampled &&
+          field.type !== "datetime" &&
+          field.type !== "number",
       )?.name;
     warnings.push("字段名与本体属性差异较大，已按顺序兜底映射，请人工确认");
     return {
@@ -892,8 +1194,14 @@ export async function suggestMappingByProfile(
     const declaredKey = objectType.primaryKey
       ? fields.find((field) => field.propertyName === objectType.primaryKey)
       : undefined;
-    const businessKey = fields.find((field) => /(_id$|_code$|_no$|^id$|^code$|^no$)/i.test(field.propertyName));
-    const headerKey = fields.find((field) => /(^id$|_id$|^code$|_code$|_no$|编号|编码|代码|序号)/i.test(field.sourceColumn));
+    const businessKey = fields.find((field) =>
+      /(_id$|_code$|_no$|^id$|^code$|^no$)/i.test(field.propertyName),
+    );
+    const headerKey = fields.find((field) =>
+      /(^id$|_id$|^code$|_code$|_no$|编号|编码|代码|序号)/i.test(
+        field.sourceColumn,
+      ),
+    );
     const uniqueColumn = columns.find(
       (field) =>
         field.distinctCount === profile.sampled &&
@@ -904,12 +1212,20 @@ export async function suggestMappingByProfile(
     return {
       objectTypeId: objectType.id,
       objectTypeName: objectType.name,
-      primaryKeyColumn: declaredKey?.sourceColumn ?? businessKey?.sourceColumn ?? headerKey?.sourceColumn ?? uniqueColumn,
+      primaryKeyColumn:
+        declaredKey?.sourceColumn ??
+        businessKey?.sourceColumn ??
+        headerKey?.sourceColumn ??
+        uniqueColumn,
       fields,
     };
   });
   if (picked.length > 1) {
-    warnings.push("数据中匹配到 " + String(picked.length) + " 个对象类型，已分别映射，请确认是否都需要导入");
+    warnings.push(
+      "数据中匹配到 " +
+        String(picked.length) +
+        " 个对象类型，已分别映射，请确认是否都需要导入",
+    );
   }
   return { profile, objectTypes: detailed, mapping: { objects }, warnings };
 }
@@ -931,10 +1247,12 @@ function compareWatermark(left: unknown, right: string): number {
   if (!leftText) return -1;
   const leftNumber = Number(leftText);
   const rightNumber = Number(right);
-  if (Number.isFinite(leftNumber) && Number.isFinite(rightNumber)) return leftNumber - rightNumber;
+  if (Number.isFinite(leftNumber) && Number.isFinite(rightNumber))
+    return leftNumber - rightNumber;
   const leftTime = Date.parse(leftText);
   const rightTime = Date.parse(right);
-  if (Number.isFinite(leftTime) && Number.isFinite(rightTime)) return leftTime - rightTime;
+  if (Number.isFinite(leftTime) && Number.isFinite(rightTime))
+    return leftTime - rightTime;
   return leftText < right ? -1 : leftText > right ? 1 : 0;
 }
 
@@ -956,7 +1274,9 @@ function computeObjectWatermark(
     (item) => item.sourceColumn === field || item.propertyName === field,
   );
   const propertyName = mapped?.propertyName ?? field;
-  return maxWatermark(docs.map((doc) => watermarkText(doc[propertyName])).filter(Boolean));
+  return maxWatermark(
+    docs.map((doc) => watermarkText(doc[propertyName])).filter(Boolean),
+  );
 }
 
 export function watermarkCandidates(profile: DatasetProfile): string[] {
@@ -968,7 +1288,13 @@ export function watermarkCandidates(profile: DatasetProfile): string[] {
 export function findLastImport(
   networkId: string,
   sourceLabel: string,
-): { finishedAt: string; writeMode?: ImportWriteMode; watermark?: ImportWatermark } | undefined {
+):
+  | {
+      finishedAt: string;
+      writeMode?: ImportWriteMode;
+      watermark?: ImportWatermark;
+    }
+  | undefined {
   const matched = readHistoryFile().find(
     (item) => item.networkId === networkId && item.sourceLabel === sourceLabel,
   );
@@ -991,13 +1317,22 @@ async function runImport(
   const startedAt = new Date();
   const requestedUpsert = options.writeMode === "upsert";
   const watermarkField = options.watermark?.field;
-  const lastImport = watermarkField ? findLastImport(networkId, source.sourceLabel) : undefined;
-  const watermarkValue = options.watermark?.value || lastImport?.watermark?.value || "";
+  const lastImport = watermarkField
+    ? findLastImport(networkId, source.sourceLabel)
+    : undefined;
+  const watermarkValue =
+    options.watermark?.value || lastImport?.watermark?.value || "";
   const writeMode: ImportWriteMode = requestedUpsert ? "upsert" : "replace";
-  const watermark = watermarkField ? { field: watermarkField, value: watermarkValue } : undefined;
+  const watermark = watermarkField
+    ? { field: watermarkField, value: watermarkValue }
+    : undefined;
   const filtered =
     writeMode === "upsert" && watermark?.value
-      ? items.filter((item) => compareWatermark(item[watermark.field], watermark.value as string) > 0)
+      ? items.filter(
+          (item) =>
+            compareWatermark(item[watermark.field], watermark.value as string) >
+            0,
+        )
       : items;
   const report: ImportReport = {
     ok: false,
@@ -1027,6 +1362,15 @@ async function runImport(
     })),
   };
   try {
+    const objectTypes = await Promise.all(
+      Array.from(new Set(mapping.objects.map((item) => item.objectTypeId))).map(
+        (objectTypeId) => getObjectType(token, networkId, objectTypeId),
+      ),
+    );
+    const mappingErrors = validateImportMapping(mapping, objectTypes, items);
+    if (mappingErrors.length > 0) {
+      throw new Error(`字段映射无效：${mappingErrors.slice(0, 5).join("；")}`);
+    }
     const transformed = transformRecords(filtered, mapping);
     report.issues = transformed.issues.slice(0, 200);
     report.routing = {
@@ -1038,14 +1382,20 @@ async function runImport(
       deduped: transformed.stats.deduped ?? 0,
     };
     if (requestedUpsert && !watermarkValue) {
-      report.issues.push({ row: 0, message: "未提供水位：本次按主键 upsert（删除同主键旧文档后写入）" });
+      report.issues.push({
+        row: 0,
+        message: "未提供水位：本次按主键 upsert（删除同主键旧文档后写入）",
+      });
     }
-    const objectTypes = await listObjectTypes(token, networkId);
     const previousResources = new Map<string, string>();
     for (const item of listImportHistory()) {
       if (item.networkId !== networkId) continue;
       for (const obj of item.objects ?? []) {
-        if (obj.resourceId) previousResources.set(`${item.networkId}:${obj.objectTypeId}`, obj.resourceId);
+        if (obj.resourceId)
+          previousResources.set(
+            `${item.networkId}:${obj.objectTypeId}`,
+            obj.resourceId,
+          );
       }
     }
     for (const objectMapping of mapping.objects) {
@@ -1066,16 +1416,20 @@ async function runImport(
         const previousId = previousResources.get(key);
         const reuseResource = writeMode === "upsert" && Boolean(previousId);
         if (previousId && !reuseResource) {
-          await fetch(`${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(previousId as string)}`, {
-            method: "DELETE",
-            headers: { authorization: `Bearer ${token}` },
-          }).catch(() => undefined);
+          await fetch(
+            `${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(previousId as string)}`,
+            {
+              method: "DELETE",
+              headers: { authorization: `Bearer ${token}` },
+            },
+          ).catch(() => undefined);
         }
         let resource: { id?: string; name?: string };
         if (reuseResource) {
           resource = { id: previousId, name: previousId };
         } else {
-          const resourceName = `${networkId}_${objectMapping.objectTypeId}_import_${Date.now()}`.toLowerCase();
+          const resourceName =
+            `${networkId}_${objectMapping.objectTypeId}_import_${Date.now()}`.toLowerCase();
           resource = await createDatasetResource(
             token,
             resourceName,
@@ -1088,31 +1442,52 @@ async function runImport(
         entry.resourceName = resource.name ?? String(resource.id ?? "");
         if (!resource.id) throw new Error("创建数据资源失败：未返回资源 ID");
         if (writeMode === "upsert") {
-          const ids = docs.map((doc) => String(doc.id ?? "")).filter((id) => id.length > 0);
+          const ids = docs
+            .map((doc) => String(doc.id ?? ""))
+            .filter((id) => id.length > 0);
           await deleteDocumentsByKeys(token, resource.id, ids);
         }
         const concurrency = 4;
         for (let index = 0; index < docs.length; index += concurrency) {
           const chunk = docs.slice(index, index + concurrency);
-          const results = await Promise.allSettled(chunk.map((doc) => writeDocument(token, resource.id as string, doc)));
+          const results = await Promise.allSettled(
+            chunk.map((doc) =>
+              writeDocument(token, resource.id as string, doc),
+            ),
+          );
           results.forEach((result) => {
-            if (result.status === "fulfilled") entry.written += 1;
+            if (result.status === "fulfilled") {
+              entry.written += 1;
+            }
             else {
               entry.failed += 1;
               if (!entry.error) {
                 const reason = result.reason as unknown;
-                entry.error = reason instanceof Error ? reason.message : String(reason);
+                entry.error =
+                  reason instanceof Error ? reason.message : String(reason);
               }
             }
           });
         }
         if (writeMode === "upsert" && watermark) {
-          entry.watermark = computeObjectWatermark(docs, objectMapping, watermark.field);
+          entry.watermark = computeObjectWatermark(
+            docs,
+            objectMapping,
+            watermark.field,
+          );
         }
-        const target = objectTypes.find((item) => item.id === objectMapping.objectTypeId);
+        const target = objectTypes.find(
+          (item) => item.id === objectMapping.objectTypeId,
+        );
         if (target) {
           const full = await getObjectType(token, networkId, target.id);
-          await bindObjectType(token, networkId, full, resource, objectMapping.fields);
+          await bindObjectType(
+            token,
+            networkId,
+            full,
+            resource,
+            objectMapping.fields,
+          );
           entry.bound = true;
         }
       } catch (error) {
@@ -1127,14 +1502,23 @@ async function runImport(
       const values = report.objects
         .map((item) => item.watermark)
         .filter((item): item is string => Boolean(item));
-      report.watermark = { field: watermark.field, value: maxWatermark(values) || watermark.value };
+      report.watermark = {
+        field: watermark.field,
+        value: maxWatermark(values) || watermark.value,
+      };
     }
     if (report.ok) {
       const importedObjectTypeIds = new Set(
-        report.objects.filter((item) => item.bound).map((item) => item.objectTypeId),
+        report.objects
+          .filter((item) => item.bound)
+          .map((item) => item.objectTypeId),
       );
       if (importedObjectTypeIds.size > 0) {
-        report.relations = await collectReportRelations(token, networkId, importedObjectTypeIds).catch(() => []);
+        report.relations = await collectReportRelations(
+          token,
+          networkId,
+          importedObjectTypeIds,
+        ).catch(() => []);
       }
     }
     appendHistory(report);
@@ -1160,13 +1544,23 @@ export async function importDataset(
   const collected = await collectDatasetRecords(token, spaceId, dataset.id, {
     sheetName: options.sheetName,
   });
-  const sheetSuffix = options.sheetName ? `·工作表「${options.sheetName}」` : "";
-  return runImport(token, networkId, mapping, collected, {
-    datasetId: dataset.id + (options.sheetName ? "::" + options.sheetName : ""),
-    sourceLabel: `数据集「${dataset.name}」${sheetSuffix}`,
-    sourceKind: "dataset",
-    sourceName: options.sheetName || dataset.name,
-  }, options);
+  const sheetSuffix = options.sheetName
+    ? `·工作表「${options.sheetName}」`
+    : "";
+  return runImport(
+    token,
+    networkId,
+    mapping,
+    collected,
+    {
+      datasetId:
+        dataset.id + (options.sheetName ? "::" + options.sheetName : ""),
+      sourceLabel: `数据集「${dataset.name}」${sheetSuffix}`,
+      sourceKind: "dataset",
+      sourceName: options.sheetName || dataset.name,
+    },
+    options,
+  );
 }
 
 export async function importFileRecords(
@@ -1180,7 +1574,11 @@ export async function importFileRecords(
   const tables = await extractRecords(fileName, buffer, MAX_RECORDS);
   const first = tables
     .filter((table) => table.records.length > 0)
-    .sort((left, right) => right.headers.length - left.headers.length || right.records.length - left.records.length)[0];
+    .sort(
+      (left, right) =>
+        right.headers.length - left.headers.length ||
+        right.records.length - left.records.length,
+    )[0];
   if (!first) {
     const now = new Date();
     const report: ImportReport = {
@@ -1197,13 +1595,19 @@ export async function importFileRecords(
     appendHistory(report);
     return report;
   }
-  return runImport(token, networkId, mapping, first.records, {
-    sourceLabel: `文件「${fileName}」`,
-    sourceKind: "file",
-    sourceName: fileName,
-  }, options);
+  return runImport(
+    token,
+    networkId,
+    mapping,
+    first.records,
+    {
+      sourceLabel: `文件「${fileName}」`,
+      sourceKind: "file",
+      sourceName: fileName,
+    },
+    options,
+  );
 }
-
 
 type PlatformRelationType = {
   id?: string;
@@ -1229,7 +1633,9 @@ export type RelationMappingInfo = {
   targetProperty: string;
 };
 
-function toRelationMappingInfo(item: PlatformRelationType): RelationMappingInfo {
+function toRelationMappingInfo(
+  item: PlatformRelationType,
+): RelationMappingInfo {
   const rule = item.mapping_rules?.[0];
   return {
     id: String(item.id ?? ""),
@@ -1262,7 +1668,9 @@ export async function updateRelationMapping(
   const detailUrl = `${GATEWAY_BASE}/api/bkn-backend/v1/knowledge-networks/${encodeURIComponent(
     networkId,
   )}/relation-types/${encodeURIComponent(relationTypeId)}`;
-  const detail = await getJson<{ entries?: PlatformRelationType[] } | PlatformRelationType[]>(detailUrl, token);
+  const detail = await getJson<
+    { entries?: PlatformRelationType[] } | PlatformRelationType[]
+  >(detailUrl, token);
   const entry = Array.isArray(detail) ? detail[0] : detail.entries?.[0];
   if (!entry) throw new Error("关系类型不存在：" + relationTypeId);
   const payload: Record<string, unknown> = {
@@ -1287,7 +1695,9 @@ export async function updateRelationMapping(
   });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(`更新关系映射失败（HTTP ${res.status}）：${text.slice(0, 200)}`);
+    throw new Error(
+      `更新关系映射失败（HTTP ${res.status}）：${text.slice(0, 200)}`,
+    );
   }
   return toRelationMappingInfo({
     ...entry,
@@ -1315,7 +1725,9 @@ async function readRelationTypeDetail(
   const url = `${GATEWAY_BASE}/api/bkn-backend/v1/knowledge-networks/${encodeURIComponent(
     networkId,
   )}/relation-types/${encodeURIComponent(relationTypeId)}`;
-  const detail = await getJson<{ entries?: PlatformRelationType[] } | PlatformRelationType[]>(url, token);
+  const detail = await getJson<
+    { entries?: PlatformRelationType[] } | PlatformRelationType[]
+  >(url, token);
   const entry = Array.isArray(detail) ? detail[0] : detail.entries?.[0];
   if (!entry) throw new Error("关系类型不存在：" + relationTypeId);
   return entry;
@@ -1329,8 +1741,11 @@ async function ensureObjectTypeProperty(
 ): Promise<{ objectTypeName?: string } | null> {
   if (!objectTypeId || !propertyName) return null;
   const objectType = await getObjectType(token, networkId, objectTypeId);
-  const properties = Array.isArray(objectType.data_properties) ? [...objectType.data_properties] : [];
-  if (properties.some((property) => property.name === propertyName)) return null;
+  const properties = Array.isArray(objectType.data_properties)
+    ? [...objectType.data_properties]
+    : [];
+  if (properties.some((property) => property.name === propertyName))
+    return null;
   const nextProperties = [
     ...properties,
     { name: propertyName, display_name: propertyName, type: "string" },
@@ -1354,16 +1769,36 @@ export async function ensureRelationMapping(
   sourceProperty: string,
   targetProperty: string,
   options: { autoCreate?: boolean } = {},
-): Promise<{ mapping: RelationMappingInfo; createdProperties: CreatedRelationProperty[] }> {
+): Promise<{
+  mapping: RelationMappingInfo;
+  createdProperties: CreatedRelationProperty[];
+}> {
   const entry = await readRelationTypeDetail(token, networkId, relationTypeId);
   const createdProperties: CreatedRelationProperty[] = [];
   if (options.autoCreate !== false) {
-    const required: Array<{ side: "source" | "target"; objectTypeId?: string; propertyName: string }> = [
-      { side: "source", objectTypeId: entry.source_object_type_id, propertyName: sourceProperty },
-      { side: "target", objectTypeId: entry.target_object_type_id, propertyName: targetProperty },
+    const required: Array<{
+      side: "source" | "target";
+      objectTypeId?: string;
+      propertyName: string;
+    }> = [
+      {
+        side: "source",
+        objectTypeId: entry.source_object_type_id,
+        propertyName: sourceProperty,
+      },
+      {
+        side: "target",
+        objectTypeId: entry.target_object_type_id,
+        propertyName: targetProperty,
+      },
     ];
     for (const item of required) {
-      const created = await ensureObjectTypeProperty(token, networkId, item.objectTypeId, item.propertyName);
+      const created = await ensureObjectTypeProperty(
+        token,
+        networkId,
+        item.objectTypeId,
+        item.propertyName,
+      );
       if (created) {
         createdProperties.push({
           objectTypeId: item.objectTypeId ?? "",
@@ -1374,21 +1809,36 @@ export async function ensureRelationMapping(
       }
     }
   }
-  const mapping = await updateRelationMapping(token, networkId, relationTypeId, sourceProperty, targetProperty);
+  const mapping = await updateRelationMapping(
+    token,
+    networkId,
+    relationTypeId,
+    sourceProperty,
+    targetProperty,
+  );
   return { mapping, createdProperties };
 }
 
-async function listRelationTypes(token: string, networkId: string): Promise<PlatformRelationType[]> {
+async function listRelationTypes(
+  token: string,
+  networkId: string,
+): Promise<PlatformRelationType[]> {
   const url = `${GATEWAY_BASE}/api/bkn-backend/v1/knowledge-networks/${encodeURIComponent(
     networkId,
   )}/relation-types?limit=200&offset=0`;
-  const data = await getJson<{ entries?: PlatformRelationType[] } | PlatformRelationType[]>(url, token);
+  const data = await getJson<
+    { entries?: PlatformRelationType[] } | PlatformRelationType[]
+  >(url, token);
   if (Array.isArray(data)) return data;
   return data.entries ?? [];
 }
 
 type SubgraphPath = {
-  relations?: Array<{ relation_type_id?: string; source_object_id?: string; target_object_id?: string }>;
+  relations?: Array<{
+    relation_type_id?: string;
+    source_object_id?: string;
+    target_object_id?: string;
+  }>;
 };
 
 async function queryRelationEdges(
@@ -1424,7 +1874,9 @@ async function queryRelationEdges(
     const samples: RelationEdgeSample[] = [];
     let edgeCount = 0;
     for (const path of data.relation_paths ?? []) {
-      const edge = (path.relations ?? []).find((item) => item.relation_type_id === relation.id);
+      const edge = (path.relations ?? []).find(
+        (item) => item.relation_type_id === relation.id,
+      );
       if (!edge) continue;
       edgeCount += 1;
       if (samples.length < 3) {
@@ -1459,7 +1911,10 @@ async function queryRelationEdgesWithRetry(
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
-async function listBoundObjectTypeIds(token: string, networkId: string): Promise<Set<string>> {
+async function listBoundObjectTypeIds(
+  token: string,
+  networkId: string,
+): Promise<Set<string>> {
   const bound = new Set<string>();
   try {
     const data = await getJson<{ entries?: Array<Record<string, unknown>> }>(
@@ -1467,7 +1922,8 @@ async function listBoundObjectTypeIds(token: string, networkId: string): Promise
       token,
     );
     for (const item of Array.isArray(data.entries) ? data.entries : []) {
-      const dataSource = item.data_source as Record<string, unknown> | null | undefined;
+      const dataSource = item.data_source as
+        Record<string, unknown> | null | undefined;
       if (dataSource && String(dataSource.id ?? "").trim()) {
         bound.add(String(item.id ?? ""));
       }
@@ -1485,7 +1941,8 @@ async function collectReportRelations(
 ): Promise<ReportRelation[]> {
   const relationTypes = await listRelationTypes(token, networkId);
   const boundObjectTypeIds = await listBoundObjectTypeIds(token, networkId);
-  for (const objectTypeId of boundObjectTypeIds) importedObjectTypeIds.add(objectTypeId);
+  for (const objectTypeId of boundObjectTypeIds)
+    importedObjectTypeIds.add(objectTypeId);
   const relevant = relationTypes.filter(
     (item) =>
       item.id &&
@@ -1505,7 +1962,11 @@ async function collectReportRelations(
       samples: [],
     };
     try {
-      const { edgeCount, samples } = await queryRelationEdgesWithRetry(token, networkId, relation);
+      const { edgeCount, samples } = await queryRelationEdgesWithRetry(
+        token,
+        networkId,
+        relation,
+      );
       base.edgeCount = edgeCount;
       base.samples = samples;
       if (edgeCount === 0) {
@@ -1534,7 +1995,11 @@ function appendHistory(report: ImportReport): void {
     mkdirSync(dirname(HISTORY_PATH), { recursive: true });
     const items = readHistoryFile();
     items.unshift(report);
-    writeFileSync(HISTORY_PATH, JSON.stringify(items.slice(0, 200), null, 2), "utf8");
+    writeFileSync(
+      HISTORY_PATH,
+      JSON.stringify(items.slice(0, 200), null, 2),
+      "utf8",
+    );
   } catch {
     // 历史文件写失败不影响导入结果
   }
@@ -1565,27 +2030,37 @@ export type ConnectionTable = {
 
 const VEGA_BASE = `${GATEWAY_BASE}/api/vega-backend/v1`;
 
-export async function listDataConnections(token: string): Promise<DataConnection[]> {
+export async function listDataConnections(
+  token: string,
+): Promise<DataConnection[]> {
   const data = await getJson<{ entries?: Array<Record<string, unknown>> }>(
     `${VEGA_BASE}/catalogs?limit=100&offset=0`,
     token,
   );
   const entries = Array.isArray(data.entries) ? data.entries : [];
   return entries
-    .filter((item) => typeof item.connector_type === "string" && item.connector_type.trim() !== "")
+    .filter(
+      (item) =>
+        typeof item.connector_type === "string" &&
+        item.connector_type.trim() !== "",
+    )
     .map((item) => {
       const config = (item.connector_config ?? {}) as Record<string, unknown>;
       return {
         id: String(item.id ?? ""),
         name: String(item.name ?? item.id ?? ""),
         connectorType: String(item.connector_type ?? ""),
-        database: typeof config.database === "string" ? config.database : undefined,
+        database:
+          typeof config.database === "string" ? config.database : undefined,
       };
     })
     .filter((item) => item.id);
 }
 
-export async function listConnectionTables(token: string, catalogId: string): Promise<ConnectionTable[]> {
+export async function listConnectionTables(
+  token: string,
+  catalogId: string,
+): Promise<ConnectionTable[]> {
   const data = await getJson<{ entries?: Array<Record<string, unknown>> }>(
     `${VEGA_BASE}/resources?catalog_id=${encodeURIComponent(catalogId)}&limit=200&offset=0`,
     token,
@@ -1594,7 +2069,11 @@ export async function listConnectionTables(token: string, catalogId: string): Pr
   return entries
     .filter((item) => {
       const category = String(item.category ?? "");
-      return category === "table" || category === "logical_view" || category === "view";
+      return (
+        category === "table" ||
+        category === "logical_view" ||
+        category === "view"
+      );
     })
     .map((item) => ({
       id: String(item.id ?? ""),
@@ -1635,7 +2114,8 @@ async function runRawQuery(
   return {
     columns: Array.isArray(payload.columns) ? payload.columns : [],
     entries: Array.isArray(payload.entries) ? payload.entries : [],
-    totalCount: typeof payload.total_count === "number" ? payload.total_count : undefined,
+    totalCount:
+      typeof payload.total_count === "number" ? payload.total_count : undefined,
   };
 }
 
@@ -1643,8 +2123,15 @@ function tablePlaceholder(resourceId: string): string {
   return `{{${resourceId}}}`;
 }
 
-export async function countTableRows(token: string, resourceId: string): Promise<number | undefined> {
-  const result = await runRawQuery(token, `SELECT COUNT(*) AS cnt FROM ${tablePlaceholder(resourceId)}`, 1);
+export async function countTableRows(
+  token: string,
+  resourceId: string,
+): Promise<number | undefined> {
+  const result = await runRawQuery(
+    token,
+    `SELECT COUNT(*) AS cnt FROM ${tablePlaceholder(resourceId)}`,
+    1,
+  );
   const first = result.entries[0];
   if (!first) return undefined;
   const value = first.cnt ?? first.CNT ?? Object.values(first)[0];
@@ -1681,6 +2168,7 @@ export async function previewTable(
   catalogId: string,
   resourceId: string,
   tableName: string,
+  mapping?: ImportMapping,
 ): Promise<{
   tableName: string;
   rows: number;
@@ -1714,15 +2202,18 @@ export async function previewTable(
     fields: profileRecords(rows),
   };
   const suggestion = await suggestMappingByProfile(token, networkId, profile);
-  const transformed = transformRecords(rows.slice(0, 50), suggestion.mapping);
+  const resolvedMapping =
+    mapping && mapping.objects.length > 0 ? mapping : suggestion.mapping;
+  const transformed = transformRecords(rows.slice(0, 50), resolvedMapping);
   return {
     tableName,
     rows: total,
     sampleRows: rows.slice(0, 20),
     profile,
-    mapping: suggestion.mapping,
+    mapping: resolvedMapping,
     objectTypes: suggestion.objectTypes,
-    warnings: suggestion.warnings,
+    warnings:
+      resolvedMapping === suggestion.mapping ? suggestion.warnings : [],
     stats: transformed.stats,
     documents: transformed.documents,
     issues: transformed.issues,
@@ -1739,12 +2230,19 @@ export async function importTableRecords(
   options: ImportOptions = {},
 ): Promise<ImportReport> {
   const rows = await fetchTableRows(token, resourceId);
-  return runImport(token, networkId, mapping, rows, {
-    datasetId: `${catalogId}:${tableName}`,
-    sourceLabel: `数据库表 ${tableName}`,
-    sourceKind: "table",
-    sourceName: tableName,
-  }, options);
+  return runImport(
+    token,
+    networkId,
+    mapping,
+    rows,
+    {
+      datasetId: `${catalogId}:${tableName}`,
+      sourceLabel: `数据库表 ${tableName}`,
+      sourceKind: "table",
+      sourceName: tableName,
+    },
+    options,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1804,7 +2302,10 @@ export type NetworkProvenance = {
   relations: ProvenanceRelation[];
 };
 
-async function resolveResourceName(token: string, resourceId: string): Promise<string> {
+async function resolveResourceName(
+  token: string,
+  resourceId: string,
+): Promise<string> {
   try {
     const payload = await getJson<{ entry?: { name?: string }; name?: string }>(
       token,
@@ -1822,7 +2323,9 @@ export async function buildNetworkProvenance(
   networkId: string,
 ): Promise<NetworkProvenance> {
   const objectTypes = await listObjectTypes(token, networkId);
-  const history = listImportHistory().filter((item) => item.networkId === networkId);
+  const history = listImportHistory().filter(
+    (item) => item.networkId === networkId,
+  );
   const latestByObjectType = new Map<string, ImportReport>();
   for (const item of history) {
     for (const obj of item.objects ?? []) {
@@ -1832,48 +2335,56 @@ export async function buildNetworkProvenance(
   }
   const objects: ProvenanceObject[] = await Promise.all(
     objectTypes.map(async (objectType) => {
-    const latest = latestByObjectType.get(`${networkId}:${objectType.id}`);
-    const summary = latest?.mappingSummary?.find((item) => item.objectTypeId === objectType.id);
-    const objectReport = latest?.objects?.find((item) => item.objectTypeId === objectType.id);
-    const dataSource = objectType.data_source;
-    const resourceId =
-      dataSource?.type === "resource" && dataSource.id ? dataSource.id : objectReport?.resourceId;
-    const historicalName =
-      objectReport?.resourceName && objectReport.resourceName !== resourceId
-        ? objectReport.resourceName
-        : "";
-    const resourceName =
-      dataSource?.type === "resource" && dataSource.name
-        ? dataSource.name
-        : historicalName ||
-          (resourceId ? (await resolveResourceName(token, resourceId)) || resourceId : "");
-    const fields: ProvenanceField[] =
-      summary?.fields.map((field) => ({
-        propertyName: field.propertyName,
-        sourceColumn: field.sourceColumn,
-        type: field.type,
-        mapped: true,
-      })) ??
-      (objectType.data_properties ?? []).map((property) => ({
-        propertyName: property.name,
-        sourceColumn: property.mapped_field?.name,
-        type: property.type,
-        mapped: Boolean(property.mapped_field?.name),
-      }));
-    return {
-      objectTypeId: objectType.id,
-      objectTypeName: objectType.name ?? objectType.id,
-      resourceId,
-      resourceName,
-      bound: Boolean(resourceId),
-      sourceLabel: latest?.sourceLabel,
-      sourceKind: latest?.sourceKind,
-      sourceName: latest?.sourceName,
-      importedAt: latest?.finishedAt,
-      writeMode: latest?.writeMode,
-      written: objectReport?.written,
-      fields,
-    };
+      const latest = latestByObjectType.get(`${networkId}:${objectType.id}`);
+      const summary = latest?.mappingSummary?.find(
+        (item) => item.objectTypeId === objectType.id,
+      );
+      const objectReport = latest?.objects?.find(
+        (item) => item.objectTypeId === objectType.id,
+      );
+      const dataSource = objectType.data_source;
+      const resourceId =
+        dataSource?.type === "resource" && dataSource.id
+          ? dataSource.id
+          : objectReport?.resourceId;
+      const historicalName =
+        objectReport?.resourceName && objectReport.resourceName !== resourceId
+          ? objectReport.resourceName
+          : "";
+      const resourceName =
+        dataSource?.type === "resource" && dataSource.name
+          ? dataSource.name
+          : historicalName ||
+            (resourceId
+              ? (await resolveResourceName(token, resourceId)) || resourceId
+              : "");
+      const fields: ProvenanceField[] =
+        summary?.fields.map((field) => ({
+          propertyName: field.propertyName,
+          sourceColumn: field.sourceColumn,
+          type: field.type,
+          mapped: true,
+        })) ??
+        (objectType.data_properties ?? []).map((property) => ({
+          propertyName: property.name,
+          sourceColumn: property.mapped_field?.name,
+          type: property.type,
+          mapped: Boolean(property.mapped_field?.name),
+        }));
+      return {
+        objectTypeId: objectType.id,
+        objectTypeName: objectType.name ?? objectType.id,
+        resourceId,
+        resourceName,
+        bound: Boolean(resourceId),
+        sourceLabel: latest?.sourceLabel,
+        sourceKind: latest?.sourceKind,
+        sourceName: latest?.sourceName,
+        importedAt: latest?.finishedAt,
+        writeMode: latest?.writeMode,
+        written: objectReport?.written,
+        fields,
+      };
     }),
   );
   const batches: ProvenanceBatch[] = history.slice(0, 20).map((item) => ({
@@ -1883,8 +2394,14 @@ export async function buildNetworkProvenance(
     writeMode: item.writeMode,
     finishedAt: item.finishedAt,
     elapsedMs: item.elapsedMs,
-    written: (item.objects ?? []).reduce((sum, obj) => sum + (obj.written ?? 0), 0),
-    failed: (item.objects ?? []).reduce((sum, obj) => sum + (obj.failed ?? 0), 0),
+    written: (item.objects ?? []).reduce(
+      (sum, obj) => sum + (obj.written ?? 0),
+      0,
+    ),
+    failed: (item.objects ?? []).reduce(
+      (sum, obj) => sum + (obj.failed ?? 0),
+      0,
+    ),
     objects: (item.objects ?? []).map((obj) => ({
       objectTypeName: obj.objectTypeName,
       written: obj.written ?? 0,
@@ -1895,7 +2412,9 @@ export async function buildNetworkProvenance(
       edgeCount: relation.edgeCount,
     })),
   }));
-  const relationMappings = await listRelationMappings(token, networkId).catch(() => [] as RelationMappingInfo[]);
+  const relationMappings = await listRelationMappings(token, networkId).catch(
+    () => [] as RelationMappingInfo[],
+  );
   const latestEdges = new Map<string, number>();
   for (const item of history) {
     for (const relation of item.relations ?? []) {
@@ -1913,5 +2432,11 @@ export async function buildNetworkProvenance(
     targetProperty: item.targetProperty,
     edgeCount: latestEdges.get(item.id),
   }));
-  return { networkId, generatedAt: new Date().toISOString(), objects, batches, relations };
+  return {
+    networkId,
+    generatedAt: new Date().toISOString(),
+    objects,
+    batches,
+    relations,
+  };
 }

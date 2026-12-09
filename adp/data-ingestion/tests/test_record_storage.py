@@ -15,6 +15,8 @@ from app.models import Base, Dataset, DatasetRecord
 from app.record_storage import (
     backfill_dedicated_record_keys,
     count_dedicated_records,
+    dedicated_record_identity,
+    dedicated_record_snapshot,
     drop_dedicated_table,
     ensure_dataset_table,
     insert_dedicated_records,
@@ -25,6 +27,16 @@ from app.record_storage import (
 
 
 class DedicatedRecordStorageTest(unittest.TestCase):
+    def test_missing_dedicated_table_counts_as_zero(self) -> None:
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        try:
+            self.assertEqual(
+                count_dedicated_records(engine, "di_records_missing_guard"),
+                0,
+            )
+        finally:
+            engine.dispose()
+
     def test_dedicated_table_stores_and_pages_records(self) -> None:
         engine = create_engine("sqlite+pysqlite:///:memory:")
         dataset = Dataset(
@@ -61,6 +73,21 @@ class DedicatedRecordStorageTest(unittest.TestCase):
             ],
         )
         self.assertEqual(count_dedicated_records(engine, table_name), 2)
+        self.assertEqual(
+            dedicated_record_identity(engine, table_name, "record-1"),
+            {
+                "id": "record-1",
+                "fingerprint": "fp-1",
+                "record_key": "",
+            },
+        )
+        self.assertIsNone(
+            dedicated_record_identity(engine, table_name, "missing-record")
+        )
+        self.assertEqual(
+            dedicated_record_snapshot(engine, table_name, "record-1")["payload"],
+            {"station": "A1", "value": 22.4},
+        )
         inserted_again = insert_dedicated_records(
             engine,
             table_name,
@@ -129,6 +156,47 @@ class DedicatedRecordStorageTest(unittest.TestCase):
                 ).count(),
                 0,
             )
+
+    def test_pages_dedicated_records_for_one_ingestion_run(self) -> None:
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        dataset = Dataset(
+            id="runfilterdataset",
+            name="Run filter dataset",
+            slug="run-filter-dataset",
+        )
+        table_name = ensure_dataset_table(engine, dataset)
+        created_at = datetime(2026, 12, 3, 10, 0, tzinfo=UTC)
+        insert_dedicated_records(
+            engine,
+            table_name,
+            [
+                {
+                    "id": f"record-{run_id}",
+                    "run_id": run_id,
+                    "fingerprint": f"fp-{run_id}",
+                    "record_key": "",
+                    "data_type": "image",
+                    "asset_path": f"raw/{run_id}.png",
+                    "row_index": 0,
+                    "payload": {"filename": f"{run_id}.png"},
+                    "created_at": created_at,
+                }
+                for run_id in ("run-a", "run-b")
+            ],
+        )
+
+        total, items = page_dedicated_records(
+            engine,
+            table_name,
+            page=1,
+            page_size=20,
+            query="",
+            run_id="run-b",
+        )
+
+        self.assertEqual(total, 1)
+        self.assertEqual(items[0]["run_id"], "run-b")
+        drop_dedicated_table(engine, table_name)
 
     def test_dedicated_upsert_updates_record_by_business_key(self) -> None:
         engine = create_engine("sqlite+pysqlite:///:memory:")

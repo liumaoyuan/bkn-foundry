@@ -13,18 +13,22 @@ import (
 	"testing"
 )
 
-func TestSourceReadForbiddenError(t *testing.T) {
-	cause := errors.New("database permission details")
-	err := fmt.Errorf("execute query: %w", NewSourceReadForbiddenError(cause))
-	var forbidden *SourceReadForbiddenError
+func TestSourceForbiddenError(t *testing.T) {
+	cause := errors.New("Access denied for user 'app'@'10.0.0.1' to table 'orders'")
+	err := fmt.Errorf("execute query: %w",
+		NewSourceForbiddenError("read privilege denied (source error 1142)", cause))
+	var forbidden *SourceForbiddenError
 	if !errors.As(err, &forbidden) || !errors.Is(err, cause) {
 		t.Fatalf("wrapped source permission error lost its type or cause: %v", err)
 	}
-	if !strings.Contains(err.Error(), cause.Error()) {
-		t.Fatalf("source permission error lost database diagnostics: %v", err)
+	if forbidden.Detail != "read privilege denied (source error 1142)" {
+		t.Fatalf("source permission detail = %q", forbidden.Detail)
 	}
-	if got := NewSourceReadForbiddenError(nil).Error(); got != "source read forbidden" {
-		t.Fatalf("source permission error without cause = %q", got)
+	if strings.Contains(err.Error(), cause.Error()) {
+		t.Fatalf("source permission error exposes driver diagnostics: %v", err)
+	}
+	if got := NewSourceForbiddenError("", nil).Error(); got != "source forbidden" {
+		t.Fatalf("source permission error without detail = %q", got)
 	}
 }
 

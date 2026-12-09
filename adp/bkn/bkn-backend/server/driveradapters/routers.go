@@ -38,6 +38,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/object_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/relation_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/risk_type"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/rule"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/value_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/version"
 )
@@ -61,6 +62,8 @@ type restHandler struct {
 	ots                     interfaces.ObjectTypeService
 	rts                     interfaces.RelationTypeService
 	rtsRisk                 interfaces.RiskTypeService
+	rules                   interfaces.RuleService
+	ruleTriggers            interfaces.RuleTriggerService
 	vts                     interfaces.ValueTypeService
 	oms                     interfaces.ObjectMetricServiceV1
 	bs                      interfaces.BKNService
@@ -101,6 +104,8 @@ func NewRestHandler(appSetting *common.AppSetting, recorder operationAuditRecord
 		ots:                     object_type.NewObjectTypeService(appSetting),
 		rts:                     relation_type.NewRelationTypeService(appSetting),
 		rtsRisk:                 risk_type.NewRiskTypeService(appSetting),
+		rules:                   rule.NewRuleService(appSetting),
+		ruleTriggers:            rule.NewRuleTriggerService(appSetting),
 		vts:                     value_type.NewValueTypeService(appSetting),
 		bs:                      bkn.NewBKNService(appSetting),
 		projectionGrantVerifier: projectionVerifier,
@@ -195,6 +200,18 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 		apiV1.GET("/knowledge-networks/:kn_id/risk-types", r.ListRiskTypesByEx)
 		apiV1.GET("/knowledge-networks/:kn_id/risk-types/:rt_ids", r.GetRiskTypesByEx)
 
+		// Rules. The path uses the plural rule_ids parameter but single-rule endpoints accept one
+		// ID only, mirroring the object-types convention.
+		apiV1.POST("/knowledge-networks/:kn_id/rules", r.verifyJsonContentType(), r.CreateRulesByEx)
+		apiV1.GET("/knowledge-networks/:kn_id/rules", r.ListRulesByEx)
+		apiV1.PUT("/knowledge-networks/:kn_id/rules/:rule_ids", r.verifyJsonContentType(), r.UpdateRuleByEx)
+		apiV1.DELETE("/knowledge-networks/:kn_id/rules/:rule_ids", r.DeleteRules)
+		apiV1.GET("/knowledge-networks/:kn_id/rules/:rule_ids", r.GetRulesByEx)
+		apiV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/run", r.RunRuleByEx)
+		apiV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/execute", r.ExecuteRuleByEx)
+		// Rule run logs record the executions that instance writes triggered automatically.
+		apiV1.GET("/knowledge-networks/:kn_id/rule-run-logs", r.ListRuleRunLogsByEx)
+
 		// Value types.
 		apiV1.POST("/knowledge-networks/:kn_id/value-types", r.verifyJsonContentType(), r.CreateValueTypesByEx)
 		apiV1.GET("/knowledge-networks/:kn_id/value-types", r.ListValueTypesByEx)
@@ -245,6 +262,17 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 	bknApiInV1.POST("/knowledge-networks/:kn_id/proxy-account/deletion/finalize", r.FinalizeKNProxyDeletion)
 	bknApiInV1.POST("/proxy-accounts/reconcile", r.ReconcileKNProxies)
 	bknApiInV1.GET("/authorization-resources", r.ListAuthorizationResources)
+	// Rules are read and tested through internal callers only; the rule tools of the MCP service
+	// are their only consumers.
+	bknApiInV1.GET("/knowledge-networks/:kn_id/rules", r.ListRulesByIn)
+	bknApiInV1.GET("/knowledge-networks/:kn_id/rules/:rule_ids", r.GetRulesByIn)
+	bknApiInV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/run", r.RunRuleByIn)
+	bknApiInV1.POST("/knowledge-networks/:kn_id/rules/:rule_ids/execute", r.ExecuteRuleByIn)
+	// Instance writes are called by the MCP service only: they need both modify permission on
+	// the object type and data_write on the resource behind it. They are never exposed externally.
+	bknApiInV1.POST("/knowledge-networks/:kn_id/object-types/:ot_id/instances", r.verifyJsonContentType(), r.CreateObjectInstanceByIn)
+	bknApiInV1.PATCH("/knowledge-networks/:kn_id/object-types/:ot_id/instances", r.verifyJsonContentType(), r.UpdateObjectInstancePropertiesByIn)
+	bknApiInV1.DELETE("/knowledge-networks/:kn_id/object-types/:ot_id/instances", r.verifyJsonContentType(), r.DeleteObjectInstanceByIn)
 
 	for _, apiInV1 := range []*gin.RouterGroup{bknApiInV1, otlApiInV1} {
 		// Knowledge networks.

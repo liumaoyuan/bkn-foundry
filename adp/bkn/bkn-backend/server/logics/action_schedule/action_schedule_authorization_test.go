@@ -28,6 +28,11 @@ func (s *actionExecutionAccessStub) CheckActionExecution(_ context.Context,
 	return s.checkErr
 }
 
+func (s *actionExecutionAccessStub) ExecuteAction(_ context.Context,
+	_ interfaces.ActionExecutionRequest) (*interfaces.ActionExecutionResult, error) {
+	return &interfaces.ActionExecutionResult{}, nil
+}
+
 func actionScheduleAuthorizationTestService(t *testing.T) (*actionScheduleService,
 	*bmock.MockActionScheduleAccess, *bmock.MockActionTypeAccess, *actionExecutionAccessStub) {
 	t.Helper()

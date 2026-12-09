@@ -22,7 +22,7 @@ from .config import DEDICATED_RECORD_THRESHOLD
 from .models import Dataset, DatasetRecord, new_id
 
 
-_TABLE_NAME = re.compile(r"^di_records_[a-zA-Z0-9_]+$")
+_TABLE_NAME = re.compile(r"^di_(?:records|excel|table)_[a-zA-Z0-9_]+$")
 _LOOKUP_CHUNK_SIZE = 500
 _T = TypeVar("_T")
 
@@ -778,6 +778,10 @@ def backfill_dedicated_record_keys(
 
 
 def count_dedicated_records(engine: Engine, table_name: str) -> int:
+    if not table_name:
+        return 0
+    if not inspect(engine).has_table(table_name):
+        return 0
     with engine.connect() as connection:
         return int(
             connection.scalar(
@@ -818,6 +822,68 @@ def sample_dedicated_records(
             }
             for row in rows
         ]
+
+
+def dedicated_record_identity(
+    engine: Engine,
+    table_name: str,
+    record_id: str,
+) -> dict[str, str] | None:
+    """Return the fields needed to validate one mount's source record."""
+    with engine.connect() as connection:
+        row = connection.execute(
+            text(
+                f"SELECT id, fingerprint, record_key "
+                f"FROM {_quote_table(table_name, engine)} WHERE id = :record_id"
+            ),
+            {"record_id": record_id},
+        ).mappings().first()
+    if row is None:
+        return None
+    return {
+        "id": str(row["id"]),
+        "fingerprint": str(row["fingerprint"] or ""),
+        "record_key": str(row["record_key"] or ""),
+    }
+
+
+def dedicated_record_snapshot(
+    engine: Engine,
+    table_name: str,
+    record_id: str,
+) -> dict[str, Any] | None:
+    """Return authoritative source fields for a mount relation."""
+    with engine.connect() as connection:
+        row = connection.execute(
+            text(
+                f"SELECT id, run_id, fingerprint, record_key, data_type, "
+                f"asset_path, source_id, source_object, source_locator, payload "
+                f"FROM {_quote_table(table_name, engine)} WHERE id = :record_id"
+            ),
+            {"record_id": record_id},
+        ).mappings().first()
+    if row is None:
+        return None
+    return {
+        "id": str(row["id"]),
+        "run_id": str(row["run_id"]),
+        "fingerprint": str(row["fingerprint"] or ""),
+        "record_key": str(row["record_key"] or ""),
+        "data_type": str(row["data_type"] or ""),
+        "asset_path": str(row["asset_path"] or ""),
+        "source_id": row["source_id"],
+        "source_object": str(row["source_object"] or ""),
+        "source_locator": (
+            json.loads(row["source_locator"])
+            if isinstance(row["source_locator"], str)
+            else row["source_locator"] or {}
+        ),
+        "payload": (
+            json.loads(row["payload"])
+            if isinstance(row["payload"], str)
+            else row["payload"] or {}
+        ),
+    }
 
 
 def iter_dedicated_payloads(
@@ -910,17 +976,22 @@ def page_dedicated_records(
     page: int,
     page_size: int,
     query: str,
+    run_id: str = "",
 ) -> tuple[int, list[dict[str, Any]]]:
-    where = ""
+    conditions: list[str] = []
     params: dict[str, Any] = {}
     if query.strip():
         payload_text_type = (
             "TEXT" if engine.dialect.name == "postgresql" else "CHAR"
         )
-        where = (
-            f" WHERE LOWER(CAST(payload AS {payload_text_type})) LIKE :query "
+        conditions.append(
+            f"LOWER(CAST(payload AS {payload_text_type})) LIKE :query"
         )
         params["query"] = f"%{query.strip().lower()}%"
+    if run_id.strip():
+        conditions.append("run_id = :run_id")
+        params["run_id"] = run_id.strip()
+    where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
     quoted = _quote_table(table_name, engine)
     with engine.connect() as connection:
         total = int(

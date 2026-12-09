@@ -10,11 +10,11 @@
 package mock_interfaces
 
 import (
-	condition "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common/condition"
-	interfaces "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	context "context"
 	reflect "reflect"
 
+	condition "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common/condition"
+	interfaces "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	gomock "go.uber.org/mock/gomock"
 )
 

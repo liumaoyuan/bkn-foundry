@@ -122,6 +122,8 @@ func (cbs *capabilityBindingService) backfillFunctions(ctx context.Context,
 			binding.MetadataType = tool.BoxMetadataType
 			if withDetail {
 				binding.Description = tool.Description
+				binding.InputParameters = tool.InputParameters
+				binding.OutputParameters = tool.OutputParameters
 			}
 			binding.Status = tool.Status
 		}

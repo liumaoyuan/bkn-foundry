@@ -7,7 +7,7 @@
 
 import type { IrActionType, IrRiskType } from "./types/ir.js";
 
-export type SchemaDialect = "mysql" | "postgres" | "oracle" | "mssql" | "unknown";
+export type SchemaDialect = "mysql" | "postgres" | "oracle" | "mssql" | "dameng" | "hana" | "unknown";
 
 export type SchemaColumn = {
   name: string;

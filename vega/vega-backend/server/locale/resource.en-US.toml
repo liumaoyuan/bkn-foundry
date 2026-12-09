@@ -63,6 +63,11 @@ Description = "The data source account cannot read this resource"
 Solution = "Check the connection's schema scope or grant SELECT on the source table"
 ErrorLink = ""
 
+[VegaBackend.Resource.SourceWriteForbidden]
+Description = "The data source account cannot write to this resource"
+Solution = "Grant INSERT, UPDATE, or DELETE on the source table"
+ErrorLink = ""
+
 [VegaBackend.Resource.NameExists]
 Description = "Resource name already exists in catalog"
 Solution = "Please use a different name"
@@ -161,4 +166,29 @@ ErrorLink = ""
 [VegaBackend.Resource.QueryValueExceedsKeywordLimit]
 Description = "The query value exceeds the maximum indexed keyword length"
 Solution = "Use a shorter value or explicitly query the original data when available."
+ErrorLink = ""
+
+[VegaBackend.Resource.RowWrite.InvalidPayload]
+Description = "Invalid table row write request"
+Solution = "Provide the complete primary key and declared fields; the patch must not contain primary key fields"
+ErrorLink = ""
+
+[VegaBackend.Resource.RowWrite.PrimaryKeyUnavailable]
+Description = "The table has no usable primary key metadata"
+Solution = "Run discovery and configure primary key fields for the resource before writing rows"
+ErrorLink = ""
+
+[VegaBackend.Resource.RowWrite.UnsupportedConnector]
+Description = "The data source connector does not support row writes"
+Solution = "Use a connector that supports row writes (currently MariaDB/MySQL), or switch to a dataset resource"
+ErrorLink = ""
+
+[VegaBackend.Resource.RowNotFound]
+Description = "The target row does not exist"
+Solution = "Check that the primary key values select one row in the source table"
+ErrorLink = ""
+
+[VegaBackend.Resource.RowConflict]
+Description = "The target row conflicts with the request"
+Solution = "The primary key matched multiple rows, or the current value differs from the expected value; reload and retry"
 ErrorLink = ""

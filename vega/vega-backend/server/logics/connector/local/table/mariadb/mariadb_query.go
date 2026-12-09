@@ -379,13 +379,14 @@ func (c *MariaDBConnector) scanQueryRows(rows *sql.Rows, binaryContentColumns ma
 	return result, nil
 }
 
-// mariadbQueryError identifies unknown-column errors while preserving the driver cause.
+// mariadbQueryError classifies unknown-column and privilege refusals while
+// preserving the driver cause.
 func mariadbQueryError(err error) error {
 	var driverErr *mysql.MySQLError
 	if errors.As(err, &driverErr) && driverErr.Number == 1054 {
 		return interfaces.NewSourceQueryInvalidParameterError(interfaces.SourceQueryInvalidParameterUnknownColumn, err)
 	}
-	return err
+	return sourceForbiddenError("read", err)
 }
 
 // buildHavingCondition binds values to a validated aggregate expression or alias.

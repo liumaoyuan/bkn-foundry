@@ -10,7 +10,8 @@ from typing import Any
 import httpx
 from sqlalchemy.engine import make_url
 
-from .models import DataSpace
+from .config import CATALOG_DISCOVERY_WAIT_SECONDS
+from .models import DataSpace, SPACE_TABLE_NAMES
 from .secret_store import decrypt_secret
 
 
@@ -36,6 +37,7 @@ def _database_connection(space: DataSpace) -> dict[str, Any]:
     return {
         "connector_config": {
             "database": database_name,
+            "databases": [database_name],
             "host": host,
             "password": parsed.password or "",
             "port": parsed.port or 3306,
@@ -333,21 +335,52 @@ async def sync_space_catalog(
                 raise CatalogSyncError("Vega 未返回新建目录 ID")
         else:
             catalog_id = str(existing.get("id") or "").strip()
-
+            await _refresh_managed_catalog(
+                client,
+                existing,
+                connection,
+                space,
+            )
         discovery_started = False
+        discovery_task_id = ""
         try:
-            await _json_response(
+            discovery_payload = await _json_response(
                 await client.post(
                     f"/api/vega-backend/v1/catalogs/{catalog_id}/discover",
-                    params={"wait": "false"},
                     json={"strategy": "full_sync"},
                 )
             )
             discovery_started = True
+            if isinstance(discovery_payload, dict):
+                discovery_task_id = str(
+                    discovery_payload.get("id") or ""
+                ).strip()
         except CatalogSyncError:
             # The catalog binding is still useful when a transient discovery
             # failure occurs; ingestion completion will retry the sync.
             discovery_started = False
+
+        discovery_completed = False
+        if discovery_started:
+            discovery_completed = await _wait_for_discovery(
+                client,
+                discovery_task_id,
+            )
+        reconciliation = {
+            "disabled_internal": 0,
+            "disabled_stale": 0,
+            "disabled_total": 0,
+        }
+        reconciliation_error = ""
+        if discovery_started:
+            try:
+                reconciliation = await _reconcile_catalog_resources(
+                    client,
+                    catalog_id,
+                    reconcile_stale=discovery_completed,
+                )
+            except CatalogSyncError as error:
+                reconciliation_error = str(error)
 
         resource_id = (
             await _find_catalog_resource_id(
@@ -364,5 +397,138 @@ async def sync_space_catalog(
             "resource_id": resource_id,
             "created": created,
             "discovery_started": discovery_started,
+            "discovery_task_id": discovery_task_id,
+            "discovery_completed": discovery_completed,
             "database_label": space.database_label,
+            "excluded_table_count": len(SPACE_TABLE_NAMES),
+            "reconciliation_error": reconciliation_error,
+            **reconciliation,
         }
+
+
+async def _refresh_managed_catalog(
+    client: httpx.AsyncClient,
+    catalog: dict[str, Any],
+    connection: dict[str, Any],
+    space: DataSpace,
+) -> bool:
+    catalog_id = str(catalog.get("id") or "").strip()
+    expected_update_time = int(catalog.get("update_time") or 0)
+    if not catalog_id or expected_update_time <= 0:
+        return False
+    await _json_response(
+        await client.put(
+            f"/api/vega-backend/v1/catalogs/{catalog_id}",
+            params={"allow_unhealthy": "true"},
+            json={
+                "id": catalog_id,
+                "name": connection["database_name"],
+                "description": (
+                    str(catalog.get("description") or "")
+                    or f"数据入库连接：{space.name}"
+                ),
+                "enabled": bool(catalog.get("enabled", True)),
+                "connector_type": connection["connector_type"],
+                "connector_config": connection["connector_config"],
+                "tags": list(catalog.get("tags") or ["data-ingestion", "managed"]),
+                "expected_update_time": expected_update_time,
+            },
+        )
+    )
+    return True
+
+
+async def _wait_for_discovery(
+    client: httpx.AsyncClient,
+    task_id: str,
+) -> bool:
+    if not task_id:
+        return False
+    deadline = asyncio.get_running_loop().time() + max(
+        0,
+        CATALOG_DISCOVERY_WAIT_SECONDS,
+    )
+    while True:
+        try:
+            payload = _catalog_detail(
+                await _json_response(
+                    await client.get(
+                        f"/api/vega-backend/v1/discover-tasks/{task_id}"
+                    )
+                )
+            )
+        except CatalogSyncError:
+            return False
+        status = str((payload or {}).get("status") or "")
+        if status == "completed":
+            return True
+        if status in {"failed", "cancelled"}:
+            return False
+        if asyncio.get_running_loop().time() >= deadline:
+            return False
+        await asyncio.sleep(0.5)
+
+
+async def _reconcile_catalog_resources(
+    client: httpx.AsyncClient,
+    catalog_id: str,
+    *,
+    reconcile_stale: bool,
+) -> dict[str, int]:
+    resources: list[dict[str, Any]] = []
+    for offset in range(0, 10_000, 200):
+        payload = await _json_response(
+            await client.get(
+                "/api/vega-backend/v1/resources",
+                params={
+                    "catalog_id": catalog_id,
+                    "limit": 200,
+                    "offset": offset,
+                },
+            )
+        )
+        entries = payload.get("entries") if isinstance(payload, dict) else None
+        if not isinstance(entries, list):
+            raise CatalogSyncError("Vega 资源列表格式无效")
+        resources.extend(item for item in entries if isinstance(item, dict))
+        if len(entries) < 200:
+            break
+    disabled_internal = 0
+    disabled_stale = 0
+    for resource in resources:
+        if resource.get("enabled") is False:
+            continue
+        names = {
+            str(resource.get(key) or "").strip()
+            for key in ("name", "source_identifier", "original_name")
+        }
+        exact_names = set(names)
+        exact_names.update(
+            name.rsplit(".", 1)[-1]
+            for name in names
+            if "." in name
+        )
+        internal = bool(exact_names & SPACE_TABLE_NAMES)
+        stale = reconcile_stale and (
+            str(resource.get("status") or "") == "stale"
+            or str(resource.get("last_discover_status") or "") == "missing"
+        )
+        if not internal and not stale:
+            continue
+        resource_id = str(resource.get("id") or "").strip()
+        if not resource_id:
+            continue
+        await _json_response(
+            await client.post(
+                f"/api/vega-backend/v1/resources/{resource_id}/disable"
+            )
+        )
+        if internal:
+            disabled_internal += 1
+        if stale and not internal:
+            disabled_stale += 1
+    return {
+        "disabled_internal": disabled_internal,
+        "disabled_stale": disabled_stale,
+        "disabled_total": disabled_internal + disabled_stale,
+    }

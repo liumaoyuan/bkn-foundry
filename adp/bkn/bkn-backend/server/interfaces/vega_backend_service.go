@@ -22,6 +22,11 @@ type VegaBackendService interface {
 	DeleteResource(ctx context.Context, id string) error
 	QueryResourceData(ctx context.Context, resourceID string, params *ResourceDataQueryParams) (*DatasetQueryResponse, error)
 	WriteDatasetDocument(ctx context.Context, datasetID, docID string, document map[string]any) error
+	// PatchDatasetDocument applies a partial update to one dataset document without creating it.
+	PatchDatasetDocument(ctx context.Context, datasetID, docID string, patch map[string]any) error
 	DeleteDatasetDocumentByID(ctx context.Context, datasetID string, docID string) error
 	DeleteDatasetDocumentsByQuery(ctx context.Context, datasetID string, filterCondition map[string]any) error
+	CreateTableRow(ctx context.Context, resourceID string, req *TableRowCreateRequest) (*TableRowWriteResult, error)
+	UpdateTableRow(ctx context.Context, resourceID string, req *TableRowUpdateRequest) (*TableRowWriteResult, error)
+	DeleteTableRow(ctx context.Context, resourceID string, req *TableRowDeleteRequest) (*TableRowWriteResult, error)
 }

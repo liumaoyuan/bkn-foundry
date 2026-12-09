@@ -103,6 +103,7 @@ func init() {
 	rest.Register(actionScheduleErrCodeList)
 	rest.Register(ConceptGroupErrCodeList)
 	rest.Register(RiskTypeErrCodeList)
+	rest.Register(RuleErrCodeList)
 	rest.Register(ValueTypeErrCodeList)
 	rest.Register(ObjectMetricErrCodeList)
 	rest.Register(CapabilityBindingErrCodeList)

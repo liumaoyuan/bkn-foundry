@@ -11,22 +11,83 @@ import (
 	"fmt"
 )
 
-// SourceReadForbiddenError reports that a source account cannot read a resource.
-// Connectors return this error so callers can choose the appropriate response.
-type SourceReadForbiddenError struct{ Cause error }
-
-// NewSourceReadForbiddenError preserves the source failure for diagnostics.
-func NewSourceReadForbiddenError(cause error) *SourceReadForbiddenError {
-	return &SourceReadForbiddenError{Cause: cause}
+// SourceForbiddenError reports that a source account lacks the privilege an
+// operation needs, or cannot connect with its configured credentials. Connectors
+// return this error so callers can choose the appropriate 403 response.
+type SourceForbiddenError struct {
+	// Detail is a caller-safe reason. It names the operation and the source error
+	// number, never the account, host, statement or other driver text.
+	Detail string
+	// Cause keeps the driver failure for logs and diagnostics only.
+	Cause error
 }
 
-func (e *SourceReadForbiddenError) Error() string {
-	if e.Cause == nil {
-		return "source read forbidden"
+// NewSourceForbiddenError preserves the driver failure for diagnostics while
+// exposing only the caller-safe detail.
+func NewSourceForbiddenError(detail string, cause error) *SourceForbiddenError {
+	return &SourceForbiddenError{Detail: detail, Cause: cause}
+}
+
+func (e *SourceForbiddenError) Error() string {
+	if e.Detail == "" {
+		return "source forbidden"
 	}
-	return fmt.Sprintf("source read forbidden: %v", e.Cause)
+	return "source forbidden: " + e.Detail
 }
-func (e *SourceReadForbiddenError) Unwrap() error { return e.Cause }
+func (e *SourceForbiddenError) Unwrap() error { return e.Cause }
+
+// RowWriteErrorReason identifies a caller-safe row write failure category.
+// Callers map the reason to an HTTP status instead of parsing the message.
+type RowWriteErrorReason string
+
+const (
+	// RowWriteInvalidResource reports a resource without a usable source table or schema.
+	RowWriteInvalidResource RowWriteErrorReason = "invalid_resource"
+	// RowWritePrimaryKeyUnavailable reports that the resource exposes no primary key metadata.
+	RowWritePrimaryKeyUnavailable RowWriteErrorReason = "primary_key_unavailable"
+	// RowWriteUnknownField reports a field absent from the resource schema.
+	RowWriteUnknownField RowWriteErrorReason = "unknown_field"
+	// RowWriteImmutableField reports a primary key field supplied in a patch.
+	RowWriteImmutableField RowWriteErrorReason = "immutable_field"
+	// RowWriteIdentityIncomplete reports an identity missing a primary key field.
+	RowWriteIdentityIncomplete RowWriteErrorReason = "identity_incomplete"
+	// RowWriteIdentityNonKey reports a non-primary-key field supplied in an identity.
+	RowWriteIdentityNonKey RowWriteErrorReason = "identity_non_key"
+	// RowWriteEmptyPatch reports an update without any field to change.
+	RowWriteEmptyPatch RowWriteErrorReason = "empty_patch"
+	// RowWriteEmptyValues reports an insert without any value to write.
+	RowWriteEmptyValues RowWriteErrorReason = "empty_values"
+	// RowWriteInvalidValue reports a value that cannot be converted for the field type.
+	RowWriteInvalidValue RowWriteErrorReason = "invalid_value"
+	// RowWriteRequiredColumnMissing reports a NOT NULL column without default value.
+	RowWriteRequiredColumnMissing RowWriteErrorReason = "required_column_missing"
+)
+
+// RowWriteError reports a row write rejected before or by the source.
+// Field and Reason carry machine-readable metadata; Cause keeps the driver failure.
+type RowWriteError struct {
+	Reason RowWriteErrorReason
+	Field  string
+	Cause  error
+}
+
+// NewRowWriteError preserves the reason and source failure for diagnostics.
+func NewRowWriteError(reason RowWriteErrorReason, field string, cause error) *RowWriteError {
+	return &RowWriteError{Reason: reason, Field: field, Cause: cause}
+}
+
+func (e *RowWriteError) Error() string {
+	msg := "row write rejected: " + string(e.Reason)
+	if e.Field != "" {
+		msg += fmt.Sprintf(" (field %q)", e.Field)
+	}
+	if e.Cause != nil {
+		msg += fmt.Sprintf(": %v", e.Cause)
+	}
+	return msg
+}
+
+func (e *RowWriteError) Unwrap() error { return e.Cause }
 
 // SourceMemoryLimitError 表示源数据库达到内存限制，原始错误仅通过错误链保留。
 type SourceMemoryLimitError struct{ Cause error }

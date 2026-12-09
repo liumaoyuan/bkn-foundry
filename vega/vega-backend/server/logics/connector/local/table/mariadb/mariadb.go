@@ -10,6 +10,7 @@ package mariadb
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -18,7 +19,7 @@ import (
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/mitchellh/mapstructure"
 
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
@@ -258,6 +259,39 @@ func (c *MariaDBConnector) connectionString() string {
 		values.Encode())
 }
 
+// sourcePrivilegeErrorNumbers are the MySQL/MariaDB refusals that mean the
+// configured account was denied rather than the server failing.
+var sourcePrivilegeErrorNumbers = map[uint16]struct{}{
+	1044: {}, // ER_DBACCESS_DENIED_ERROR
+	1045: {}, // ER_ACCESS_DENIED_ERROR
+	1142: {}, // ER_TABLEACCESS_DENIED_ERROR
+	1145: {}, // ER_HOST_NOT_PRIVILEGED
+}
+
+// sourcePrivilegeDenied reports the driver error number when it is a refusal.
+func sourcePrivilegeDenied(err error) (uint16, bool) {
+	var driverErr *mysql.MySQLError
+	if !errors.As(err, &driverErr) {
+		return 0, false
+	}
+	if _, ok := sourcePrivilegeErrorNumbers[driverErr.Number]; !ok {
+		return 0, false
+	}
+	return driverErr.Number, true
+}
+
+// sourceForbiddenError converts a driver refusal into a typed error. The detail
+// names the operation and the source error number but never the driver message,
+// which may quote the account, host, or statement.
+func sourceForbiddenError(operation string, err error) error {
+	number, denied := sourcePrivilegeDenied(err)
+	if !denied {
+		return err
+	}
+	return interfaces.NewSourceForbiddenError(
+		fmt.Sprintf("%s privilege denied (source error %d)", operation, number), err)
+}
+
 // Connect opens an instance-level pool and reuses it after a successful ping.
 // A failed ping closes the candidate pool before returning the error.
 func (c *MariaDBConnector) Connect(ctx context.Context) error {
@@ -272,7 +306,7 @@ func (c *MariaDBConnector) Connect(ctx context.Context) error {
 
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
-		return err
+		return sourceForbiddenError("connect", err)
 	}
 
 	c.db = db

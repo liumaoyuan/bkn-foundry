@@ -50,6 +50,8 @@ export function checkAndRepairIr(input: OntologyIr): IrCheckResult {
   // 1) 对象类型：id 规范、重名合并、空对象剔除
   const objectById = new Map<string, IrObjectType>();
   const nameToId = new Map<string, string>();
+  /** 同名对象合并后，被合并对象的旧 id → 保留对象 id，供关系端点回填。 */
+  const idRemap = new Map<string, string>();
   let usedFallback = 0;
   const keptObjects: IrObjectType[] = [];
   for (const object of ir.objectTypes ?? []) {
@@ -82,6 +84,12 @@ export function checkAndRepairIr(input: OntologyIr): IrCheckResult {
             target.properties.push(property);
           }
         }
+      }
+      idRemap.set(rawId, existingByName);
+      idRemap.set(id, existingByName);
+      const duplicateName = String(object.name ?? "").trim();
+      if (duplicateName) {
+        idRemap.set(duplicateName, existingByName);
       }
       continue;
     }
@@ -129,12 +137,20 @@ export function checkAndRepairIr(input: OntologyIr): IrCheckResult {
   ir.objectTypes = keptObjects;
 
   // 2) 关系：端点存在性、id 规范、重名去重
+  const resolveEndpoint = (value: unknown): IrObjectType | undefined => {
+    const raw = String(value ?? "").trim();
+    if (!raw) {
+      return undefined;
+    }
+    const remapped = idRemap.get(raw) ?? raw;
+    return objectById.get(remapped) ?? objectById.get(nameToId.get(raw) ?? "");
+  };
   const relationIds = new Set<string>();
   const relationKeys = new Set<string>();
   const keptRelations: IrRelation[] = [];
   for (const relation of ir.relations ?? []) {
-    const source = objectById.get(String(relation.source ?? "").trim());
-    const target = objectById.get(String(relation.target ?? "").trim());
+    const source = resolveEndpoint(relation.source);
+    const target = resolveEndpoint(relation.target);
     if (!source || !target) {
       issues.push({
         level: "error",
@@ -188,7 +204,7 @@ export function checkAndRepairIr(input: OntologyIr): IrCheckResult {
         message: `关系名「${relation.name}」不是 2-8 个汉字的动词短语，建议人工确认`,
       });
     }
-    keptRelations.push({ ...relation, id });
+    keptRelations.push({ ...relation, id, source: source.id, target: target.id });
   }
   ir.relations = keptRelations;
 

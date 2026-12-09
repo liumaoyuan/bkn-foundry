@@ -1,0 +1,141 @@
+// Copyright openbkn.ai
+//
+// Licensed under the Apache License, Version 2.0.
+// See the LICENSE file in the project root for details.
+
+package interfaces
+
+import (
+	"context"
+	"encoding/json"
+)
+
+// Instance write events that trigger the rules whose branch subject owns the instance.
+const (
+	RULE_TRIGGER_EVENT_CREATE = "create"
+	RULE_TRIGGER_EVENT_UPDATE = "update"
+)
+
+// Rule trigger outbox states. A row is pending until a worker claims it, processing while it runs,
+// and succeeded or failed once the worker reports the outcome.
+const (
+	RULE_TRIGGER_STATUS_PENDING    = "pending"
+	RULE_TRIGGER_STATUS_PROCESSING = "processing"
+	RULE_TRIGGER_STATUS_SUCCEEDED  = "succeeded"
+	RULE_TRIGGER_STATUS_FAILED     = "failed"
+)
+
+// RULE_TRIGGER_SOURCE_INSTANCE_CRUD marks a run log produced by an instance write. Manual runs are
+// not logged; this value keeps automatic runs distinguishable when they are added later.
+const RULE_TRIGGER_SOURCE_INSTANCE_CRUD = "instance_crud"
+
+// Rule run log states that are not execution outcomes. A log is running while its rule evaluates,
+// unmatched when the written instance did not satisfy any branch, and error when the execution
+// itself could not start.
+const (
+	RULE_RUN_LOG_STATUS_RUNNING   = "running"
+	RULE_RUN_LOG_STATUS_UNMATCHED = "unmatched"
+	RULE_RUN_LOG_STATUS_ERROR     = "error"
+)
+
+// RuleTriggerEvent is one instance write that must be evaluated against the enabled rules whose
+// branch subject is the written object type. It is persisted in the trigger outbox so a process
+// restart does not lose the evaluation.
+type RuleTriggerEvent struct {
+	ID               string         `json:"id"`
+	KNID             string         `json:"kn_id"`
+	Branch           string         `json:"branch"`
+	ObjectTypeID     string         `json:"object_type_id"`
+	Event            string         `json:"event"`
+	InstanceIdentity map[string]any `json:"instance_identity"`
+	Account          AccountInfo    `json:"account"`
+	Status           string         `json:"status"`
+	AttemptCount     int            `json:"attempt_count"`
+	NextRetryAt      int64          `json:"next_retry_at"`
+	LeaseUntil       int64          `json:"lease_until"`
+	LastError        string         `json:"last_error,omitempty"`
+	CreateTime       int64          `json:"create_time"`
+	UpdateTime       int64          `json:"update_time"`
+}
+
+// RuleRunLog is one automatic rule execution against one instance. Result keeps the full
+// RuleExecuteResult JSON so a caller can inspect every matched branch and action outcome.
+type RuleRunLog struct {
+	ID              string          `json:"id"`
+	KNID            string          `json:"kn_id"`
+	Branch          string          `json:"branch"`
+	TriggerID       string          `json:"trigger_id"`
+	RuleID          string          `json:"rule_id"`
+	RuleName        string          `json:"rule_name"`
+	RuleVersion     int             `json:"rule_version"`
+	TriggerSource   string          `json:"trigger_source"`
+	TriggerEvent    string          `json:"trigger_event"`
+	ObjectTypeID    string          `json:"object_type_id"`
+	InstanceID      string          `json:"instance_id"`
+	InstanceDisplay string          `json:"instance_display"`
+	Status          string          `json:"status"`
+	Matched         bool            `json:"matched"`
+	BranchIndex     int             `json:"branch_index"`
+	ActionKind      string          `json:"action_kind,omitempty"`
+	Error           string          `json:"error,omitempty"`
+	Result          json.RawMessage `json:"result,omitempty"`
+	AccountID       string          `json:"account_id,omitempty"`
+	AccountType     string          `json:"account_type,omitempty"`
+	CreateTime      int64           `json:"create_time"`
+	UpdateTime      int64           `json:"update_time"`
+}
+
+// RuleRunLogQueryParams contains rule run log query parameters.
+type RuleRunLogQueryParams struct {
+	PaginationQueryParameters
+	KNID         string
+	Branch       string
+	RuleID       string
+	ObjectTypeID string
+	TriggerEvent string
+	Status       string
+}
+
+// RuleRunLogSort maps the supported sort names to database columns.
+var RuleRunLogSort = map[string]string{
+	"create_time": "f_create_time",
+	"update_time": "f_update_time",
+}
+
+// RuleTriggerAccess persists instance trigger events and rule run logs.
+//
+//go:generate mockgen -source rule_trigger.go -destination mock/mock_rule_trigger.go
+type RuleTriggerAccess interface {
+	// Enqueue appends one trigger event to the outbox.
+	Enqueue(ctx context.Context, event *RuleTriggerEvent) error
+	// Claim leases up to limit due events to owner and marks them processing.
+	Claim(ctx context.Context, owner string, now int64, leaseUntil int64, limit int) ([]*RuleTriggerEvent, error)
+	// Complete marks one event succeeded.
+	Complete(ctx context.Context, id string) error
+	// Fail releases one event with the given status and schedules its next retry.
+	Fail(ctx context.Context, id string, status string, nextRetryAt int64, message string) error
+
+	// CreateRunLog inserts one run log and reports false when the trigger already logged this rule,
+	// so a retried trigger never executes the same rule twice.
+	CreateRunLog(ctx context.Context, log *RuleRunLog) (bool, error)
+	// UpdateRunLog writes the outcome of one run log.
+	UpdateRunLog(ctx context.Context, log *RuleRunLog) error
+	// ListRunLogs returns one page of run logs and the total count.
+	ListRunLogs(ctx context.Context, query RuleRunLogQueryParams) ([]*RuleRunLog, int, error)
+}
+
+// RuleTriggerService is used by instance write handlers to enqueue trigger events and by the rule
+// run log API to read their outcomes.
+type RuleTriggerService interface {
+	// EnqueueInstanceTrigger records one instance write. It never runs a rule inline.
+	EnqueueInstanceTrigger(ctx context.Context, knID string, branch string, objectTypeID string,
+		event string, identity map[string]any) error
+	// ListRuleRunLogs enforces knowledge-network view permission and returns one page of run logs.
+	ListRuleRunLogs(ctx context.Context, query RuleRunLogQueryParams) ([]*RuleRunLog, int, error)
+}
+
+// RuleTriggerProcessor evaluates one claimed trigger event. The outbox worker retries it when it
+// returns an error; per-rule execution failures are recorded in run logs and do not fail it.
+type RuleTriggerProcessor interface {
+	ProcessInstanceTrigger(ctx context.Context, event *RuleTriggerEvent) error
+}

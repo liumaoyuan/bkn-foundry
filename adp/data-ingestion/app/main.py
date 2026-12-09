@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import threading
+import weakref
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,10 +31,13 @@ from sqlalchemy.orm import Session, selectinload
 from .config import APP_NAME, MAX_UPLOAD_BYTES
 from .database import (
     ControlDatabaseNotInitialized,
+    SessionLocal,
     control_database_status,
     current_space_id,
+    get_control_db,
     get_db,
     init_database,
+    load_pipeline_template,
     resolve_data_space,
     session_for_space,
 )
@@ -43,8 +49,23 @@ from .downstream_contract import (
     stable_record_id,
 )
 from .file_inspector import inspect_file
+from .tabular_plan import SheetParsePlan
+from .dataset_service import (
+    create_dataset_record,
+    dataset_name_conflict,
+    dataset_is_targetable,
+    prepare_excel_sheet_runs,
+    resolve_dataset_reference,
+    targetable_dataset_ids,
+)
+from .dataset_naming import dataset_slug, normalize_dataset_name
 from .models import (
+    AgentBatchItem,
+    AgentBatchPlan,
+    AgentBatchRun,
+    AutoScanEvent,
     AutoScanJob,
+    AutoScanRun,
     DataAsset,
     DataQualityCheck,
     DataSource,
@@ -53,10 +74,16 @@ from .models import (
     DatasetRecord,
     IngestionRun,
     PipelineTemplate,
+    SPACE_TABLE_NAMES,
+    DataSourceRoute,
     StageRun,
     utc_now,
 )
 from .pipeline import run_pipeline
+from .instance_mount_service import (
+    mark_dataset_mounts_stale,
+    mark_run_mounts_stale,
+)
 from .record_storage import (
     backfill_dedicated_record_keys,
     backfill_dedicated_provenance,
@@ -65,6 +92,7 @@ from .record_storage import (
     delete_dedicated_run,
     drop_dedicated_table,
     iter_dedicated_payloads,
+    lock_dataset_for_write,
     page_dedicated_records,
     sample_dedicated_records,
     scope_record_key,
@@ -74,6 +102,9 @@ from .schemas import (
     DataSourceCreate,
     DataSourceUpdate,
     DatasetOut,
+    DatasetPageOut,
+    DatasetNameValidationOut,
+    DatasetResolveOut,
     DatasetUpdate,
     DatasetRecordOut,
     DatasetRecordChangesOut,
@@ -85,13 +116,19 @@ from .schemas import (
 )
 from .seed import TEMPLATES, seed_database
 from .storage import storage
-from .agent_catalog import get_agent_manifest, get_skill_content
+from .task_executors import run_upload_parse, submit_pipeline_task
+from .agent_catalog import AGENT_PROFILES, get_agent_manifest, get_skill_content
 from .agent_api import router as agent_router
+from .agent_batch_api import router as agent_batch_router
 from .auto_scan import auto_scan_scheduler
 from .auto_scan_api import router as auto_scan_router
 from .bootstrap_api import router as bootstrap_router
 from .capability_api import router as capability_router
+from .instance_mount_api import router as instance_mount_router
+from .report_graph.router import router as report_graph_router
+from .report_graph.security import viewer_from_request
 from .space_api import router as space_router
+from .source_route_api import router as source_route_router
 from .auth import PlatformAuthMiddleware
 from .config import CORS_ALLOW_ORIGINS
 from .ingestion_service import (
@@ -99,6 +136,8 @@ from .ingestion_service import (
     content_fingerprint,
     create_ingestion_run,
     find_duplicate_ingestion_run,
+    ingestion_dedupe_fingerprint,
+    validate_dataset_file_type,
 )
 from .data_source_service import (
     prepare_source_config,
@@ -115,6 +154,63 @@ from .catalog_sync import (
 )
 
 logger = logging.getLogger(__name__)
+_publication_locks_guard = threading.Lock()
+_publication_locks: weakref.WeakKeyDictionary[
+    Any,
+    dict[str, asyncio.Lock],
+] = weakref.WeakKeyDictionary()
+
+
+def _publication_lock(space_id: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    with _publication_locks_guard:
+        space_locks = _publication_locks.setdefault(loop, {})
+        return space_locks.setdefault(space_id, asyncio.Lock())
+
+
+def _catalog_conflict(error: Exception) -> bool:
+    message = str(error).casefold()
+    return any(
+        marker in message
+        for marker in (
+            "目录配置在读取后已被更新",
+            "conflict",
+            "冲突",
+            "并发",
+        )
+    )
+
+
+async def sync_catalog_serialized(
+    space: Any,
+    *,
+    access_token: str,
+    resource_name: str,
+) -> dict[str, Any]:
+    async with _publication_lock(space.id):
+        for attempt in range(4):
+            try:
+                return await sync_space_catalog(
+                    space,
+                    access_token=access_token,
+                    resource_name=resource_name,
+                )
+            except CatalogSyncError as error:
+                if attempt >= 3 or not _catalog_conflict(error):
+                    raise
+                await asyncio.sleep(0.15 * (2**attempt))
+    raise CatalogSyncError("Vega 发布重试未完成")
+
+
+def is_orphan_excel_sheet(
+    dataset: Dataset,
+    dataset_ids: set[str],
+) -> bool:
+    metadata = dataset.source_metadata or {}
+    return (
+        metadata.get("kind") == "excel_sheet"
+        and metadata.get("base_dataset_id") not in dataset_ids
+    )
 
 
 def dataset_sample_payloads(
@@ -296,6 +392,12 @@ def serialize_quality_check(check: DataQualityCheck) -> dict[str, Any]:
 
 
 async def read_upload_bytes(file: UploadFile) -> bytes:
+    declared_size = getattr(file, "size", None)
+    if isinstance(declared_size, int) and declared_size > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"文件大小 {declared_size} 字节超过上限 {MAX_UPLOAD_BYTES} 字节",
+        )
     chunks: list[bytes] = []
     total = 0
     while chunk := await file.read(1024 * 1024):
@@ -351,15 +453,20 @@ if CORS_ALLOW_ORIGINS:
             "Content-Type",
             "Accept-Language",
             "X-Data-Ingestion-Space",
+            "x-data-ingestion-agent-session-id",
             "x-trace-id",
         ],
     )
 app.add_middleware(PlatformAuthMiddleware)
 app.include_router(bootstrap_router)
 app.include_router(capability_router)
+app.include_router(instance_mount_router)
 app.include_router(agent_router)
+app.include_router(agent_batch_router)
 app.include_router(auto_scan_router)
 app.include_router(space_router)
+app.include_router(source_route_router)
+app.include_router(report_graph_router)
 
 
 def serialize_run(run: IngestionRun) -> dict[str, Any]:
@@ -371,6 +478,7 @@ def template_types_text(types: list[str]) -> str:
         "csv": "CSV",
         "excel": "Excel",
         "pdf": "PDF",
+        "txt": "TXT",
         "document": "DOCX",
         "image": "图片",
         "video": "视频",
@@ -378,10 +486,8 @@ def template_types_text(types: list[str]) -> str:
     return "、".join(labels.get(item, item) for item in types)
 
 
-def get_template_steps(db: Session, template_code: str) -> list[dict[str, str]]:
-    template = db.scalar(
-        select(PipelineTemplate).where(PipelineTemplate.code == template_code)
-    )
+def get_template_steps(template_code: str) -> list[dict[str, str]]:
+    template = load_pipeline_template(template_code)
     if template:
         return template.steps
     fallback = next(
@@ -413,7 +519,10 @@ def add_stages(
 
 
 @app.get("/api/health")
-def health() -> dict[str, str]:
+async def health() -> dict[str, str]:
+    # Keep liveness independent from the shared sync worker pool. Report
+    # extraction background tasks run in that pool, so a sync health endpoint
+    # can be starved even while the ASGI event loop is still responsive.
     status = control_database_status()
     return {
         "status": "ok",
@@ -421,6 +530,11 @@ def health() -> dict[str, str]:
         "control_database": "ready" if status.initialized else "uninitialized",
         "time": datetime.now(UTC).isoformat(),
     }
+
+
+@app.get("/api/internal-tables")
+def internal_tables() -> dict[str, list[str]]:
+    return {"tables": sorted(SPACE_TABLE_NAMES)}
 
 
 @app.get("/api/storage/info")
@@ -442,19 +556,38 @@ def storage_info(
 
 
 @app.get("/api/agent/manifest")
-def agent_manifest(db: Session = Depends(get_db)) -> dict[str, Any]:
-    return get_agent_manifest(db)
+def agent_manifest(
+    agent_key: str = "marine-data-ingestion-agent",
+    db: Session = Depends(get_control_db),
+) -> dict[str, Any]:
+    if agent_key not in AGENT_PROFILES:
+        raise HTTPException(status_code=400, detail="不支持的 Agent 类型")
+    return get_agent_manifest(db, agent_key)
 
 
 @app.get("/api/agent/skill")
-def agent_skill(db: Session = Depends(get_db)) -> dict[str, Any]:
-    return get_skill_content(db)
+def agent_skill(
+    agent_key: str = "marine-data-ingestion-agent",
+    db: Session = Depends(get_control_db),
+) -> dict[str, Any]:
+    if agent_key not in AGENT_PROFILES:
+        raise HTTPException(status_code=400, detail="不支持的 Agent 类型")
+    return get_skill_content(db, agent_key)
 
 
 @app.get("/api/overview")
 def overview(db: Session = Depends(get_db)) -> dict[str, Any]:
-    dataset_count = db.scalar(select(func.count(Dataset.id))) or 0
-    record_count = db.scalar(select(func.count(DatasetRecord.id))) or 0
+    all_datasets = list(db.scalars(select(Dataset)).all())
+    all_dataset_ids = {dataset.id for dataset in all_datasets}
+    visible_datasets = [
+        dataset
+        for dataset in all_datasets
+        if not is_orphan_excel_sheet(dataset, all_dataset_ids)
+    ]
+    dataset_count = len(visible_datasets)
+    # record_count is maintained by the ingestion write path. Summing it avoids
+    # issuing one COUNT(*) against every dataset table whenever the overview loads.
+    record_count = sum(max(0, int(dataset.record_count or 0)) for dataset in visible_datasets)
     run_count = db.scalar(select(func.count(IngestionRun.id))) or 0
     success_count = db.scalar(
         select(func.count(IngestionRun.id)).where(
@@ -490,15 +623,115 @@ def overview(db: Session = Depends(get_db)) -> dict[str, Any]:
 @app.get("/api/datasets", response_model=list[DatasetOut])
 def datasets(
     q: Annotated[str | None, Query()] = None,
+    targetable: Annotated[bool, Query()] = False,
     db: Session = Depends(get_db),
 ) -> list[Dataset]:
-    statement = select(Dataset).order_by(Dataset.created_at.asc())
+    statement = (
+        select(Dataset)
+        .options(selectinload(Dataset.publication))
+        .order_by(Dataset.created_at.asc())
+    )
     if q:
         like = f"%{q}%"
         statement = statement.where(
             or_(Dataset.name.like(like), Dataset.description.like(like))
         )
-    return list(db.scalars(statement).all())
+    rows = list(db.scalars(statement).all())
+    dataset_ids = set(db.scalars(select(Dataset.id)).all())
+    visible = [
+        dataset
+        for dataset in rows
+        if not is_orphan_excel_sheet(dataset, dataset_ids)
+    ]
+    if not targetable:
+        return visible
+    allowed_ids = targetable_dataset_ids(db)
+    return [
+        dataset
+        for dataset in visible
+        if dataset_is_targetable(dataset, allowed_ids)
+    ]
+
+
+@app.get("/api/datasets/page", response_model=DatasetPageOut)
+def datasets_page(
+    q: Annotated[str | None, Query()] = None,
+    targetable: Annotated[bool, Query()] = False,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    statement = (
+        select(Dataset)
+        .options(selectinload(Dataset.publication))
+        .order_by(Dataset.created_at.asc())
+    )
+    if q:
+        like = f"%{q}%"
+        statement = statement.where(
+            or_(Dataset.name.like(like), Dataset.description.like(like))
+        )
+    rows = list(db.scalars(statement).all())
+    dataset_ids = set(db.scalars(select(Dataset.id)).all())
+    visible = [
+        dataset
+        for dataset in rows
+        if not is_orphan_excel_sheet(dataset, dataset_ids)
+    ]
+    if targetable:
+        allowed_ids = targetable_dataset_ids(db)
+        visible = [
+            dataset
+            for dataset in visible
+            if dataset_is_targetable(dataset, allowed_ids)
+        ]
+    total = len(visible)
+    offset = (page - 1) * page_size
+    return {
+        "items": visible[offset : offset + page_size],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+@app.get("/api/datasets/resolve", response_model=DatasetResolveOut)
+def resolve_dataset(
+    ref: Annotated[str, Query(min_length=1)],
+    targetable: Annotated[bool, Query()] = False,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return resolve_dataset_reference(
+        db,
+        ref,
+        targetable_only=targetable,
+    )
+
+
+@app.get("/api/datasets/validate-name", response_model=DatasetNameValidationOut)
+def validate_dataset_name(
+    name: Annotated[str, Query()],
+    dataset_id: Annotated[str | None, Query()] = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    normalized = str(name or "").strip()
+    conflict = (
+        dataset_name_conflict(
+            db,
+            normalized,
+            exclude_dataset_id=dataset_id or "",
+        )
+        if normalized
+        else None
+    )
+    return {
+        "name": normalized,
+        "normalized_name": normalize_dataset_name(normalized),
+        "valid": bool(normalized) and len(normalized) <= 120,
+        "available": bool(normalized) and len(normalized) <= 120 and conflict is None,
+        "conflict_dataset_id": conflict.id if conflict else None,
+        "conflict_dataset_name": conflict.name if conflict else "",
+    }
 
 
 @app.post("/api/datasets", response_model=DatasetOut)
@@ -508,52 +741,37 @@ def create_dataset(
     data_type: Annotated[str, Form()] = "mixed",
     storage_mode: Annotated[str, Form()] = "dedicated",
     upsert_keys: Annotated[str, Form()] = "",
+    source_metadata: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> Dataset:
     # A dataset is the durable unit exposed to downstream consumers. Keep one
     # physical table per dataset so source bindings cannot mix tables together.
-    storage_mode = "dedicated"
-    slug = "-".join(name.lower().split()) or f"dataset-{int(datetime.now().timestamp())}"
-    if db.scalar(select(Dataset.id).where(Dataset.slug == slug)):
-        raise HTTPException(status_code=409, detail="同名数据集已存在")
-    dataset = Dataset(
-        name=name,
-        slug=slug,
-        description=description,
-        data_type=data_type,
-        target_table=slug.replace("-", "_"),
-        storage_mode=storage_mode,
-        upsert_keys=[
-            item.strip()
-            for item in upsert_keys.split(",")
-            if item.strip()
-        ],
-    )
-    db.add(dataset)
-    db.commit()
-    db.refresh(dataset)
-    from .record_storage import ensure_dataset_table
-
     try:
-        dataset.physical_table = ensure_dataset_table(
-            db.get_bind(),
-            dataset,
+        metadata = json.loads(source_metadata) if source_metadata.strip() else {}
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=400, detail="source_metadata 不是合法 JSON") from error
+    if not isinstance(metadata, dict):
+        raise HTTPException(status_code=400, detail="source_metadata 必须是 JSON 对象")
+    try:
+        return create_dataset_record(
+            db,
+            name=name,
+            description=description,
+            data_type=data_type,
+            upsert_keys=[
+                item.strip()
+                for item in upsert_keys.split(",")
+                if item.strip()
+            ],
+            source_metadata=metadata,
         )
-        dataset.partition_mode = (
-            "month"
-            if db.get_bind().dialect.name in {"mysql", "mariadb"}
-            else ""
-        )
-        db.commit()
-        db.refresh(dataset)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except Exception as error:
-        db.delete(dataset)
-        db.commit()
         raise HTTPException(
             status_code=503,
             detail="独立数据表创建失败",
         ) from error
-    return dataset
 
 
 @app.put("/api/datasets/{dataset_id}", response_model=DatasetOut)
@@ -568,7 +786,19 @@ def update_dataset(
     values = payload.model_dump(exclude_unset=True)
     if "name" in values and values["name"] is not None:
         name = str(values["name"]).strip()
-        slug = "-".join(name.lower().split()) or dataset.slug
+        if not name:
+            raise HTTPException(status_code=400, detail="数据集名称不能为空")
+        conflict = dataset_name_conflict(
+            db,
+            name,
+            exclude_dataset_id=dataset.id,
+        )
+        if conflict is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="同一数据空间内已存在规范化名称相同的数据集",
+            )
+        slug = dataset_slug(name, fallback=dataset.slug)
         duplicate = db.scalar(
             select(Dataset.id).where(
                 Dataset.slug == slug,
@@ -578,7 +808,9 @@ def update_dataset(
         if duplicate:
             raise HTTPException(status_code=409, detail="同名数据集已存在")
         dataset.name = name
+        dataset.name_normalized = normalize_dataset_name(name)
         dataset.slug = slug
+        dataset.target_table = slug.replace("-", "_")[:120]
     if "description" in values and values["description"] is not None:
         dataset.description = str(values["description"])
     if "data_type" in values and values["data_type"] is not None:
@@ -643,22 +875,63 @@ def dataset_detail(
 @app.delete("/api/datasets/{dataset_id}", status_code=204)
 def delete_dataset(
     dataset_id: str,
+    request: Request,
     db: Session = Depends(get_db),
 ) -> Response:
     dataset = db.get(Dataset, dataset_id)
     if dataset is None:
         raise HTTPException(status_code=404, detail="数据集不存在")
-    physical_table = dataset.physical_table
+    dataset_links = list(
+        db.execute(select(Dataset.id, Dataset.source_metadata)).all()
+    )
+    child_ids_by_parent: dict[str, list[str]] = {}
+    for candidate_id, metadata in dataset_links:
+        parent_id = str((metadata or {}).get("base_dataset_id") or "")
+        if parent_id:
+            child_ids_by_parent.setdefault(parent_id, []).append(candidate_id)
+    dataset_ids = [dataset_id]
+    pending = [dataset_id]
+    while pending:
+        parent_id = pending.pop()
+        for child_id in child_ids_by_parent.get(parent_id, []):
+            if child_id not in dataset_ids:
+                dataset_ids.append(child_id)
+                pending.append(child_id)
+    dataset_rows = list(
+        db.scalars(select(Dataset).where(Dataset.id.in_(dataset_ids))).all()
+    )
+    physical_tables = {
+        item.physical_table for item in dataset_rows if item.physical_table
+    }
     active = db.scalar(
         select(IngestionRun.id).where(
-            IngestionRun.dataset_id == dataset_id,
+            IngestionRun.dataset_id.in_(dataset_ids),
             IngestionRun.status.in_(["queued", "running"]),
         )
     )
     if active:
         raise HTTPException(status_code=409, detail="数据集仍有运行中的入库任务")
+    active_batch = db.scalar(
+        select(AgentBatchItem.id)
+        .join(
+            AgentBatchPlan,
+            AgentBatchPlan.id == AgentBatchItem.plan_id,
+        )
+        .where(
+            AgentBatchItem.target_dataset_id.in_(dataset_ids),
+            AgentBatchItem.status.in_(["queued", "running"]),
+            AgentBatchPlan.status.in_(["approved", "running"]),
+        )
+        .limit(1)
+    )
+    if active_batch:
+        raise HTTPException(status_code=409, detail="数据集仍被待执行或运行中的入库批次引用")
     run_ids = list(
-        db.scalars(select(IngestionRun.id).where(IngestionRun.dataset_id == dataset_id))
+        db.scalars(
+            select(IngestionRun.id).where(
+                IngestionRun.dataset_id.in_(dataset_ids)
+            )
+        )
     )
     stored_paths: set[str] = set()
     if run_ids:
@@ -671,45 +944,119 @@ def delete_dataset(
                 stored_paths.add(source_path)
             if artifact_path:
                 stored_paths.add(artifact_path)
-        stored_paths.update(
-            path
-            for path in db.scalars(
-                select(DataAsset.stored_path).where(DataAsset.run_id.in_(run_ids))
-            ).all()
-            if path
-        )
+        for stored_path, thumbnail_path, preview_path in db.execute(
+            select(
+                DataAsset.stored_path,
+                DataAsset.thumbnail_path,
+                DataAsset.preview_path,
+            ).where(DataAsset.run_id.in_(run_ids))
+        ):
+            stored_paths.update(
+                path
+                for path in (stored_path, thumbnail_path, preview_path)
+                if path
+            )
     try:
-        db.query(AutoScanJob).filter(AutoScanJob.dataset_id == dataset_id).delete(
+        db.query(DataSourceRoute).filter(
+            DataSourceRoute.target_dataset_id.in_(dataset_ids)
+        ).delete(synchronize_session=False)
+        job_ids = select(AutoScanJob.id).where(
+            AutoScanJob.dataset_id.in_(dataset_ids)
+        )
+        scan_run_ids = select(AutoScanRun.id).where(
+            AutoScanRun.job_id.in_(job_ids)
+        )
+        db.query(AutoScanEvent).filter(
+            AutoScanEvent.scan_run_id.in_(scan_run_ids)
+        ).delete(synchronize_session=False)
+        db.query(AutoScanRun).filter(
+            AutoScanRun.job_id.in_(job_ids)
+        ).delete(synchronize_session=False)
+        db.query(AutoScanJob).filter(
+            AutoScanJob.dataset_id.in_(dataset_ids)
+        ).delete(
             synchronize_session=False
         )
         db.query(DatasetPublication).filter(
-            DatasetPublication.dataset_id == dataset_id
+            DatasetPublication.dataset_id.in_(dataset_ids)
         ).delete(synchronize_session=False)
         db.query(DataQualityCheck).filter(
-            DataQualityCheck.dataset_id == dataset_id
+            DataQualityCheck.dataset_id.in_(dataset_ids)
         ).delete(synchronize_session=False)
         if run_ids:
+            db.query(AgentBatchRun).filter(
+                AgentBatchRun.run_id.in_(run_ids)
+            ).delete(synchronize_session=False)
             db.query(DataAsset).filter(DataAsset.run_id.in_(run_ids)).delete(
                 synchronize_session=False
             )
             db.query(StageRun).filter(StageRun.run_id.in_(run_ids)).delete(
                 synchronize_session=False
             )
-        db.query(DatasetRecord).filter(DatasetRecord.dataset_id == dataset_id).delete(
-            synchronize_session=False
-        )
+        db.query(DatasetRecord).filter(
+            DatasetRecord.dataset_id.in_(dataset_ids)
+        ).delete(synchronize_session=False)
+        db.query(AgentBatchRun).filter(
+            AgentBatchRun.dataset_id.in_(dataset_ids)
+        ).delete(synchronize_session=False)
         if run_ids:
             db.query(IngestionRun).filter(IngestionRun.id.in_(run_ids)).delete(
                 synchronize_session=False
             )
-        db.delete(dataset)
+        db.query(Dataset).filter(Dataset.id.in_(dataset_ids)).delete(
+            synchronize_session=False
+        )
         db.commit()
+        mount_db = SessionLocal()
+        try:
+            actor = getattr(
+                getattr(request.state, "caller", None),
+                "subject",
+                "system:dataset-deleted",
+            )
+            for deleted_dataset_id in dataset_ids:
+                mark_dataset_mounts_stale(
+                    mount_db,
+                    source_space_id=current_space_id(request),
+                    dataset_id=deleted_dataset_id,
+                    actor=actor,
+                )
+            mount_db.commit()
+        except Exception as error:
+            mount_db.rollback()
+            logger.warning(
+                "Failed to mark dataset mounts stale: %s",
+                error,
+            )
+        finally:
+            mount_db.close()
+        referenced_paths: set[str] = set()
+        for source_path, artifact_path in db.execute(
+            select(IngestionRun.source_path, IngestionRun.artifact_path)
+        ):
+            referenced_paths.update(
+                path for path in (source_path, artifact_path) if path
+            )
+        for stored_path, thumbnail_path, preview_path in db.execute(
+            select(
+                DataAsset.stored_path,
+                DataAsset.thumbnail_path,
+                DataAsset.preview_path,
+            )
+        ):
+            referenced_paths.update(
+                path
+                for path in (stored_path, thumbnail_path, preview_path)
+                if path
+            )
         for stored_path in stored_paths:
+            if stored_path in referenced_paths:
+                continue
             try:
                 storage.delete(stored_path)
             except Exception:
                 logger.warning("Failed to delete dataset file: %s", stored_path)
-        if physical_table:
+        for physical_table in physical_tables:
             drop_dedicated_table(db.get_bind(), physical_table)
     except Exception as error:
         db.rollback()
@@ -777,6 +1124,7 @@ def create_full_quality_check(
     db.commit()
     db.refresh(check)
     background_tasks.add_task(
+        submit_pipeline_task,
         run_full_quality_check,
         check.id,
         dataset_id,
@@ -943,7 +1291,7 @@ async def publish_dataset(
         publication = DatasetPublication(dataset_id=dataset_id)
         db.add(publication)
     try:
-        result = await sync_space_catalog(
+        result = await sync_catalog_serialized(
             space,
             access_token=access_token,
             resource_name=dataset.physical_table or "dataset_records",
@@ -993,25 +1341,34 @@ async def dataset_contract(
     dataset = db.get(Dataset, dataset_id)
     if dataset is None:
         raise HTTPException(status_code=404, detail="数据集不存在")
-    total, records = dataset_sample_payloads(dataset, db, sample_size=sample_size)
-    schema = infer_dataset_schema(
-        records,
-        total_records=total,
-        primary_key_fields=dataset.upsert_keys or [],
-    )
-    latest_run = db.scalar(
-        select(IngestionRun)
-        .where(IngestionRun.dataset_id == dataset_id)
-        .order_by(IngestionRun.created_at.desc())
-        .limit(1)
-    )
-    quality = build_quality_report(
-        records,
-        total_records=total,
-        primary_key_fields=dataset.upsert_keys or [],
-        duplicate_count=latest_run.duplicate_count if latest_run else 0,
-        error_count=latest_run.error_count if latest_run else 0,
-    )
+
+    def build_contract():
+        total, records = dataset_sample_payloads(
+            dataset,
+            db,
+            sample_size=sample_size,
+        )
+        contract_schema = infer_dataset_schema(
+            records,
+            total_records=total,
+            primary_key_fields=dataset.upsert_keys or [],
+        )
+        latest_run = db.scalar(
+            select(IngestionRun)
+            .where(IngestionRun.dataset_id == dataset_id)
+            .order_by(IngestionRun.created_at.desc())
+            .limit(1)
+        )
+        contract_quality = build_quality_report(
+            records,
+            total_records=total,
+            primary_key_fields=dataset.upsert_keys or [],
+            duplicate_count=latest_run.duplicate_count if latest_run else 0,
+            error_count=latest_run.error_count if latest_run else 0,
+        )
+        return contract_schema, contract_quality
+
+    schema, quality = await run_upload_parse(build_contract)
     publication = db.get(DatasetPublication, dataset_id)
     publication = await refresh_dataset_publication(
         request,
@@ -1159,7 +1516,7 @@ def dataset_record_changes(
 
 
 @app.get("/api/templates", response_model=list[TemplateOut])
-def templates(db: Session = Depends(get_db)) -> list[PipelineTemplate]:
+def templates(db: Session = Depends(get_control_db)) -> list[PipelineTemplate]:
     return list(
         db.scalars(
             select(PipelineTemplate)
@@ -1172,7 +1529,7 @@ def templates(db: Session = Depends(get_db)) -> list[PipelineTemplate]:
 @app.get("/api/templates/{template_code}", response_model=TemplateOut)
 def template_detail(
     template_code: str,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_control_db),
 ) -> PipelineTemplate:
     template = db.scalar(
         select(PipelineTemplate).where(PipelineTemplate.code == template_code)
@@ -1197,9 +1554,14 @@ def serialize_source(source: DataSource) -> dict[str, Any]:
 
 
 @app.get("/api/sources")
-def sources(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+def sources(
+    limit: Annotated[int, Query(ge=1, le=1000)] = 500,
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
     items = db.scalars(
-        select(DataSource).order_by(DataSource.created_at.asc())
+        select(DataSource)
+        .order_by(DataSource.created_at.asc())
+        .limit(limit)
     ).all()
     return [serialize_source(item) for item in items]
 
@@ -1328,6 +1690,9 @@ def delete_source(source_id: str, db: Session = Depends(get_db)) -> Response:
     if source is None:
         raise HTTPException(status_code=404, detail="数据源不存在")
     try:
+        db.query(DataSourceRoute).filter(
+            DataSourceRoute.source_id == source_id
+        ).delete(synchronize_session=False)
         db.query(AutoScanJob).filter(AutoScanJob.source_id == source_id).delete(
             synchronize_session=False
         )
@@ -1406,7 +1771,11 @@ def run_detail(run_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
 
 
 @app.delete("/api/runs/{run_id}", status_code=204)
-def delete_run(run_id: str, db: Session = Depends(get_db)) -> Response:
+def delete_run(
+    run_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> Response:
     run = db.get(IngestionRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="入库任务不存在")
@@ -1416,6 +1785,18 @@ def delete_run(run_id: str, db: Session = Depends(get_db)) -> Response:
     artifact_path = run.artifact_path
     dataset_id = run.dataset_id
     dataset = db.get(Dataset, dataset_id)
+    asset_paths = {
+        path
+        for stored_path, thumbnail_path, preview_path in db.execute(
+            select(
+                DataAsset.stored_path,
+                DataAsset.thumbnail_path,
+                DataAsset.preview_path,
+            ).where(DataAsset.run_id == run_id)
+        )
+        for path in (stored_path, thumbnail_path, preview_path)
+        if path
+    }
     try:
         db.query(DataAsset).filter(DataAsset.run_id == run_id).delete(
             synchronize_session=False
@@ -1435,6 +1816,14 @@ def delete_run(run_id: str, db: Session = Depends(get_db)) -> Response:
             )
         db.delete(run)
         db.flush()
+        source_path_still_referenced = bool(
+            source_path
+            and db.scalar(
+                select(IngestionRun.id)
+                .where(IngestionRun.source_path == source_path)
+                .limit(1)
+            )
+        )
         if dataset is not None:
             dataset.record_count = (
                 count_dedicated_records(db.get_bind(), dataset.physical_table)
@@ -1449,14 +1838,38 @@ def delete_run(run_id: str, db: Session = Depends(get_db)) -> Response:
                 )
             )
         db.commit()
-        for uri in {source_path, artifact_path}:
-            if uri:
+        mount_db = SessionLocal()
+        try:
+            mark_run_mounts_stale(
+                mount_db,
+                source_space_id=current_space_id(request),
+                run_id=run_id,
+                actor=getattr(
+                    getattr(request.state, "caller", None),
+                    "subject",
+                    "system:run-deleted",
+                ),
+            )
+            mount_db.commit()
+        except Exception as error:
+            mount_db.rollback()
+            logger.warning(
+                "Failed to mark run mounts stale: %s",
+                error,
+            )
+        finally:
+            mount_db.close()
+        for uri in {source_path, artifact_path, *asset_paths}:
+            if uri and not (
+                uri == source_path and source_path_still_referenced
+            ):
                 try:
                     storage.delete(uri)
                 except Exception:
                     logger.warning("Failed to delete stored object: %s", uri)
     except Exception as error:
         db.rollback()
+        logger.exception("Failed to delete ingestion run: %s", run_id)
         raise HTTPException(status_code=409, detail="入库任务删除失败") from error
     return Response(status_code=204)
 
@@ -1464,11 +1877,22 @@ def delete_run(run_id: str, db: Session = Depends(get_db)) -> Response:
 @app.post("/api/uploads/inspect", response_model=InspectionOut)
 async def inspect_upload(
     file: Annotated[UploadFile, File()],
+    sheet_plans: Annotated[str, Form()] = "",
 ) -> dict[str, Any]:
     filename = Path(file.filename or "unnamed").name
     content = await read_upload_bytes(file)
     try:
-        return inspect_file(filename, content)
+        parsed_plans = (
+            json.loads(sheet_plans) if sheet_plans.strip() else None
+        )
+        if parsed_plans is not None and not isinstance(parsed_plans, (dict, list)):
+            raise ValueError("sheet_plans 必须是对象或数组")
+        return await run_upload_parse(
+            inspect_file,
+            filename,
+            content,
+            sheet_plans=parsed_plans,
+        )
     except Exception as error:
         raise HTTPException(
             status_code=422,
@@ -1484,16 +1908,62 @@ async def create_run(
     dataset_id: Annotated[str, Form()],
     template_code: Annotated[str, Form()] = "tabular_standard",
     source_id: Annotated[str | None, Form()] = None,
+    parse_plan: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    viewer = viewer_from_request(request)
     filename = Path(file.filename or "unnamed").name
     content = await read_upload_bytes(file)
     source = db.get(DataSource, source_id) if source_id else None
-    fingerprint = content_fingerprint(content)
+    try:
+        parsed_plan = (
+            json.loads(parse_plan) if parse_plan.strip() else None
+        )
+        if parsed_plan is not None and not isinstance(parsed_plan, dict):
+            raise ValueError("parse_plan 必须是 JSON 对象")
+        resolved_plan = SheetParsePlan.from_value(
+            parsed_plan,
+            sheet_name=str((parsed_plan or {}).get("sheet_name") or ""),
+        )
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    dedupe_fingerprint = ingestion_dedupe_fingerprint(
+        content,
+        parse_plans=resolved_plan.as_dict(),
+    )
+    target_dataset = lock_dataset_for_write(db, dataset_id)
+    if target_dataset is None:
+        raise HTTPException(status_code=404, detail="目标数据集不存在")
+    try:
+        inspection = await run_upload_parse(
+            inspect_file,
+            filename,
+            content,
+            sheet_plans=(
+                {resolved_plan.sheet_name or filename: resolved_plan.as_dict()}
+                if parsed_plan is not None
+                else None
+            ),
+        )
+        validate_dataset_file_type(
+            target_dataset,
+            str(inspection["file_type"]),
+        )
+    except IngestionValidationError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail=str(error),
+        ) from error
+    except Exception as error:
+        raise HTTPException(
+            status_code=422,
+            detail=f"文件无法识别：{type(error).__name__}: {error}",
+        ) from error
     duplicate = find_duplicate_ingestion_run(
         db,
         dataset_id=dataset_id,
-        fingerprint=fingerprint,
+        fingerprint="",
+        dedupe_fingerprint=dedupe_fingerprint,
     )
     if duplicate is not None:
         return {
@@ -1514,15 +1984,140 @@ async def create_run(
             source_context={
                 "kind": "file",
                 "filename": filename,
+                "owner_subject": viewer.subject,
+                "owner_is_admin": viewer.is_admin,
+                **resolved_plan.as_dict(),
+                "parse_plan": resolved_plan.as_dict(),
+                "sheet_title": inspection.get("sheet_title", ""),
+                "preamble_text": inspection.get("preamble_text", []),
             },
+            inspection_override=inspection,
+            dedupe_fingerprint=dedupe_fingerprint,
         )
     except IngestionValidationError as error:
         raise HTTPException(
             status_code=error.status_code,
             detail=str(error),
         ) from error
-    background_tasks.add_task(run_pipeline, run.id, current_space_id(request))
+    background_tasks.add_task(
+        submit_pipeline_task,
+        run_pipeline,
+        run.id,
+        current_space_id(request),
+    )
     return serialize_run(run)
+
+
+@app.post("/api/runs/excel-sheets")
+async def create_excel_sheet_runs(
+    background_tasks: BackgroundTasks,
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    dataset_id: Annotated[str, Form()],
+    template_code: Annotated[str, Form()] = "tabular_standard",
+    source_id: Annotated[str | None, Form()] = None,
+    sheet_names: Annotated[str, Form()] = "[]",
+    sheet_plans: Annotated[str, Form()] = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    filename = Path(file.filename or "unnamed").name
+    content = await read_upload_bytes(file)
+    base_dataset = db.get(Dataset, dataset_id)
+    if base_dataset is None:
+        raise HTTPException(status_code=404, detail="命名基准数据集不存在")
+    try:
+        validate_dataset_file_type(base_dataset, "excel")
+    except IngestionValidationError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail=str(error),
+        ) from error
+    try:
+        try:
+            parsed_sheet_names = json.loads(sheet_names)
+        except (TypeError, ValueError) as error:
+            raise ValueError("sheet_names 不是合法 JSON") from error
+        if not isinstance(parsed_sheet_names, list):
+            raise ValueError("sheet_names 必须是数组")
+        requested_names = [
+            str(item).strip()
+            for item in parsed_sheet_names
+            if str(item).strip()
+        ]
+        try:
+            parsed_sheet_plans = (
+                json.loads(sheet_plans) if sheet_plans.strip() else None
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError("sheet_plans 不是合法 JSON") from error
+        if parsed_sheet_plans is not None and not isinstance(
+            parsed_sheet_plans,
+            (dict, list),
+        ):
+            raise ValueError("sheet_plans 必须是对象或数组")
+        def prepare_sheet_runs():
+            inspection = inspect_file(
+                filename,
+                content,
+                sheet_plans=parsed_sheet_plans,
+            )
+            if inspection["file_type"] != "excel":
+                raise ValueError("当前文件不是 Excel 工作簿")
+            source = db.get(DataSource, source_id) if source_id else None
+            return prepare_excel_sheet_runs(
+                db,
+                base_dataset=base_dataset,
+                filename=filename,
+                content=content,
+                template_code=template_code,
+                source_id=source_id,
+                space_id=current_space_id(request),
+                source_object=source.name if source is not None else filename,
+                sheet_names=requested_names,
+                source_context={
+                    "kind": "file",
+                    "filename": filename,
+                    "source_id": source_id,
+                },
+                inspection=inspection,
+                sheet_plans=parsed_sheet_plans,
+            )
+
+        plans = await run_upload_parse(prepare_sheet_runs)
+    except IngestionValidationError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail=str(error),
+        ) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Excel 工作表拆分失败：{type(error).__name__}: {error}",
+        ) from error
+
+    for plan in plans:
+        if not plan.duplicate:
+            background_tasks.add_task(
+                submit_pipeline_task,
+                run_pipeline,
+                plan.run.id,
+                current_space_id(request),
+            )
+    return {
+        "items": [
+            {
+                "dataset": DatasetOut.model_validate(plan.dataset),
+                "run": {
+                    **serialize_run(plan.run),
+                    "duplicate": plan.duplicate,
+                },
+                "duplicate": plan.duplicate,
+            }
+            for plan in plans
+        ]
+    }
 
 
 @app.post("/api/runs/{run_id}/retry")
@@ -1531,13 +2126,24 @@ def retry_run(
     background_tasks: BackgroundTasks,
     request: Request,
     db: Session = Depends(get_db),
+    control_db: Session = Depends(get_control_db),
 ) -> dict[str, Any]:
     previous = db.get(IngestionRun, run_id)
     if previous is None:
         raise HTTPException(status_code=404, detail="原任务不存在")
+    dataset = db.get(Dataset, previous.dataset_id)
+    if dataset is None:
+        raise HTTPException(status_code=409, detail="原任务目标数据集不存在")
+    try:
+        validate_dataset_file_type(dataset, previous.file_type)
+    except IngestionValidationError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail=str(error),
+        ) from error
     if not previous.source_path or not storage.exists(previous.source_path):
         raise HTTPException(status_code=409, detail="原始文件已丢失，无法重试")
-    template = db.scalar(
+    template = control_db.scalar(
         select(PipelineTemplate).where(
             PipelineTemplate.code == previous.template_code,
             PipelineTemplate.enabled.is_(True),
@@ -1558,6 +2164,8 @@ def retry_run(
         media_type=previous.media_type,
         file_size=previous.file_size,
         fingerprint=content_fingerprint(content),
+        dedupe_fingerprint=previous.dedupe_fingerprint
+        or content_fingerprint(content),
         incremental_cursor_before=previous.incremental_cursor_before,
         incremental_cursor_after="",
     )
@@ -1572,9 +2180,42 @@ def retry_run(
     )
     add_stages(db, new_run, template.steps)
     db.commit()
-    background_tasks.add_task(run_pipeline, new_run.id, current_space_id(request))
+    background_tasks.add_task(
+        submit_pipeline_task,
+        run_pipeline,
+        new_run.id,
+        current_space_id(request),
+    )
     db.refresh(new_run)
     return serialize_run(new_run)
+
+
+@app.post("/api/runs/{run_id}/cancel")
+def cancel_run(
+    run_id: str,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    run = db.get(IngestionRun, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="入库任务不存在")
+    if run.status not in {"queued", "running"}:
+        raise HTTPException(
+            status_code=409,
+            detail="只有排队中或运行中的入库任务可以取消",
+        )
+    run.cancel_requested = True
+    if run.status == "queued":
+        run.status = "cancelled"
+        run.finished_at = utc_now()
+        run.error_message = "入库任务已取消"
+        for stage in run.stages:
+            if stage.status in {"pending", "running"}:
+                stage.status = "cancelled"
+                stage.finished_at = utc_now()
+                stage.summary = {"error": "入库任务在开始执行前已取消"}
+    db.commit()
+    db.refresh(run)
+    return serialize_run(run)
 
 
 @app.get("/api/datasets/{dataset_id}/records")
@@ -1583,6 +2224,7 @@ def dataset_records(
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=200)] = 20,
     q: Annotated[str | None, Query()] = None,
+    run_id: Annotated[str | None, Query()] = None,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     dataset = db.get(Dataset, dataset_id)
@@ -1595,6 +2237,7 @@ def dataset_records(
             page=page,
             page_size=page_size,
             query=q or "",
+            run_id=run_id or "",
         )
         return {
             "total": total,
@@ -1624,6 +2267,11 @@ def dataset_records(
         statement = statement.where(DatasetRecord.payload.cast(str).like(like))
         count_statement = count_statement.where(
             DatasetRecord.payload.cast(str).like(like)
+        )
+    if run_id:
+        statement = statement.where(DatasetRecord.run_id == run_id)
+        count_statement = count_statement.where(
+            DatasetRecord.run_id == run_id
         )
     total = db.scalar(count_statement) or 0
     records = db.scalars(
@@ -1670,8 +2318,19 @@ def preview_source_asset(run_id: str, db: Session = Depends(get_db)) -> Response
     run = db.get(IngestionRun, run_id)
     if run is None or not run.source_path:
         raise HTTPException(status_code=404, detail="原始文件不存在")
-    if run.file_type != "image":
-        raise HTTPException(status_code=415, detail="当前资源不是可预览图片")
+    if run.file_type not in {"image", "video"}:
+        raise HTTPException(status_code=415, detail="当前资源不是可预览图片或视频")
+    quality = getattr(run, "quality_metadata", {}) or {}
+    metadata = (
+        quality.get("metadata")
+        if isinstance(quality.get("metadata"), dict)
+        else {}
+    )
+    if str(metadata.get("validation_status") or "").lower() in {
+        "failed",
+        "invalid",
+    }:
+        raise HTTPException(status_code=409, detail="媒体未通过解码校验，禁止预览")
     if not storage.exists(run.source_path):
         raise HTTPException(status_code=404, detail="原始文件已丢失")
     try:
@@ -1680,25 +2339,101 @@ def preview_source_asset(run_id: str, db: Session = Depends(get_db)) -> Response
         from PIL import Image, ImageOps
 
         content = storage.read_bytes(run.source_path)
-        with Image.open(io.BytesIO(content)) as source:
-            image = ImageOps.exif_transpose(source)
-            image.seek(0)
-            image.thumbnail((1600, 1600))
-            if image.mode in {"RGBA", "LA"} or (
-                image.mode == "P" and "transparency" in image.info
+        if run.file_type == "image":
+            with Image.open(io.BytesIO(content)) as source:
+                image = ImageOps.exif_transpose(source)
+                image.seek(0)
+                image.thumbnail((1600, 1600))
+                if image.mode in {"RGBA", "LA"} or (
+                    image.mode == "P" and "transparency" in image.info
+                ):
+                    converted = image.convert("RGBA")
+                    background = Image.new("RGB", converted.size, "white")
+                    background.paste(converted, mask=converted.getchannel("A"))
+                    preview = background
+                else:
+                    preview = image.convert("RGB")
+                output = io.BytesIO()
+                preview.save(output, format="JPEG", quality=88, optimize=True)
+        elif run.file_type == "video":
+            asset = db.scalar(
+                select(DataAsset)
+                .where(DataAsset.run_id == run.id)
+                .order_by(DataAsset.created_at.desc())
+                .limit(1)
+            )
+            if asset is not None and asset.thumbnail_path and storage.exists(
+                asset.thumbnail_path
             ):
-                converted = image.convert("RGBA")
-                background = Image.new("RGB", converted.size, "white")
-                background.paste(converted, mask=converted.getchannel("A"))
-                preview = background
+                output = io.BytesIO(storage.read_bytes(asset.thumbnail_path))
             else:
-                preview = image.convert("RGB")
-            output = io.BytesIO()
-            preview.save(output, format="JPEG", quality=88, optimize=True)
+                from .media_inspection import video_cover_frame
+
+                output = io.BytesIO(video_cover_frame(content))
     except Exception as error:
-        raise HTTPException(status_code=422, detail="图片预览生成失败") from error
+        if isinstance(error, HTTPException):
+            raise
+        media_label = "视频" if run.file_type == "video" else "图片"
+        raise HTTPException(
+            status_code=422,
+            detail=f"{media_label}预览生成失败：{type(error).__name__}",
+        ) from error
     return Response(
         content=output.getvalue(),
         media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@app.get("/api/runs/{run_id}/asset/stream")
+def stream_source_video(run_id: str, db: Session = Depends(get_db)) -> Response:
+    run = db.get(IngestionRun, run_id)
+    if run is None or not run.source_path:
+        raise HTTPException(status_code=404, detail="原始文件不存在")
+    if run.file_type != "video":
+        raise HTTPException(status_code=415, detail="当前资源不是视频")
+    quality = run.quality_metadata or {}
+    metadata = (
+        quality.get("metadata")
+        if isinstance(quality.get("metadata"), dict)
+        else {}
+    )
+    if str(metadata.get("validation_status") or "").lower() == "failed":
+        raise HTTPException(status_code=409, detail="视频未通过真实解码校验，禁止预览")
+    asset = db.scalar(
+        select(DataAsset)
+        .where(DataAsset.run_id == run.id)
+        .order_by(DataAsset.created_at.desc())
+        .limit(1)
+    )
+    if (
+        asset is not None
+        and asset.preview_path
+        and storage.exists(asset.preview_path)
+    ):
+        return Response(
+            content=storage.read_bytes(asset.preview_path),
+            media_type="video/mp4",
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
+    if not storage.exists(run.source_path):
+        raise HTTPException(status_code=404, detail="原始文件已丢失")
+    content = storage.read_bytes(run.source_path)
+    if bool(metadata.get("browser_preview_supported")):
+        media_type = run.media_type or "video/mp4"
+    else:
+        try:
+            from .media_inspection import video_browser_preview
+
+            content = video_browser_preview(content)
+            media_type = "video/mp4"
+        except Exception as error:
+            raise HTTPException(
+                status_code=422,
+                detail=f"浏览器兼容预览生成失败：{type(error).__name__}: {error}",
+            ) from error
+    return Response(
+        content=content,
+        media_type=media_type,
         headers={"Cache-Control": "private, max-age=3600"},
     )

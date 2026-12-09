@@ -32,6 +32,24 @@ type ObjectTypeService interface {
 	DeleteObjectTypesByKnID(ctx context.Context, tx *sql.Tx, knID string, branch string) error
 	GetObjectTypeSampleData(ctx context.Context, knID string, branch string, otID string, query ObjectTypeSampleDataQueryParams) (*ObjectTypeSampleData, error)
 
+	// UpdateObjectInstanceProperties writes property values back into one object instance of the
+	// object type. It requires modify permission on the object type; the dataset write itself is
+	// authorized separately by vega-backend.
+	UpdateObjectInstanceProperties(ctx context.Context, knID string, branch string, otID string,
+		request *ObjectInstancePropertyUpdateRequest) (*ObjectInstancePropertyUpdateResult, error)
+
+	// CreateObjectInstance creates one object instance in the object type's dataset. It requires
+	// modify permission on the object type and refuses a primary key that already exists instead of
+	// overwriting the existing instance.
+	CreateObjectInstance(ctx context.Context, knID string, branch string, otID string,
+		request *ObjectInstanceCreateRequest) (*ObjectInstanceCreateResult, error)
+
+	// DeleteObjectInstance physically deletes one object instance selected by its complete primary
+	// key. It requires modify permission on the object type; the store write itself is authorized
+	// separately by vega-backend.
+	DeleteObjectInstance(ctx context.Context, knID string, branch string, otID string,
+		request *ObjectInstanceDeleteRequest) (*ObjectInstanceDeleteResult, error)
+
 	SearchObjectTypes(ctx context.Context, query *ConceptsQuery) (ObjectTypes, error)
 
 	// Get basic object-type information without translation-dependent resources.

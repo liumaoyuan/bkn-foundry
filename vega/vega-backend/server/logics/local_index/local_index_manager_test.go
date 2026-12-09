@@ -299,6 +299,7 @@ func TestLocalIndexManagerDelegatesToIndexConnector(t *testing.T) {
 		connector.EXPECT().GetDocuments(ctx, "idx", []string{"doc-1", "missing"}).Return([]map[string]any{document, nil}, nil)
 		connector.EXPECT().CreateDocuments(ctx, "idx", docs).Return(docIDs, nil)
 		connector.EXPECT().UpsertDocuments(ctx, "idx", docs).Return(docIDs, nil)
+		connector.EXPECT().UpdateDocuments(ctx, "idx", docs).Return(docIDs, nil)
 		connector.EXPECT().DeleteDocument(ctx, "idx", "doc-1").Return(nil)
 		connector.EXPECT().DeleteDocuments(ctx, "idx", []string{"doc-1", "doc-2"}).Return(nil)
 
@@ -331,6 +332,10 @@ func TestLocalIndexManagerDelegatesToIndexConnector(t *testing.T) {
 		upserted, err := manager.UpsertDocuments(ctx, "idx", docs)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"doc-1"}, upserted)
+
+		updated, err := manager.UpdateDocuments(ctx, "idx", docs)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"doc-1"}, updated)
 
 		require.NoError(t, manager.DeleteDocument(ctx, "idx", "doc-1"))
 		require.NoError(t, manager.DeleteDocuments(ctx, "idx", []string{"doc-1", "doc-2"}))

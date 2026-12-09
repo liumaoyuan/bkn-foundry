@@ -675,7 +675,7 @@ func (dtw *DiscoverTaskWorker) enrichResourceLogicalViewRowCount(ctx context.Con
 // recordCountQueryFailure 记录计数查询失败及资源快照。
 func recordCountQueryFailure(result *interfaces.DiscoverResult, resource *interfaces.Resource, err error) {
 	var code, message string
-	var forbidden *interfaces.SourceReadForbiddenError
+	var forbidden *interfaces.SourceForbiddenError
 	var memoryLimit *interfaces.SourceMemoryLimitError
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):

@@ -1,0 +1,2190 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from ..models import utc_now
+from ..storage import storage
+from .alignment import (
+    EntityReranker,
+    align_entity,
+    align_event,
+    align_relation,
+    ensure_alias,
+)
+from .cache import (
+    CHUNK_CACHE,
+    DOCUMENT_CACHE,
+    EXTRACTION_CACHE,
+    TEMPORAL_CACHE,
+)
+from .document import (
+    REPORT_PARSER_VERSION,
+    ParsedDocument,
+    ReportParseError,
+    parse_report_file,
+    report_parser_cache_key,
+    segment_document,
+)
+from .evaluation import ensure_quality_gate
+from .extractor import (
+    ExtractionBundle,
+    RuleBasedExtractor,
+    StructuredModelExtractor,
+    StructuredModelRunner,
+    _canonicalize_bundle,
+    _find_time_text,
+    combine_model_and_rules,
+)
+from .graph_projection import (
+    alias_projection_payload,
+    assertion_projection_payload,
+    chunk_projection_payload,
+    current_projection_version,
+    entity_projection_payload,
+    evidence_projection_payload,
+    outbox_event,
+    report_projection_payload,
+    time_point_projection_payload,
+)
+from .lexicon import (
+    DEFAULT_LEXICON_VERSION,
+    LexiconTerm,
+    active_terms,
+    resolve_predicate,
+    seed_default_lexicon,
+)
+from .models import (
+    Assertion,
+    AssertionEvidence,
+    AssertionRelationMention,
+    AssertionRole,
+    Entity,
+    EntityAlias,
+    EntityMention,
+    EntityMentionEvidence,
+    Evidence,
+    EvaluationRun,
+    ExtractionRun,
+    GraphOutbox,
+    LexiconVersion,
+    ModelVersion,
+    OntologyVersion,
+    PipelineVersion,
+    Predicate,
+    PromptVersion,
+    RelationMention,
+    RelationMentionEvidence,
+    Report,
+    ReportChunk,
+    ReportEvent,
+    ReportVersion,
+)
+from .schemas import ReportIngestOptions
+from .security import Viewer, audit, initial_acl
+from .temporal import parse_temporal_expression
+from .template import PIPELINE_VERSION
+from .validation import validate_bundle, validate_chunks
+
+
+REPORT_PIPE_CODE = "report_graph_standard"
+REPORT_INFORMATIONAL_WARNING_CODES = frozenset(
+    {
+        "facts_require_review",
+        "non_canonical_entities_filtered",
+        "quality_gate_nonblocking",
+    }
+)
+EXTRACTION_WORKERS = max(
+    1,
+    int(os.getenv("REPORT_GRAPH_EXTRACTION_WORKERS", "4")),
+)
+
+
+@dataclass(frozen=True)
+class ReportRunResult:
+    report: Report
+    run: ExtractionRun
+    reused: bool
+    counts: dict[str, int]
+
+
+def report_status_for_warnings(warnings: list[dict[str, Any]]) -> str:
+    warning_codes = {
+        str(item.get("code") or "")
+        for item in warnings
+        if isinstance(item, dict)
+    }
+    actionable_codes = warning_codes.difference(REPORT_INFORMATIONAL_WARNING_CODES)
+    return "warning" if actionable_codes else "success"
+
+
+def repair_informational_report_statuses(db: Session) -> int:
+    repaired = 0
+    reports = db.scalars(
+        select(Report).where(Report.parse_status == "warning")
+    ).all()
+    for report in reports:
+        run = db.scalar(
+            select(ExtractionRun)
+            .where(ExtractionRun.report_id == report.id)
+            .order_by(ExtractionRun.created_at.desc(), ExtractionRun.id.desc())
+            .limit(1)
+        )
+        if run is None:
+            continue
+        if report_status_for_warnings(run.warnings or []) == "success":
+            report.parse_status = "success"
+            repaired += 1
+    if repaired:
+        db.commit()
+    return repaired
+
+
+def _media_type(filename: str) -> str:
+    suffix = Path(filename).suffix.lower()
+    return {
+        ".txt": "text/plain",
+        ".md": "text/markdown",
+        ".pdf": "application/pdf",
+        ".docx": (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        ),
+    }.get(suffix, "application/octet-stream")
+
+
+def _parse_time_cached(
+    expression: str,
+    anchor: datetime | None,
+    *,
+    timezone: str,
+):
+    key = (
+        "temporal-v1",
+        expression,
+        anchor.isoformat() if anchor is not None else "",
+        timezone,
+    )
+    return TEMPORAL_CACHE.get_or_create(
+        key,
+        lambda: parse_temporal_expression(
+            expression,
+            anchor,
+            timezone=timezone,
+        ),
+    )
+
+
+def _relation_time_expression(
+    relation: Any,
+    chunk_text: str,
+) -> str:
+    explicit = str(getattr(relation, "time_expression", "") or "").strip()
+    if explicit:
+        return explicit
+    evidence = getattr(relation, "evidence", None)
+    if evidence is None:
+        return ""
+    start = max(0, int(evidence.char_start) - 160)
+    end = min(len(chunk_text), int(evidence.char_end) + 160)
+    return _find_time_text(chunk_text[start:end])
+
+
+def _ensure_version(
+    db: Session,
+    model,
+    version: str,
+    description: str,
+) -> None:
+    if db.scalar(select(model.id).where(model.version == version).limit(1)):
+        return
+    db.add(
+        model(
+            version=version,
+            checksum=sha256(version.encode("utf-8")).hexdigest(),
+            description=description,
+            metadata_json={"pipeline": REPORT_PIPE_CODE},
+        )
+    )
+
+
+def _dedupe_key(
+    *,
+    owner_subject: str,
+    fingerprint: str,
+    parser_version: str,
+    model_version: str,
+    prompt_version: str,
+    lexicon_version: str,
+    ontology_version: str,
+    rule_version: str,
+    rule_checksum: str,
+    classification: str,
+    security_scope: str,
+    timezone: str,
+    issued_at: str,
+    graph_id: str,
+) -> str:
+    return sha256(
+        "\0".join(
+            (
+                owner_subject,
+                fingerprint,
+                parser_version,
+                PIPELINE_VERSION,
+                model_version,
+                prompt_version,
+                lexicon_version,
+                ontology_version,
+                rule_version,
+                rule_checksum,
+                classification,
+                security_scope,
+                timezone,
+                issued_at,
+                graph_id,
+            )
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def create_report_run(
+    db: Session,
+    *,
+    space_id: str,
+    filename: str,
+    content: bytes,
+    options: ReportIngestOptions,
+    viewer: Viewer,
+    source_uri: str = "",
+    model_runner: StructuredModelRunner | None = None,
+) -> ReportRunResult:
+    seed_default_lexicon(
+        db,
+        space_id,
+        version=options.lexicon_version or DEFAULT_LEXICON_VERSION,
+    )
+    db.flush()
+    effective_model_version = (
+        options.model_id
+        if options.model_resolution != "rules" and options.model_id
+        else options.model_version
+    )
+    quality_gate_warning = ""
+    if options.extraction_mode == "model":
+        ensure_quality_gate(
+            db,
+            space_id=space_id,
+            model_version=effective_model_version,
+            prompt_version=options.prompt_version,
+            lexicon_version=options.lexicon_version,
+            ontology_version=options.ontology_version,
+            model_runner=model_runner,
+        )
+    elif options.extraction_mode == "auto":
+        latest_evaluation = db.scalar(
+            select(EvaluationRun)
+            .where(
+                EvaluationRun.space_id == space_id,
+                EvaluationRun.model_version == effective_model_version,
+                EvaluationRun.prompt_version == options.prompt_version,
+                EvaluationRun.lexicon_version == options.lexicon_version,
+                EvaluationRun.ontology_version == options.ontology_version,
+            )
+            .order_by(EvaluationRun.created_at.desc())
+            .limit(1)
+        )
+        if latest_evaluation is None:
+            quality_gate_warning = (
+                "当前模型与规则版本尚未完成质量评测；auto 模式继续执行。"
+            )
+        elif not latest_evaluation.gate_passed:
+            quality_gate_warning = (
+                "当前模型与规则版本未通过质量评测门槛；auto 模式继续执行。"
+            )
+    fingerprint = sha256(content).hexdigest()
+    dedupe_key = _dedupe_key(
+        owner_subject=viewer.subject,
+        fingerprint=fingerprint,
+        parser_version=REPORT_PARSER_VERSION,
+        model_version=effective_model_version,
+        prompt_version=options.prompt_version,
+        lexicon_version=options.lexicon_version,
+        ontology_version=options.ontology_version,
+        rule_version=options.rule_version,
+        rule_checksum=options.rule_checksum,
+        classification=options.classification,
+        security_scope=options.security_scope,
+        timezone=options.timezone,
+        issued_at=(
+            options.issued_at.isoformat() if options.issued_at is not None else ""
+        ),
+        graph_id=options.graph_id,
+    )
+    existing_run = db.scalar(
+        select(ExtractionRun)
+        .where(
+            ExtractionRun.space_id == space_id,
+            ExtractionRun.dedupe_key == dedupe_key,
+        )
+        .order_by(ExtractionRun.created_at.desc())
+        .limit(1)
+    )
+    if existing_run is not None:
+        report = db.get(Report, existing_run.report_id)
+        if report is not None:
+            if existing_run.status in {"queued", "running"}:
+                return ReportRunResult(
+                    report=report,
+                    run=existing_run,
+                    reused=True,
+                    counts=existing_run.counts or {},
+                )
+            if existing_run.status not in {"success", "success_with_warnings"}:
+                existing_run.status = "queued"
+                existing_run.current_stage = "queued"
+                existing_run.stage_status = {
+                    "rule_profile": {
+                        "source": options.rule_source,
+                        "profile_id": options.rule_profile_id,
+                        "version": options.rule_version,
+                        "checksum": options.rule_checksum,
+                        "fallback_reason": options.rule_fallback_reason,
+                    },
+                    **(
+                        {
+                            "model_resolution": {
+                                "model_id": options.model_id,
+                                "model_name": options.model_name,
+                                "resolution": options.model_resolution,
+                            }
+                        }
+                        if options.model_resolution != "rules"
+                        else {}
+                    ),
+                }
+                existing_run.model_version = effective_model_version
+                existing_run.error_message = ""
+                existing_run.retry_count += 1
+                existing_run.started_at = None
+                existing_run.finished_at = None
+                report.parse_status = "queued"
+                report.parse_error = ""
+                db.commit()
+                db.refresh(existing_run)
+                db.refresh(report)
+                return ReportRunResult(
+                    report=report,
+                    run=existing_run,
+                    reused=False,
+                    counts={},
+                )
+            return ReportRunResult(
+                report=report,
+                run=existing_run,
+                reused=True,
+                counts=existing_run.counts or {},
+            )
+
+    report = db.scalar(
+        select(Report)
+        .where(
+            Report.space_id == space_id,
+            Report.graph_id == options.graph_id,
+            Report.file_fingerprint == fingerprint,
+            Report.owner_subject == viewer.subject,
+            Report.classification == options.classification,
+            Report.security_scope == options.security_scope,
+            Report.deleted_at.is_(None),
+        )
+        .order_by(Report.created_at.desc())
+        .limit(1)
+    )
+    if report is None:
+        report = Report(
+            space_id=space_id,
+            graph_id=options.graph_id,
+            title=options.title.strip() or Path(filename).stem,
+            report_type=options.report_type,
+            issuer=options.issuer,
+            receiver=options.receiver,
+            issued_at=options.issued_at or utc_now(),
+            received_at=options.received_at or utc_now(),
+            source_uri=source_uri,
+            file_fingerprint=fingerprint,
+            media_type=_media_type(filename),
+            classification=options.classification,
+            security_scope=options.security_scope,
+            parse_status="queued",
+            extraction_model=effective_model_version,
+            extraction_version=PIPELINE_VERSION,
+            prompt_version=options.prompt_version,
+            lexicon_version=options.lexicon_version,
+            ontology_version=options.ontology_version,
+            owner_subject=viewer.subject,
+        )
+        db.add(report)
+        db.flush()
+        db.add(
+            initial_acl(
+                space_id=space_id,
+                report_id=report.id,
+                viewer=viewer,
+            )
+        )
+    else:
+        report.title = options.title.strip() or report.title
+        report.report_type = options.report_type
+        report.issuer = options.issuer
+        report.receiver = options.receiver
+        report.issued_at = options.issued_at or report.issued_at
+        report.received_at = options.received_at or report.received_at
+        report.classification = options.classification
+        report.security_scope = options.security_scope
+        report.extraction_model = effective_model_version
+        report.prompt_version = options.prompt_version
+        report.lexicon_version = options.lexicon_version
+        report.ontology_version = options.ontology_version
+        report.parse_status = "queued"
+        report.parse_error = ""
+
+    version_number = (
+        db.scalar(
+            select(ReportVersion.version_number)
+            .where(ReportVersion.report_id == report.id)
+            .order_by(ReportVersion.version_number.desc())
+            .limit(1)
+        )
+        or 0
+    ) + 1
+    version = ReportVersion(
+        report_id=report.id,
+        version_number=version_number,
+        original_name=filename,
+        source_uri=source_uri,
+        file_fingerprint=fingerprint,
+        media_type=_media_type(filename),
+        file_size=len(content),
+        parser_version=REPORT_PARSER_VERSION,
+        pipeline_version=PIPELINE_VERSION,
+        model_version=effective_model_version,
+        prompt_version=options.prompt_version,
+        lexicon_version=options.lexicon_version,
+        ontology_version=options.ontology_version,
+        parse_metadata={
+            "extraction_rules": {
+                "source": options.rule_source,
+                "profile_id": options.rule_profile_id,
+                "version": options.rule_version,
+                "checksum": options.rule_checksum,
+            }
+        },
+    )
+    db.add(version)
+    db.flush()
+    run = ExtractionRun(
+        space_id=space_id,
+        report_id=report.id,
+        report_version_id=version.id,
+        pipeline_code=REPORT_PIPE_CODE,
+        pipeline_version=PIPELINE_VERSION,
+        parser_version=REPORT_PARSER_VERSION,
+        model_version=effective_model_version,
+        prompt_version=options.prompt_version,
+        lexicon_version=options.lexicon_version,
+        ontology_version=options.ontology_version,
+        timezone=options.timezone,
+        dedupe_key=dedupe_key,
+        status="queued",
+        current_stage="queued",
+        stage_status={
+            "rule_profile": {
+                "source": options.rule_source,
+                "profile_id": options.rule_profile_id,
+                "version": options.rule_version,
+                "checksum": options.rule_checksum,
+                "fallback_reason": options.rule_fallback_reason,
+            },
+            **(
+                {
+                    "quality_gate": {
+                        "status": "warning",
+                        "message": (
+                            f"{quality_gate_warning} 本次 auto 模式继续执行，"
+                            "保留模型与规则兜底。"
+                        ),
+                    }
+                }
+                if quality_gate_warning
+                else {}
+            ),
+            **(
+                {
+                    "model_resolution": {
+                        "model_id": options.model_id,
+                        "model_name": options.model_name,
+                        "resolution": options.model_resolution,
+                    }
+                }
+                if options.model_resolution != "rules"
+                else {}
+            ),
+        },
+        counts={},
+        warnings=[],
+    )
+    db.add(run)
+    _ensure_version(
+        db,
+        PipelineVersion,
+        PIPELINE_VERSION,
+        "报文图谱抽取标准管线",
+    )
+    _ensure_version(
+        db,
+        ModelVersion,
+        effective_model_version,
+        "报文实体、关系、事件和时间抽取版本",
+    )
+    _ensure_version(
+        db,
+        PromptVersion,
+        options.prompt_version,
+        "报文抽取提示词版本",
+    )
+    _ensure_version(
+        db,
+        LexiconVersion,
+        options.lexicon_version,
+        "报文术语和关系词典版本",
+    )
+    _ensure_version(
+        db,
+        OntologyVersion,
+        options.ontology_version,
+        "报文实体和关系白名单版本",
+    )
+    db.flush()
+    stored_uri = storage.save_bytes(
+        "report-graph",
+        report.id,
+        f"v{version.version_number}-{Path(filename).name}",
+        content,
+    )
+    version.source_uri = stored_uri
+    report.source_uri = stored_uri
+    report.current_version_id = version.id
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.ingest.queued",
+        target_type="report",
+        target_id=report.id,
+        detail={
+            "filename": filename,
+            "fingerprint": fingerprint,
+            "report_version_id": version.id,
+            "extraction_run_id": run.id,
+        },
+    )
+    db.commit()
+    db.refresh(report)
+    db.refresh(run)
+    return ReportRunResult(report=report, run=run, reused=False, counts={})
+
+
+def _set_stage(
+    run: ExtractionRun,
+    stage: str,
+    status: str,
+    **detail: Any,
+) -> None:
+    run.current_stage = stage
+    stages = dict(run.stage_status or {})
+    current = dict(stages.get(stage) or {})
+    current.update(detail)
+    current["status"] = status
+    stages[stage] = current
+    run.stage_status = stages
+
+
+def process_extraction_run(
+    db: Session,
+    *,
+    run_id: str,
+    space_id: str,
+    model_runner: StructuredModelRunner | None = None,
+    reranker: EntityReranker | None = None,
+    timezone: str = "Asia/Shanghai",
+) -> ReportRunResult:
+    run = db.get(ExtractionRun, run_id)
+    if run is None or run.space_id != space_id:
+        raise LookupError("抽取运行不存在")
+    report = db.get(Report, run.report_id)
+    version = db.get(ReportVersion, run.report_version_id)
+    if report is None or version is None:
+        raise LookupError("报文版本不存在")
+    if run.status in {"success", "success_with_warnings"}:
+        return ReportRunResult(report, run, True, run.counts or {})
+
+    timezone = run.timezone or timezone
+    run.status = "running"
+    run.started_at = run.started_at or utc_now()
+    run.error_message = ""
+    report.parse_status = "parsing"
+    _set_stage(run, "receive", "success", stored_uri=version.source_uri)
+    _set_stage(run, "fingerprint", "success", sha256=version.file_fingerprint)
+    _set_stage(run, "validate", "running")
+    db.commit()
+
+    try:
+        content = storage.read_bytes(version.source_uri)
+        filename = version.original_name or Path(version.source_uri).name
+        parsed = DOCUMENT_CACHE.get_or_create(
+            report_parser_cache_key(
+                filename=filename,
+                file_fingerprint=version.file_fingerprint,
+                parser_version=version.parser_version,
+            ),
+            lambda: parse_report_file(filename, content),
+        )
+        assert isinstance(parsed, ParsedDocument)
+        _set_stage(
+            run,
+            "validate",
+            "success",
+            warnings=parsed.warnings,
+        )
+        _set_stage(
+            run,
+            "parse",
+            "success",
+            page_count=parsed.page_count,
+            metadata=parsed.metadata,
+        )
+        if not parsed.text.strip() and any(
+            item.get("code") == "ocr_required"
+            for item in parsed.warnings
+        ):
+            raise ReportParseError(
+                "OCR_REQUIRED",
+                "PDF 无可用文本层，OCR 未返回可抽取文字；"
+                "请检查 Tesseract 和语言包配置。",
+            )
+        report.page_count = parsed.page_count
+        version.parse_metadata = {
+            **(version.parse_metadata or {}),
+            **parsed.metadata,
+        }
+        version.parse_warnings = parsed.warnings
+        chunks = CHUNK_CACHE.get_or_create(
+            (
+                "chunks",
+                version.file_fingerprint,
+                sha256(parsed.text.encode("utf-8")).hexdigest(),
+                version.parser_version,
+                PIPELINE_VERSION,
+                *report_parser_cache_key(
+                    filename=filename,
+                    file_fingerprint=version.file_fingerprint,
+                    parser_version=version.parser_version,
+                )[4:],
+            ),
+            lambda: segment_document(parsed),
+        )
+        assert isinstance(chunks, list)
+        chunk_issues = validate_chunks(chunks)
+        if chunk_issues:
+            raise ValueError(
+                "报文分段校验失败：" + "；".join(item.message for item in chunk_issues)
+            )
+        _set_stage(
+            run,
+            "segment",
+            "success",
+            chunk_count=len(chunks),
+            overlap_chars=180,
+        )
+        counts, warnings = _persist_extraction(
+            db,
+            space_id=space_id,
+            report=report,
+            version=version,
+            run=run,
+            parsed=parsed,
+            chunks=chunks,
+            model_runner=model_runner,
+            reranker=reranker,
+            timezone=timezone,
+        )
+        report.parse_status = report_status_for_warnings(
+            [
+                *parsed.warnings,
+                *warnings,
+            ]
+        )
+        report.parse_error = ""
+        run.status = (
+            "success_with_warnings" if parsed.warnings or warnings else "success"
+        )
+        run.counts = counts
+        run.warnings = [*parsed.warnings, *warnings]
+        run.error_message = ""
+        run.finished_at = utc_now()
+        _set_stage(run, "verify", "success", counts=counts)
+        audit(
+            db,
+            space_id=space_id,
+            viewer=Viewer(subject=report.owner_subject or "system", is_admin=True),
+            action="report.extraction.completed",
+            target_type="extraction_run",
+            target_id=run.id,
+            detail=counts,
+        )
+        db.commit()
+        db.refresh(run)
+        db.refresh(report)
+        return ReportRunResult(report, run, False, counts)
+    except ReportParseError as error:
+        db.rollback()
+        run = db.get(ExtractionRun, run_id)
+        report = db.get(Report, run.report_id) if run else None
+        if run is None or report is None:
+            raise
+        terminal_status = "ocr_required" if error.code == "OCR_REQUIRED" else "failed"
+        run.status = terminal_status
+        run.error_message = f"{error.code}: {error}"
+        run.finished_at = utc_now()
+        report.parse_status = terminal_status
+        report.parse_error = run.error_message
+        _set_stage(run, run.current_stage or "parse", "failed", error=run.error_message)
+        db.commit()
+        return ReportRunResult(report, run, False, {})
+    except Exception as error:
+        db.rollback()
+        run = db.get(ExtractionRun, run_id)
+        report = db.get(Report, run.report_id) if run else None
+        if run is None or report is None:
+            raise
+        run.status = "failed"
+        run.error_message = f"{type(error).__name__}: {error}"
+        run.finished_at = utc_now()
+        report.parse_status = "failed"
+        report.parse_error = run.error_message
+        _set_stage(
+            run, run.current_stage or "persist", "failed", error=run.error_message
+        )
+        db.commit()
+        return ReportRunResult(report, run, False, {})
+
+
+def retry_extraction_run(
+    db: Session,
+    *,
+    run_id: str,
+    space_id: str,
+    model_runner: StructuredModelRunner | None = None,
+    reranker: EntityReranker | None = None,
+    timezone: str = "Asia/Shanghai",
+) -> ReportRunResult:
+    run = db.get(ExtractionRun, run_id)
+    if run is None or run.space_id != space_id:
+        raise LookupError("抽取运行不存在")
+    if run.status in {"queued", "running"}:
+        raise ValueError("抽取运行仍在执行")
+    if run.status == "success":
+        report = db.get(Report, run.report_id)
+        if report is None:
+            raise LookupError("报文不存在")
+        return ReportRunResult(report, run, True, run.counts or {})
+    current_model_version = str(
+        getattr(model_runner, "model_name", "") or run.model_version
+    )
+    if run.status == "success_with_warnings":
+        report = db.get(Report, run.report_id)
+        if report is None:
+            raise LookupError("报文不存在")
+        retry_run = ExtractionRun(
+            space_id=space_id,
+            report_id=run.report_id,
+            report_version_id=run.report_version_id,
+            pipeline_code=run.pipeline_code,
+            pipeline_version=run.pipeline_version,
+            parser_version=run.parser_version,
+            model_version=current_model_version,
+            prompt_version=run.prompt_version,
+            lexicon_version=run.lexicon_version,
+            ontology_version=run.ontology_version,
+            timezone=run.timezone or timezone,
+            dedupe_key=sha256(
+                f"{run.dedupe_key}:{run.id}:{utc_now().isoformat()}".encode("utf-8")
+            ).hexdigest(),
+            status="queued",
+            current_stage="queued",
+            stage_status={
+                key: value
+                for key, value in (run.stage_status or {}).items()
+                if key in {"rule_profile", "model_resolution"}
+            },
+            counts={},
+            warnings=[],
+        )
+        report.extraction_model = current_model_version
+        db.add(retry_run)
+        db.commit()
+        db.refresh(retry_run)
+        return process_extraction_run(
+            db,
+            run_id=retry_run.id,
+            space_id=space_id,
+            model_runner=model_runner,
+            reranker=reranker,
+            timezone=retry_run.timezone,
+        )
+    timezone = run.timezone or timezone
+    previous_stage_status = dict(run.stage_status or {})
+    run.status = "queued"
+    run.current_stage = "queued"
+    run.stage_status = {
+        key: value
+        for key, value in previous_stage_status.items()
+        if key in {"rule_profile", "model_resolution"}
+    }
+    run.error_message = ""
+    run.model_version = current_model_version
+    run.retry_count += 1
+    run.started_at = None
+    run.finished_at = None
+    db.commit()
+    return process_extraction_run(
+        db,
+        run_id=run.id,
+        space_id=space_id,
+        model_runner=model_runner,
+        reranker=reranker,
+        timezone=timezone,
+    )
+
+
+def recover_interrupted_extraction_runs(db: Session) -> int:
+    """Release extraction runs whose in-process workers were lost on restart."""
+    runs = db.scalars(
+        select(ExtractionRun).where(
+            ExtractionRun.status.in_(("queued", "running"))
+        )
+    ).all()
+    if not runs:
+        return 0
+    message = "服务重启导致报文抽取中断，可安全重试。"
+    finished_at = utc_now()
+    for run in runs:
+        run.status = "failed"
+        run.error_message = message
+        run.finished_at = finished_at
+        stage_status = dict(run.stage_status or {})
+        stage = dict(stage_status.get(run.current_stage) or {})
+        stage["status"] = "failed"
+        stage["error"] = message
+        stage_status[run.current_stage] = stage
+        run.stage_status = stage_status
+        report = db.get(Report, run.report_id)
+        if report is not None:
+            report.parse_status = "failed"
+            report.parse_error = message
+    db.commit()
+    return len(runs)
+
+
+def _persist_extraction(
+    db: Session,
+    *,
+    space_id: str,
+    report: Report,
+    version: ReportVersion,
+    run: ExtractionRun,
+    parsed: ParsedDocument,
+    chunks,
+    model_runner: StructuredModelRunner | None,
+    reranker: EntityReranker | None,
+    timezone: str,
+) -> tuple[dict[str, int], list[dict[str, Any]]]:
+    projection_version = current_projection_version(
+        db,
+        space_id=space_id,
+        graph_id=report.graph_id,
+    )
+    rule_profile = (run.stage_status or {}).get("rule_profile") or {}
+    extraction_warnings: list[dict[str, Any]] = []
+    fallback_reason = str(rule_profile.get("fallback_reason") or "").strip()
+    if fallback_reason:
+        extraction_warnings.append(
+            {
+                "code": "model_rule_fallback",
+                "message": fallback_reason,
+            }
+        )
+    quality_gate = (run.stage_status or {}).get("quality_gate") or {}
+    quality_gate_message = str(quality_gate.get("message") or "").strip()
+    if quality_gate_message:
+        extraction_warnings.append(
+            {
+                "code": "quality_gate_nonblocking",
+                "message": quality_gate_message,
+            }
+        )
+    terms = [
+        LexiconTerm(
+            surface_form=item.surface_form,
+            canonical_meaning=item.canonical_meaning,
+            entity_type=item.entity_type,
+            aliases=tuple(item.aliases or []),
+            abbreviations=tuple(item.abbreviations or []),
+            scope=item.scope,
+        )
+        for item in active_terms(db, space_id, scope=report.security_scope)
+    ]
+    rule_extractor = RuleBasedExtractor(terms)
+    model_extractor = (
+        StructuredModelExtractor(model_runner) if model_runner is not None else None
+    )
+    if model_extractor is not None:
+        if report.classification == "top_secret" and os.getenv(
+            "REPORT_GRAPH_ALLOW_TOP_SECRET_MODEL", "false"
+        ).lower() not in {"1", "true", "yes"}:
+            raise PermissionError("绝密报文默认禁止调用外部模型")
+        audit(
+            db,
+            space_id=space_id,
+            viewer=Viewer(
+                subject=report.owner_subject or "system:report-graph",
+                is_admin=True,
+            ),
+            action="report.model.call",
+            target_type="report",
+            target_id=report.id,
+            detail={
+                "model_version": run.model_version,
+                "prompt_version": run.prompt_version,
+                "classification": report.classification,
+                "chunks": len(chunks),
+            },
+        )
+    chunk_rows: dict[int, ReportChunk] = {}
+    for chunk in chunks:
+        row = ReportChunk(
+            space_id=space_id,
+            report_id=report.id,
+            report_version_id=version.id,
+            extraction_run_id=run.id,
+            chunk_index=chunk.chunk_index,
+            page_start=chunk.page_start,
+            page_end=chunk.page_end,
+            paragraph_start=chunk.paragraph_start,
+            paragraph_end=chunk.paragraph_end,
+            char_start=chunk.char_start,
+            char_end=chunk.char_end,
+            text=chunk.text,
+            text_hash=chunk.text_hash,
+            chunk_metadata=chunk.metadata,
+        )
+        db.add(row)
+        db.flush()
+        chunk_rows[chunk.chunk_index] = row
+        _queue_projection(
+            db,
+            outbox_event(
+                space_id=space_id,
+                projection_version=projection_version,
+                aggregate_type="report_chunk",
+                aggregate_id=row.id,
+                operation="upsert",
+                version=1,
+                payload=chunk_projection_payload(
+                    row,
+                    graph_id=report.graph_id,
+                ),
+            ),
+        )
+    _queue_projection(
+        db,
+        outbox_event(
+            space_id=space_id,
+            projection_version=projection_version,
+            aggregate_type="report",
+            aggregate_id=report.id,
+            operation="upsert",
+            version=version.version_number,
+            payload=report_projection_payload(
+                report,
+                version_number=version.version_number,
+            ),
+        ),
+    )
+
+    def extract_chunk(chunk) -> ExtractionBundle:
+        bundle = EXTRACTION_CACHE.get_or_create(
+            (
+                "rules",
+                chunk.text_hash,
+                version.lexicon_version,
+                version.ontology_version,
+                rule_extractor.version,
+                str(rule_profile.get("checksum") or ""),
+                str(rule_profile.get("version") or ""),
+            ),
+            lambda: rule_extractor.extract(chunk),
+        )
+        assert isinstance(bundle, ExtractionBundle)
+        if model_extractor is not None:
+            try:
+                rule_bundle = bundle
+                bundle = EXTRACTION_CACHE.get_or_create(
+                    (
+                        "model",
+                        chunk.text_hash,
+                        version.model_version,
+                        version.prompt_version,
+                        version.lexicon_version,
+                        version.ontology_version,
+                        rule_extractor.version,
+                        str(rule_profile.get("checksum") or ""),
+                        str(rule_profile.get("version") or ""),
+                    ),
+                    lambda: combine_model_and_rules(
+                        rule_bundle,
+                        model_extractor.extract(chunk),
+                    ),
+                )
+                assert isinstance(bundle, ExtractionBundle)
+            except Exception as error:
+                if rule_profile.get("source") == "user":
+                    raise RuntimeError(
+                        "用户规则必须由模型执行，当前分块模型抽取失败；"
+                        "为避免错误改用内置规则，本次运行已终止。"
+                        f"{type(error).__name__}: {error}"
+                    ) from error
+                extraction_warnings.append(
+                    {
+                        "code": "model_extraction_fallback",
+                        "chunk_index": chunk.chunk_index,
+                        "message": (
+                            "模型抽取失败，当前分块已回退到平台内置规则："
+                            f"{type(error).__name__}: {error}"
+                        ),
+                    }
+                )
+        bundle, dropped_non_entities = _canonicalize_bundle(bundle)
+        if dropped_non_entities:
+            extraction_warnings.append(
+                {
+                    "code": "non_canonical_entities_filtered",
+                    "chunk_index": chunk.chunk_index,
+                    "count": dropped_non_entities,
+                    "message": (
+                        "已过滤时间、航速、方位、原文短语等非规范实体；"
+                        "这些内容继续作为事实属性或证据保留。"
+                    ),
+                }
+            )
+        issues = validate_bundle(bundle)
+        errors = [item for item in issues if item.severity == "error"]
+        if errors:
+            raise ValueError(
+                "抽取候选校验失败：" + "；".join(item.message for item in errors)
+            )
+        return bundle
+
+    with ThreadPoolExecutor(
+        max_workers=min(EXTRACTION_WORKERS, max(1, len(chunks))),
+        thread_name_prefix="report-graph-extract",
+    ) as executor:
+        extracted = list(executor.map(extract_chunk, chunks))
+    bundles = {
+        chunk.chunk_index: bundle
+        for chunk, bundle in zip(chunks, extracted, strict=True)
+    }
+    _set_stage(run, "extract_mentions", "success", chunks=len(chunks))
+    _set_stage(
+        run,
+        "extract_relations_events",
+        "success",
+        chunk_count=len(chunks),
+    )
+
+    mention_map: dict[tuple[int, str], tuple[EntityMention, Entity, Evidence]] = {}
+    entity_alignment_cache: dict[tuple[str, str], Any] = {}
+    seen_entities: set[str] = set()
+    aligned_entity_ids: set[str] = set()
+    evidence_count = 0
+    for chunk in chunks:
+        chunk_row = chunk_rows[chunk.chunk_index]
+        for mention in bundles[chunk.chunk_index].mentions:
+            evidence = _create_evidence(
+                db,
+                space_id=space_id,
+                report=report,
+                version=version,
+                run=run,
+                chunk=chunk_row,
+                quote=mention.evidence.quote,
+                local_start=mention.evidence.char_start,
+                local_end=mention.evidence.char_end,
+                page_number=mention.evidence.page_number,
+                paragraph_number=mention.evidence.paragraph_number,
+            )
+            evidence_count += 1
+            _queue_projection(
+                db,
+                outbox_event(
+                    space_id=space_id,
+                    projection_version=projection_version,
+                    aggregate_type="evidence",
+                    aggregate_id=evidence.id,
+                    operation="upsert",
+                    version=1,
+                    payload=evidence_projection_payload(
+                        evidence,
+                        graph_id=report.graph_id,
+                    ),
+                ),
+            )
+            alignment_surface = str(
+                mention.attributes.get("canonical_surface") or mention.surface
+            )
+            alignment_key = (mention.candidate_type, alignment_surface)
+            alignment = entity_alignment_cache.get(alignment_key)
+            if alignment is None:
+                alignment = align_entity(
+                    db,
+                    space_id=space_id,
+                    graph_id=report.graph_id,
+                    surface=alignment_surface,
+                    entity_type=mention.candidate_type,
+                    extraction_confidence=mention.confidence,
+                    reranker=reranker,
+                )
+                entity_alignment_cache[alignment_key] = alignment
+            entity = alignment.entity
+            public_attributes = {
+                key: value
+                for key, value in mention.attributes.items()
+                if key
+                not in {
+                    "normalized",
+                    "lexicon",
+                    "canonical_surface",
+                    "lexicon_alternatives",
+                }
+            }
+            if public_attributes:
+                merged_attributes = dict(entity.attributes_json or {})
+                for key, value in public_attributes.items():
+                    if (
+                        key == "extracted_attributes"
+                        and isinstance(value, dict)
+                    ):
+                        extracted = dict(
+                            merged_attributes.get(key) or {}
+                        )
+                        for attribute_key, entries in value.items():
+                            existing = extracted.get(attribute_key)
+                            current_entries = (
+                                list(existing)
+                                if isinstance(existing, list)
+                                else [existing]
+                                if existing
+                                else []
+                            )
+                            incoming_entries = (
+                                entries
+                                if isinstance(entries, list)
+                                else [entries]
+                                if entries
+                                else []
+                            )
+                            for entry in incoming_entries:
+                                if entry not in current_entries:
+                                    current_entries.append(entry)
+                            extracted[attribute_key] = current_entries
+                        merged_attributes[key] = extracted
+                    else:
+                        merged_attributes[key] = value
+                attribute_evidence = dict(
+                    merged_attributes.get("_attribute_evidence") or {}
+                )
+                for attribute_name in public_attributes:
+                    if attribute_name in {
+                        "_attribute_evidence",
+                        "extracted_attributes",
+                    }:
+                        continue
+                    entries = list(
+                        attribute_evidence.get(attribute_name) or []
+                    )
+                    if not any(
+                        entry.get("evidence_id") == evidence.id
+                        for entry in entries
+                        if isinstance(entry, dict)
+                    ):
+                        entries.append(
+                            {
+                                "evidence_id": evidence.id,
+                                "quote": evidence.quote,
+                                "char_start": evidence.char_start,
+                                "char_end": evidence.char_end,
+                                "page_number": evidence.page_number,
+                                "paragraph_number": evidence.paragraph_number,
+                            }
+                        )
+                    attribute_evidence[attribute_name] = entries
+                if attribute_evidence:
+                    merged_attributes["_attribute_evidence"] = (
+                        attribute_evidence
+                    )
+                entity.attributes_json = merged_attributes
+            ensure_alias(
+                db,
+                space_id=space_id,
+                graph_id=report.graph_id,
+                entity=entity,
+                surface=mention.surface,
+                confidence=alignment.confidence or mention.confidence,
+                lexicon_version=version.lexicon_version,
+            )
+            mention_status = (
+                "approved" if entity.review_status == "approved" else "review"
+            )
+            mention_row = EntityMention(
+                space_id=space_id,
+                report_id=report.id,
+                report_version_id=version.id,
+                extraction_run_id=run.id,
+                chunk_id=chunk_row.id,
+                surface_form=mention.surface,
+                candidate_types=list(mention.candidate_types),
+                normalized_form=str(
+                    mention.attributes.get("normalized") or mention.surface
+                ),
+                attributes_json=mention.attributes,
+                entity_id=entity.id,
+                alignment_method=alignment.method,
+                alignment_confidence=alignment.confidence,
+                confidence=mention.confidence,
+                evidence_id=evidence.id,
+                status=mention_status,
+            )
+            db.add(mention_row)
+            db.flush()
+            db.add(
+                EntityMentionEvidence(
+                    mention_id=mention_row.id,
+                    evidence_id=evidence.id,
+                )
+            )
+            mention_map[(chunk.chunk_index, mention.mention_id)] = (
+                mention_row,
+                entity,
+                evidence,
+            )
+            aligned_entity_ids.add(entity.id)
+            if (
+                entity.id not in seen_entities
+                and entity.status == "active"
+                and entity.review_status == "approved"
+            ):
+                _queue_entity(
+                    db,
+                    entity,
+                    space_id=space_id,
+                    projection_version=projection_version,
+                )
+                seen_entities.add(entity.id)
+
+    _set_stage(
+        run,
+        "align_entities",
+        "success",
+        entities=len(aligned_entity_ids),
+    )
+    for alias in db.scalars(
+        select(EntityAlias).where(
+            EntityAlias.space_id == space_id,
+            EntityAlias.entity_id.in_(seen_entities),
+            EntityAlias.review_status == "approved",
+        )
+    ).all():
+        _queue_projection(
+            db,
+            outbox_event(
+                space_id=space_id,
+                projection_version=projection_version,
+                aggregate_type="alias",
+                aggregate_id=alias.id,
+                operation="upsert",
+                version=1,
+                payload=alias_projection_payload(alias),
+            ),
+        )
+    event_by_relation: dict[tuple[int, str], ReportEvent] = {}
+    aligned_event_ids: set[str] = set()
+    for chunk in chunks:
+        bundle = bundles[chunk.chunk_index]
+        for event_candidate in bundle.events:
+            relation = next(
+                (
+                    item
+                    for item in bundle.relations
+                    if item.relation_id in event_candidate.relation_ids
+                ),
+                None,
+            )
+            participant_ids = event_candidate.participant_mention_ids
+            if not participant_ids and not event_candidate.location_mention_id:
+                continue
+            time = _parse_time_cached(
+                _relation_time_expression(
+                    relation if relation is not None else event_candidate,
+                    chunk.text,
+                ),
+                report.issued_at or report.received_at,
+                timezone=timezone,
+            )
+            participant_entities = [
+                mention_map[(chunk.chunk_index, item)][1]
+                for item in participant_ids
+                if (chunk.chunk_index, item) in mention_map
+            ]
+            location_entity = (
+                mention_map[(chunk.chunk_index, event_candidate.location_mention_id)][1]
+                if event_candidate.location_mention_id
+                and (chunk.chunk_index, event_candidate.location_mention_id)
+                in mention_map
+                else None
+            )
+            evidence_lookup = (
+                mention_map.get((chunk.chunk_index, participant_ids[0]))
+                if participant_ids
+                else None
+            )
+            if evidence_lookup is None and event_candidate.location_mention_id:
+                evidence_lookup = mention_map.get(
+                    (chunk.chunk_index, event_candidate.location_mention_id)
+                )
+            if evidence_lookup is None:
+                continue
+            evidence = evidence_lookup[2]
+            _predicate, canonical_event_type, _inverse = resolve_predicate(
+                db,
+                space_id,
+                relation.predicate_raw if relation is not None else "",
+            )
+            aligned_event = align_event(
+                db,
+                space_id=space_id,
+                graph_id=report.graph_id,
+                event_type=canonical_event_type or event_candidate.event_type,
+                title=event_candidate.title,
+                time_start=time.normalized_start,
+                time_end=time.normalized_end,
+                location_entity_id=location_entity.id if location_entity else None,
+                participant_entity_ids=[item.id for item in participant_entities],
+                evidence_id=evidence.id,
+                confidence=event_candidate.confidence,
+                attributes=event_candidate.attributes,
+                allow_auto_merge=all(
+                    item.review_status == "approved"
+                    for item in participant_entities
+                )
+                and (
+                    location_entity is None
+                    or location_entity.review_status == "approved"
+                ),
+            )
+            if any(
+                item.review_status != "approved"
+                for item in participant_entities
+            ) or (
+                location_entity is not None
+                and location_entity.review_status != "approved"
+            ):
+                aligned_event.event.status = "review"
+                aligned_event.event.review_status = "pending"
+            if aligned_event.event.review_status == "approved":
+                _queue_event(
+                    db,
+                    aligned_event.event,
+                    space_id=space_id,
+                    projection_version=projection_version,
+                )
+            if relation is not None:
+                event_by_relation[(chunk.chunk_index, relation.relation_id)] = (
+                    aligned_event.event
+                )
+            aligned_event_ids.add(aligned_event.event.id)
+    _set_stage(
+        run,
+        "normalize_time",
+        "success",
+        events=len(aligned_event_ids),
+    )
+    _set_stage(run, "align_relations", "running")
+
+    assertion_count = 0
+    relation_count = 0
+    review_count = 0
+    candidate_count = 0
+    queued_assertions: set[str] = set()
+    for chunk in chunks:
+        bundle = bundles[chunk.chunk_index]
+        for relation in bundle.relations:
+            subject_lookup = mention_map.get(
+                (chunk.chunk_index, relation.subject_mention_id)
+            )
+            object_lookup = mention_map.get(
+                (chunk.chunk_index, relation.object_mention_id)
+            )
+            if subject_lookup is None or object_lookup is None:
+                continue
+            raw_subject_mention, raw_subject, raw_subject_evidence = subject_lookup
+            raw_object_mention, raw_object, raw_object_evidence = object_lookup
+            relation_alignment = align_relation(
+                db,
+                space_id=space_id,
+                predicate_raw=relation.predicate_raw,
+                subject=raw_subject,
+                obj=raw_object,
+            )
+            if relation_alignment.inverse_applied:
+                subject_mention, subject, evidence = object_lookup
+                object_mention, obj, object_evidence = subject_lookup
+            else:
+                subject_mention, subject, evidence = subject_lookup
+                object_mention, obj, object_evidence = object_lookup
+            time_expression = _relation_time_expression(
+                relation,
+                chunk.text,
+            )
+            relation_status = (
+                "aligned" if relation_alignment.status == "aligned" else "review"
+            )
+            relation_row = RelationMention(
+                space_id=space_id,
+                report_id=report.id,
+                chunk_id=chunk_rows[chunk.chunk_index].id,
+                subject_mention_id=raw_subject_mention.id,
+                predicate_raw=relation.predicate_raw,
+                canonical_predicate=relation_alignment.canonical_name,
+                inverse_applied=relation_alignment.inverse_applied,
+                object_mention_id=raw_object_mention.id,
+                time_expression=time_expression,
+                modality=relation.modality,
+                confidence=relation.confidence,
+                evidence_id=evidence.id,
+                status=relation_status,
+            )
+            db.add(relation_row)
+            db.flush()
+            db.add(
+                RelationMentionEvidence(
+                    relation_mention_id=relation_row.id,
+                    evidence_id=evidence.id,
+                )
+            )
+            relation_count += 1
+            if relation_alignment.predicate is None:
+                review_count += 1
+                continue
+            time = _parse_time_cached(
+                time_expression,
+                report.issued_at or report.received_at,
+                timezone=timezone,
+            )
+            event = event_by_relation.get((chunk.chunk_index, relation.relation_id))
+            roles = dict(relation.roles)
+            role_digest = sha256(
+                json.dumps(roles, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            fact_key = sha256(
+                "\0".join(
+                    (
+                        subject.id,
+                        relation_alignment.predicate.id,
+                        obj.id,
+                        event.id if event else "",
+                        time.normalized_start.isoformat()
+                        if time.normalized_start
+                        else "",
+                        time.normalized_end.isoformat() if time.normalized_end else "",
+                        role_digest,
+                    )
+                ).encode("utf-8")
+            ).hexdigest()
+            assertion_key = sha256(
+                "\0".join(
+                    (
+                        fact_key,
+                        relation.modality,
+                        relation.source_stance,
+                        "",
+                    )
+                ).encode("utf-8")
+            ).hexdigest()
+            assertion = db.scalar(
+                select(Assertion)
+                .where(
+                    Assertion.space_id == space_id,
+                    Assertion.graph_id == report.graph_id,
+                    Assertion.assertion_key == assertion_key,
+                )
+                .limit(1)
+            )
+            legacy_published = None
+            if assertion is None or assertion.status != "published":
+                legacy_published = _find_legacy_published_assertion(
+                    db,
+                    space_id=space_id,
+                    graph_id=report.graph_id,
+                    report_version_id=version.id,
+                    subject_entity_id=subject.id,
+                    predicate_id=relation_alignment.predicate.id,
+                    object_entity_id=obj.id,
+                    event_id=event.id if event else None,
+                    modality=relation.modality,
+                    source_stance=relation.source_stance,
+                    exclude_id=assertion.id if assertion is not None else "",
+                )
+            status = _assertion_status(
+                confidence=relation.confidence,
+                aligned=relation_alignment.status == "aligned",
+                entities_approved=(
+                    subject.review_status == "approved"
+                    and obj.review_status == "approved"
+                ),
+            )
+            if legacy_published is not None:
+                status = "published"
+            if assertion is None:
+                assertion = Assertion(
+                    space_id=space_id,
+                    graph_id=report.graph_id,
+                    subject_entity_id=subject.id,
+                    predicate_id=relation_alignment.predicate.id,
+                    object_entity_id=obj.id,
+                    event_id=event.id if event else None,
+                    extraction_run_id=run.id,
+                    report_version_id=version.id,
+                    valid_from=time.valid_from,
+                    valid_to=time.valid_to,
+                    occurred_at=time.occurred_at,
+                    observed_at=time.observed_at,
+                    reported_at=time.reported_at,
+                    processed_at=time.processed_at,
+                    lower_bound=time.lower_bound,
+                    upper_bound=time.upper_bound,
+                    time_granularity=time.granularity,
+                    timezone=time.timezone,
+                    time_raw_text=time.raw_text,
+                    time_inferred_by=time.inferred_by,
+                    modality=relation.modality,
+                    source_stance=relation.source_stance,
+                    reported_source=(
+                        "本报文"
+                        if relation.source_stance == "own_assessment"
+                        else relation.source_stance
+                    ),
+                    certainty=relation.certainty,
+                    confidence=relation.confidence,
+                    credibility=relation.credibility,
+                    status=status,
+                    evidence_count=1,
+                    support_count=(
+                        1
+                        if relation.modality != "denied"
+                        and relation.source_stance != "denied"
+                        else 0
+                    ),
+                    contradict_count=(
+                        1
+                        if relation.modality == "denied"
+                        or relation.source_stance == "denied"
+                        else 0
+                    ),
+                    assertion_key=assertion_key,
+                    fact_key=fact_key,
+                    relation_role_digest=role_digest,
+                    version=1,
+                    graph_sync_status="pending",
+                )
+                db.add(assertion)
+                db.flush()
+                assertion_count += 1
+            else:
+                assertion.evidence_count += 1
+                if relation.modality == "denied" or relation.source_stance == "denied":
+                    assertion.contradict_count += 1
+                else:
+                    assertion.support_count += 1
+                if status == "published" and assertion.status != "published":
+                    assertion.status = "published"
+                    assertion.version += 1
+                    assertion.graph_sync_status = "pending"
+                    _queue_assertion(
+                        db,
+                        assertion,
+                        space_id=space_id,
+                        projection_version=projection_version,
+                    )
+            if legacy_published is not None:
+                legacy_published.status = "withdrawn"
+                legacy_published.version += 1
+                legacy_published.graph_sync_status = "pending"
+                _queue_delete(
+                    db,
+                    space_id=space_id,
+                    graph_id=report.graph_id,
+                    aggregate_type="assertion",
+                    aggregate_id=legacy_published.id,
+                    version=legacy_published.version,
+                    projection_version=projection_version,
+                )
+            existing_link = db.scalar(
+                select(AssertionEvidence.assertion_id)
+                .where(
+                    AssertionEvidence.assertion_id == assertion.id,
+                    AssertionEvidence.evidence_id == evidence.id,
+                )
+                .limit(1)
+            )
+            if existing_link is None:
+                db.add(
+                    AssertionEvidence(
+                        assertion_id=assertion.id,
+                        evidence_id=evidence.id,
+                    )
+                )
+            existing_relation_link = db.scalar(
+                select(AssertionRelationMention.assertion_id)
+                .where(
+                    AssertionRelationMention.assertion_id == assertion.id,
+                    AssertionRelationMention.relation_mention_id == relation_row.id,
+                )
+                .limit(1)
+            )
+            if existing_relation_link is None:
+                db.add(
+                    AssertionRelationMention(
+                        assertion_id=assertion.id,
+                        relation_mention_id=relation_row.id,
+                    )
+                )
+            for role_name, mention_id in roles.items():
+                role_entity_lookup = mention_map.get((chunk.chunk_index, mention_id))
+                if role_entity_lookup is None:
+                    continue
+                role_entity = role_entity_lookup[1]
+                exists = db.scalar(
+                    select(AssertionRole.id)
+                    .where(
+                        AssertionRole.assertion_id == assertion.id,
+                        AssertionRole.role_name == role_name,
+                        AssertionRole.entity_id == role_entity.id,
+                    )
+                    .limit(1)
+                )
+                if exists is None:
+                    db.add(
+                        AssertionRole(
+                            assertion_id=assertion.id,
+                            role_name=role_name,
+                            entity_id=role_entity.id,
+                            value={},
+                        )
+                    )
+            affected_assertions = _refresh_fact_conflict_counts(
+                db,
+                space_id=space_id,
+                graph_id=report.graph_id,
+                fact_key=fact_key,
+            )
+            for affected in affected_assertions:
+                if affected.status != "published":
+                    continue
+                affected.version += 1
+                affected.graph_sync_status = "pending"
+                if affected.id not in queued_assertions and _queue_assertion(
+                    db,
+                    affected,
+                    space_id=space_id,
+                    projection_version=projection_version,
+                ):
+                    queued_assertions.add(affected.id)
+            if (
+                assertion.status == "published"
+                and assertion.id not in queued_assertions
+            ):
+                if _queue_assertion(
+                    db,
+                    assertion,
+                    space_id=space_id,
+                    projection_version=projection_version,
+                ):
+                    queued_assertions.add(assertion.id)
+            if assertion.status == "published":
+                assertion.graph_sync_status = "pending"
+                _queue_time_point(
+                    db,
+                    space_id=space_id,
+                    graph_id=report.graph_id,
+                    projection_version=projection_version,
+                    value=time.occurred_at or time.valid_from,
+                    granularity=time.granularity,
+                )
+            elif assertion.status == "review":
+                review_count += 1
+            else:
+                candidate_count += 1
+    _set_stage(
+        run,
+        "align_relations",
+        "success",
+        relations=relation_count,
+        assertions=assertion_count,
+    )
+    _set_stage(run, "validate_facts", "success", review=review_count)
+    persisted_event_count = int(
+        db.scalar(
+            select(func.count(func.distinct(ReportEvent.id)))
+            .select_from(ReportEvent)
+            .join(Assertion, Assertion.event_id == ReportEvent.id)
+            .where(
+                Assertion.space_id == space_id,
+                Assertion.graph_id == report.graph_id,
+                Assertion.deleted_at.is_(None),
+                Assertion.report_version_id == report.current_version_id,
+                ReportEvent.deleted_at.is_(None),
+            )
+        )
+        or 0
+    )
+    counts = {
+        "chunks": len(chunks),
+        "entity_mentions": len(mention_map),
+        "entities": len(aligned_entity_ids),
+        "relations": relation_count,
+        "assertions": assertion_count,
+        "events": persisted_event_count,
+        "evidence": evidence_count,
+        "review_items": review_count,
+        "candidates": candidate_count,
+    }
+    if counts["entity_mentions"] <= 0 and counts["events"] <= 0:
+        raise ValueError(
+            "抽取未识别到任何实体或事件，已终止本次运行。"
+        )
+    if counts["events"] <= 0 and counts["relations"] <= 0:
+        extraction_warnings.append(
+            {
+                "code": "entities_without_facts",
+                "message": (
+                    "本次仅识别到实体及证据，未形成可审核关系或事件；"
+                    "实体已保留，建议补充更清晰的报文内容后重试。"
+                ),
+            }
+        )
+    _set_stage(run, "persist", "success", counts=counts)
+    _set_stage(
+        run,
+        "outbox",
+        "success",
+        entities=len(seen_entities),
+        assertions=len(queued_assertions),
+    )
+    warnings = (
+        [
+            {
+                "code": "facts_require_review",
+                "message": "中低置信度或类型约束未通过的关系保留在关系库，未进入图投影。",
+                "count": review_count + candidate_count,
+            }
+        ]
+        if review_count or candidate_count
+        else []
+    )
+    return counts, [*warnings, *extraction_warnings]
+
+
+def _refresh_fact_conflict_counts(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    fact_key: str,
+) -> list[Assertion]:
+    if not fact_key:
+        return []
+    rows = list(
+        db.scalars(
+            select(Assertion).where(
+                Assertion.space_id == space_id,
+                Assertion.graph_id == graph_id,
+                Assertion.fact_key == fact_key,
+                Assertion.deleted_at.is_(None),
+            )
+        ).all()
+    )
+    if not rows:
+        return []
+    support = sum(max(0, item.support_count) for item in rows)
+    contradict = sum(max(0, item.contradict_count) for item in rows)
+    evidence_count = sum(max(0, item.evidence_count) for item in rows)
+    for item in rows:
+        item.support_count = support
+        item.contradict_count = contradict
+        item.evidence_count = evidence_count
+    return rows
+
+
+def _find_legacy_published_assertion(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    report_version_id: str,
+    subject_entity_id: str,
+    predicate_id: str,
+    object_entity_id: str | None,
+    event_id: str | None,
+    modality: str,
+    source_stance: str,
+    exclude_id: str = "",
+) -> Assertion | None:
+    """Find the approved no-time fact replaced by a timestamped re-extraction."""
+    filters = [
+        Assertion.space_id == space_id,
+        Assertion.graph_id == graph_id,
+        Assertion.report_version_id == report_version_id,
+        Assertion.subject_entity_id == subject_entity_id,
+        Assertion.predicate_id == predicate_id,
+        Assertion.object_entity_id == object_entity_id,
+        Assertion.event_id == event_id,
+        Assertion.modality == modality,
+        Assertion.source_stance == source_stance,
+        Assertion.status == "published",
+        Assertion.occurred_at.is_(None),
+        Assertion.valid_from.is_(None),
+        Assertion.deleted_at.is_(None),
+    ]
+    if exclude_id:
+        filters.append(Assertion.id != exclude_id)
+    return db.scalar(
+        select(Assertion)
+        .where(*filters)
+        .order_by(Assertion.created_at.desc(), Assertion.id.desc())
+        .limit(1)
+    )
+
+
+def _assertion_status(
+    *,
+    confidence: float,
+    aligned: bool,
+    entities_approved: bool,
+) -> str:
+    if aligned and entities_approved and confidence >= 0.9:
+        return "published"
+    if confidence >= 0.72:
+        return "review"
+    return "candidate"
+
+
+def _create_evidence(
+    db: Session,
+    *,
+    space_id: str,
+    report: Report,
+    version: ReportVersion,
+    run: ExtractionRun,
+    chunk: ReportChunk,
+    quote: str,
+    local_start: int,
+    local_end: int,
+    page_number: int | None,
+    paragraph_number: int | None,
+) -> Evidence:
+    evidence = Evidence(
+        space_id=space_id,
+        report_id=report.id,
+        chunk_id=chunk.id,
+        page_number=page_number or chunk.page_start,
+        paragraph_number=paragraph_number or chunk.paragraph_start,
+        char_start=chunk.char_start + local_start,
+        char_end=chunk.char_start + local_end,
+        quote=quote,
+        extraction_model=run.model_version,
+        extraction_version=run.pipeline_version,
+        prompt_version=run.prompt_version,
+        lexicon_version=run.lexicon_version,
+        ontology_version=run.ontology_version,
+    )
+    db.add(evidence)
+    db.flush()
+    return evidence
+
+
+def _queue_entity(
+    db: Session,
+    entity: Entity,
+    *,
+    space_id: str,
+    projection_version: str = "",
+) -> None:
+    projection_version = projection_version or current_projection_version(
+        db,
+        space_id=space_id,
+        graph_id=entity.graph_id,
+    )
+    existing = db.scalar(
+        select(GraphOutbox.id)
+        .where(
+            GraphOutbox.space_id == space_id,
+            GraphOutbox.projection_version == projection_version,
+            GraphOutbox.aggregate_type == "entity",
+            GraphOutbox.aggregate_id == entity.id,
+            GraphOutbox.version == entity.version,
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        return
+    db.add(
+        outbox_event(
+            space_id=space_id,
+            projection_version=projection_version,
+            aggregate_type="entity",
+            aggregate_id=entity.id,
+            operation="upsert",
+            version=entity.version,
+            payload=entity_projection_payload(entity),
+        )
+    )
+
+
+def _queue_event(
+    db: Session,
+    event: ReportEvent,
+    *,
+    space_id: str,
+    projection_version: str = "",
+) -> None:
+    projection_version = projection_version or current_projection_version(
+        db,
+        space_id=space_id,
+        graph_id=event.graph_id,
+    )
+    existing = db.scalar(
+        select(GraphOutbox.id)
+        .where(
+            GraphOutbox.space_id == space_id,
+            GraphOutbox.projection_version == projection_version,
+            GraphOutbox.aggregate_type == "event",
+            GraphOutbox.aggregate_id == event.id,
+            GraphOutbox.version == event.version,
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        return
+    db.add(
+        outbox_event(
+            space_id=space_id,
+            projection_version=projection_version,
+            aggregate_type="event",
+            aggregate_id=event.id,
+            operation="upsert",
+            version=event.version,
+            payload={
+                "space_id": space_id,
+                "graph_id": event.graph_id,
+                "id": event.id,
+                "kind": "event",
+                "event_type": event.event_type,
+                "title": event.title,
+                "time_start": event.time_start,
+                "time_end": event.time_end,
+                "location_entity_id": event.location_entity_id,
+                "participant_entity_ids": event.participant_entity_ids or [],
+                "confidence": event.confidence,
+                "version": event.version,
+            },
+        )
+    )
+
+
+def _queue_assertion(
+    db: Session,
+    assertion: Assertion,
+    *,
+    space_id: str,
+    projection_version: str = "",
+) -> bool:
+    projection_version = projection_version or current_projection_version(
+        db,
+        space_id=space_id,
+        graph_id=assertion.graph_id,
+    )
+    existing = db.scalar(
+        select(GraphOutbox.id)
+        .where(
+            GraphOutbox.space_id == space_id,
+            GraphOutbox.projection_version == projection_version,
+            GraphOutbox.aggregate_type == "assertion",
+            GraphOutbox.aggregate_id == assertion.id,
+            GraphOutbox.version == assertion.version,
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        return False
+    report_version = db.get(ReportVersion, assertion.report_version_id)
+    evidence_ids = list(
+        db.scalars(
+            select(AssertionEvidence.evidence_id)
+            .where(AssertionEvidence.assertion_id == assertion.id)
+            .order_by(AssertionEvidence.evidence_id.asc())
+        ).all()
+    )
+    db.add(
+        outbox_event(
+            space_id=space_id,
+            projection_version=projection_version,
+            aggregate_type="assertion",
+            aggregate_id=assertion.id,
+            operation="upsert",
+            version=assertion.version,
+            payload=assertion_projection_payload(
+                assertion,
+                predicate_name=(
+                    db.get(Predicate, assertion.predicate_id).canonical_name
+                    if db.get(Predicate, assertion.predicate_id)
+                    else ""
+                ),
+                report_id=report_version.report_id if report_version else "",
+                evidence_ids=evidence_ids,
+            ),
+        )
+    )
+    return True
+
+
+def _queue_delete(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    aggregate_type: str,
+    aggregate_id: str,
+    version: int,
+    projection_version: str = "",
+) -> None:
+    projection_version = projection_version or current_projection_version(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+    )
+    existing = db.scalar(
+        select(GraphOutbox.id)
+        .where(
+            GraphOutbox.space_id == space_id,
+            GraphOutbox.projection_version == projection_version,
+            GraphOutbox.aggregate_type == aggregate_type,
+            GraphOutbox.aggregate_id == aggregate_id,
+            GraphOutbox.version == version,
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        return
+    db.add(
+        outbox_event(
+            space_id=space_id,
+            projection_version=projection_version,
+            aggregate_type=aggregate_type,
+            aggregate_id=aggregate_id,
+            operation="delete",
+            version=version,
+            payload={
+                "space_id": space_id,
+                "graph_id": graph_id,
+                "id": aggregate_id,
+                "kind": aggregate_type,
+                "deleted": True,
+            },
+        )
+    )
+
+
+def _queue_time_point(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    projection_version: str = "",
+    value: datetime | None,
+    granularity: str,
+) -> None:
+    if value is None:
+        return
+    projection_version = projection_version or current_projection_version(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+    )
+    time_id = sha256(
+        f"{space_id}:{graph_id}:{value.isoformat()}:{granularity}".encode("utf-8")
+    ).hexdigest()[:16]
+    _queue_projection(
+        db,
+        outbox_event(
+            space_id=space_id,
+            projection_version=projection_version,
+            aggregate_type="time_point",
+            aggregate_id=time_id,
+            operation="upsert",
+            version=1,
+            payload=time_point_projection_payload(
+                space_id=space_id,
+                graph_id=graph_id,
+                time_id=time_id,
+                value=value,
+                granularity=granularity,
+            ),
+        ),
+    )
+
+
+def _queue_projection(db: Session, event: GraphOutbox) -> bool:
+    existing = db.scalar(
+        select(GraphOutbox.id)
+        .where(
+            GraphOutbox.space_id == event.space_id,
+            GraphOutbox.projection_version == event.projection_version,
+            GraphOutbox.aggregate_type == event.aggregate_type,
+            GraphOutbox.aggregate_id == event.aggregate_id,
+            GraphOutbox.version == event.version,
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        return False
+    db.add(event)
+    return True

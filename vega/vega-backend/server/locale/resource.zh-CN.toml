@@ -63,6 +63,11 @@ Description = "数据源账号无权读取该资源"
 Solution = "请检查连接的 Schema 范围，或为源表授予 SELECT 权限"
 ErrorLink = ""
 
+[VegaBackend.Resource.SourceWriteForbidden]
+Description = "数据源账号无权写入该资源"
+Solution = "请为源表授予 INSERT、UPDATE 或 DELETE 权限"
+ErrorLink = ""
+
 [VegaBackend.Resource.NameExists]
 Description = "数据资源名称已存在于该目录"
 Solution = "请使用其他名称"
@@ -161,4 +166,29 @@ ErrorLink = ""
 [VegaBackend.Resource.QueryValueExceedsKeywordLimit]
 Description = "查询值超过关键词最大索引长度"
 Solution = "请缩短筛选值，或在支持时主动选择查询原始数据。"
+ErrorLink = ""
+
+[VegaBackend.Resource.RowWrite.InvalidPayload]
+Description = "行写入请求无效"
+Solution = "请提供完整主键与已声明的字段，且补丁不得包含主键字段"
+ErrorLink = ""
+
+[VegaBackend.Resource.RowWrite.PrimaryKeyUnavailable]
+Description = "数据表缺少可用的主键元数据"
+Solution = "请先完成表探查并为资源配置主键字段，再执行行写入"
+ErrorLink = ""
+
+[VegaBackend.Resource.RowWrite.UnsupportedConnector]
+Description = "当前数据源连接器不支持行写入"
+Solution = "请使用支持行写入的连接器（当前仅 MariaDB/MySQL），或改为 dataset 资源"
+ErrorLink = ""
+
+[VegaBackend.Resource.RowNotFound]
+Description = "目标数据行不存在"
+Solution = "请确认主键值对应源表中的一行"
+ErrorLink = ""
+
+[VegaBackend.Resource.RowConflict]
+Description = "目标数据行冲突"
+Solution = "主键匹配到多行，或当前值与会话期望值不一致；请重新读取数据后重试"
 ErrorLink = ""
