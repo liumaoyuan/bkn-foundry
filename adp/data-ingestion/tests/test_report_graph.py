@@ -2811,6 +2811,53 @@ class ReportGraphTest(unittest.TestCase):
         self.assertIn("event_alignment_accuracy", run.metrics)
         self.assertIn("publish_error_rate", run.metrics)
 
+    def test_quality_evaluation_returns_actionable_error_for_unavailable_model(
+        self,
+    ) -> None:
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=True,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+
+        with (
+            patch(
+                "app.report_graph.router._resolve_model_or_error",
+                new=AsyncMock(
+                    return_value=SimpleNamespace(
+                        model_id="missing-model",
+                        model_name="missing-model",
+                    )
+                ),
+            ),
+            patch(
+                "app.report_graph.router.run_evaluation",
+                side_effect=RuntimeError("模型抽取 HTTP 404: model not found"),
+            ),
+        ):
+            response = TestClient(app).post(
+                "/api/report-graph/evaluation/run",
+                json={
+                    "dataset_version": "report-graph-gold-v2",
+                    "thresholds": {},
+                    "extraction_mode": "model",
+                    "model_id": "",
+                    "model_name": "",
+                },
+            )
+
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("模型抽取 HTTP 404", response.json()["detail"])
+
     def test_router_and_sql_migration_cover_all_new_tables(self) -> None:
         paths = {item.path for item in router.routes if hasattr(item, "path")}
         self.assertIn("/api/report-graph/reports", paths)

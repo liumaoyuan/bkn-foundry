@@ -2778,7 +2778,13 @@ async def run_quality_evaluation(
             ontology_version=payload.ontology_version,
         )
 
-    run = await run_report_task(evaluate)
+    try:
+        run = await run_report_task(evaluate)
+    except RuntimeError as error:
+        raise HTTPException(
+            status_code=400,
+            detail=f"质量评测执行失败：{error}",
+        ) from error
     return {
         "id": run.id,
         "status": run.status,
