@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..models import utc_now
@@ -149,7 +149,7 @@ def _raise_if_cancelled(db: Session, run: ExtractionRun) -> None:
 
 
 def repair_informational_report_statuses(db: Session) -> int:
-    repaired = 0
+    repaired = repair_spurious_chunk_limit_warnings(db)
     runs = db.scalars(
         select(ExtractionRun).where(ExtractionRun.status == "success_with_warnings")
     ).all()
@@ -172,6 +172,52 @@ def repair_informational_report_statuses(db: Session) -> int:
             repaired += 1
     if repaired:
         db.commit()
+    return repaired
+
+
+def repair_spurious_chunk_limit_warnings(db: Session) -> int:
+    repaired = 0
+    runs = db.scalars(select(ExtractionRun)).all()
+    for run in runs:
+        warnings = list(run.warnings or [])
+        if not any(
+            isinstance(item, dict) and item.get("code") == "chunk_limit"
+            for item in warnings
+        ):
+            continue
+        stage_status = dict(run.stage_status or {})
+        segment_stage = dict(stage_status.get("segment") or {})
+        max_chunks = max(
+            1,
+            int(segment_stage.get("max_chunks") or MAX_REPORT_CHUNKS),
+        )
+        chunk_count = int(
+            db.scalar(
+                select(func.count(ReportChunk.id)).where(
+                    ReportChunk.extraction_run_id == run.id
+                )
+            )
+            or 0
+        )
+        if chunk_count >= max_chunks:
+            continue
+        filtered = [
+            item
+            for item in warnings
+            if not (isinstance(item, dict) and item.get("code") == "chunk_limit")
+        ]
+        run.warnings = filtered
+        segment_stage["truncated"] = False
+        segment_stage["warnings"] = [
+            item
+            for item in list(segment_stage.get("warnings") or [])
+            if not (isinstance(item, dict) and item.get("code") == "chunk_limit")
+        ]
+        stage_status["segment"] = segment_stage
+        run.stage_status = stage_status
+        if report_status_for_warnings(filtered) == "success":
+            run.status = "success"
+        repaired += 1
     return repaired
 
 
@@ -734,8 +780,12 @@ def process_extraction_run(
             raise ValueError(
                 "报文分段校验失败：" + "；".join(item.message for item in chunk_issues)
             )
-        chunk_truncated = any(
-            bool((item.metadata or {}).get("document_truncated")) for item in chunks
+        chunk_truncated = (
+            len(chunks) >= MAX_REPORT_CHUNKS
+            and any(
+                bool((item.metadata or {}).get("document_truncated"))
+                for item in chunks
+            )
         )
         segment_warnings = (
             [

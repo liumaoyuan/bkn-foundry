@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -117,6 +118,7 @@ from app.report_graph.service import (
 from app.report_graph.service import (
     _find_legacy_published_assertion,
     _refresh_fact_conflict_counts,
+    repair_informational_report_statuses,
 )
 from app.report_graph.temporal import parse_temporal_expression
 from app.storage import storage
@@ -240,6 +242,75 @@ class ReportGraphTest(unittest.TestCase):
         )
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed.isoformat(), "2026-10-20T10:10:00+00:00")
+
+    def test_repairs_a_chunk_limit_warning_when_chunk_count_is_below_limit(self) -> None:
+        report = Report(
+            id="spurious-chunk-report",
+            space_id=SPACE_ID,
+            graph_id="default",
+            current_version_id="spurious-chunk-version",
+            title="短报文",
+            parse_status="warning",
+            owner_subject=VIEWER.subject,
+        )
+        self.db.add(report)
+        version = ReportVersion(
+            id="spurious-chunk-version",
+            report_id=report.id,
+            version_number=1,
+            original_name="short.txt",
+            file_fingerprint="spurious-chunk-fingerprint",
+        )
+        self.db.add(version)
+        run = ExtractionRun(
+            id="spurious-chunk-run",
+            space_id=SPACE_ID,
+            report_id=report.id,
+            report_version_id=version.id,
+            dedupe_key="spurious-chunk-dedupe",
+            status="success_with_warnings",
+            stage_status={
+                "segment": {
+                    "status": "success",
+                    "chunk_count": 1,
+                    "max_chunks": 2000,
+                    "truncated": True,
+                    "warnings": [{"code": "chunk_limit", "message": "误报"}],
+                }
+            },
+            warnings=[
+                {"code": "facts_require_review", "message": "待审核"},
+                {"code": "chunk_limit", "message": "误报"},
+            ],
+        )
+        self.db.add(run)
+        self.db.flush()
+        self.db.add(
+            ReportChunk(
+                id="spurious-chunk",
+                space_id=SPACE_ID,
+                report_id=report.id,
+                report_version_id=version.id,
+                extraction_run_id=run.id,
+                chunk_index=0,
+                char_start=0,
+                char_end=1613,
+                text="短报文",
+                text_hash=sha256(b"short").hexdigest(),
+                chunk_metadata={
+                    "document_truncated": True,
+                    "max_chunks": 2000,
+                },
+            )
+        )
+        self.db.commit()
+
+        self.assertGreaterEqual(repair_informational_report_statuses(self.db), 1)
+        self.db.refresh(run)
+        self.assertEqual(run.status, "success")
+        self.assertNotIn("chunk_limit", {item["code"] for item in run.warnings})
+        self.assertFalse(run.stage_status["segment"]["truncated"])
+        self.assertEqual(run.stage_status["segment"]["warnings"], [])
 
     def test_scanned_pdf_without_ocr_text_reports_ocr_required(self) -> None:
         values: dict[str, bytes] = {}
