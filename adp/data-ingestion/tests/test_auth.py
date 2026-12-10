@@ -119,6 +119,25 @@ class DataIngestionAuthTest(unittest.TestCase):
             required_operation(request("POST", "/api/bootstrap/control-database")),
             "task_manage",
         )
+        self.assertEqual(
+            required_operation(request("GET", "/api/data-assets/tasks")),
+            "view",
+        )
+        self.assertEqual(
+            required_operation(
+                request("POST", "/api/data-assets/report-extraction-batches")
+            ),
+            "create",
+        )
+        self.assertEqual(
+            required_operation(
+                request(
+                    "POST",
+                    "/api/data-assets/tasks/report_extraction/run-1/cancel",
+                )
+            ),
+            "task_manage",
+        )
 
     def test_error_response_has_unified_contract_and_trace_headers(self) -> None:
         response = error_response(403, "FORBIDDEN", "denied", "trace-1")
@@ -176,6 +195,41 @@ class DataIngestionAuthTest(unittest.TestCase):
                 "subject": "alice",
                 "account_type": "user",
                 "access_token": "user-token",
+            },
+        )
+
+    def test_internal_request_carries_trusted_roles_and_admin_flag(self) -> None:
+        with patch("app.auth.INTERNAL_SERVICE_TOKEN", "internal-secret"):
+            app = FastAPI()
+
+            @app.get("/actor")
+            def actor(request: Request) -> dict[str, object]:
+                caller = request.state.caller
+                return {
+                    "roles": list(caller.roles),
+                    "permissions": list(caller.permissions),
+                    "is_admin": caller.is_admin,
+                }
+
+            app.add_middleware(PlatformAuthMiddleware)
+            response = TestClient(app).get(
+                "/actor",
+                headers={
+                    "x-data-ingestion-internal-token": "internal-secret",
+                    "x-data-ingestion-actor-subject": "admin",
+                    "x-data-ingestion-actor-roles": "admin,auditor",
+                    "x-data-ingestion-actor-permissions": "data_ingestion:audit",
+                    "x-data-ingestion-actor-admin": "true",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {
+                "roles": ["admin", "auditor"],
+                "permissions": ["data_ingestion:audit"],
+                "is_admin": True,
             },
         )
 

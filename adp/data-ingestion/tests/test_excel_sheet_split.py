@@ -8,6 +8,7 @@ import unittest
 import json
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -52,7 +53,9 @@ class ExcelSheetSplitTest(unittest.TestCase):
             ["站点清单", "观测记录"],
         )
 
-        self.assertEqual([sheet["name"] for sheet in selected], ["站点清单", "观测记录"])
+        self.assertEqual(
+            [sheet["name"] for sheet in selected], ["站点清单", "观测记录"]
+        )
         with self.assertRaisesRegex(ValueError, "不存在"):
             selected_workbook_sheets(
                 path.name,
@@ -60,7 +63,9 @@ class ExcelSheetSplitTest(unittest.TestCase):
                 ["不存在的工作表"],
             )
 
-    def test_each_selected_sheet_is_ingested_into_its_own_dataset_and_table(self) -> None:
+    def test_each_selected_sheet_is_ingested_into_its_own_dataset_and_table(
+        self,
+    ) -> None:
         suffix = uuid4().hex[:10]
         db = SessionLocal()
         base = create_dataset_record(
@@ -99,10 +104,7 @@ class ExcelSheetSplitTest(unittest.TestCase):
                 "sheet runs should share one stored workbook",
             )
             self.assertTrue(
-                all(
-                    plan.dataset.name.startswith(f"{base.name} / ")
-                    for plan in plans
-                )
+                all(plan.dataset.name.startswith(f"{base.name} / ") for plan in plans)
             )
             self.assertTrue(
                 all(
@@ -135,10 +137,7 @@ class ExcelSheetSplitTest(unittest.TestCase):
                 )
                 self.assertTrue(records)
                 self.assertTrue(
-                    all(
-                        "__sheet_name" not in record["payload"]
-                        for record in records
-                    )
+                    all("__sheet_name" not in record["payload"] for record in records)
                 )
                 self.assertEqual(
                     records[0]["source_locator"]["sheet_name"],
@@ -281,19 +280,27 @@ class ExcelSheetSplitTest(unittest.TestCase):
             items = response.json()["items"]
             self.assertEqual(len(items), 2)
             self.assertEqual(
-                [
-                    item["dataset"]["source_metadata"]["sheet_name"]
-                    for item in items
-                ],
+                [item["dataset"]["source_metadata"]["sheet_name"] for item in items],
                 ["站点清单", "观测记录"],
             )
             created_dataset_ids = [item["dataset"]["id"] for item in items]
             created_run_ids = [item["run"]["id"] for item in items]
-            db.expire_all()
-            counts = {
-                dataset_id: db.get(Dataset, dataset_id).record_count
-                for dataset_id in created_dataset_ids
-            }
+            deadline = time.monotonic() + 10
+            counts: dict[str, int] = {}
+            while time.monotonic() < deadline:
+                db.rollback()
+                runs = [db.get(IngestionRun, run_id) for run_id in created_run_ids]
+                counts = {
+                    dataset_id: db.get(Dataset, dataset_id).record_count
+                    for dataset_id in created_dataset_ids
+                }
+                if all(
+                    run is not None
+                    and run.status in {"success", "failed", "failure", "cancelled"}
+                    for run in runs
+                ) and list(counts.values()) == [4, 5]:
+                    break
+                time.sleep(0.05)
             self.assertEqual(list(counts.values()), [4, 5])
             physical_tables = {
                 db.get(Dataset, dataset_id).physical_table
@@ -316,9 +323,7 @@ class ExcelSheetSplitTest(unittest.TestCase):
                 ),
                 0,
             )
-            remaining_tables = set(
-                sqlalchemy_inspect(db.get_bind()).get_table_names()
-            )
+            remaining_tables = set(sqlalchemy_inspect(db.get_bind()).get_table_names())
             self.assertFalse(physical_tables & remaining_tables)
             self.assertEqual(
                 db.scalar(
@@ -402,8 +407,7 @@ class ExcelSheetSplitTest(unittest.TestCase):
             self.assertEqual(len(created_dataset_ids), 3)
             self.assertEqual(db.get(Dataset, base.id).record_count, 0)
             derived = [
-                db.get(Dataset, dataset_id)
-                for dataset_id in created_dataset_ids
+                db.get(Dataset, dataset_id) for dataset_id in created_dataset_ids
             ]
             self.assertEqual(sorted(item.record_count for item in derived), [2, 4, 5])
             created_run_ids = list(

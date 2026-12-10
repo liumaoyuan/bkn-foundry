@@ -33,7 +33,7 @@ from .data_asset_batch_service import (
 )
 from .database import current_space_id, get_db, resolve_data_space
 from .report_graph.schemas import CancelRunRequest
-from .report_graph.security import viewer_from_request
+from .report_graph.security import viewer_from_request, visible_report_ids
 
 
 REPORT_SUFFIXES = {".txt", ".md", ".docx", ".pdf"}
@@ -86,9 +86,16 @@ def unified_tasks(
     page_size: Annotated[int, Query(ge=1, le=200)] = 50,
     db: Session = Depends(get_db),
 ) -> dict:
+    viewer = viewer_from_request(request)
+    space_id = current_space_id(request)
     return list_unified_tasks(
         db,
-        space_id=current_space_id(request),
+        space_id=space_id,
+        visible_report_ids=visible_report_ids(
+            db,
+            space_id=space_id,
+            viewer=viewer,
+        ),
         q=q,
         task_type=task_type,
         status=status,
@@ -213,11 +220,14 @@ def cancel_report_extraction_task(
             space_id=current_space_id(request),
             run_id=run_id,
             reason=payload.reason if payload is not None else "",
+            viewer=viewer_from_request(request),
         )
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
     return {
         "run_id": run.id,
         "status": run.status,
@@ -264,11 +274,14 @@ def _requeue_report_extraction_task(
             db,
             space_id=current_space_id(request),
             run_id=run_id,
+            viewer=viewer_from_request(request),
         )
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
     from .report_graph.router import _run_background
 
     submit_tracked_report_extraction(

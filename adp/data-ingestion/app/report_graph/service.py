@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..models import utc_now
@@ -151,9 +151,7 @@ def _raise_if_cancelled(db: Session, run: ExtractionRun) -> None:
 
 def report_status_for_warnings(warnings: list[dict[str, Any]]) -> str:
     warning_codes = {
-        str(item.get("code") or "")
-        for item in warnings
-        if isinstance(item, dict)
+        str(item.get("code") or "") for item in warnings if isinstance(item, dict)
     }
     actionable_codes = warning_codes.difference(REPORT_INFORMATIONAL_WARNING_CODES)
     return "warning" if actionable_codes else "success"
@@ -161,9 +159,7 @@ def report_status_for_warnings(warnings: list[dict[str, Any]]) -> str:
 
 def repair_informational_report_statuses(db: Session) -> int:
     repaired = 0
-    reports = db.scalars(
-        select(Report).where(Report.parse_status == "warning")
-    ).all()
+    reports = db.scalars(select(Report).where(Report.parse_status == "warning")).all()
     for report in reports:
         run = db.scalar(
             select(ExtractionRun)
@@ -706,8 +702,7 @@ def process_extraction_run(
             metadata=parsed.metadata,
         )
         if not parsed.text.strip() and any(
-            item.get("code") == "ocr_required"
-            for item in parsed.warnings
+            item.get("code") == "ocr_required" for item in parsed.warnings
         ):
             raise ReportParseError(
                 "OCR_REQUIRED",
@@ -742,8 +737,7 @@ def process_extraction_run(
                 "报文分段校验失败：" + "；".join(item.message for item in chunk_issues)
             )
         chunk_truncated = any(
-            bool((item.metadata or {}).get("document_truncated"))
-            for item in chunks
+            bool((item.metadata or {}).get("document_truncated")) for item in chunks
         )
         segment_warnings = (
             [
@@ -954,9 +948,7 @@ def retry_extraction_run(
 def recover_interrupted_extraction_runs(db: Session) -> int:
     """Release extraction runs whose in-process workers were lost on restart."""
     runs = db.scalars(
-        select(ExtractionRun).where(
-            ExtractionRun.status.in_(("queued", "running"))
-        )
+        select(ExtractionRun).where(ExtractionRun.status.in_(("queued", "running")))
     ).all()
     if not runs:
         return 0
@@ -1063,6 +1055,7 @@ def _persist_extraction(
                 "chunks": len(chunks),
             },
         )
+
     def extract_chunk(chunk) -> ExtractionBundle:
         bundle = EXTRACTION_CACHE.get_or_create(
             (
@@ -1153,9 +1146,7 @@ def _persist_extraction(
         extracted: list[ExtractionBundle] = []
         for batch_start in range(0, len(chunks), EXTRACTION_BATCH_SIZE):
             _raise_if_cancelled(db, run)
-            batch = chunks[
-                batch_start : batch_start + EXTRACTION_BATCH_SIZE
-            ]
+            batch = chunks[batch_start : batch_start + EXTRACTION_BATCH_SIZE]
             extracted.extend(executor.map(extract_chunk, batch))
             completed = len(extracted)
             _set_stage(
@@ -1174,6 +1165,7 @@ def _persist_extraction(
     }
     chunk_rows: dict[int, ReportChunk] = {}
     for chunk in chunks:
+        _raise_if_cancelled(db, run)
         row = ReportChunk(
             space_id=space_id,
             report_id=report.id,
@@ -1237,6 +1229,7 @@ def _persist_extraction(
     aligned_entity_ids: set[str] = set()
     evidence_count = 0
     for chunk in chunks:
+        _raise_if_cancelled(db, run)
         chunk_row = chunk_rows[chunk.chunk_index]
         for mention in bundles[chunk.chunk_index].mentions:
             evidence = _create_evidence(
@@ -1299,13 +1292,8 @@ def _persist_extraction(
             if public_attributes:
                 merged_attributes = dict(entity.attributes_json or {})
                 for key, value in public_attributes.items():
-                    if (
-                        key == "extracted_attributes"
-                        and isinstance(value, dict)
-                    ):
-                        extracted = dict(
-                            merged_attributes.get(key) or {}
-                        )
+                    if key == "extracted_attributes" and isinstance(value, dict):
+                        extracted = dict(merged_attributes.get(key) or {})
                         for attribute_key, entries in value.items():
                             existing = extracted.get(attribute_key)
                             current_entries = (
@@ -1338,9 +1326,7 @@ def _persist_extraction(
                         "extracted_attributes",
                     }:
                         continue
-                    entries = list(
-                        attribute_evidence.get(attribute_name) or []
-                    )
+                    entries = list(attribute_evidence.get(attribute_name) or [])
                     if not any(
                         entry.get("evidence_id") == evidence.id
                         for entry in entries
@@ -1358,9 +1344,7 @@ def _persist_extraction(
                         )
                     attribute_evidence[attribute_name] = entries
                 if attribute_evidence:
-                    merged_attributes["_attribute_evidence"] = (
-                        attribute_evidence
-                    )
+                    merged_attributes["_attribute_evidence"] = attribute_evidence
                 entity.attributes_json = merged_attributes
             ensure_alias(
                 db,
@@ -1515,8 +1499,7 @@ def _persist_extraction(
                 time_precision=time.time_precision,
                 validity_state=time.validity_state,
                 allow_auto_merge=all(
-                    item.review_status == "approved"
-                    for item in participant_entities
+                    item.review_status == "approved" for item in participant_entities
                 )
                 and (
                     location_entity is None
@@ -1531,12 +1514,12 @@ def _persist_extraction(
                     changed_fields=("time_start", "time_end", "event_type", "title"),
                     changed_by="system:report-graph",
                     change_reason="事件首次抽取",
+                    evidence_ids=[evidence.id],
                     report_version_id=version.id,
                     initial=True,
                 )
             if any(
-                item.review_status != "approved"
-                for item in participant_entities
+                item.review_status != "approved" for item in participant_entities
             ) or (
                 location_entity is not None
                 and location_entity.review_status != "approved"
@@ -1569,6 +1552,7 @@ def _persist_extraction(
     candidate_count = 0
     queued_assertions: set[str] = set()
     for chunk in chunks:
+        _raise_if_cancelled(db, run)
         bundle = bundles[chunk.chunk_index]
         for relation in bundle.relations:
             subject_lookup = mention_map.get(
@@ -1766,9 +1750,7 @@ def _persist_extraction(
                         "valid_to",
                         "occurred_at",
                     ),
-                    changed_by=(
-                        report.owner_subject or "system:report-graph"
-                    ),
+                    changed_by=(report.owner_subject or "system:report-graph"),
                     change_reason="关系首次抽取",
                     initial=True,
                 )
@@ -1898,6 +1880,7 @@ def _persist_extraction(
                 review_count += 1
             else:
                 candidate_count += 1
+    _raise_if_cancelled(db, run)
     _set_stage(
         run,
         "align_relations",
@@ -1906,36 +1889,19 @@ def _persist_extraction(
         assertions=assertion_count,
     )
     _set_stage(run, "validate_facts", "success", review=review_count)
-    persisted_event_count = int(
-        db.scalar(
-            select(func.count(func.distinct(ReportEvent.id)))
-            .select_from(ReportEvent)
-            .join(Assertion, Assertion.event_id == ReportEvent.id)
-            .where(
-                Assertion.space_id == space_id,
-                Assertion.graph_id == report.graph_id,
-                Assertion.deleted_at.is_(None),
-                Assertion.report_version_id == report.current_version_id,
-                ReportEvent.deleted_at.is_(None),
-            )
-        )
-        or 0
-    )
     counts = {
         "chunks": len(chunks),
         "entity_mentions": len(mention_map),
         "entities": len(aligned_entity_ids),
         "relations": relation_count,
         "assertions": assertion_count,
-        "events": persisted_event_count,
+        "events": len(aligned_event_ids),
         "evidence": evidence_count,
         "review_items": review_count,
         "candidates": candidate_count,
     }
     if counts["entity_mentions"] <= 0 and counts["events"] <= 0:
-        raise ValueError(
-            "抽取未识别到任何实体或事件，已终止本次运行。"
-        )
+        raise ValueError("抽取未识别到任何实体或事件，已终止本次运行。")
     if counts["events"] <= 0 and counts["relations"] <= 0:
         extraction_warnings.append(
             {

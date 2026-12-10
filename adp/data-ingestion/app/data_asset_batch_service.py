@@ -17,7 +17,7 @@ from .report_graph.models import (
 )
 from .report_graph.rules import resolve_rule_profile
 from .report_graph.schemas import ReportIngestOptions
-from .report_graph.security import Viewer
+from .report_graph.security import Viewer, can_review_report
 from .report_graph.service import create_report_run
 from .task_executors import run_upload_parse, submit_report_extraction
 
@@ -106,17 +106,24 @@ def cancel_no_agent_task(
     space_id: str,
     run_id: str,
     reason: str = "",
+    viewer: Viewer | None = None,
 ) -> ExtractionRun:
-    run = db.get(ExtractionRun, run_id)
+    run = db.scalar(
+        select(ExtractionRun).where(ExtractionRun.id == run_id).with_for_update()
+    )
     if run is None or run.space_id != space_id:
         raise LookupError("抽取运行不存在")
+    report = db.get(Report, run.report_id)
+    if report is None:
+        raise LookupError("抽取运行来源报文不存在")
+    if viewer is not None and not can_review_report(db, report, viewer):
+        raise PermissionError("无权操作该抽取任务")
     if run.status not in {"queued", "running"}:
         raise ValueError("只有排队中或执行中的任务可以请求取消")
     with _tracked_futures_lock:
         future = _tracked_futures.get(run_id)
-    cancelled_before_start = (
-        run.status == "queued"
-        and (future is None or future.cancel())
+    cancelled_before_start = run.status == "queued" and (
+        future is None or future.cancel()
     )
     now = utc_now()
     stage_status = dict(run.stage_status or {})
@@ -139,8 +146,7 @@ def cancel_no_agent_task(
         run.status = "cancelling"
         run.error_message = "取消请求已提交，将在安全批次边界停止"
     run.stage_status = stage_status
-    report = db.get(Report, run.report_id)
-    if report is not None and run.status == "cancelled":
+    if run.status == "cancelled":
         report.parse_status = "cancelled"
         report.parse_error = run.error_message
     db.commit()
@@ -153,10 +159,18 @@ def prepare_resume_no_agent_task(
     *,
     space_id: str,
     run_id: str,
+    viewer: Viewer | None = None,
 ) -> ExtractionRun:
-    run = db.get(ExtractionRun, run_id)
+    run = db.scalar(
+        select(ExtractionRun).where(ExtractionRun.id == run_id).with_for_update()
+    )
     if run is None or run.space_id != space_id:
         raise LookupError("抽取运行不存在")
+    report = db.get(Report, run.report_id)
+    if report is None:
+        raise LookupError("抽取运行来源报文不存在")
+    if viewer is not None and not can_review_report(db, report, viewer):
+        raise PermissionError("无权操作该抽取任务")
     if run.status not in {"failed", "cancelled"}:
         raise ValueError("只有失败或已取消的任务可以重新排队")
     if not run.model_version.startswith("rules-"):
@@ -176,10 +190,8 @@ def prepare_resume_no_agent_task(
         "execution_mode": "full_restart",
         "checkpoint_resume": False,
     }
-    report = db.get(Report, run.report_id)
-    if report is not None:
-        report.parse_status = "queued"
-        report.parse_error = ""
+    report.parse_status = "queued"
+    report.parse_error = ""
     db.commit()
     db.refresh(run)
     return run

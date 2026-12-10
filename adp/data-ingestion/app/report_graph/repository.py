@@ -173,7 +173,10 @@ def _aggregate_semantic_edges(edges: list[dict[str, Any]]) -> list[dict[str, Any
             edge.get("change_type"),
         )
         if key not in grouped:
-            item = {**edge, "assertion_ids": [edge.get("assertion_id") or edge.get("id")]}
+            item = {
+                **edge,
+                "assertion_ids": [edge.get("assertion_id") or edge.get("id")],
+            }
             item["support_count"] = int(edge.get("support_count") or 1)
             grouped[key] = item
             order.append(key)
@@ -182,9 +185,8 @@ def _aggregate_semantic_edges(edges: list[dict[str, Any]]) -> list[dict[str, Any
         assertion_id = edge.get("assertion_id") or edge.get("id")
         if assertion_id:
             item["assertion_ids"].append(assertion_id)
-        item["support_count"] = (
-            int(item["support_count"])
-            + int(edge.get("support_count") or 1)
+        item["support_count"] = int(item["support_count"]) + int(
+            edge.get("support_count") or 1
         )
         if float(edge.get("confidence") or 0) > float(item.get("confidence") or 0):
             grouped[key] = {
@@ -211,9 +213,7 @@ def _page_result(
     total: int,
     offset: int | None = None,
 ) -> dict[str, Any]:
-    resolved_offset = (
-        offset if offset is not None else max(0, (page - 1) * page_size)
-    )
+    resolved_offset = offset if offset is not None else max(0, (page - 1) * page_size)
     next_offset = resolved_offset + len(entries)
     return {
         "entries": entries,
@@ -221,9 +221,7 @@ def _page_result(
         "page": page,
         "page_size": page_size,
         "next_cursor": (
-            _cursor_encode(next_offset)
-            if next_offset < total and entries
-            else None
+            _cursor_encode(next_offset) if next_offset < total and entries else None
         ),
     }
 
@@ -294,9 +292,7 @@ def _assertion_time_clause(
             ]
         )
     if start_at is not None:
-        clauses.append(
-            or_(Assertion.valid_to.is_(None), Assertion.valid_to > start_at)
-        )
+        clauses.append(or_(Assertion.valid_to.is_(None), Assertion.valid_to > start_at))
     if end_at is not None:
         clauses.append(effective_start < end_at)
     return clauses
@@ -371,9 +367,7 @@ def _snapshot_assertion_overlaps(
 
 
 def _snapshot_event_at(snapshot: dict[str, Any], at: datetime) -> bool:
-    start = _snapshot_datetime(
-        snapshot.get("time_start") or snapshot.get("time_end")
-    )
+    start = _snapshot_datetime(snapshot.get("time_start") or snapshot.get("time_end"))
     end = _snapshot_datetime(snapshot.get("time_end"))
     if start is None or start > at:
         return False
@@ -385,9 +379,7 @@ def _snapshot_event_overlaps(
     start_at: datetime | None,
     end_at: datetime | None,
 ) -> bool:
-    start = _snapshot_datetime(
-        snapshot.get("time_start") or snapshot.get("time_end")
-    )
+    start = _snapshot_datetime(snapshot.get("time_start") or snapshot.get("time_end"))
     end = _snapshot_datetime(snapshot.get("time_end"))
     if start_at is not None and end is not None and end <= start_at:
         return False
@@ -419,9 +411,7 @@ def _revision_snapshot_as_of(
     if report_ids is not None:
         statement = statement.where(
             FactRevision.report_version_id.in_(
-                select(ReportVersion.id).where(
-                    ReportVersion.report_id.in_(report_ids)
-                )
+                select(ReportVersion.id).where(ReportVersion.report_id.in_(report_ids))
             )
         )
     snapshots: dict[str, tuple[dict[str, Any], FactRevision]] = {}
@@ -926,15 +916,9 @@ def list_reports(
                     ReportEvent.deleted_at.is_(None),
                     ReportEvent.review_status == "pending",
                     ReportEvent.id.in_(
-                        select(Assertion.event_id).where(
-                            Assertion.space_id == space_id,
-                            Assertion.graph_id == report.graph_id,
-                            Assertion.deleted_at.is_(None),
-                            Assertion.report_version_id.in_(
-                                select(ReportVersion.id).where(
-                                    ReportVersion.report_id == report.id
-                                )
-                            ),
+                        _report_event_ids_for_version(
+                            report_id=report.id,
+                            report_version_id=report.current_version_id,
                         )
                     ),
                 )
@@ -968,15 +952,16 @@ def list_reports(
         )
         event_count = (
             db.scalar(
-                select(func.count(func.distinct(ReportEvent.id)))
-                .select_from(ReportEvent)
-                .join(Assertion, Assertion.event_id == ReportEvent.id)
-                .where(
-                    Assertion.space_id == space_id,
-                    Assertion.graph_id == report.graph_id,
-                    Assertion.deleted_at.is_(None),
-                    Assertion.report_version_id == report.current_version_id,
+                select(func.count(ReportEvent.id)).where(
+                    ReportEvent.space_id == space_id,
+                    ReportEvent.graph_id == report.graph_id,
                     ReportEvent.deleted_at.is_(None),
+                    ReportEvent.id.in_(
+                        _report_event_ids_for_version(
+                            report_id=report.id,
+                            report_version_id=report.current_version_id,
+                        )
+                    ),
                 )
             )
             or 0
@@ -989,6 +974,23 @@ def list_reports(
                     Assertion.deleted_at.is_(None),
                     Assertion.report_version_id == report.current_version_id,
                     Assertion.occurred_at.is_not(None),
+                )
+            )
+            or 0
+        )
+        event_time_count = (
+            db.scalar(
+                select(func.count(ReportEvent.id)).where(
+                    ReportEvent.id.in_(
+                        _report_event_ids_for_version(
+                            report_id=report.id,
+                            report_version_id=report.current_version_id,
+                        )
+                    ),
+                    ReportEvent.space_id == space_id,
+                    ReportEvent.graph_id == report.graph_id,
+                    ReportEvent.deleted_at.is_(None),
+                    ReportEvent.time_start.is_not(None),
                 )
             )
             or 0
@@ -1014,7 +1016,7 @@ def list_reports(
                 "entity_count": int(entity_count),
                 "relation_count": int(relation_count),
                 "event_count": int(event_count),
-                "time_count": int(time_count),
+                "time_count": int(time_count + event_time_count),
                 "pending_review_count": int(
                     pending_entities + pending_assertions + pending_events
                 ),
@@ -1058,11 +1060,7 @@ def report_detail(
         ).all()
     )
     current_run = next(
-        (
-            item
-            for item in runs
-            if item.report_version_id == report.current_version_id
-        ),
+        (item for item in runs if item.report_version_id == report.current_version_id),
         runs[0] if runs else None,
     )
     chunk_filters = [
@@ -1108,17 +1106,22 @@ def report_detail(
     events = list(
         db.scalars(
             select(ReportEvent)
-            .join(Assertion, Assertion.event_id == ReportEvent.id)
-            .join(
-                ReportVersion,
-                ReportVersion.id == Assertion.report_version_id,
-            )
             .where(
-                ReportVersion.report_id == report.id,
-                Assertion.graph_id == report.graph_id,
+                ReportEvent.id.in_(
+                    _report_event_ids_for_version(
+                        report_id=report.id,
+                        report_version_id=report.current_version_id,
+                    )
+                ),
+                ReportEvent.space_id == space_id,
+                ReportEvent.graph_id == report.graph_id,
                 ReportEvent.deleted_at.is_(None),
             )
-            .distinct()
+            .order_by(
+                ReportEvent.time_start.desc(),
+                ReportEvent.created_at.desc(),
+                ReportEvent.id.desc(),
+            )
             .limit(max(1, min(200, page_size)))
         ).all()
     )
@@ -1160,26 +1163,25 @@ def report_detail(
     )
     section_totals = {
         "chunks": int(
-            db.scalar(select(func.count(ReportChunk.id)).where(*chunk_filters))
-            or 0
+            db.scalar(select(func.count(ReportChunk.id)).where(*chunk_filters)) or 0
         ),
         "mentions": int(
-            db.scalar(select(func.count(EntityMention.id)).where(*mention_filters))
-            or 0
+            db.scalar(select(func.count(EntityMention.id)).where(*mention_filters)) or 0
         ),
         "assertions": int(
-            db.scalar(select(func.count(Assertion.id)).where(*assertion_filters))
-            or 0
+            db.scalar(select(func.count(Assertion.id)).where(*assertion_filters)) or 0
         ),
         "events": int(
             db.scalar(
-                select(func.count(func.distinct(ReportEvent.id)))
-                .select_from(ReportEvent)
-                .join(Assertion, Assertion.event_id == ReportEvent.id)
-                .where(
-                    Assertion.report_version_id == report.current_version_id,
-                    Assertion.graph_id == report.graph_id,
-                    Assertion.deleted_at.is_(None),
+                select(func.count(ReportEvent.id)).where(
+                    ReportEvent.id.in_(
+                        _report_event_ids_for_version(
+                            report_id=report.id,
+                            report_version_id=report.current_version_id,
+                        )
+                    ),
+                    ReportEvent.space_id == space_id,
+                    ReportEvent.graph_id == report.graph_id,
                     ReportEvent.deleted_at.is_(None),
                 )
             )
@@ -1212,13 +1214,16 @@ def report_detail(
     )
     pending_event_count = (
         db.scalar(
-            select(func.count(func.distinct(ReportEvent.id)))
-            .select_from(ReportEvent)
-            .join(Assertion, Assertion.event_id == ReportEvent.id)
+            select(func.count(ReportEvent.id))
             .where(
-                Assertion.report_version_id == report.current_version_id,
-                Assertion.graph_id == report.graph_id,
-                Assertion.deleted_at.is_(None),
+                ReportEvent.id.in_(
+                    _report_event_ids_for_version(
+                        report_id=report.id,
+                        report_version_id=report.current_version_id,
+                    )
+                ),
+                ReportEvent.space_id == space_id,
+                ReportEvent.graph_id == report.graph_id,
                 ReportEvent.deleted_at.is_(None),
                 ReportEvent.review_status == "pending",
             )
@@ -1226,9 +1231,7 @@ def report_detail(
         or 0
     )
     section_totals["review_items"] = int(
-        pending_entity_count
-        + pending_assertion_count
-        + pending_event_count
+        pending_entity_count + pending_assertion_count + pending_event_count
     )
     return {
         "id": report.id,
@@ -1246,9 +1249,7 @@ def report_detail(
         "media_type": report.media_type,
         "page_count": report.page_count,
         "pending_review_count": int(
-            pending_entity_count
-            + pending_assertion_count
-            + pending_event_count
+            pending_entity_count + pending_assertion_count + pending_event_count
         ),
         "issued_at": _dt(report.issued_at),
         "received_at": _dt(report.received_at),
@@ -1290,13 +1291,9 @@ def report_detail(
         ],
         "mentions": [_serialize_mention(db, item) for item in mentions],
         "assertions": [
-            _serialize_assertion(db, item, cache=assertion_cache)
-            for item in assertions
+            _serialize_assertion(db, item, cache=assertion_cache) for item in assertions
         ],
-        "events": [
-            _serialize_event(db, item, cache=event_cache)
-            for item in events
-        ],
+        "events": [_serialize_event(db, item, cache=event_cache) for item in events],
         "review_items": [
             {
                 "id": item.id,
@@ -1421,8 +1418,7 @@ def report_assertions_page(
     )
     serialization_cache = _assertion_serialization_cache(db, rows)
     entries = [
-        _serialize_assertion(db, item, cache=serialization_cache)
-        for item in rows
+        _serialize_assertion(db, item, cache=serialization_cache) for item in rows
     ]
     return _page_result(entries, page=page, page_size=page_size, total=int(total))
 
@@ -1437,41 +1433,36 @@ def report_events_page(
     page_size: int,
 ) -> dict[str, Any]:
     report = get_report(db, space_id=space_id, report_id=report_id, viewer=viewer)
-    statement = (
-        select(ReportEvent)
-        .join(Assertion, Assertion.event_id == ReportEvent.id)
-        .where(
-            Assertion.report_version_id == report.current_version_id,
-            Assertion.graph_id == report.graph_id,
-            Assertion.deleted_at.is_(None),
-            ReportEvent.deleted_at.is_(None),
-        )
-        .distinct()
+    event_ids = _report_event_ids_for_version(
+        report_id=report.id,
+        report_version_id=report.current_version_id,
     )
-    count_statement = (
-        select(func.count(func.distinct(ReportEvent.id)))
-        .select_from(ReportEvent)
-        .join(Assertion, Assertion.event_id == ReportEvent.id)
-        .where(
-            Assertion.report_version_id == report.current_version_id,
-            Assertion.graph_id == report.graph_id,
-            Assertion.deleted_at.is_(None),
-            ReportEvent.deleted_at.is_(None),
-        )
+    statement = select(ReportEvent).where(
+        ReportEvent.id.in_(event_ids),
+        ReportEvent.space_id == space_id,
+        ReportEvent.graph_id == report.graph_id,
+        ReportEvent.deleted_at.is_(None),
+    )
+    count_statement = select(func.count(ReportEvent.id)).where(
+        ReportEvent.id.in_(event_ids),
+        ReportEvent.space_id == space_id,
+        ReportEvent.graph_id == report.graph_id,
+        ReportEvent.deleted_at.is_(None),
     )
     total = db.scalar(count_statement) or 0
     rows = list(
         db.scalars(
-            statement.order_by(ReportEvent.time_start.desc())
+            statement.order_by(
+                ReportEvent.time_start.desc(),
+                ReportEvent.created_at.desc(),
+                ReportEvent.id.desc(),
+            )
             .offset((page - 1) * page_size)
             .limit(page_size)
         ).all()
     )
     event_cache = _event_serialization_cache(db, rows)
-    entries = [
-        _serialize_event(db, item, cache=event_cache)
-        for item in rows
-    ]
+    entries = [_serialize_event(db, item, cache=event_cache) for item in rows]
     return _page_result(entries, page=page, page_size=page_size, total=int(total))
 
 
@@ -1509,6 +1500,8 @@ def delete_report(
             select(ExtractionRun).where(ExtractionRun.report_id == report.id)
         ).all()
     )
+    if any(item.status in {"queued", "running", "cancelling"} for item in runs):
+        raise ValueError("运行中的报文不能删除，请先取消并等待任务结束")
     run_ids = {item.id for item in runs}
     chunks = list(
         db.scalars(select(ReportChunk).where(ReportChunk.report_id == report.id)).all()
@@ -1721,10 +1714,38 @@ def delete_report(
     orphan_events: set[str] = set()
     for event in candidate_events:
         event_id = event.id
-        still_used = db.scalar(
+        still_used_by_assertion = db.scalar(
             select(func.count(Assertion.id)).where(Assertion.event_id == event_id)
         )
-        if not still_used:
+        other_revision_sources = db.scalar(
+            select(func.count(FactRevision.id)).where(
+                FactRevision.space_id == space_id,
+                FactRevision.target_type == "event",
+                FactRevision.target_id == event_id,
+                FactRevision.report_version_id != "",
+                FactRevision.report_version_id.notin_(version_ids),
+            )
+        )
+        other_alignment_sources = db.scalar(
+            select(func.count(EventAlignmentEvidence.evidence_id))
+            .join(
+                EventAlignment,
+                EventAlignment.id == EventAlignmentEvidence.alignment_id,
+            )
+            .join(Evidence, Evidence.id == EventAlignmentEvidence.evidence_id)
+            .where(
+                Evidence.report_id != report.id,
+                or_(
+                    EventAlignment.source_event_id == event_id,
+                    EventAlignment.target_event_id == event_id,
+                ),
+            )
+        )
+        if (
+            not still_used_by_assertion
+            and not other_revision_sources
+            and not other_alignment_sources
+        ):
             orphan_events.add(event_id)
     if orphan_events:
         remaining_alignment_ids = set(
@@ -1753,6 +1774,22 @@ def delete_report(
         )
         db.execute(delete(HardCase).where(HardCase.target_id.in_(orphan_events)))
         db.execute(delete(ReportEvent).where(ReportEvent.id.in_(orphan_events)))
+
+    if version_ids:
+        db.execute(
+            delete(FactRevision).where(
+                FactRevision.space_id == space_id,
+                FactRevision.report_version_id.in_(version_ids),
+            )
+        )
+    if orphan_events:
+        db.execute(
+            delete(FactRevision).where(
+                FactRevision.space_id == space_id,
+                FactRevision.target_type == "event",
+                FactRevision.target_id.in_(orphan_events),
+            )
+        )
 
     remaining_events = list(
         item for item in candidate_events if item.id not in orphan_events
@@ -2408,15 +2445,17 @@ def _assertion_roles_by_id(
             )
         ).all()
     )
-    entity_ids.update(
-        item.entity_id for item in rows if item.entity_id
+    entity_ids.update(item.entity_id for item in rows if item.entity_id)
+    entities = (
+        {
+            item.id: item
+            for item in db.scalars(
+                select(Entity).where(Entity.id.in_(entity_ids))
+            ).all()
+        }
+        if entity_ids
+        else {}
     )
-    entities = {
-        item.id: item
-        for item in db.scalars(
-            select(Entity).where(Entity.id.in_(entity_ids))
-        ).all()
-    } if entity_ids else {}
     result: dict[str, list[dict[str, Any]]] = {}
     for item in rows:
         entity = entities.get(item.entity_id or "")
@@ -2450,6 +2489,17 @@ def _event_evidence_ids(
     ).all():
         if event_id:
             result.setdefault(str(event_id), []).append(evidence_id)
+    for revision in db.scalars(
+        select(FactRevision)
+        .where(
+            FactRevision.target_type == "event",
+            FactRevision.target_id.in_(ids),
+        )
+        .order_by(FactRevision.revision_no.asc())
+    ).all():
+        result.setdefault(revision.target_id, []).extend(revision.evidence_ids or [])
+    for event_id, values in result.items():
+        result[event_id] = list(dict.fromkeys(values))
     return result
 
 
@@ -2462,9 +2512,7 @@ def _predicates_by_id(
         return {}
     return {
         item.id: item
-        for item in db.scalars(
-            select(Predicate).where(Predicate.id.in_(ids))
-        ).all()
+        for item in db.scalars(select(Predicate).where(Predicate.id.in_(ids))).all()
     }
 
 
@@ -2475,11 +2523,94 @@ def _event_entity_context_clause(entity_ids: Iterable[str]):
     return or_(
         ReportEvent.location_entity_id.in_(ids),
         *[
-            cast(ReportEvent.participant_entity_ids, String).like(
-                f'%"{entity_id}"%'
-            )
+            cast(ReportEvent.participant_entity_ids, String).like(f'%"{entity_id}"%')
             for entity_id in ids
         ],
+    )
+
+
+def _visible_event_source_clause(
+    *,
+    space_id: str,
+    visible_report_ids: set[str],
+):
+    visible_version_ids = select(ReportVersion.id).where(
+        ReportVersion.report_id.in_(visible_report_ids)
+    )
+    visible_alignment_ids = (
+        select(EventAlignmentEvidence.alignment_id)
+        .join(Evidence, Evidence.id == EventAlignmentEvidence.evidence_id)
+        .where(
+            Evidence.space_id == space_id,
+            Evidence.report_id.in_(visible_report_ids),
+        )
+    )
+    return or_(
+        ReportEvent.id.in_(
+            select(Assertion.event_id).where(
+                Assertion.space_id == space_id,
+                Assertion.event_id.is_not(None),
+                Assertion.report_version_id.in_(visible_version_ids),
+            )
+        ),
+        ReportEvent.id.in_(
+            select(FactRevision.target_id).where(
+                FactRevision.space_id == space_id,
+                FactRevision.target_type == "event",
+                FactRevision.report_version_id.in_(visible_version_ids),
+            )
+        ),
+        ReportEvent.id.in_(
+            select(EventAlignment.source_event_id).where(
+                EventAlignment.space_id == space_id,
+                EventAlignment.id.in_(visible_alignment_ids),
+            )
+        ),
+        ReportEvent.id.in_(
+            select(EventAlignment.target_event_id).where(
+                EventAlignment.space_id == space_id,
+                EventAlignment.id.in_(visible_alignment_ids),
+            )
+        ),
+    )
+
+
+def _report_event_ids_for_version(
+    *,
+    report_id: str,
+    report_version_id: str,
+):
+    alignment_ids = (
+        select(EventAlignmentEvidence.alignment_id)
+        .join(Evidence, Evidence.id == EventAlignmentEvidence.evidence_id)
+        .where(Evidence.report_id == report_id)
+    )
+    return select(ReportEvent.id).where(
+        or_(
+            ReportEvent.id.in_(
+                select(Assertion.event_id).where(
+                    Assertion.report_version_id == report_version_id,
+                    Assertion.event_id.is_not(None),
+                    Assertion.deleted_at.is_(None),
+                )
+            ),
+            ReportEvent.id.in_(
+                select(FactRevision.target_id).where(
+                    FactRevision.target_type == "event",
+                    FactRevision.report_version_id == report_version_id,
+                )
+            ),
+            ReportEvent.id.in_(
+                select(EventAlignment.source_event_id).where(
+                    EventAlignment.id.in_(alignment_ids)
+                )
+            ),
+            ReportEvent.id.in_(
+                select(EventAlignment.target_event_id).where(
+                    EventAlignment.id.in_(alignment_ids)
+                )
+            ),
+        )
     )
 
 
@@ -2515,9 +2646,7 @@ def _assertion_serialization_cache(
     predicate_ids = {item.predicate_id for item in items if item.predicate_id}
     event_ids = {item.event_id for item in items if item.event_id}
     flat_evidence_ids = {
-        evidence_id
-        for values in evidence_ids.values()
-        for evidence_id in values
+        evidence_id for values in evidence_ids.values() for evidence_id in values
     }
     return {
         "revisions": revisions,
@@ -2550,9 +2679,7 @@ def _assertion_serialization_cache(
         "evidence": {
             item.id: item
             for item in db.scalars(
-                select(Evidence).where(
-                    Evidence.id.in_(flat_evidence_ids)
-                )
+                select(Evidence).where(Evidence.id.in_(flat_evidence_ids))
             ).all()
         }
         if flat_evidence_ids
@@ -2649,8 +2776,7 @@ def _serialize_assertion(
         Predicate, assertion.predicate_id
     )
     event = (
-        events.get(assertion.event_id)
-        or db.get(ReportEvent, assertion.event_id)
+        events.get(assertion.event_id) or db.get(ReportEvent, assertion.event_id)
         if assertion.event_id
         else None
     )
@@ -2665,8 +2791,7 @@ def _serialize_assertion(
         )
     evidence = [
         _serialize_evidence(
-            cached_evidence.get(evidence_id)
-            or db.get(Evidence, evidence_id)
+            cached_evidence.get(evidence_id) or db.get(Evidence, evidence_id)
         )
         for evidence_id in evidence_ids
     ]
@@ -2732,9 +2857,7 @@ def _serialize_assertion(
         "revision_id": revision.id if revision else "",
         "change_type": revision.change_type if revision else "",
         "changed_fields": revision.changed_fields if revision else [],
-        "replacement_target_id": (
-            revision.replacement_target_id if revision else ""
-        ),
+        "replacement_target_id": (revision.replacement_target_id if revision else ""),
         "evidence_ids": evidence_ids,
         "assertion_key": assertion.assertion_key,
         "fact_key": assertion.fact_key,
@@ -2753,9 +2876,7 @@ def _serialize_assertion(
             else None
         )
         obj = (
-            entities.get(object_id) or db.get(Entity, object_id)
-            if object_id
-            else None
+            entities.get(object_id) or db.get(Entity, object_id) if object_id else None
         )
         predicate = (
             predicates.get(predicate_id) or db.get(Predicate, predicate_id)
@@ -2800,9 +2921,7 @@ def _serialize_assertion(
                 "is_current": snapshot.get("status") == "published",
                 "assertion_key": snapshot.get("assertion_key") or "",
                 "fact_key": snapshot.get("fact_key") or "",
-                "relation_role_digest": (
-                    snapshot.get("relation_role_digest") or ""
-                ),
+                "relation_role_digest": (snapshot.get("relation_role_digest") or ""),
                 "roles": snapshot.get("roles") or [],
                 "evidence_ids": snapshot.get("evidence_ids") or [],
             }
@@ -2880,9 +2999,7 @@ def _serialize_event(
         "revision_id": revision.id if revision else "",
         "change_type": revision.change_type if revision else "",
         "changed_fields": revision.changed_fields if revision else [],
-        "replacement_target_id": (
-            revision.replacement_target_id if revision else ""
-        ),
+        "replacement_target_id": (revision.replacement_target_id if revision else ""),
         "evidence_ids": evidence_ids,
     }
     if snapshot:
@@ -2905,9 +3022,7 @@ def _serialize_event(
                 "time_end": snapshot.get("time_end"),
                 "validity_state": snapshot.get("validity_state") or "unknown",
                 "time_precision": snapshot.get("time_precision") or "unknown",
-                "time_granularity": (
-                    snapshot.get("time_granularity") or "unknown"
-                ),
+                "time_granularity": (snapshot.get("time_granularity") or "unknown"),
                 "location_entity_id": location_id or None,
                 "location_name": location.canonical_name if location else "",
                 "participants": [
@@ -2926,7 +3041,8 @@ def _serialize_event(
                 "version": snapshot.get("version") or 0,
                 "revision_no": snapshot.get("revision_no") or 1,
                 "is_current": (
-                    snapshot.get("status") not in {
+                    snapshot.get("status")
+                    not in {
                         "rejected",
                         "withdrawn",
                         "superseded",
@@ -3189,9 +3305,7 @@ def entity_detail(
         ).all()
     )
     attribute_evidence: dict[str, list[dict[str, Any]]] = {}
-    stored_evidence = (entity.attributes_json or {}).get(
-        "_attribute_evidence"
-    )
+    stored_evidence = (entity.attributes_json or {}).get("_attribute_evidence")
     if isinstance(stored_evidence, dict):
         for attribute_name, entries in stored_evidence.items():
             if not isinstance(entries, list):
@@ -3199,17 +3313,12 @@ def entity_detail(
             values = attribute_evidence.setdefault(str(attribute_name), [])
             for entry in entries:
                 evidence_id = (
-                    entry.get("evidence_id")
-                    if isinstance(entry, dict)
-                    else ""
+                    entry.get("evidence_id") if isinstance(entry, dict) else ""
                 )
                 evidence = db.get(Evidence, evidence_id) if evidence_id else None
                 serialized = _serialize_evidence(evidence)
-                if (
-                    serialized
-                    and not any(
-                        item.get("id") == serialized["id"] for item in values
-                    )
+                if serialized and not any(
+                    item.get("id") == serialized["id"] for item in values
                 ):
                     values.append(serialized)
     reserved_attributes = {
@@ -3225,7 +3334,7 @@ def entity_detail(
         serialized = _serialize_evidence(evidence)
         if serialized is None:
             continue
-        for attribute_name in (mention.attributes_json or {}):
+        for attribute_name in mention.attributes_json or {}:
             if attribute_name in reserved_attributes:
                 continue
             values = attribute_evidence.setdefault(str(attribute_name), [])
@@ -3502,7 +3611,13 @@ def list_assertions(
                     ),
                     (
                         Assertion.status.in_(
-                            ("published", "review", "candidate", "withdrawn", "rejected")
+                            (
+                                "published",
+                                "review",
+                                "candidate",
+                                "withdrawn",
+                                "rejected",
+                            )
                         )
                         if include_superseded or include_history
                         else Assertion.status == "published"
@@ -3545,8 +3660,7 @@ def list_assertions(
                 and item.status == "published"
                 and item.created_at <= as_of_system_time
                 and (
-                    item.superseded_at is None
-                    or item.superseded_at > as_of_system_time
+                    item.superseded_at is None or item.superseded_at > as_of_system_time
                 )
             }
             assertions = [item for item in assertions if item.id in retained_ids]
@@ -3634,9 +3748,7 @@ def list_events(
     if graph_id:
         statement = statement.where(ReportEvent.graph_id == graph_id)
     if event_type:
-        statement = statement.where(
-            ReportEvent.event_type == event_type
-        )
+        statement = statement.where(ReportEvent.event_type == event_type)
     visible = _report_ids_from_clause(db, space_id=space_id, viewer=viewer)
     if graph_id:
         visible = _graph_report_ids(
@@ -3646,30 +3758,10 @@ def list_events(
             graph_id=graph_id,
         )
     if visible is not None:
-        visible_version_ids = select(ReportVersion.id).where(
-            ReportVersion.report_id.in_(visible)
-        )
         statement = statement.where(
-            or_(
-                ReportEvent.id.in_(
-                    select(Assertion.event_id).where(
-                        Assertion.report_version_id.in_(visible_version_ids),
-                        Assertion.event_id.is_not(None),
-                    )
-                ),
-                ReportEvent.id.in_(
-                    select(FactRevision.target_id).where(
-                        FactRevision.target_type == "event",
-                        FactRevision.report_version_id.in_(visible_version_ids),
-                    )
-                ),
-                ReportEvent.id.notin_(
-                    select(Assertion.event_id).where(
-                        Assertion.space_id == space_id,
-                        Assertion.graph_id == graph_id,
-                        Assertion.event_id.is_not(None),
-                    )
-                ),
+            _visible_event_source_clause(
+                space_id=space_id,
+                visible_report_ids=visible,
             )
         )
     if q.strip():
@@ -3770,12 +3862,10 @@ def list_events(
                 for item in events
                 if item.id not in snapshot_map
                 and item.review_status == "approved"
-                and item.status
-                not in {"rejected", "withdrawn", "superseded", "merged"}
+                and item.status not in {"rejected", "withdrawn", "superseded", "merged"}
                 and item.created_at <= as_of_system_time
                 and (
-                    item.superseded_at is None
-                    or item.superseded_at > as_of_system_time
+                    item.superseded_at is None or item.superseded_at > as_of_system_time
                 )
             }
             events = [item for item in events if item.id in retained_ids]
@@ -3857,7 +3947,19 @@ def event_detail(
         .limit(1)
     )
     if visible is not None and assertion is None:
-        raise LookupError("事件不存在")
+        visible_event = db.scalar(
+            select(ReportEvent.id)
+            .where(
+                ReportEvent.id == event.id,
+                _visible_event_source_clause(
+                    space_id=space_id,
+                    visible_report_ids=visible,
+                ),
+            )
+            .limit(1)
+        )
+        if visible_event is None:
+            raise LookupError("事件不存在")
     version = (
         db.get(ReportVersion, assertion.report_version_id)
         if assertion is not None
@@ -3922,20 +4024,14 @@ def _ensure_fact_target_visible(
             .order_by(FactRevision.revision_no.desc())
             .limit(1)
         )
-        report_version_id = (
-            latest_revision.report_version_id if latest_revision else ""
-        )
+        report_version_id = latest_revision.report_version_id if latest_revision else ""
     if (
         target is None
         or target.space_id != space_id
         or (graph_id and target.graph_id != graph_id)
     ):
         raise LookupError("事实不存在")
-    version = (
-        db.get(ReportVersion, report_version_id)
-        if report_version_id
-        else None
-    )
+    version = db.get(ReportVersion, report_version_id) if report_version_id else None
     report = db.get(Report, version.report_id) if version else None
     if report is None:
         raise LookupError("事实来源报文不存在")
@@ -4040,6 +4136,7 @@ def replace_event_identity(
         db,
         target_type="event",
         target_id=source.id,
+        viewer=viewer,
     )
     if not can_review_report(db, source_report, viewer):
         raise PermissionError("无权替代该事件")
@@ -4061,9 +4158,7 @@ def replace_event_identity(
         else source_report.current_version_id
     )
     source_version = (
-        db.get(ReportVersion, source_version_id)
-        if source_version_id
-        else None
+        db.get(ReportVersion, source_version_id) if source_version_id else None
     )
     before_assertions = {
         assertion.id: assertion_snapshot(db, assertion)
@@ -4285,11 +4380,7 @@ def timeline(
                 FactRevision.status.in_(("published", "approved"))
             )
         total = int(
-            db.scalar(
-                select(func.count()).select_from(
-                    revision_statement.subquery()
-                )
-            )
+            db.scalar(select(func.count()).select_from(revision_statement.subquery()))
             or 0
         )
         revisions = list(
@@ -4319,12 +4410,16 @@ def timeline(
             for revision in revisions
             if (value := (revision.after_snapshot or {}).get("predicate_id"))
         }
-        snapshot_entities = {
-            item.id: item
-            for item in db.scalars(
-                select(Entity).where(Entity.id.in_(snapshot_entity_ids))
-            ).all()
-        } if snapshot_entity_ids else {}
+        snapshot_entities = (
+            {
+                item.id: item
+                for item in db.scalars(
+                    select(Entity).where(Entity.id.in_(snapshot_entity_ids))
+                ).all()
+            }
+            if snapshot_entity_ids
+            else {}
+        )
         snapshot_predicates = _predicates_by_id(
             db,
             snapshot_predicate_ids,
@@ -4334,12 +4429,10 @@ def timeline(
         for revision in revisions:
             snapshot = revision.after_snapshot or {}
             if revision.target_type == "assertion":
-                snapshot_start = (
-                    snapshot.get("valid_from") or snapshot.get("occurred_at")
+                snapshot_start = snapshot.get("valid_from") or snapshot.get(
+                    "occurred_at"
                 )
-                snapshot_end = (
-                    snapshot.get("valid_to") or snapshot.get("occurred_at")
-                )
+                snapshot_end = snapshot.get("valid_to") or snapshot.get("occurred_at")
                 if at is not None and not _snapshot_assertion_at(snapshot, at):
                     continue
                 if (start_at is not None or end_at is not None) and not (
@@ -4365,15 +4458,9 @@ def timeline(
                         "processed_at": snapshot.get("processed_at"),
                         "lower_bound": snapshot.get("lower_bound"),
                         "upper_bound": snapshot.get("upper_bound"),
-                        "validity_state": (
-                            snapshot.get("validity_state") or "unknown"
-                        ),
-                        "time_precision": (
-                            snapshot.get("time_precision") or "unknown"
-                        ),
-                        "granularity": (
-                            snapshot.get("time_granularity") or "unknown"
-                        ),
+                        "validity_state": (snapshot.get("validity_state") or "unknown"),
+                        "time_precision": (snapshot.get("time_precision") or "unknown"),
+                        "granularity": (snapshot.get("time_granularity") or "unknown"),
                         "time_raw_text": snapshot.get("time_raw_text") or "",
                         "modality": snapshot.get("modality") or "actual",
                         "source_stance": (
@@ -4389,9 +4476,7 @@ def timeline(
                         "changed_fields": revision.changed_fields or [],
                         "asserted_at": _dt(revision.asserted_at),
                         "superseded_at": _dt(revision.superseded_at),
-                        "replacement_target_id": (
-                            revision.replacement_target_id
-                        ),
+                        "replacement_target_id": (revision.replacement_target_id),
                     }
                 )
             else:
@@ -4459,9 +4544,7 @@ def timeline(
             assertion_statement.order_by(
                 Assertion.occurred_at.asc(),
                 Assertion.id.asc(),
-            )
-            .offset(offset)
-            .limit(resolved_limit + 1)
+            ).limit(offset + resolved_limit + 1)
         ).all()
     )
     assertion_subquery = assertion_statement.subquery()
@@ -4476,8 +4559,7 @@ def timeline(
         )
         or 0
     )
-    has_more = len(assertions) > resolved_limit
-    assertions = assertions[:resolved_limit]
+    assertions = assertions[: offset + resolved_limit + 1]
     timeline_assertion_revisions = _latest_revisions_by_target(
         db,
         space_id=space_id,
@@ -4489,9 +4571,7 @@ def timeline(
         (item.id for item in assertions),
     )
     timeline_title_cache = _assertion_serialization_cache(db, assertions)
-    timeline_event_ids = {
-        item.event_id for item in assertions if item.event_id
-    }
+    timeline_event_ids = {item.event_id for item in assertions if item.event_id}
     timeline_event_revisions = _latest_revisions_by_target(
         db,
         space_id=space_id,
@@ -4502,17 +4582,84 @@ def timeline(
         db,
         timeline_event_ids,
     )
-    timeline_events = {
-        item.id: item
-        for item in db.scalars(
-            select(ReportEvent).where(
-                ReportEvent.id.in_(timeline_event_ids)
+    timeline_events = (
+        {
+            item.id: item
+            for item in db.scalars(
+                select(ReportEvent).where(ReportEvent.id.in_(timeline_event_ids))
+            ).all()
+        }
+        if timeline_event_ids
+        else {}
+    )
+    supplemental_event_statement = select(ReportEvent).where(
+        ReportEvent.space_id == space_id,
+        ReportEvent.deleted_at.is_(None),
+        ReportEvent.superseded_at.is_(None),
+        ReportEvent.review_status == "approved",
+        ReportEvent.status.notin_(("rejected", "withdrawn", "superseded", "merged")),
+        ReportEvent.id.notin_(
+            select(Assertion.event_id).where(
+                Assertion.space_id == space_id,
+                Assertion.deleted_at.is_(None),
+                Assertion.event_id.is_not(None),
+                *([Assertion.graph_id == graph_id] if graph_id else []),
+                *(
+                    [
+                        Assertion.report_version_id.in_(
+                            select(ReportVersion.id).where(
+                                ReportVersion.report_id.in_(report_filter_ids)
+                            )
+                        )
+                    ]
+                    if report_filter_ids is not None
+                    else []
+                ),
             )
+        ),
+        *_event_time_clause(
+            at=at,
+            start_at=start_at,
+            end_at=end_at,
+        ),
+    )
+    if graph_id:
+        supplemental_event_statement = supplemental_event_statement.where(
+            ReportEvent.graph_id == graph_id
+        )
+    if report_filter_ids is not None:
+        supplemental_event_statement = supplemental_event_statement.where(
+            _visible_event_source_clause(
+                space_id=space_id,
+                visible_report_ids=report_filter_ids,
+            )
+        )
+    total_independent_events = int(
+        db.scalar(
+            select(func.count()).select_from(supplemental_event_statement.subquery())
+        )
+        or 0
+    )
+    supplemental_events = list(
+        db.scalars(
+            supplemental_event_statement.order_by(
+                ReportEvent.time_start.asc(),
+                ReportEvent.id.asc(),
+            ).limit(offset + resolved_limit + 1)
         ).all()
-    } if timeline_event_ids else {}
+    )
+    supplemental_event_revisions = _latest_revisions_by_target(
+        db,
+        space_id=space_id,
+        target_type="event",
+        target_ids=(item.id for item in supplemental_events),
+    )
+    supplemental_event_evidence = _event_evidence_ids(
+        db,
+        (item.id for item in supplemental_events),
+    )
     items = []
     seen_events: set[str] = set()
-    consumed_assertions = 0
     for assertion in assertions:
         assertion_items: list[dict[str, Any]] = []
         assertion_start = assertion.occurred_at or assertion.valid_from
@@ -4552,14 +4699,10 @@ def timeline(
                                 event_revision.id if event_revision else ""
                             ),
                             "change_type": (
-                                event_revision.change_type
-                                if event_revision
-                                else ""
+                                event_revision.change_type if event_revision else ""
                             ),
                             "changed_fields": (
-                                event_revision.changed_fields
-                                if event_revision
-                                else []
+                                event_revision.changed_fields if event_revision else []
                             ),
                             "asserted_at": _dt(event.asserted_at),
                             "superseded_at": _dt(event.superseded_at),
@@ -4570,9 +4713,7 @@ def timeline(
                         }
                     )
         if assertion_start is not None or assertion_end is not None:
-            assertion_revision = timeline_assertion_revisions.get(
-                assertion.id
-            )
+            assertion_revision = timeline_assertion_revisions.get(assertion.id)
             assertion_items.append(
                 {
                     "kind": "assertion",
@@ -4601,19 +4742,13 @@ def timeline(
                     "status": assertion.status,
                     "revision_no": assertion.revision_no,
                     "revision_id": (
-                        assertion_revision.id
-                        if assertion_revision
-                        else ""
+                        assertion_revision.id if assertion_revision else ""
                     ),
                     "change_type": (
-                        assertion_revision.change_type
-                        if assertion_revision
-                        else ""
+                        assertion_revision.change_type if assertion_revision else ""
                     ),
                     "changed_fields": (
-                        assertion_revision.changed_fields
-                        if assertion_revision
-                        else []
+                        assertion_revision.changed_fields if assertion_revision else []
                     ),
                     "asserted_at": _dt(assertion.asserted_at),
                     "superseded_at": _dt(assertion.superseded_at),
@@ -4624,29 +4759,64 @@ def timeline(
                     ),
                 }
             )
-        remaining = resolved_limit - len(items)
-        if remaining <= 0:
-            break
-        if len(assertion_items) > remaining:
-            if not items:
-                items.extend(
-                    item
-                    for item in assertion_items
-                    if item["kind"] == "assertion"
-                )
-                consumed_assertions += 1
-            break
         items.extend(assertion_items)
-        consumed_assertions += 1
+
+    for event in supplemental_events:
+        if event.id in seen_events:
+            continue
+        seen_events.add(event.id)
+        event_start = event.time_start or event.time_end
+        if event_start is None:
+            continue
+        revision = supplemental_event_revisions.get(event.id)
+        items.append(
+            {
+                "kind": "event",
+                "temporal_kind": (
+                    "event_interval" if event.time_end is not None else "event_point"
+                ),
+                "id": event.id,
+                "title": event.title,
+                "start": _dt(event_start),
+                "end": _dt(event.time_end),
+                "occurred_at": _dt(event.time_start),
+                "observed_at": None,
+                "reported_at": None,
+                "processed_at": None,
+                "lower_bound": None,
+                "upper_bound": None,
+                "validity_state": event.validity_state,
+                "time_precision": event.time_precision,
+                "granularity": event.time_granularity,
+                "time_raw_text": "",
+                "modality": "actual",
+                "source_stance": "unconfirmed",
+                "confidence": event.confidence,
+                "status": event.review_status,
+                "report_version_id": (
+                    revision.report_version_id if revision is not None else ""
+                ),
+                "revision_no": event.revision_no,
+                "revision_id": revision.id if revision is not None else "",
+                "change_type": (revision.change_type if revision is not None else ""),
+                "changed_fields": (
+                    revision.changed_fields if revision is not None else []
+                ),
+                "asserted_at": _dt(event.asserted_at),
+                "superseded_at": _dt(event.superseded_at),
+                "evidence_ids": supplemental_event_evidence.get(event.id, []),
+            }
+        )
     items.sort(key=lambda item: item.get("start") or "")
-    has_more = has_more or consumed_assertions < len(assertions)
+    has_more = len(items) > offset + resolved_limit
+    page_items = items[offset : offset + resolved_limit]
     return {
         "query": query,
-        "entries": items,
-        "total": total_assertions + total_events,
+        "entries": page_items,
+        "total": total_assertions + total_events + total_independent_events,
         "next_cursor": (
-            _cursor_encode(offset + consumed_assertions)
-            if has_more and assertions
+            _cursor_encode(offset + len(page_items))
+            if has_more and page_items
             else None
         ),
         "truncated": has_more,
@@ -4672,9 +4842,7 @@ def _assertion_snapshot_title(
     subject = entities.get(subject_id) or (
         db.get(Entity, subject_id) if subject_id else None
     )
-    obj = entities.get(object_id) or (
-        db.get(Entity, object_id) if object_id else None
-    )
+    obj = entities.get(object_id) or (db.get(Entity, object_id) if object_id else None)
     predicate = predicates.get(predicate_id) or (
         db.get(Predicate, predicate_id) if predicate_id else None
     )
@@ -4731,18 +4899,18 @@ def _assertion_title(
     cache: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     cache = cache or {}
-    subject = cache.get("entities", {}).get(
-        assertion.subject_entity_id
-    ) or db.get(Entity, assertion.subject_entity_id)
+    subject = cache.get("entities", {}).get(assertion.subject_entity_id) or db.get(
+        Entity, assertion.subject_entity_id
+    )
     obj = (
         cache.get("entities", {}).get(assertion.object_entity_id)
         or db.get(Entity, assertion.object_entity_id)
         if assertion.object_entity_id
         else None
     )
-    predicate = cache.get("predicates", {}).get(
-        assertion.predicate_id
-    ) or db.get(Predicate, assertion.predicate_id)
+    predicate = cache.get("predicates", {}).get(assertion.predicate_id) or db.get(
+        Predicate, assertion.predicate_id
+    )
     return (
         f"{subject.canonical_name if subject else assertion.subject_entity_id} "
         f"{predicate.canonical_name if predicate else assertion.predicate_id} "
@@ -4847,9 +5015,7 @@ def subgraph(
     hop_by_id: dict[str, int] = {entity.id: 0}
     frontier = {entity.id}
     selected_assertions: dict[str, Assertion] = {}
-    selected_assertion_snapshots: dict[
-        str, tuple[dict[str, Any], FactRevision]
-    ] = {}
+    selected_assertion_snapshots: dict[str, tuple[dict[str, Any], FactRevision]] = {}
     scan_limit = GRAPH_SUBGRAPH_SCAN_LIMIT
     scan_limit_hit = False
     for depth in range(1, max(1, min(3, hops)) + 1):
@@ -4938,13 +5104,10 @@ def subgraph(
                 else {}
             )
             subject_id = str(
-                snapshot.get("subject_entity_id")
-                or edge.subject_entity_id
+                snapshot.get("subject_entity_id") or edge.subject_entity_id
             )
             object_id = str(
-                snapshot.get("object_entity_id")
-                or edge.object_entity_id
-                or ""
+                snapshot.get("object_entity_id") or edge.object_entity_id or ""
             )
             if subject_id:
                 boundary_ids.add(subject_id)
@@ -4978,9 +5141,7 @@ def subgraph(
                 break
         frontier = next_frontier
     event_by_id: dict[str, ReportEvent] = {}
-    event_snapshot_by_id: dict[
-        str, tuple[dict[str, Any], FactRevision]
-    ] = {}
+    event_snapshot_by_id: dict[str, tuple[dict[str, Any], FactRevision]] = {}
     if as_of_system_time is not None:
         event_ids = {
             str(snapshot.get("event_id") or "")
@@ -5007,14 +5168,16 @@ def subgraph(
         for assertion in selected_assertions.values()
     }
     current_event_ids.discard("")
-    current_events = {
-        item.id: item
-        for item in db.scalars(
-            select(ReportEvent).where(
-                ReportEvent.id.in_(current_event_ids)
-            )
-        ).all()
-    } if current_event_ids else {}
+    current_events = (
+        {
+            item.id: item
+            for item in db.scalars(
+                select(ReportEvent).where(ReportEvent.id.in_(current_event_ids))
+            ).all()
+        }
+        if current_event_ids
+        else {}
+    )
     for assertion in selected_assertions.values():
         snapshot = (
             selected_assertion_snapshots.get(assertion.id, ({}, None))[0]
@@ -5114,9 +5277,7 @@ def subgraph(
             "status": item.review_status,
             "confidence": item.confidence,
             "revision_id": revision.id if revision else "",
-            "revision_no": (
-                revision.revision_no if revision else item.revision_no
-            ),
+            "revision_no": (revision.revision_no if revision else item.revision_no),
         }
     for item_id, (snapshot, _revision) in event_snapshot_by_id.items():
         node_data[item_id] = {
@@ -5167,26 +5328,19 @@ def subgraph(
         endpoints = {
             value
             for value in (
+                str(snapshot.get("subject_entity_id") or assertion.subject_entity_id),
                 str(
-                    snapshot.get("subject_entity_id")
-                    or assertion.subject_entity_id
+                    snapshot.get("object_entity_id") or assertion.object_entity_id or ""
                 ),
-                str(
-                    snapshot.get("object_entity_id")
-                    or assertion.object_entity_id
-                    or ""
-                ),
-                str(
-                    snapshot.get("event_id")
-                    or assertion.event_id
-                    or ""
-                ),
+                str(snapshot.get("event_id") or assertion.event_id or ""),
             )
             if value
         }
         if endpoints.intersection(seed_ids):
             page_assertions.append(assertion)
-            rendered_ids.update(endpoint for endpoint in endpoints if endpoint in node_data)
+            rendered_ids.update(
+                endpoint for endpoint in endpoints if endpoint in node_data
+            )
 
     assertion_revisions = _latest_revisions_by_target(
         db,
@@ -5233,9 +5387,7 @@ def subgraph(
             else ({}, None)
         )
         revision = snapshot_revision or assertion_revisions.get(assertion.id)
-        predicate_id = str(
-            snapshot.get("predicate_id") or assertion.predicate_id
-        )
+        predicate_id = str(snapshot.get("predicate_id") or assertion.predicate_id)
         predicate = predicate_by_id.get(predicate_id)
         subject_id = str(
             snapshot.get("subject_entity_id") or assertion.subject_entity_id
@@ -5243,34 +5395,18 @@ def subgraph(
         object_id = str(
             snapshot.get("object_entity_id") or assertion.object_entity_id or ""
         )
-        event_id = str(
-            snapshot.get("event_id") or assertion.event_id or ""
-        )
+        event_id = str(snapshot.get("event_id") or assertion.event_id or "")
         target = object_id or event_id or None
-        if subject_id not in rendered_ids or (
-            target and target not in rendered_ids
-        ):
+        if subject_id not in rendered_ids or (target and target not in rendered_ids):
             continue
         occurred_at = (
-            snapshot.get("occurred_at")
-            if snapshot
-            else _dt(assertion.occurred_at)
+            snapshot.get("occurred_at") if snapshot else _dt(assertion.occurred_at)
         )
         valid_from = (
-            snapshot.get("valid_from")
-            if snapshot
-            else _dt(assertion.valid_from)
+            snapshot.get("valid_from") if snapshot else _dt(assertion.valid_from)
         )
-        valid_to = (
-            snapshot.get("valid_to")
-            if snapshot
-            else _dt(assertion.valid_to)
-        )
-        status = (
-            snapshot.get("status")
-            if snapshot
-            else assertion.status
-        )
+        valid_to = snapshot.get("valid_to") if snapshot else _dt(assertion.valid_to)
+        status = snapshot.get("status") if snapshot else assertion.status
         validity_state = (
             snapshot.get("validity_state") or "unknown"
             if snapshot
@@ -5282,19 +5418,11 @@ def subgraph(
             else assertion.time_precision
         )
         source_stance = (
-            snapshot.get("source_stance")
-            if snapshot
-            else assertion.source_stance
+            snapshot.get("source_stance") if snapshot else assertion.source_stance
         )
-        fact_key = (
-            snapshot.get("fact_key")
-            if snapshot
-            else assertion.fact_key
-        )
+        fact_key = snapshot.get("fact_key") if snapshot else assertion.fact_key
         assertion_key = (
-            snapshot.get("assertion_key")
-            if snapshot
-            else assertion.assertion_key
+            snapshot.get("assertion_key") if snapshot else assertion.assertion_key
         )
         roles = (
             snapshot.get("roles") or []
@@ -5302,30 +5430,18 @@ def subgraph(
             else assertion_roles.get(assertion.id, [])
         )
         support_count = (
-            snapshot.get("support_count")
-            if snapshot
-            else assertion.support_count
+            snapshot.get("support_count") if snapshot else assertion.support_count
         )
         contradict_count = (
-            snapshot.get("contradict_count")
-            if snapshot
-            else assertion.contradict_count
+            snapshot.get("contradict_count") if snapshot else assertion.contradict_count
         )
         evidence_ids = (
             snapshot.get("evidence_ids") or []
             if snapshot
             else assertion_evidence.get(assertion.id, [])
         )
-        modality = (
-            snapshot.get("modality")
-            if snapshot
-            else assertion.modality
-        )
-        confidence = (
-            snapshot.get("confidence")
-            if snapshot
-            else assertion.confidence
-        )
+        modality = snapshot.get("modality") if snapshot else assertion.modality
+        confidence = snapshot.get("confidence") if snapshot else assertion.confidence
         confidence = float(confidence or 0.0)
         graph_edges.append(
             {
@@ -5384,11 +5500,7 @@ def subgraph(
                 "status": status,
             }
         )
-        if (
-            object_id
-            and event_id
-            and event_id in rendered_ids
-        ):
+        if object_id and event_id and event_id in rendered_ids:
             graph_edges.append(
                 {
                     "id": f"{assertion.id}:event-context:{assertion.event_id}",
@@ -5479,7 +5591,9 @@ def subgraph(
                     "source": linked_id,
                     "target": event_id,
                     "label": (
-                        "事件地点" if linked_id == event.location_entity_id else "参与事件"
+                        "事件地点"
+                        if linked_id == event.location_entity_id
+                        else "参与事件"
                     ),
                     "predicate_id": "",
                     "assertion_id": "",
@@ -5516,18 +5630,12 @@ def subgraph(
                 if as_of_system_time is not None
                 else ({}, None)
             )
-            assertion_revision = (
-                snapshot_revision or assertion_revisions.get(assertion.id)
+            assertion_revision = snapshot_revision or assertion_revisions.get(
+                assertion.id
             )
-            node_status = (
-                snapshot.get("status") if snapshot else assertion.status
-            )
+            node_status = snapshot.get("status") if snapshot else assertion.status
             node_confidence = float(
-                (
-                    snapshot.get("confidence")
-                    if snapshot
-                    else assertion.confidence
-                )
+                (snapshot.get("confidence") if snapshot else assertion.confidence)
                 or 0.0
             )
             node_title = (
@@ -5547,9 +5655,7 @@ def subgraph(
                 "entity_type": "Assertion",
                 "status": node_status,
                 "confidence": node_confidence,
-                "revision_id": (
-                    assertion_revision.id if assertion_revision else ""
-                ),
+                "revision_id": (assertion_revision.id if assertion_revision else ""),
                 "revision_no": (
                     assertion_revision.revision_no
                     if assertion_revision
@@ -5582,7 +5688,9 @@ def subgraph(
                         "source": assertion_node_id,
                         "target": assertion.object_entity_id or assertion.event_id,
                         "label": (
-                            "OBJECT" if assertion.object_entity_id else "REFERS_TO_EVENT"
+                            "OBJECT"
+                            if assertion.object_entity_id
+                            else "REFERS_TO_EVENT"
                         ),
                         "predicate_id": assertion.predicate_id,
                         "assertion_id": assertion.id,
@@ -5643,12 +5751,16 @@ def subgraph(
                             "assertion_ids": [assertion.id],
                         }
                     )
-        evidence_rows = {
-            item.id: item
-            for item in db.scalars(
-                select(Evidence).where(Evidence.id.in_(evidence_ids))
-            ).all()
-        } if evidence_ids else {}
+        evidence_rows = (
+            {
+                item.id: item
+                for item in db.scalars(
+                    select(Evidence).where(Evidence.id.in_(evidence_ids))
+                ).all()
+            }
+            if evidence_ids
+            else {}
+        )
         for evidence_id in evidence_ids:
             evidence = evidence_rows.get(evidence_id)
             if evidence is None:
@@ -5701,10 +5813,7 @@ def subgraph(
         edge
         for edge in graph_edges
         if edge.get("source") in allowed_node_ids
-        and (
-            not edge.get("target")
-            or edge.get("target") in allowed_node_ids
-        )
+        and (not edge.get("target") or edge.get("target") in allowed_node_ids)
     ]
     context_node_ids = sorted(
         rendered_ids.difference(seed_ids),
@@ -5723,9 +5832,7 @@ def subgraph(
             "include_history": include_history,
             "include_superseded": include_superseded,
             "perspective": (
-                "system_historical"
-                if as_of_system_time is not None
-                else "current"
+                "system_historical" if as_of_system_time is not None else "current"
             ),
         },
         "nodes": page_nodes,
@@ -5802,9 +5909,7 @@ def graph_overview(
                 "include_history": include_history,
                 "include_superseded": include_superseded,
                 "perspective": (
-                    "system_historical"
-                    if as_of_system_time is not None
-                    else "current"
+                    "system_historical" if as_of_system_time is not None else "current"
                 ),
             },
             "nodes": [],
@@ -5859,9 +5964,7 @@ def graph_overview(
         .limit(GRAPH_OVERVIEW_ENTITY_LIMIT + 1)
     )
     if not include_unreviewed:
-        entity_statement = entity_statement.where(
-            Entity.review_status == "approved"
-        )
+        entity_statement = entity_statement.where(Entity.review_status == "approved")
     entities = list(db.scalars(entity_statement).all())
     entity_limit_hit = len(entities) > GRAPH_OVERVIEW_ENTITY_LIMIT
     entities = entities[:GRAPH_OVERVIEW_ENTITY_LIMIT]
@@ -5984,24 +6087,18 @@ def graph_overview(
     }
     event_ids = {
         str(
-            assertion_snapshots.get(assertion.id, ({}, None))[0].get(
-                "event_id"
-            )
+            assertion_snapshots.get(assertion.id, ({}, None))[0].get("event_id")
             or assertion.event_id
             or ""
         )
         for assertion in assertions
         if (
-            assertion_snapshots.get(assertion.id, ({}, None))[0].get(
-                "event_id"
-            )
+            assertion_snapshots.get(assertion.id, ({}, None))[0].get("event_id")
             or assertion.event_id
         )
         and (
             str(
-                assertion_snapshots.get(assertion.id, ({}, None))[0].get(
-                    "event_id"
-                )
+                assertion_snapshots.get(assertion.id, ({}, None))[0].get("event_id")
                 or assertion.event_id
             )
             not in nodes_by_id
@@ -6025,12 +6122,16 @@ def graph_overview(
         target_type="event",
         target_ids=event_ids,
     )
-    current_event_rows = {
-        item.id: item
-        for item in db.scalars(
-            select(ReportEvent).where(ReportEvent.id.in_(event_ids))
-        ).all()
-    } if event_ids else {}
+    current_event_rows = (
+        {
+            item.id: item
+            for item in db.scalars(
+                select(ReportEvent).where(ReportEvent.id.in_(event_ids))
+            ).all()
+        }
+        if event_ids
+        else {}
+    )
     for event_id in event_ids:
         if event_id in event_snapshots:
             snapshot, snapshot_revision = event_snapshots[event_id]
@@ -6040,9 +6141,7 @@ def graph_overview(
                 "label": snapshot.get("title") or "",
                 "entity_type": "Event",
                 "status": (
-                    snapshot.get("review_status")
-                    or snapshot.get("status")
-                    or ""
+                    snapshot.get("review_status") or snapshot.get("status") or ""
                 ),
                 "confidence": snapshot.get("confidence") or 0.0,
                 "revision_id": snapshot_revision.id,
@@ -6102,8 +6201,7 @@ def graph_overview(
     )
     context_event_limit_hit = len(context_events) > GRAPH_OVERVIEW_EVENT_LIMIT
     context_event_by_id = {
-        item.id: item
-        for item in context_events[:GRAPH_OVERVIEW_EVENT_LIMIT]
+        item.id: item for item in context_events[:GRAPH_OVERVIEW_EVENT_LIMIT]
     }
     context_event_revisions = _latest_revisions_by_target(
         db,
@@ -6186,34 +6284,20 @@ def graph_overview(
         object_id = str(
             snapshot.get("object_entity_id") or assertion.object_entity_id or ""
         )
-        event_id = str(
-            snapshot.get("event_id") or assertion.event_id or ""
-        )
+        event_id = str(snapshot.get("event_id") or assertion.event_id or "")
         target = object_id or event_id or None
-        if subject_id not in nodes_by_id or (
-            target and target not in nodes_by_id
-        ):
+        if subject_id not in nodes_by_id or (target and target not in nodes_by_id):
             continue
-        predicate_id = str(
-            snapshot.get("predicate_id") or assertion.predicate_id
-        )
+        predicate_id = str(snapshot.get("predicate_id") or assertion.predicate_id)
         predicate = predicate_by_id.get(predicate_id)
         revision = snapshot_revision or assertion_revisions.get(assertion.id)
         occurred_at = (
-            snapshot.get("occurred_at")
-            if snapshot
-            else _dt(assertion.occurred_at)
+            snapshot.get("occurred_at") if snapshot else _dt(assertion.occurred_at)
         )
         valid_from = (
-            snapshot.get("valid_from")
-            if snapshot
-            else _dt(assertion.valid_from)
+            snapshot.get("valid_from") if snapshot else _dt(assertion.valid_from)
         )
-        valid_to = (
-            snapshot.get("valid_to")
-            if snapshot
-            else _dt(assertion.valid_to)
-        )
+        valid_to = snapshot.get("valid_to") if snapshot else _dt(assertion.valid_to)
         status = snapshot.get("status") if snapshot else assertion.status
         validity_state = (
             snapshot.get("validity_state") or "unknown"
@@ -6226,15 +6310,11 @@ def graph_overview(
             else assertion.time_precision
         )
         source_stance = (
-            snapshot.get("source_stance")
-            if snapshot
-            else assertion.source_stance
+            snapshot.get("source_stance") if snapshot else assertion.source_stance
         )
         fact_key = snapshot.get("fact_key") if snapshot else assertion.fact_key
         assertion_key = (
-            snapshot.get("assertion_key")
-            if snapshot
-            else assertion.assertion_key
+            snapshot.get("assertion_key") if snapshot else assertion.assertion_key
         )
         roles = (
             snapshot.get("roles") or []
@@ -6242,32 +6322,19 @@ def graph_overview(
             else assertion_roles.get(assertion.id, [])
         )
         support_count = (
-            snapshot.get("support_count")
-            if snapshot
-            else assertion.support_count
+            snapshot.get("support_count") if snapshot else assertion.support_count
         )
         contradict_count = (
-            snapshot.get("contradict_count")
-            if snapshot
-            else assertion.contradict_count
+            snapshot.get("contradict_count") if snapshot else assertion.contradict_count
         )
         evidence_ids = (
             snapshot.get("evidence_ids") or []
             if snapshot
             else assertion_evidence.get(assertion.id, [])
         )
-        modality = (
-            snapshot.get("modality")
-            if snapshot
-            else assertion.modality
-        )
+        modality = snapshot.get("modality") if snapshot else assertion.modality
         confidence = float(
-            (
-                snapshot.get("confidence")
-                if snapshot
-                else assertion.confidence
-            )
-            or 0.0
+            (snapshot.get("confidence") if snapshot else assertion.confidence) or 0.0
         )
         selected_assertions.append(assertion)
         edges.append(
@@ -6407,7 +6474,9 @@ def graph_overview(
                     "source": linked_id,
                     "target": event_id,
                     "label": (
-                        "事件地点" if linked_id == event.location_entity_id else "参与事件"
+                        "事件地点"
+                        if linked_id == event.location_entity_id
+                        else "参与事件"
                     ),
                     "predicate_id": "",
                     "assertion_id": "",
@@ -6447,30 +6516,40 @@ def graph_overview(
             if evidence_depth == "evidence"
             else set()
         )
-        evidence_rows = {
-            item.id: item
-            for item in db.scalars(
-                select(Evidence).where(Evidence.id.in_(evidence_ids))
-            ).all()
-        } if evidence_ids else {}
-        chunk_ids = {
-            item.chunk_id for item in evidence_rows.values() if item.chunk_id
-        }
-        chunks_by_id = {
-            item.id: item
-            for item in db.scalars(
-                select(ReportChunk).where(ReportChunk.id.in_(chunk_ids))
-            ).all()
-        } if chunk_ids else {}
+        evidence_rows = (
+            {
+                item.id: item
+                for item in db.scalars(
+                    select(Evidence).where(Evidence.id.in_(evidence_ids))
+                ).all()
+            }
+            if evidence_ids
+            else {}
+        )
+        chunk_ids = {item.chunk_id for item in evidence_rows.values() if item.chunk_id}
+        chunks_by_id = (
+            {
+                item.id: item
+                for item in db.scalars(
+                    select(ReportChunk).where(ReportChunk.id.in_(chunk_ids))
+                ).all()
+            }
+            if chunk_ids
+            else {}
+        )
         report_ids = {
             item.report_id for item in evidence_rows.values() if item.report_id
         }
-        report_cache = {
-            item.id: item
-            for item in db.scalars(
-                select(Report).where(Report.id.in_(report_ids))
-            ).all()
-        } if report_ids else {}
+        report_cache = (
+            {
+                item.id: item
+                for item in db.scalars(
+                    select(Report).where(Report.id.in_(report_ids))
+                ).all()
+            }
+            if report_ids
+            else {}
+        )
         for evidence_id in evidence_ids:
             evidence = evidence_rows.get(evidence_id)
             if evidence is None:
@@ -6557,8 +6636,8 @@ def graph_overview(
                 if as_of_system_time is not None
                 else ({}, None)
             )
-            assertion_revision = (
-                snapshot_revision or assertion_revisions.get(assertion.id)
+            assertion_revision = snapshot_revision or assertion_revisions.get(
+                assertion.id
             )
             assertion_title = (
                 _assertion_snapshot_title(
@@ -6575,19 +6654,11 @@ def graph_overview(
                 "kind": "assertion",
                 "label": assertion_title,
                 "entity_type": "Assertion",
-                "status": (
-                    snapshot.get("status")
-                    if snapshot
-                    else assertion.status
-                ),
+                "status": (snapshot.get("status") if snapshot else assertion.status),
                 "confidence": (
-                    snapshot.get("confidence")
-                    if snapshot
-                    else assertion.confidence
+                    snapshot.get("confidence") if snapshot else assertion.confidence
                 ),
-                "revision_id": (
-                    assertion_revision.id if assertion_revision else ""
-                ),
+                "revision_id": (assertion_revision.id if assertion_revision else ""),
                 "revision_no": (
                     assertion_revision.revision_no
                     if assertion_revision
@@ -6693,9 +6764,7 @@ def graph_overview(
         ),
     )
     semantic_node_ids = [
-        node["id"]
-        for node in ordered_nodes
-        if node["kind"] in {"entity", "event"}
+        node["id"] for node in ordered_nodes if node["kind"] in {"entity", "event"}
     ]
     total_nodes = len(semantic_node_ids)
     total_pages = (
@@ -6740,14 +6809,9 @@ def graph_overview(
         edge
         for edge in edges
         if edge["source"] in final_node_ids
-        and (
-            not edge["target"]
-            or edge["target"] in final_node_ids
-        )
+        and (not edge["target"] or edge["target"] in final_node_ids)
     ]
-    context_node_ids = sorted(
-        final_node_ids.difference(seed_ids)
-    )
+    context_node_ids = sorted(final_node_ids.difference(seed_ids))
     return {
         "root_entity_id": "",
         "query": {
@@ -6758,9 +6822,7 @@ def graph_overview(
             "include_history": include_history,
             "include_superseded": include_superseded,
             "perspective": (
-                "system_historical"
-                if as_of_system_time is not None
-                else "current"
+                "system_historical" if as_of_system_time is not None else "current"
             ),
         },
         "nodes": nodes,
@@ -6782,9 +6844,7 @@ def graph_overview(
         "seed_node_count": len(seed_ids),
         "rendered_node_count": len(nodes),
         "scan_limit_hit": (
-            entity_limit_hit
-            or relation_limit_hit
-            or context_event_limit_hit
+            entity_limit_hit or relation_limit_hit or context_event_limit_hit
         ),
         "max_nodes": resolved_max_nodes,
         "limits": {
@@ -6950,9 +7010,7 @@ def decide_entity_alignment(
     payload: EntityAlignmentDecisionRequest,
 ) -> dict[str, Any]:
     source = db.scalar(
-        select(Entity)
-        .where(Entity.id == payload.source_entity_id)
-        .with_for_update()
+        select(Entity).where(Entity.id == payload.source_entity_id).with_for_update()
     )
     candidate = db.get(Entity, payload.candidate_entity_id)
     if source is not None and candidate is not None and source.id == candidate.id:
@@ -7090,19 +7148,19 @@ def list_event_alignments(
         EventAlignment.review_status == "pending",
     ]
     if visible is not None:
-        filters.append(
-            EventAlignment.source_event_id.in_(
-                select(Assertion.event_id)
-                .join(
-                    ReportVersion,
-                    ReportVersion.id == Assertion.report_version_id,
-                )
-                .where(
-                    Assertion.space_id == space_id,
-                    ReportVersion.report_id.in_(visible),
-                    Assertion.event_id.is_not(None),
-                )
-            )
+        visible_event_clause = _visible_event_source_clause(
+            space_id=space_id,
+            visible_report_ids=visible,
+        )
+        filters.extend(
+            [
+                EventAlignment.source_event_id.in_(
+                    select(ReportEvent.id).where(visible_event_clause)
+                ),
+                EventAlignment.target_event_id.in_(
+                    select(ReportEvent.id).where(visible_event_clause)
+                ),
+            ]
         )
     total = db.scalar(select(func.count(EventAlignment.id)).where(*filters)) or 0
     rows = list(
@@ -7149,7 +7207,11 @@ def decide_event_alignment(
     viewer: Viewer,
     payload: EventAlignmentDecisionRequest,
 ) -> dict[str, Any]:
-    alignment = db.get(EventAlignment, payload.alignment_id)
+    alignment = db.scalar(
+        select(EventAlignment)
+        .where(EventAlignment.id == payload.alignment_id)
+        .with_for_update()
+    )
     if (
         alignment is None
         or alignment.space_id != space_id
@@ -7157,17 +7219,34 @@ def decide_event_alignment(
         or alignment.review_status != "pending"
     ):
         raise LookupError("待审核事件对齐不存在")
-    source = db.get(ReportEvent, alignment.source_event_id)
-    target = db.get(ReportEvent, alignment.target_event_id)
+    source = db.scalar(
+        select(ReportEvent)
+        .where(ReportEvent.id == alignment.source_event_id)
+        .with_for_update()
+    )
+    target = db.scalar(
+        select(ReportEvent)
+        .where(ReportEvent.id == alignment.target_event_id)
+        .with_for_update()
+    )
     if source is None or target is None:
         raise LookupError("事件对齐目标不存在")
     report = _find_report_for_target(
         db,
         target_type="event",
         target_id=source.id,
+        viewer=viewer,
     )
     if not can_review_report(db, report, viewer):
         raise PermissionError("无权审核事件对齐")
+    target_report = _find_report_for_target(
+        db,
+        target_type="event",
+        target_id=target.id,
+        viewer=viewer,
+    )
+    if not can_review_report(db, target_report, viewer):
+        raise PermissionError("无权访问事件对齐目标")
     if payload.decision == "approve":
         moved_assertions = list(
             db.scalars(
@@ -7190,9 +7269,7 @@ def decide_event_alignment(
         target.version += 1
         alignment.same_event = True
         alignment.review_status = "approved"
-        alignment.rationale = (
-            f"{alignment.rationale}；人工确认：{payload.reason}"
-        )
+        alignment.rationale = f"{alignment.rationale}；人工确认：{payload.reason}"
         _queue_event(db, target, space_id=space_id)
         _queue_delete(
             db,
@@ -7209,9 +7286,7 @@ def decide_event_alignment(
     else:
         alignment.same_event = False
         alignment.review_status = "approved"
-        alignment.rationale = (
-            f"{alignment.rationale}；人工驳回：{payload.reason}"
-        )
+        alignment.rationale = f"{alignment.rationale}；人工驳回：{payload.reason}"
         source.status = "review"
         source.review_status = "pending"
         source.version += 1
@@ -7255,7 +7330,9 @@ def _find_report_for_target(
     *,
     target_type: str,
     target_id: str,
+    viewer: Viewer | None = None,
 ) -> Report:
+    event_report_ids: list[str] = []
     if target_type == "entity":
         mention = db.scalar(
             select(EntityMention)
@@ -7271,13 +7348,87 @@ def _find_report_for_target(
         )
         report_id = version.report_id if version else ""
     elif target_type == "event":
-        assertion = db.scalar(
-            select(Assertion).where(Assertion.event_id == target_id).limit(1)
-        )
-        version = (
-            db.get(ReportVersion, assertion.report_version_id) if assertion else None
-        )
-        report_id = version.report_id if version else ""
+        event = db.get(ReportEvent, target_id)
+        report_id = ""
+        if event is not None:
+            revision_report_version_ids = list(
+                db.scalars(
+                    select(FactRevision.report_version_id)
+                    .where(
+                        FactRevision.target_type == "event",
+                        FactRevision.target_id == target_id,
+                        FactRevision.report_version_id != "",
+                    )
+                    .order_by(
+                        FactRevision.revision_no.desc(),
+                        FactRevision.asserted_at.desc(),
+                    )
+                ).all()
+            )
+            for report_version_id in revision_report_version_ids:
+                version = db.get(ReportVersion, report_version_id)
+                if version is not None and version.report_id not in event_report_ids:
+                    event_report_ids.append(version.report_id)
+            for assertion_version_id in db.scalars(
+                select(Assertion.report_version_id)
+                .where(Assertion.event_id == target_id)
+                .order_by(Assertion.created_at.desc())
+            ).all():
+                version = db.get(ReportVersion, assertion_version_id)
+                if version is not None and version.report_id not in event_report_ids:
+                    event_report_ids.append(version.report_id)
+            for alignment_report_id in db.scalars(
+                select(Evidence.report_id)
+                .join(
+                    EventAlignmentEvidence,
+                    EventAlignmentEvidence.evidence_id == Evidence.id,
+                )
+                .join(
+                    EventAlignment,
+                    EventAlignment.id == EventAlignmentEvidence.alignment_id,
+                )
+                .where(
+                    or_(
+                        EventAlignment.source_event_id == target_id,
+                        EventAlignment.target_event_id == target_id,
+                    )
+                )
+            ).all():
+                if alignment_report_id not in event_report_ids:
+                    event_report_ids.append(alignment_report_id)
+            if not event_report_ids:
+                linked_entity_ids = {
+                    entity_id
+                    for entity_id in [
+                        event.location_entity_id,
+                        *(event.participant_entity_ids or []),
+                    ]
+                    if entity_id
+                }
+                if linked_entity_ids:
+                    for mention_report_id in db.scalars(
+                        select(EntityMention.report_id)
+                        .where(
+                            EntityMention.space_id == event.space_id,
+                            EntityMention.entity_id.in_(linked_entity_ids),
+                        )
+                        .order_by(
+                            EntityMention.created_at.desc(),
+                            EntityMention.id.desc(),
+                        )
+                    ).all():
+                        if mention_report_id not in event_report_ids:
+                            event_report_ids.append(mention_report_id)
+            if viewer is not None:
+                for candidate_report_id in event_report_ids:
+                    candidate = db.get(Report, candidate_report_id)
+                    if candidate is not None and can_review_report(
+                        db,
+                        candidate,
+                        viewer,
+                    ):
+                        return candidate
+            report_id = event_report_ids[0] if event_report_ids else ""
     elif target_type == "publish":
         assertion = db.get(Assertion, target_id)
         version = (
@@ -7292,6 +7443,53 @@ def _find_report_for_target(
     return report
 
 
+def _review_expected_status(target_type: str, decision: str) -> str:
+    if decision in {"approve", "publish"}:
+        return "published" if target_type in {"assertion", "publish"} else "approved"
+    if decision == "reject":
+        return "rejected"
+    if decision == "withdraw":
+        return "withdrawn"
+    return ""
+
+
+def _idempotent_review_result(
+    db: Session,
+    *,
+    space_id: str,
+    target_type: str,
+    target_id: str,
+    decision: str,
+    current_status: str,
+) -> dict[str, Any] | None:
+    expected = _review_expected_status(target_type, decision)
+    if not expected or current_status != expected:
+        return None
+    previous = db.scalar(
+        select(ReviewDecision)
+        .where(
+            ReviewDecision.space_id == space_id,
+            ReviewDecision.target_type == target_type,
+            ReviewDecision.target_id == target_id,
+            ReviewDecision.decision == decision,
+        )
+        .order_by(ReviewDecision.reviewed_at.desc())
+        .limit(1)
+    )
+    return {
+        "id": previous.id if previous is not None else "",
+        "target_type": target_type,
+        "target_id": target_id,
+        "decision": decision,
+        "previous_status": expected,
+        "new_status": expected,
+        "reviewer": previous.reviewer if previous is not None else "",
+        "reviewed_at": _dt(previous.reviewed_at) if previous is not None else None,
+        "revision_id": "",
+        "idempotent": True,
+    }
+
+
 def decide_review(
     db: Session,
     *,
@@ -7304,6 +7502,7 @@ def decide_review(
         db,
         target_type=payload.target_type,
         target_id=payload.target_id,
+        viewer=viewer,
     )
     if (
         report.space_id != space_id
@@ -7316,9 +7515,21 @@ def decide_review(
     new_status = ""
     before_snapshot: dict[str, Any] | None = None
     if payload.target_type == "entity":
-        target = db.get(Entity, payload.target_id)
+        target = db.scalar(
+            select(Entity).where(Entity.id == payload.target_id).with_for_update()
+        )
         if target is None:
             raise LookupError("实体不存在")
+        idempotent = _idempotent_review_result(
+            db,
+            space_id=space_id,
+            target_type=payload.target_type,
+            target_id=payload.target_id,
+            decision=payload.decision,
+            current_status=target.review_status,
+        )
+        if idempotent is not None:
+            return idempotent
         previous_status = target.review_status
         _apply_entity_correction(db, target, payload)
         if payload.decision in {"approve", "publish"}:
@@ -7359,9 +7570,21 @@ def decide_review(
             new_status = "candidate"
             target.version += 1
     elif payload.target_type in {"assertion", "time"}:
-        target = db.get(Assertion, payload.target_id)
+        target = db.scalar(
+            select(Assertion).where(Assertion.id == payload.target_id).with_for_update()
+        )
         if target is None:
             raise LookupError("关系事实不存在")
+        idempotent = _idempotent_review_result(
+            db,
+            space_id=space_id,
+            target_type=payload.target_type,
+            target_id=payload.target_id,
+            decision=payload.decision,
+            current_status=target.status,
+        )
+        if idempotent is not None:
+            return idempotent
         before_snapshot = assertion_snapshot(db, target)
         previous_status = target.status
         _apply_assertion_correction(db, target, payload)
@@ -7390,9 +7613,23 @@ def decide_review(
             new_status = "review"
             target.version += 1
     elif payload.target_type == "event":
-        target = db.get(ReportEvent, payload.target_id)
+        target = db.scalar(
+            select(ReportEvent)
+            .where(ReportEvent.id == payload.target_id)
+            .with_for_update()
+        )
         if target is None:
             raise LookupError("事件不存在")
+        idempotent = _idempotent_review_result(
+            db,
+            space_id=space_id,
+            target_type=payload.target_type,
+            target_id=payload.target_id,
+            decision=payload.decision,
+            current_status=target.review_status,
+        )
+        if idempotent is not None:
+            return idempotent
         before_snapshot = event_snapshot(target)
         previous_status = target.review_status
         _apply_event_correction(db, target, payload)
@@ -7434,9 +7671,21 @@ def decide_review(
             new_status = "candidate"
             target.version += 1
     elif payload.target_type == "publish":
-        target = db.get(Assertion, payload.target_id)
+        target = db.scalar(
+            select(Assertion).where(Assertion.id == payload.target_id).with_for_update()
+        )
         if target is None:
             raise LookupError("发布目标不存在")
+        idempotent = _idempotent_review_result(
+            db,
+            space_id=space_id,
+            target_type=payload.target_type,
+            target_id=payload.target_id,
+            decision=payload.decision,
+            current_status=target.status,
+        )
+        if idempotent is not None:
+            return idempotent
         before_snapshot = assertion_snapshot(db, target)
         previous_status = target.status
         target.status = (
@@ -7613,9 +7862,7 @@ def _apply_assertion_correction(
     roles = correction.get("roles")
     if isinstance(roles, dict):
         db.execute(
-            delete(AssertionRole).where(
-                AssertionRole.assertion_id == assertion.id
-            )
+            delete(AssertionRole).where(AssertionRole.assertion_id == assertion.id)
         )
         for role_name, entity_id in roles.items():
             normalized_role = str(role_name).strip()
@@ -7656,9 +7903,7 @@ def _rebuild_assertion_identity(
         ).all()
     ]
     role_digest = hashlib.sha256(
-        json.dumps(roles, sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
+        json.dumps(roles, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     fact_key = hashlib.sha256(
         "\0".join(
@@ -7667,9 +7912,7 @@ def _rebuild_assertion_identity(
                 assertion.predicate_id,
                 assertion.object_entity_id or "",
                 assertion.event_id or "",
-                assertion.valid_from.isoformat()
-                if assertion.valid_from
-                else "",
+                assertion.valid_from.isoformat() if assertion.valid_from else "",
                 assertion.valid_to.isoformat() if assertion.valid_to else "",
                 role_digest,
             )
@@ -7827,9 +8070,7 @@ def _apply_event_correction(
         if isinstance(value, str) and value:
             setattr(event, field, value)
     if "time_end" in correction and "validity_state" not in correction:
-        event.validity_state = (
-            "closed" if event.time_end is not None else "unknown"
-        )
+        event.validity_state = "closed" if event.time_end is not None else "unknown"
 
 
 def _append_lexicon_feedback(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import Future
 from dataclasses import dataclass
 import threading
 import time
@@ -28,6 +29,7 @@ class VersionedTTLCache(Generic[T]):
             tuple[float, T],
         ] = OrderedDict()
         self._lock = threading.RLock()
+        self._inflight: dict[Hashable, Future[T]] = {}
         self._hits = 0
         self._misses = 0
 
@@ -45,12 +47,33 @@ class VersionedTTLCache(Generic[T]):
                 return cached[1]
             if cached is not None:
                 self._values.pop(key, None)
-            self._misses += 1
+            pending = self._inflight.get(key)
+            if pending is None:
+                pending = Future()
+                self._inflight[key] = pending
+                self._misses += 1
+                leader = True
+            else:
+                self._hits += 1
+                leader = False
+
+        if not leader:
+            return pending.result()
+
+        try:
             value = factory()
+        except BaseException as error:
+            with self._lock:
+                self._inflight.pop(key, None)
+            pending.set_exception(error)
+            raise
+        with self._lock:
             self._values[key] = (now + self.ttl_seconds, value)
             while len(self._values) > self.max_entries:
                 self._values.popitem(last=False)
-            return value
+            self._inflight.pop(key, None)
+        pending.set_result(value)
+        return value
 
     def clear(self) -> None:
         with self._lock:

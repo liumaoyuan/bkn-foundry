@@ -36,6 +36,9 @@ class CallerIdentity:
     account_type: str
     trace_id: str
     access_token: str = ""
+    roles: tuple[str, ...] = ()
+    permissions: tuple[str, ...] = ()
+    is_admin: bool = False
 
 
 def error_response(
@@ -103,6 +106,14 @@ def required_operation(request: Request) -> str:
         return "agent_use"
     if path.startswith("/api/agent"):
         return "agent_use"
+    if path.startswith("/api/data-assets"):
+        if method == "GET":
+            return "view"
+        if path == "/api/data-assets/report-extraction-batches":
+            return "create"
+        if path.startswith("/api/data-assets/tasks/"):
+            return "task_manage"
+        return "modify"
     if path.startswith("/api/report-graph"):
         if method == "GET":
             return "view"
@@ -244,6 +255,29 @@ class PlatformAuthMiddleware(BaseHTTPMiddleware):
                 account_type="user" if actor_subject else "app",
                 trace_id=trace_id,
                 access_token=actor_access_token,
+                roles=tuple(
+                    item.strip()
+                    for item in request.headers.get(
+                        "x-data-ingestion-actor-roles",
+                        "",
+                    ).split(",")
+                    if item.strip()
+                ),
+                permissions=tuple(
+                    item.strip()
+                    for item in request.headers.get(
+                        "x-data-ingestion-actor-permissions",
+                        "",
+                    ).split(",")
+                    if item.strip()
+                ),
+                is_admin=request.headers.get(
+                    "x-data-ingestion-actor-admin",
+                    "",
+                )
+                .strip()
+                .lower()
+                in {"1", "true", "yes"},
             )
             response = await call_next(request)
             response.headers["x-trace-id"] = trace_id
@@ -259,6 +293,9 @@ class PlatformAuthMiddleware(BaseHTTPMiddleware):
                 access_token=request.headers.get("authorization", "").removeprefix(
                     "Bearer "
                 ),
+                roles=("admin",),
+                permissions=("data_ingestion:*",),
+                is_admin=True,
             )
             response = await call_next(request)
             response.headers["x-trace-id"] = trace_id

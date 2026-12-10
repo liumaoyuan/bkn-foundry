@@ -346,9 +346,7 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
                     ocr_text
                 )
                 if normalization_changes:
-                    normalizations = list(
-                        ocr_metadata.get("normalizations") or []
-                    )
+                    normalizations = list(ocr_metadata.get("normalizations") or [])
                     normalizations.extend(normalization_changes)
                     ocr_metadata["normalizations"] = normalizations
                 pages_with_text += 1
@@ -364,10 +362,7 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
             if ocr_metadata.get("recognized_pages"):
                 ocr_warnings.append(
                     "PDF 无文本层页面已通过 OCR 识别："
-                    + "、".join(
-                        str(page)
-                        for page in ocr_metadata["recognized_pages"]
-                    )
+                    + "、".join(str(page) for page in ocr_metadata["recognized_pages"])
                     + "。"
                 )
             elif not ocr_warnings:
@@ -375,10 +370,7 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
         # OCR failures are reported as warnings and do not hide table/text data.
         except Exception as error:  # noqa: BLE001
             ocr_warnings = [
-                (
-                    "PDF 无文本层页面 OCR 失败："
-                    f"{type(error).__name__}: {error}"
-                )
+                (f"PDF 无文本层页面 OCR 失败：{type(error).__name__}: {error}")
             ]
         warnings.extend({"code": "pdf_ocr", "message": item} for item in ocr_warnings)
     text = "".join(parts)
@@ -566,6 +558,7 @@ def segment_document(
             )
             index += 1
         if hard_end >= len(text):
+            cursor = hard_end
             break
         cursor = max(cursor + 1, hard_end - overlap_chars)
     if cursor < len(text) and chunks:

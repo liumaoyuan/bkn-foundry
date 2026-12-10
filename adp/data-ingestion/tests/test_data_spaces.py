@@ -7,6 +7,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 from uuid import uuid4
@@ -31,8 +32,8 @@ from app.space_api import (
     create_data_space,
     delete_data_space,
     set_default_data_space,
-    test_data_space,
-    test_data_space_connection,
+    test_data_space as run_test_data_space,
+    test_data_space_connection as run_test_data_space_connection,
 )
 
 
@@ -249,11 +250,10 @@ class DataSpaceRoutingTest(unittest.TestCase):
         self.assertIn("控制库", caught.exception.detail)
 
     def test_connection_preflight_checks_schema_without_registering_space(self) -> None:
-        suffix = uuid4().hex[:8]
         with tempfile.TemporaryDirectory() as temporary:
             database_path = Path(temporary) / "preflight.db"
             database_url = f"sqlite+pysqlite:///{database_path.as_posix()}"
-            result = test_data_space_connection(
+            result = run_test_data_space_connection(
                 DataSpaceConnectionTest(database_url=database_url)
             )
             self.assertTrue(result["connected"])
@@ -269,7 +269,7 @@ class DataSpaceRoutingTest(unittest.TestCase):
             finally:
                 control.close()
 
-            with sqlite3.connect(database_path) as connection:
+            with closing(sqlite3.connect(database_path)) as connection:
                 tables = {
                     row[0]
                     for row in connection.execute(
@@ -302,22 +302,21 @@ class DataSpaceRoutingTest(unittest.TestCase):
             control = SessionLocal()
             try:
                 self.assertIsNone(
-                    control.query(DataSpace).filter(DataSpace.slug == slug).one_or_none()
+                    control.query(DataSpace)
+                    .filter(DataSpace.slug == slug)
+                    .one_or_none()
                 )
             finally:
                 control.close()
 
     def test_connection_failure_is_not_reported_as_ddl_permission_error(self) -> None:
-        suffix = uuid4().hex[:8]
-        database_url = (
-            "mysql+pymysql://wrong:password@127.0.0.1:3306/missing_db"
-        )
+        database_url = "mysql+pymysql://wrong:password@127.0.0.1:3306/missing_db"
         with mock.patch(
             "app.space_api.connect_space_database",
             side_effect=RuntimeError("Access denied for user"),
         ):
             with self.assertRaises(HTTPException) as caught:
-                test_data_space_connection(
+                run_test_data_space_connection(
                     DataSpaceConnectionTest(database_url=database_url)
                 )
         self.assertEqual(caught.exception.status_code, 503)
@@ -347,7 +346,7 @@ class DataSpaceRoutingTest(unittest.TestCase):
             )
             try:
                 with self.assertRaises(HTTPException) as caught:
-                    test_data_space_connection(
+                    run_test_data_space_connection(
                         DataSpaceConnectionTest(database_url=database_url)
                     )
                 self.assertEqual(caught.exception.status_code, 409)
@@ -373,7 +372,7 @@ class DataSpaceRoutingTest(unittest.TestCase):
                     side_effect=RuntimeError("ALTER command denied"),
                 ):
                     with self.assertRaises(HTTPException) as caught:
-                        test_data_space(space.id)
+                        run_test_data_space(space.id)
                 self.assertEqual(caught.exception.status_code, 409)
                 control = SessionLocal()
                 try:
@@ -409,7 +408,7 @@ class DataSpaceRoutingTest(unittest.TestCase):
             delete_data_space(first.id)
 
             self.assertTrue(first_path.exists())
-            with sqlite3.connect(first_path) as connection:
+            with closing(sqlite3.connect(first_path)) as connection:
                 tables = {
                     row[0]
                     for row in connection.execute(
@@ -441,9 +440,7 @@ class DataSpaceRoutingTest(unittest.TestCase):
                 False,
             ):
                 with self.assertRaisesRegex(ValueError, "SQLite"):
-                    validate_database_url(
-                        "sqlite+pysqlite:////tmp/control.db"
-                    )
+                    validate_database_url("sqlite+pysqlite:////tmp/control.db")
 
 
 if __name__ == "__main__":

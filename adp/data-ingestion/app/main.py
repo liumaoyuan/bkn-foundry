@@ -24,8 +24,15 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy.exc import (
+    DisconnectionError,
+    InterfaceError,
+    OperationalError,
+    PendingRollbackError,
+    TimeoutError as SQLAlchemyTimeoutError,
+)
 from sqlalchemy.orm import Session, selectinload
 
 from .config import APP_NAME, MAX_UPLOAD_BYTES
@@ -231,11 +238,14 @@ def dataset_sample_payloads(
             )
         ]
         return total, records
-    total = db.scalar(
-        select(func.count(DatasetRecord.id)).where(
-            DatasetRecord.dataset_id == dataset.id
+    total = (
+        db.scalar(
+            select(func.count(DatasetRecord.id)).where(
+                DatasetRecord.dataset_id == dataset.id
+            )
         )
-    ) or 0
+        or 0
+    )
     records = list(
         db.scalars(
             select(DatasetRecord)
@@ -256,9 +266,7 @@ def serialize_dataset_publication(
         "catalog_id": publication.catalog_id if publication else "",
         "resource_id": publication.resource_id if publication else "",
         "status": publication.status if publication else "not_published",
-        "discovery_started": (
-            publication.discovery_started if publication else False
-        ),
+        "discovery_started": (publication.discovery_started if publication else False),
         "last_error": publication.last_error if publication else "",
         "last_published_at": (
             publication.last_published_at.isoformat()
@@ -283,9 +291,7 @@ async def refresh_dataset_publication(
         return publication
     authorization = request.headers.get("authorization", "")
     access_token = (
-        authorization[7:].strip()
-        if authorization.startswith("Bearer ")
-        else ""
+        authorization[7:].strip() if authorization.startswith("Bearer ") else ""
     )
     resource_id = await find_catalog_resource_id(
         catalog_id=publication.catalog_id,
@@ -443,6 +449,34 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+async def _database_unavailable_response(
+    request: Request,
+    _error: Exception,
+) -> JSONResponse:
+    trace_id = str(
+        getattr(request.state, "trace_id", "") or request.headers.get("x-trace-id", "")
+    )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error_code": "DATABASE_UNAVAILABLE",
+            "message": "数据库暂时繁忙或连接不可用，请稍后重试。",
+            "trace_id": trace_id,
+        },
+        headers={"x-trace-id": trace_id, "x-request-id": trace_id},
+    )
+
+
+for database_error in (
+    DisconnectionError,
+    InterfaceError,
+    OperationalError,
+    PendingRollbackError,
+    SQLAlchemyTimeoutError,
+):
+    app.add_exception_handler(database_error, _database_unavailable_response)
+
 if CORS_ALLOW_ORIGINS:
     app.add_middleware(
         CORSMiddleware,
@@ -579,32 +613,45 @@ def agent_skill(
 
 @app.get("/api/overview")
 def overview(db: Session = Depends(get_db)) -> dict[str, Any]:
-    all_datasets = list(db.scalars(select(Dataset)).all())
-    all_dataset_ids = {dataset.id for dataset in all_datasets}
-    visible_datasets = [
-        dataset
-        for dataset in all_datasets
-        if not is_orphan_excel_sheet(dataset, all_dataset_ids)
+    dataset_rows = db.execute(
+        select(
+            Dataset.id,
+            Dataset.source_metadata,
+            Dataset.record_count,
+        )
+    ).all()
+    all_dataset_ids = {
+        str(dataset_id) for dataset_id, _metadata, _count in dataset_rows
+    }
+    visible_records = [
+        int(record_count or 0)
+        for dataset_id, metadata, record_count in dataset_rows
+        if not (
+            (metadata or {}).get("kind") == "excel_sheet"
+            and (metadata or {}).get("base_dataset_id") not in all_dataset_ids
+        )
     ]
-    dataset_count = len(visible_datasets)
+    dataset_count = len(visible_records)
     # record_count is maintained by the ingestion write path. Summing it avoids
     # issuing one COUNT(*) against every dataset table whenever the overview loads.
-    record_count = sum(max(0, int(dataset.record_count or 0)) for dataset in visible_datasets)
+    record_count = sum(max(0, item) for item in visible_records)
     run_count = db.scalar(select(func.count(IngestionRun.id))) or 0
-    success_count = db.scalar(
-        select(func.count(IngestionRun.id)).where(
-            IngestionRun.status == "success"
+    success_count = (
+        db.scalar(
+            select(func.count(IngestionRun.id)).where(IngestionRun.status == "success")
         )
-    ) or 0
-    active_count = db.scalar(
-        select(func.count(IngestionRun.id)).where(
-            IngestionRun.status.in_(["queued", "running"])
+        or 0
+    )
+    active_count = (
+        db.scalar(
+            select(func.count(IngestionRun.id)).where(
+                IngestionRun.status.in_(["queued", "running"])
+            )
         )
-    ) or 0
+        or 0
+    )
     recent = db.scalars(
-        select(IngestionRun)
-        .order_by(IngestionRun.created_at.desc())
-        .limit(6)
+        select(IngestionRun).order_by(IngestionRun.created_at.desc()).limit(6)
     ).all()
     return {
         "datasets": dataset_count,
@@ -612,12 +659,9 @@ def overview(db: Session = Depends(get_db)) -> dict[str, Any]:
         "runs": run_count,
         "success_runs": success_count,
         "active_runs": active_count,
-        "success_rate": round((success_count / run_count) * 100, 1)
-        if run_count
-        else 0,
+        "success_rate": round((success_count / run_count) * 100, 1) if run_count else 0,
         "recent_runs": [
-            RunListItem.model_validate(item).model_dump(mode="json")
-            for item in recent
+            RunListItem.model_validate(item).model_dump(mode="json") for item in recent
         ],
     }
 
@@ -641,17 +685,13 @@ def datasets(
     rows = list(db.scalars(statement).all())
     dataset_ids = set(db.scalars(select(Dataset.id)).all())
     visible = [
-        dataset
-        for dataset in rows
-        if not is_orphan_excel_sheet(dataset, dataset_ids)
+        dataset for dataset in rows if not is_orphan_excel_sheet(dataset, dataset_ids)
     ]
     if not targetable:
         return visible
     allowed_ids = targetable_dataset_ids(db)
     return [
-        dataset
-        for dataset in visible
-        if dataset_is_targetable(dataset, allowed_ids)
+        dataset for dataset in visible if dataset_is_targetable(dataset, allowed_ids)
     ]
 
 
@@ -663,34 +703,49 @@ def datasets_page(
     page_size: Annotated[int, Query(ge=1, le=200)] = 20,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    statement = (
-        select(Dataset)
-        .options(selectinload(Dataset.publication))
-        .order_by(Dataset.created_at.asc())
-    )
+    statement = select(
+        Dataset.id,
+        Dataset.source_metadata,
+    ).order_by(Dataset.created_at.asc(), Dataset.id.asc())
     if q:
         like = f"%{q}%"
         statement = statement.where(
             or_(Dataset.name.like(like), Dataset.description.like(like))
         )
-    rows = list(db.scalars(statement).all())
-    dataset_ids = set(db.scalars(select(Dataset.id)).all())
-    visible = [
-        dataset
-        for dataset in rows
-        if not is_orphan_excel_sheet(dataset, dataset_ids)
+    rows = db.execute(statement).all()
+    all_dataset_ids = set(db.scalars(select(Dataset.id)).all())
+    visible_ids = [
+        str(dataset_id)
+        for dataset_id, metadata in rows
+        if not (
+            (metadata or {}).get("kind") == "excel_sheet"
+            and (metadata or {}).get("base_dataset_id") not in all_dataset_ids
+        )
     ]
     if targetable:
         allowed_ids = targetable_dataset_ids(db)
-        visible = [
-            dataset
-            for dataset in visible
-            if dataset_is_targetable(dataset, allowed_ids)
+        visible_ids = [
+            dataset_id for dataset_id in visible_ids if dataset_id in allowed_ids
         ]
-    total = len(visible)
+    total = len(visible_ids)
     offset = (page - 1) * page_size
+    page_ids = visible_ids[offset : offset + page_size]
+    page_rows = {
+        item.id: item
+        for item in (
+            db.scalars(
+                select(Dataset)
+                .options(selectinload(Dataset.publication))
+                .where(Dataset.id.in_(page_ids))
+            ).all()
+            if page_ids
+            else []
+        )
+    }
     return {
-        "items": visible[offset : offset + page_size],
+        "items": [
+            page_rows[dataset_id] for dataset_id in page_ids if dataset_id in page_rows
+        ],
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -751,7 +806,9 @@ def create_dataset(
     try:
         metadata = json.loads(source_metadata) if source_metadata.strip() else {}
     except (TypeError, ValueError) as error:
-        raise HTTPException(status_code=400, detail="source_metadata 不是合法 JSON") from error
+        raise HTTPException(
+            status_code=400, detail="source_metadata 不是合法 JSON"
+        ) from error
     if not isinstance(metadata, dict):
         raise HTTPException(status_code=400, detail="source_metadata 必须是 JSON 对象")
     try:
@@ -761,9 +818,7 @@ def create_dataset(
             description=description,
             data_type=data_type,
             upsert_keys=[
-                item.strip()
-                for item in upsert_keys.split(",")
-                if item.strip()
+                item.strip() for item in upsert_keys.split(",") if item.strip()
             ],
             source_metadata=metadata,
         )
@@ -819,17 +874,13 @@ def update_dataset(
         dataset.data_type = str(values["data_type"])
     if "upsert_keys" in values and values["upsert_keys"] is not None:
         dataset.upsert_keys = [
-            str(item).strip()
-            for item in values["upsert_keys"]
-            if str(item).strip()
+            str(item).strip() for item in values["upsert_keys"] if str(item).strip()
         ]
         if dataset.upsert_keys:
             database_source_ids = set(
                 db.scalars(
                     select(DataSource.id).where(
-                        DataSource.source_type.in_(
-                            {"mysql", "postgres", "postgresql"}
-                        )
+                        DataSource.source_type.in_({"mysql", "postgres", "postgresql"})
                     )
                 ).all()
             )
@@ -842,18 +893,13 @@ def update_dataset(
                 )
             else:
                 for record in db.scalars(
-                    select(DatasetRecord).where(
-                        DatasetRecord.dataset_id == dataset.id
-                    )
+                    select(DatasetRecord).where(DatasetRecord.dataset_id == dataset.id)
                 ).all():
                     record.record_key = business_record_key(
                         dataset.upsert_keys,
                         record.payload or {},
                     )
-                    if (
-                        record.record_key
-                        and record.source_id in database_source_ids
-                    ):
+                    if record.record_key and record.source_id in database_source_ids:
                         record.record_key = scope_record_key(
                             record.record_key,
                             record.source_object,
@@ -883,9 +929,7 @@ def delete_dataset(
     dataset = db.get(Dataset, dataset_id)
     if dataset is None:
         raise HTTPException(status_code=404, detail="数据集不存在")
-    dataset_links = list(
-        db.execute(select(Dataset.id, Dataset.source_metadata)).all()
-    )
+    dataset_links = list(db.execute(select(Dataset.id, Dataset.source_metadata)).all())
     child_ids_by_parent: dict[str, list[str]] = {}
     for candidate_id, metadata in dataset_links:
         parent_id = str((metadata or {}).get("base_dataset_id") or "")
@@ -927,12 +971,12 @@ def delete_dataset(
         .limit(1)
     )
     if active_batch:
-        raise HTTPException(status_code=409, detail="数据集仍被待执行或运行中的入库批次引用")
+        raise HTTPException(
+            status_code=409, detail="数据集仍被待执行或运行中的入库批次引用"
+        )
     run_ids = list(
         db.scalars(
-            select(IngestionRun.id).where(
-                IngestionRun.dataset_id.in_(dataset_ids)
-            )
+            select(IngestionRun.id).where(IngestionRun.dataset_id.in_(dataset_ids))
         )
     )
     stored_paths: set[str] = set()
@@ -954,29 +998,21 @@ def delete_dataset(
             ).where(DataAsset.run_id.in_(run_ids))
         ):
             stored_paths.update(
-                path
-                for path in (stored_path, thumbnail_path, preview_path)
-                if path
+                path for path in (stored_path, thumbnail_path, preview_path) if path
             )
     try:
         db.query(DataSourceRoute).filter(
             DataSourceRoute.target_dataset_id.in_(dataset_ids)
         ).delete(synchronize_session=False)
-        job_ids = select(AutoScanJob.id).where(
-            AutoScanJob.dataset_id.in_(dataset_ids)
-        )
-        scan_run_ids = select(AutoScanRun.id).where(
-            AutoScanRun.job_id.in_(job_ids)
-        )
+        job_ids = select(AutoScanJob.id).where(AutoScanJob.dataset_id.in_(dataset_ids))
+        scan_run_ids = select(AutoScanRun.id).where(AutoScanRun.job_id.in_(job_ids))
         db.query(AutoScanEvent).filter(
             AutoScanEvent.scan_run_id.in_(scan_run_ids)
         ).delete(synchronize_session=False)
-        db.query(AutoScanRun).filter(
-            AutoScanRun.job_id.in_(job_ids)
-        ).delete(synchronize_session=False)
-        db.query(AutoScanJob).filter(
-            AutoScanJob.dataset_id.in_(dataset_ids)
-        ).delete(
+        db.query(AutoScanRun).filter(AutoScanRun.job_id.in_(job_ids)).delete(
+            synchronize_session=False
+        )
+        db.query(AutoScanJob).filter(AutoScanJob.dataset_id.in_(dataset_ids)).delete(
             synchronize_session=False
         )
         db.query(DatasetPublication).filter(
@@ -986,9 +1022,9 @@ def delete_dataset(
             DataQualityCheck.dataset_id.in_(dataset_ids)
         ).delete(synchronize_session=False)
         if run_ids:
-            db.query(AgentBatchRun).filter(
-                AgentBatchRun.run_id.in_(run_ids)
-            ).delete(synchronize_session=False)
+            db.query(AgentBatchRun).filter(AgentBatchRun.run_id.in_(run_ids)).delete(
+                synchronize_session=False
+            )
             db.query(DataAsset).filter(DataAsset.run_id.in_(run_ids)).delete(
                 synchronize_session=False
             )
@@ -1047,9 +1083,7 @@ def delete_dataset(
             )
         ):
             referenced_paths.update(
-                path
-                for path in (stored_path, thumbnail_path, preview_path)
-                if path
+                path for path in (stored_path, thumbnail_path, preview_path) if path
             )
         for stored_path in stored_paths:
             if stored_path in referenced_paths:
@@ -1062,7 +1096,9 @@ def delete_dataset(
             drop_dedicated_table(db.get_bind(), physical_table)
     except Exception as error:
         db.rollback()
-        raise HTTPException(status_code=409, detail="数据集删除失败，仍有引用") from error
+        raise HTTPException(
+            status_code=409, detail="数据集删除失败，仍有引用"
+        ) from error
     return Response(status_code=204)
 
 
@@ -1191,9 +1227,7 @@ def backfill_dataset_provenance(
         raise HTTPException(status_code=404, detail="数据集不存在")
     runs = list(
         db.scalars(
-            select(IngestionRun).where(
-                IngestionRun.dataset_id == dataset_id
-            )
+            select(IngestionRun).where(IngestionRun.dataset_id == dataset_id)
         ).all()
     )
     run_metadata = {
@@ -1230,9 +1264,7 @@ def backfill_dataset_provenance(
                 or metadata.get("original_name")
                 or ""
             )
-            record.source_id = (
-                record.source_id or metadata.get("source_id")
-            )
+            record.source_id = record.source_id or metadata.get("source_id")
             record.source_object = source_object
             if not record.source_locator:
                 record.source_locator = {
@@ -1284,9 +1316,7 @@ async def publish_dataset(
     space = resolve_data_space(current_space_id(request))
     authorization = request.headers.get("authorization", "")
     access_token = (
-        authorization[7:].strip()
-        if authorization.startswith("Bearer ")
-        else ""
+        authorization[7:].strip() if authorization.startswith("Bearer ") else ""
     )
     publication = db.get(DatasetPublication, dataset_id)
     if publication is None:
@@ -1300,9 +1330,7 @@ async def publish_dataset(
         )
         publication.catalog_id = str(result.get("catalog_id") or "")
         publication.resource_id = str(result.get("resource_id") or "")
-        publication.discovery_started = bool(
-            result.get("discovery_started")
-        )
+        publication.discovery_started = bool(result.get("discovery_started"))
         publication.status = (
             "ready"
             if publication.resource_id
@@ -1421,17 +1449,21 @@ def dataset_record_changes(
                 }
             )
         with db.get_bind().connect() as connection:
-            rows = connection.execute(
-                text(
-                    "SELECT id, run_id, fingerprint, record_key, data_type, "
-                    "asset_path, source_id, source_object, source_locator, "
-                    "payload, created_at "
-                    f"FROM `{dataset.physical_table}` "
-                    f"WHERE {' AND '.join(clauses)} "
-                    "ORDER BY created_at ASC, id ASC LIMIT :limit"
-                ),
-                params,
-            ).mappings().all()
+            rows = (
+                connection.execute(
+                    text(
+                        "SELECT id, run_id, fingerprint, record_key, data_type, "
+                        "asset_path, source_id, source_object, source_locator, "
+                        "payload, created_at "
+                        f"FROM `{dataset.physical_table}` "
+                        f"WHERE {' AND '.join(clauses)} "
+                        "ORDER BY created_at ASC, id ASC LIMIT :limit"
+                    ),
+                    params,
+                )
+                .mappings()
+                .all()
+            )
         has_more = len(rows) > limit
         visible_rows = rows[:limit]
         visible = [
@@ -1478,9 +1510,7 @@ def dataset_record_changes(
             "next_cursor": next_cursor or cursor,
             "has_more": has_more,
         }
-    statement = select(DatasetRecord).where(
-        DatasetRecord.dataset_id == dataset_id
-    )
+    statement = select(DatasetRecord).where(DatasetRecord.dataset_id == dataset_id)
     if cursor:
         try:
             position = decode_record_cursor(cursor, dataset_id)
@@ -1508,11 +1538,7 @@ def dataset_record_changes(
             DatasetRecordOut.model_validate(item).model_dump(mode="json")
             for item in visible
         ],
-        "next_cursor": (
-            encode_record_cursor(visible[-1])
-            if visible
-            else cursor
-        ),
+        "next_cursor": (encode_record_cursor(visible[-1]) if visible else cursor),
         "has_more": has_more,
     }
 
@@ -1561,9 +1587,7 @@ def sources(
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
     items = db.scalars(
-        select(DataSource)
-        .order_by(DataSource.created_at.asc())
-        .limit(limit)
+        select(DataSource).order_by(DataSource.created_at.asc()).limit(limit)
     ).all()
     return [serialize_source(item) for item in items]
 
@@ -1692,9 +1716,9 @@ def delete_source(source_id: str, db: Session = Depends(get_db)) -> Response:
     if source is None:
         raise HTTPException(status_code=404, detail="数据源不存在")
     try:
-        db.query(DataSourceRoute).filter(
-            DataSourceRoute.source_id == source_id
-        ).delete(synchronize_session=False)
+        db.query(DataSourceRoute).filter(DataSourceRoute.source_id == source_id).delete(
+            synchronize_session=False
+        )
         db.query(AutoScanJob).filter(AutoScanJob.source_id == source_id).delete(
             synchronize_session=False
         )
@@ -1706,7 +1730,9 @@ def delete_source(source_id: str, db: Session = Depends(get_db)) -> Response:
         db.commit()
     except Exception as error:
         db.rollback()
-        raise HTTPException(status_code=409, detail="数据源删除失败，仍有引用") from error
+        raise HTTPException(
+            status_code=409, detail="数据源删除失败，仍有引用"
+        ) from error
     return Response(status_code=204)
 
 
@@ -1739,20 +1765,17 @@ def runs_page(
         filters.append(IngestionRun.status == status)
     if dataset_id:
         filters.append(IngestionRun.dataset_id == dataset_id)
-    total = db.scalar(
-        select(func.count(IngestionRun.id)).where(*filters)
-    ) or 0
+    total = db.scalar(select(func.count(IngestionRun.id)).where(*filters)) or 0
     items = db.scalars(
         select(IngestionRun)
         .where(*filters)
-        .order_by(IngestionRun.created_at.desc())
+        .order_by(IngestionRun.created_at.desc(), IngestionRun.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
     ).all()
     return {
         "items": [
-            RunListItem.model_validate(item).model_dump(mode="json")
-            for item in items
+            RunListItem.model_validate(item).model_dump(mode="json") for item in items
         ],
         "page": page,
         "page_size": page_size,
@@ -1862,9 +1885,7 @@ def delete_run(
         finally:
             mount_db.close()
         for uri in {source_path, artifact_path, *asset_paths}:
-            if uri and not (
-                uri == source_path and source_path_still_referenced
-            ):
+            if uri and not (uri == source_path and source_path_still_referenced):
                 try:
                     storage.delete(uri)
                 except Exception:
@@ -1884,9 +1905,7 @@ async def inspect_upload(
     filename = Path(file.filename or "unnamed").name
     content = await read_upload_bytes(file)
     try:
-        parsed_plans = (
-            json.loads(sheet_plans) if sheet_plans.strip() else None
-        )
+        parsed_plans = json.loads(sheet_plans) if sheet_plans.strip() else None
         if parsed_plans is not None and not isinstance(parsed_plans, (dict, list)):
             raise ValueError("sheet_plans 必须是对象或数组")
         return await run_upload_parse(
@@ -1918,9 +1937,7 @@ async def create_run(
     content = await read_upload_bytes(file)
     source = db.get(DataSource, source_id) if source_id else None
     try:
-        parsed_plan = (
-            json.loads(parse_plan) if parse_plan.strip() else None
-        )
+        parsed_plan = json.loads(parse_plan) if parse_plan.strip() else None
         if parsed_plan is not None and not isinstance(parsed_plan, dict):
             raise ValueError("parse_plan 必须是 JSON 对象")
         resolved_plan = SheetParsePlan.from_value(
@@ -2042,9 +2059,7 @@ async def create_excel_sheet_runs(
         if not isinstance(parsed_sheet_names, list):
             raise ValueError("sheet_names 必须是数组")
         requested_names = [
-            str(item).strip()
-            for item in parsed_sheet_names
-            if str(item).strip()
+            str(item).strip() for item in parsed_sheet_names if str(item).strip()
         ]
         try:
             parsed_sheet_plans = (
@@ -2057,6 +2072,7 @@ async def create_excel_sheet_runs(
             (dict, list),
         ):
             raise ValueError("sheet_plans 必须是对象或数组")
+
         def prepare_sheet_runs():
             inspection = inspect_file(
                 filename,
@@ -2166,8 +2182,7 @@ def retry_run(
         media_type=previous.media_type,
         file_size=previous.file_size,
         fingerprint=content_fingerprint(content),
-        dedupe_fingerprint=previous.dedupe_fingerprint
-        or content_fingerprint(content),
+        dedupe_fingerprint=previous.dedupe_fingerprint or content_fingerprint(content),
         incremental_cursor_before=previous.incremental_cursor_before,
         incremental_cursor_after="",
     )
@@ -2258,9 +2273,7 @@ def dataset_records(
                 for item in items
             ],
         }
-    statement = select(DatasetRecord).where(
-        DatasetRecord.dataset_id == dataset_id
-    )
+    statement = select(DatasetRecord).where(DatasetRecord.dataset_id == dataset_id)
     count_statement = select(func.count(DatasetRecord.id)).where(
         DatasetRecord.dataset_id == dataset_id
     )
@@ -2272,9 +2285,7 @@ def dataset_records(
         )
     if run_id:
         statement = statement.where(DatasetRecord.run_id == run_id)
-        count_statement = count_statement.where(
-            DatasetRecord.run_id == run_id
-        )
+        count_statement = count_statement.where(DatasetRecord.run_id == run_id)
     total = db.scalar(count_statement) or 0
     records = db.scalars(
         statement.order_by(DatasetRecord.created_at.desc())
@@ -2324,9 +2335,7 @@ def preview_source_asset(run_id: str, db: Session = Depends(get_db)) -> Response
         raise HTTPException(status_code=415, detail="当前资源不是可预览图片或视频")
     quality = getattr(run, "quality_metadata", {}) or {}
     metadata = (
-        quality.get("metadata")
-        if isinstance(quality.get("metadata"), dict)
-        else {}
+        quality.get("metadata") if isinstance(quality.get("metadata"), dict) else {}
     )
     if str(metadata.get("validation_status") or "").lower() in {
         "failed",
@@ -2364,8 +2373,10 @@ def preview_source_asset(run_id: str, db: Session = Depends(get_db)) -> Response
                 .order_by(DataAsset.created_at.desc())
                 .limit(1)
             )
-            if asset is not None and asset.thumbnail_path and storage.exists(
-                asset.thumbnail_path
+            if (
+                asset is not None
+                and asset.thumbnail_path
+                and storage.exists(asset.thumbnail_path)
             ):
                 output = io.BytesIO(storage.read_bytes(asset.thumbnail_path))
             else:
@@ -2396,9 +2407,7 @@ def stream_source_video(run_id: str, db: Session = Depends(get_db)) -> Response:
         raise HTTPException(status_code=415, detail="当前资源不是视频")
     quality = run.quality_metadata or {}
     metadata = (
-        quality.get("metadata")
-        if isinstance(quality.get("metadata"), dict)
-        else {}
+        quality.get("metadata") if isinstance(quality.get("metadata"), dict) else {}
     )
     if str(metadata.get("validation_status") or "").lower() == "failed":
         raise HTTPException(status_code=409, detail="视频未通过真实解码校验，禁止预览")
@@ -2408,11 +2417,7 @@ def stream_source_video(run_id: str, db: Session = Depends(get_db)) -> Response:
         .order_by(DataAsset.created_at.desc())
         .limit(1)
     )
-    if (
-        asset is not None
-        and asset.preview_path
-        and storage.exists(asset.preview_path)
-    ):
+    if asset is not None and asset.preview_path and storage.exists(asset.preview_path):
         return Response(
             content=storage.read_bytes(asset.preview_path),
             media_type="video/mp4",

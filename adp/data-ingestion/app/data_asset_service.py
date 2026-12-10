@@ -356,6 +356,7 @@ def list_unified_tasks(
     db: Session,
     *,
     space_id: str,
+    visible_report_ids: set[str] | None = None,
     q: str = "",
     task_type: str = "",
     status: str = "",
@@ -385,16 +386,17 @@ def list_unified_tasks(
                 IngestionRun.id.label("source_id"),
                 IngestionRun.status.label("status"),
                 case(
-                    (
-                        IngestionRun.status.in_(("queued", "running")),
-                        IngestionRun.status,
-                    ),
-                    else_=literal("complete"),
+                    (IngestionRun.status == "success", literal("complete")),
+                    (IngestionRun.status == "failure", literal("failed")),
+                    (IngestionRun.status == "failed", literal("failed")),
+                    (IngestionRun.status == "cancelled", literal("cancelled")),
+                    else_=IngestionRun.status,
                 ).label("current_stage"),
                 IngestionRun.dataset_id.label("asset_id"),
                 Dataset.name.label("asset_name"),
                 IngestionRun.original_name.label("filename"),
                 IngestionRun.source_object.label("source_object"),
+                literal("").label("owner_subject"),
                 IngestionRun.created_at.label("created_at"),
                 IngestionRun.started_at.label("started_at"),
                 IngestionRun.finished_at.label("finished_at"),
@@ -409,6 +411,8 @@ def list_unified_tasks(
             ExtractionRun.space_id == space_id,
             Report.deleted_at.is_(None),
         ]
+        if visible_report_ids is not None:
+            filters.append(Report.id.in_(visible_report_ids))
         if status:
             filters.append(ExtractionRun.status == status)
         if keyword:
@@ -430,6 +434,7 @@ def list_unified_tasks(
                 ReportGraphCollection.name.label("asset_name"),
                 ReportVersion.original_name.label("filename"),
                 Report.title.label("source_object"),
+                Report.owner_subject.label("owner_subject"),
                 ExtractionRun.created_at.label("created_at"),
                 ExtractionRun.started_at.label("started_at"),
                 ExtractionRun.finished_at.label("finished_at"),
@@ -548,7 +553,7 @@ def list_unified_tasks(
                 asset_name=row.asset_name or "",
                 filename=row.filename or row.source_object or "",
                 source_object=row.source_object or "",
-                owner_subject="",
+                owner_subject=row.owner_subject or "",
                 counts={
                     key: int(value)
                     for key, value in ((run.counts or {}) if run else {}).items()

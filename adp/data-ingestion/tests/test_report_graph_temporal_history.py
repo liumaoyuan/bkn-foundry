@@ -271,9 +271,7 @@ class ReportGraphTemporalHistoryTest(unittest.TestCase):
                 for item in entries
             )
         )
-        self.assertFalse(
-            any(item["id"] == closed_relation.id for item in entries)
-        )
+        self.assertFalse(any(item["id"] == closed_relation.id for item in entries))
 
     def test_correction_creates_revision_and_system_time_snapshot(self) -> None:
         assertion = self._assertion(
@@ -664,7 +662,9 @@ class ReportGraphTemporalHistoryTest(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 400, response.text)
 
-    def test_timeline_pagination_reports_total_and_does_not_skip_assertions(self) -> None:
+    def test_timeline_pagination_reports_total_and_does_not_skip_assertions(
+        self,
+    ) -> None:
         first_assertion = self._assertion(
             key="timeline-page-1",
             valid_from=T0,
@@ -782,14 +782,10 @@ class ReportGraphTemporalHistoryTest(unittest.TestCase):
         self.assertTrue(payload["truncated"])
         self.assertEqual(payload["limits"]["events"], 1)
         event_node_ids = {
-            item["id"]
-            for item in payload["nodes"]
-            if item.get("kind") == "event"
+            item["id"] for item in payload["nodes"] if item.get("kind") == "event"
         }
         self.assertTrue(
-            event_node_ids.intersection(
-                {"event-context-1", "event-context-2"}
-            )
+            event_node_ids.intersection({"event-context-1", "event-context-2"})
         )
         self.assertFalse(
             any(item.startswith("event-irrelevant-") for item in event_node_ids)
@@ -827,12 +823,10 @@ class ReportGraphTemporalHistoryTest(unittest.TestCase):
             _ensure_report_graph_columns(engine)
             inspector = inspect(engine)
             assertion_columns = {
-                item["name"]
-                for item in inspector.get_columns("report_graph_assertion")
+                item["name"] for item in inspector.get_columns("report_graph_assertion")
             }
             event_columns = {
-                item["name"]
-                for item in inspector.get_columns("report_graph_event")
+                item["name"] for item in inspector.get_columns("report_graph_event")
             }
             self.assertTrue(
                 {
@@ -852,9 +846,7 @@ class ReportGraphTemporalHistoryTest(unittest.TestCase):
                     "superseded_at",
                 }.issubset(event_columns)
             )
-            self.assertTrue(
-                inspector.has_table("report_graph_fact_revision")
-            )
+            self.assertTrue(inspector.has_table("report_graph_fact_revision"))
         finally:
             engine.dispose()
 
@@ -1045,9 +1037,7 @@ class ReportGraphTemporalHistoryTest(unittest.TestCase):
             as_of_system_time=T1,
             max_nodes=10,
         )
-        event_node = next(
-            item for item in graph["nodes"] if item["id"] == event.id
-        )
+        event_node = next(item for item in graph["nodes"] if item["id"] == event.id)
         self.assertEqual(event_node["revision_id"], event_revision.id)
         self.assertEqual(event_node["revision_no"], 1)
 
@@ -1062,9 +1052,7 @@ class ReportGraphTemporalHistoryTest(unittest.TestCase):
             max_nodes=20,
         )
         assertion_node = next(
-            item
-            for item in overview["nodes"]
-            if item["id"] == assertion.id
+            item for item in overview["nodes"] if item["id"] == assertion.id
         )
         self.assertEqual(
             assertion_node["revision_id"],
@@ -1355,9 +1343,17 @@ class ReportGraphTemporalHistoryTest(unittest.TestCase):
         self.assertEqual(exact.validity_state, "closed")
 
     def test_event_type_search_and_source_text_chunk_range(self) -> None:
-        self._event(event_id="event-type-a", title="演训A")
+        event_a = self._event(event_id="event-type-a", title="演训A")
         other = self._event(event_id="event-type-b", title="演训B")
         other.event_type = "meeting"
+        for event in (event_a, other):
+            record_fact_revision(
+                self.db,
+                target=event,
+                change_type="initial",
+                report_version_id=self.version.id,
+                initial=True,
+            )
         run = self.db.scalar(select(ExtractionRun).limit(1))
         self.assertIsNotNone(run)
         for index, chunk_text in enumerate(("AAA", "BBB", "CCC")):
@@ -1453,14 +1449,14 @@ class ReportGraphTemporalHistoryTest(unittest.TestCase):
         self.assertEqual(len(statements.json()["entries"]), 2)
         self.assertTrue(statements.json()["next_cursor"])
 
-        legacy = TestClient(app).get(
-            f"/api/report-graph/reports/{self.report.id}/text"
-        )
+        legacy = TestClient(app).get(f"/api/report-graph/reports/{self.report.id}/text")
         self.assertEqual(legacy.status_code, 200, legacy.text)
         self.assertIn("AAA", legacy.json()["text"])
         self.assertIn("CCC", legacy.json()["text"])
 
-    def test_data_asset_task_cancel_supports_running_and_requeue_semantics(self) -> None:
+    def test_data_asset_task_cancel_supports_running_and_requeue_semantics(
+        self,
+    ) -> None:
         run = self.db.scalar(select(ExtractionRun).limit(1))
         self.assertIsNotNone(run)
         run.status = "running"
@@ -1475,8 +1471,7 @@ class ReportGraphTemporalHistoryTest(unittest.TestCase):
         )
         self.assertEqual(cancelled.status, "cancelling")
         self.assertTrue(
-            cancelled.stage_status["cancellation"]["checkpoint_resume"]
-            is False
+            cancelled.stage_status["cancellation"]["checkpoint_resume"] is False
         )
         cancelled.status = "cancelled"
         self.db.commit()
@@ -1490,9 +1485,7 @@ class ReportGraphTemporalHistoryTest(unittest.TestCase):
             requeued.stage_status["requeue"]["execution_mode"],
             "full_restart",
         )
-        self.assertFalse(
-            requeued.stage_status["requeue"]["checkpoint_resume"]
-        )
+        self.assertFalse(requeued.stage_status["requeue"]["checkpoint_resume"])
 
 
 if __name__ == "__main__":

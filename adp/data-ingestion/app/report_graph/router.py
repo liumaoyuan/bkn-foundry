@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 import hashlib
 import logging
 import mimetypes
@@ -9,6 +9,7 @@ from pathlib import Path
 import threading
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import (
     APIRouter,
@@ -287,16 +288,30 @@ async def _resolve_model_or_error(
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 
-def _parse_datetime(value: str, field: str) -> datetime | None:
+def _parse_datetime(
+    value: str,
+    field: str,
+    *,
+    timezone: str = "Asia/Shanghai",
+) -> datetime | None:
     if not value.strip():
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as error:
         raise HTTPException(
             status_code=400,
             detail=f"{field} 必须是 ISO 8601 时间",
         ) from error
+    if parsed.tzinfo is None:
+        try:
+            parsed = parsed.replace(tzinfo=ZoneInfo(timezone))
+        except ZoneInfoNotFoundError as error:
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的时区：{timezone}",
+            ) from error
+    return parsed.astimezone(UTC)
 
 
 async def _read_upload(file: UploadFile) -> bytes:
@@ -348,6 +363,31 @@ def _sync_projection_now(
         limit=limit,
         worker_id="report-graph:auto-sync",
     )
+
+
+def _review_sync_payload(
+    db: Session,
+    *,
+    request: Request,
+) -> dict[str, Any]:
+    try:
+        result = _sync_projection_now(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            access_token=_request_access_token(request),
+        )
+        return dict(result.__dict__)
+    except Exception as error:
+        logger.exception("review saved but graph projection sync failed")
+        return {
+            "processed": 0,
+            "succeeded": 0,
+            "skipped": 0,
+            "failed": 0,
+            "dead_lettered": 0,
+            "error": f"{type(error).__name__}: {error}",
+        }
 
 
 def _run_background(
@@ -591,8 +631,16 @@ async def ingest_report(
         report_type=report_type,
         issuer=issuer,
         receiver=receiver,
-        issued_at=_parse_datetime(issued_at, "issued_at"),
-        received_at=_parse_datetime(received_at, "received_at"),
+        issued_at=_parse_datetime(
+            issued_at,
+            "issued_at",
+            timezone=timezone,
+        ),
+        received_at=_parse_datetime(
+            received_at,
+            "received_at",
+            timezone=timezone,
+        ),
         classification=classification,
         security_scope=security_scope,
         timezone=timezone,
@@ -688,6 +736,7 @@ async def ingest_report(
             },
         }
     if wait:
+
         def execute_wait():
             with _report_extraction_guard(
                 db,
@@ -878,6 +927,7 @@ async def retry_run(
             rules=rule_selection.content,
         )
     try:
+
         def execute_retry():
             with _report_extraction_guard(
                 db,
@@ -909,8 +959,7 @@ async def retry_run(
             "execution_mode": "full_restart",
             "checkpoint_resume": False,
             "message": (
-                "重试会从接收报文开始重新执行完整抽取流程，"
-                "不支持从中断分块断点续跑。"
+                "重试会从接收报文开始重新执行完整抽取流程，不支持从中断分块断点续跑。"
             ),
             "model": (
                 {
@@ -1150,6 +1199,8 @@ def remove_report(
             report_id=report_id,
             viewer=viewer_from_request(request),
         )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except Exception as error:
         raise _lookup_error(error) from error
 
@@ -1356,11 +1407,7 @@ def report_source_text(
                 break
         has_more = next_chunk_start < total_chunks or char_limit_hit
         parse_metadata = version.parse_metadata if version else {}
-        ocr = (
-            parse_metadata.get("ocr")
-            if isinstance(parse_metadata, dict)
-            else {}
-        )
+        ocr = parse_metadata.get("ocr") if isinstance(parse_metadata, dict) else {}
         return {
             "report_id": report.id,
             "title": report.title,
@@ -1374,21 +1421,14 @@ def report_source_text(
             "chunk_limit": resolved_limit,
             "returned_chunks": len(chunks),
             "char_offset": char_offset,
-            "next_chunk_start": (
-                next_chunk_start
-                if has_more
-                else None
-            ),
-            "next_char_offset": (
-                next_char_offset if has_more else None
-            ),
+            "next_chunk_start": (next_chunk_start if has_more else None),
+            "next_char_offset": (next_char_offset if has_more else None),
             "max_chars": max_chars,
             "truncated": has_more,
             "char_truncated": char_limit_hit,
             "page_count": report.page_count,
             "ocr_used": bool(
-                isinstance(parse_metadata, dict)
-                and parse_metadata.get("ocr_used")
+                isinstance(parse_metadata, dict) and parse_metadata.get("ocr_used")
             ),
             "ocr": ocr if isinstance(ocr, dict) else {},
         }
@@ -2013,15 +2053,10 @@ def review(
             viewer=viewer_from_request(request),
             payload=payload,
         )
-        sync_result = _sync_projection_now(
-            db,
-            space_id=current_space_id(request),
-            graph_id=current_graph_id(request),
-            access_token=_request_access_token(request),
-        )
         return {
             **result,
-            "sync": sync_result.__dict__,
+            "saved": True,
+            "sync": _review_sync_payload(db, request=request),
         }
     except Exception as error:
         raise _lookup_error(error) from error
@@ -2055,9 +2090,7 @@ def batch_review(
                             source_entity_id=item.target_id,
                             candidate_entity_id=item.candidate_id,
                             decision=(
-                                "reject"
-                                if payload.decision == "reject"
-                                else "approve"
+                                "reject" if payload.decision == "reject" else "approve"
                             ),
                             reason=payload.reason,
                         ),
@@ -2071,9 +2104,7 @@ def batch_review(
                         payload=EventAlignmentDecisionRequest(
                             alignment_id=item.target_id,
                             decision=(
-                                "reject"
-                                if payload.decision == "reject"
-                                else "approve"
+                                "reject" if payload.decision == "reject" else "approve"
                             ),
                             reason=payload.reason,
                         ),
@@ -2102,18 +2133,13 @@ def batch_review(
                         "error": str(error),
                     }
                 )
-        sync_result = _sync_projection_now(
-            db,
-            space_id=current_space_id(request),
-            graph_id=current_graph_id(request),
-            access_token=_request_access_token(request),
-        )
         return {
             "processed": len(results),
             "failed": len(errors),
             "errors": errors,
             "results": results,
-            "sync": sync_result.__dict__,
+            "saved": True,
+            "sync": _review_sync_payload(db, request=request),
         }
     except Exception as error:
         raise _lookup_error(error) from error
@@ -2622,9 +2648,7 @@ def rollback_projection(
             "resource_id": version.resource_id,
             "status": version.status,
             "activated_at": (
-                version.activated_at.isoformat()
-                if version.activated_at
-                else None
+                version.activated_at.isoformat() if version.activated_at else None
             ),
         }
     except Exception as error:
@@ -2685,6 +2709,7 @@ async def run_quality_evaluation(
             model_name=selection.model_name,
         )
         evaluation_model_version = selection.model_id
+
     def evaluate():
         return run_evaluation(
             db,

@@ -26,6 +26,7 @@ from app.report_graph import models as _report_graph_models  # noqa: F401
 from app.report_graph.models import (
     ExtractionRun,
     Report,
+    ReportAcl,
     ReportGraphCollection,
     ReportVersion,
 )
@@ -119,12 +120,23 @@ class DataAssetApiTest(unittest.TestCase):
         self.db.close()
         self.engine.dispose()
 
-    def client(self) -> TestClient:
+    def client(
+        self,
+        *,
+        subject: str = "",
+        is_admin: bool = False,
+    ) -> TestClient:
         app = FastAPI()
 
         @app.middleware("http")
         async def set_space(request, call_next):
             request.state.data_space_id = SPACE_ID
+            if subject:
+                request.state.caller = SimpleNamespace(
+                    subject=subject,
+                    is_admin=is_admin,
+                    access_token="token",
+                )
             return await call_next(request)
 
         app.include_router(router)
@@ -180,6 +192,60 @@ class DataAssetApiTest(unittest.TestCase):
         self.assertEqual(filtered.status_code, 200, filtered.text)
         self.assertEqual(filtered.json()["total"], 1)
         self.assertEqual(filtered.json()["items"][0]["task_type"], "report_extraction")
+        self.assertEqual(filtered.json()["items"][0]["owner_subject"], "analyst")
+
+    def test_unified_task_list_hides_reports_blocked_by_acl(self) -> None:
+        hidden_report = Report(
+            id="hidden-report",
+            space_id=SPACE_ID,
+            graph_id="graph-main",
+            title="隐藏任务报文",
+            parse_status="success",
+            owner_subject="another-user",
+        )
+        self.db.add(hidden_report)
+        self.db.flush()
+        hidden_version = ReportVersion(
+            report_id=hidden_report.id,
+            version_number=1,
+            original_name="hidden.txt",
+            file_fingerprint="hidden-task-fingerprint",
+        )
+        self.db.add(hidden_version)
+        self.db.flush()
+        hidden_report.current_version_id = hidden_version.id
+        self.db.add(
+            ExtractionRun(
+                id="hidden-extraction",
+                space_id=SPACE_ID,
+                report_id=hidden_report.id,
+                report_version_id=hidden_version.id,
+                dedupe_key="hidden-extraction-key",
+                status="success",
+                current_stage="verify",
+            )
+        )
+        self.db.add(
+            ReportAcl(
+                space_id=SPACE_ID,
+                report_id=hidden_report.id,
+                subject="viewer-user",
+                can_view=False,
+                can_review=False,
+                can_export=False,
+            )
+        )
+        self.db.commit()
+
+        response = self.client(subject="viewer-user").get(
+            "/api/data-assets/tasks",
+            params={"task_type": "report_extraction", "page_size": 200},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        returned_ids = {item["id"] for item in response.json()["items"]}
+        self.assertIn("extraction-main", returned_ids)
+        self.assertNotIn("hidden-extraction", returned_ids)
 
     def test_assets_and_tasks_use_database_level_pagination(self) -> None:
         base_time = datetime(2026, 12, 9, tzinfo=UTC)
@@ -340,8 +406,7 @@ class DataAssetApiTest(unittest.TestCase):
             )
 
         content = (
-            "2026年12月3日凌晨，东海舰队下辖第3驱逐舰支队，"
-            "驻泊在宁波基地。"
+            "2026年12月3日凌晨，东海舰队下辖第3驱逐舰支队，驻泊在宁波基地。"
         ).encode("utf-8")
         with (
             patch.object(storage, "save_bytes", side_effect=save_bytes),
