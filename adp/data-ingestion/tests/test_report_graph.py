@@ -312,6 +312,55 @@ class ReportGraphTest(unittest.TestCase):
         self.assertFalse(run.stage_status["segment"]["truncated"])
         self.assertEqual(run.stage_status["segment"]["warnings"], [])
 
+    def test_repairs_historical_successful_ocr_notice(self) -> None:
+        report = Report(
+            id="ocr-success-report",
+            space_id=SPACE_ID,
+            graph_id="default",
+            current_version_id="ocr-success-version",
+            title="扫描报文",
+            parse_status="warning",
+            owner_subject=VIEWER.subject,
+        )
+        self.db.add(report)
+        version = ReportVersion(
+            id="ocr-success-version",
+            report_id=report.id,
+            version_number=1,
+            original_name="scan.pdf",
+            file_fingerprint="ocr-success-fingerprint",
+            parse_warnings=[
+                {
+                    "code": "pdf_ocr",
+                    "message": "PDF 无文本层页面已通过 OCR 识别：1。",
+                }
+            ],
+        )
+        self.db.add(version)
+        notice = {
+            "code": "pdf_ocr",
+            "message": "PDF 无文本层页面已通过 OCR 识别：1。",
+        }
+        run = ExtractionRun(
+            id="ocr-success-run",
+            space_id=SPACE_ID,
+            report_id=report.id,
+            report_version_id=version.id,
+            dedupe_key="ocr-success-dedupe",
+            status="success_with_warnings",
+            stage_status={"validate": {"status": "success", "warnings": [notice]}},
+            warnings=[notice],
+        )
+        self.db.add(run)
+        self.db.commit()
+
+        self.assertGreaterEqual(repair_informational_report_statuses(self.db), 1)
+        self.db.refresh(run)
+        self.assertEqual(run.status, "success")
+        self.assertEqual(run.warnings, [])
+        self.assertEqual(run.stage_status["validate"]["warnings"], [])
+        self.assertEqual(version.parse_warnings, [])
+
     def test_scanned_pdf_without_ocr_text_reports_ocr_required(self) -> None:
         values: dict[str, bytes] = {}
 

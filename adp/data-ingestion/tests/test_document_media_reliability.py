@@ -91,10 +91,10 @@ class DocumentReliabilityTest(unittest.TestCase):
         ):
             extracted = extract_document_content("pdf", b"%PDF")
 
-        self.assertEqual(extracted.status, "warning")
+        self.assertEqual(extracted.status, "success")
         self.assertIn("扫描件正文", extracted.text)
         self.assertTrue(extracted.metadata["ocr_used"])
-        self.assertIn("OCR", " ".join(extracted.warnings))
+        self.assertNotIn("OCR 识别", " ".join(extracted.warnings))
 
     def test_scanned_pdf_requires_ocr_when_no_text_is_recognized(self) -> None:
         with (

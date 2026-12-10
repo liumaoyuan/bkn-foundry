@@ -359,13 +359,7 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
                     paragraph=paragraph,
                     kind="ocr",
                 )
-            if ocr_metadata.get("recognized_pages"):
-                ocr_warnings.append(
-                    "PDF 无文本层页面已通过 OCR 识别："
-                    + "、".join(str(page) for page in ocr_metadata["recognized_pages"])
-                    + "。"
-                )
-            elif not ocr_warnings:
+            if not ocr_metadata.get("recognized_pages") and not ocr_warnings:
                 ocr_warnings.append("PDF OCR 未识别出可用文本。")
         # OCR failures are reported as warnings and do not hide table/text data.
         except Exception as error:  # noqa: BLE001

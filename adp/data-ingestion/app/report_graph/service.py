@@ -150,6 +150,7 @@ def _raise_if_cancelled(db: Session, run: ExtractionRun) -> None:
 
 def repair_informational_report_statuses(db: Session) -> int:
     repaired = repair_spurious_chunk_limit_warnings(db)
+    repaired += repair_spurious_ocr_success_warnings(db)
     runs = db.scalars(
         select(ExtractionRun).where(ExtractionRun.status == "success_with_warnings")
     ).all()
@@ -214,6 +215,58 @@ def repair_spurious_chunk_limit_warnings(db: Session) -> int:
             if not (isinstance(item, dict) and item.get("code") == "chunk_limit")
         ]
         stage_status["segment"] = segment_stage
+        run.stage_status = stage_status
+        if report_status_for_warnings(filtered) == "success":
+            run.status = "success"
+        repaired += 1
+    return repaired
+
+
+def repair_spurious_ocr_success_warnings(db: Session) -> int:
+    repaired = 0
+    success_prefix = "PDF 无文本层页面已通过 OCR 识别："
+    versions = db.scalars(select(ReportVersion)).all()
+    for version in versions:
+        warnings = list(version.parse_warnings or [])
+        filtered = [
+            item
+            for item in warnings
+            if not (
+                isinstance(item, dict)
+                and item.get("code") == "pdf_ocr"
+                and str(item.get("message") or "").startswith(success_prefix)
+            )
+        ]
+        if len(filtered) != len(warnings):
+            version.parse_warnings = filtered
+            repaired += 1
+    runs = db.scalars(select(ExtractionRun)).all()
+    for run in runs:
+        warnings = list(run.warnings or [])
+        filtered = [
+            item
+            for item in warnings
+            if not (
+                isinstance(item, dict)
+                and item.get("code") == "pdf_ocr"
+                and str(item.get("message") or "").startswith(success_prefix)
+            )
+        ]
+        if len(filtered) == len(warnings):
+            continue
+        run.warnings = filtered
+        stage_status = dict(run.stage_status or {})
+        validate_stage = dict(stage_status.get("validate") or {})
+        validate_stage["warnings"] = [
+            item
+            for item in list(validate_stage.get("warnings") or [])
+            if not (
+                isinstance(item, dict)
+                and item.get("code") == "pdf_ocr"
+                and str(item.get("message") or "").startswith(success_prefix)
+            )
+        ]
+        stage_status["validate"] = validate_stage
         run.stage_status = stage_status
         if report_status_for_warnings(filtered) == "success":
             run.status = "success"
