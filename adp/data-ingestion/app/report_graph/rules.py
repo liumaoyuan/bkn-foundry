@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import Any
 
@@ -8,6 +8,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .models import ExtractionRuleProfile
+from .structured_rules import (
+    STRUCTURED_RULE_FORMAT,
+    StructuredRuleError,
+    StructuredRulePack,
+    compile_structured_rule,
+)
 
 
 DEFAULT_RULE_VERSION = "report-graph-default-rules-v4"
@@ -112,9 +118,13 @@ class RuleSelection:
     name: str
     content: str
     priority: int
+    rule_format: str = "natural_language"
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 def rule_profile_payload(profile: ExtractionRuleProfile) -> dict[str, Any]:
+    metadata = dict(profile.metadata_json or {})
+    rule_format = str(metadata.get("rule_format") or "natural_language")
     return {
         "id": profile.id,
         "name": profile.name,
@@ -128,6 +138,13 @@ def rule_profile_payload(profile: ExtractionRuleProfile) -> dict[str, Any]:
         "created_at": profile.created_at.isoformat(),
         "updated_at": profile.updated_at.isoformat(),
         "content": profile.content,
+        "rule_format": rule_format,
+        "schema_version": str(metadata.get("schema_version") or ""),
+        "application_mode": str(metadata.get("application_mode") or ""),
+        "no_agent_compatible": bool(
+            metadata.get("no_agent_compatible") or rule_format == STRUCTURED_RULE_FORMAT
+        ),
+        "metadata": metadata,
     }
 
 
@@ -141,6 +158,8 @@ def default_rule_selection() -> RuleSelection:
         name="平台默认抽取方案",
         content=DEFAULT_EXTRACTION_RULES,
         priority=0,
+        rule_format="default",
+        metadata={"no_agent_compatible": True, "application_mode": "builtin"},
     )
 
 
@@ -153,20 +172,21 @@ def create_rule_profile(
     media_type: str,
     content: str,
     created_by: str,
+    metadata_json: dict[str, Any] | None = None,
 ) -> ExtractionRuleProfile:
     normalized = content.replace("\x00", "").strip()
     if not normalized:
         raise ValueError("规则文件没有可用正文")
     if len(normalized) > MAX_RULE_CONTENT_CHARS:
-        raise ValueError(
-            f"规则文件最多 {MAX_RULE_CONTENT_CHARS} 个字符"
-        )
+        raise ValueError(f"规则文件最多 {MAX_RULE_CONTENT_CHARS} 个字符")
     checksum = sha256(normalized.encode("utf-8")).hexdigest()
     existing = db.scalar(
-        select(ExtractionRuleProfile).where(
+        select(ExtractionRuleProfile)
+        .where(
             ExtractionRuleProfile.space_id == space_id,
             ExtractionRuleProfile.checksum == checksum,
-        ).limit(1)
+        )
+        .limit(1)
     )
     if existing is not None:
         return existing
@@ -181,7 +201,7 @@ def create_rule_profile(
         active=False,
         priority=0,
         created_by=created_by,
-        metadata_json={},
+        metadata_json=metadata_json or {},
     )
     db.add(profile)
     db.flush()
@@ -223,7 +243,72 @@ def resolve_rule_profile(
         name=profile.name,
         content=profile.content,
         priority=profile.priority,
+        rule_format=str(
+            (profile.metadata_json or {}).get("rule_format") or "natural_language"
+        ),
+        metadata=dict(profile.metadata_json or {}),
     )
+
+
+def resolve_no_agent_rule_profile(
+    db: Session,
+    *,
+    space_id: str,
+    profile_id: str = "",
+) -> RuleSelection:
+    selection = resolve_rule_profile(db, space_id=space_id, profile_id=profile_id)
+    if selection.source == "default":
+        return selection
+    if selection.rule_format != STRUCTURED_RULE_FORMAT:
+        raise ValueError(
+            "无 Agent 抽取只能使用结构化 JSON/YAML 规则；"
+            "自然语言 Markdown 规则请使用 Agent 抽取。"
+        )
+    compile_rule_selection(selection)
+    return selection
+
+
+def compile_rule_selection(selection: RuleSelection) -> StructuredRulePack | None:
+    if selection.source == "default":
+        return None
+    if selection.rule_format != STRUCTURED_RULE_FORMAT:
+        return None
+    try:
+        pack = compile_structured_rule(selection.content)
+    except StructuredRuleError as error:
+        raise ValueError(f"用户结构化规则不可执行：{error}") from error
+    if pack.checksum != selection.checksum:
+        raise ValueError("用户结构化规则校验值不一致，拒绝执行")
+    if pack.application_mode != str(
+        selection.metadata.get("application_mode") or pack.application_mode
+    ):
+        raise ValueError("用户结构化规则的执行模式与上传记录不一致")
+    return pack
+
+
+def compile_rule_metadata(
+    db: Session,
+    *,
+    space_id: str,
+    rule_metadata: dict[str, Any],
+) -> StructuredRulePack | None:
+    if str(rule_metadata.get("source") or "") != "user":
+        return None
+    profile_id = str(rule_metadata.get("profile_id") or "").strip()
+    if not profile_id:
+        raise ValueError("用户规则运行记录缺少规则方案 ID")
+    selection = resolve_rule_profile(
+        db,
+        space_id=space_id,
+        profile_id=profile_id,
+    )
+    expected_version = str(rule_metadata.get("version") or "")
+    expected_checksum = str(rule_metadata.get("checksum") or "")
+    if expected_version and selection.version != expected_version:
+        raise ValueError("运行指定的用户规则版本已不存在或发生变化")
+    if expected_checksum and selection.checksum != expected_checksum:
+        raise ValueError("运行指定的用户规则校验值已发生变化")
+    return compile_rule_selection(selection)
 
 
 def rule_catalog(
@@ -249,6 +334,8 @@ def rule_catalog(
             "checksum": effective.checksum,
             "name": effective.name,
             "content": effective.content,
+            "rule_format": effective.rule_format,
+            "metadata": effective.metadata,
         },
         "default": {
             "source": "default",
@@ -256,6 +343,8 @@ def rule_catalog(
             "checksum": default.checksum,
             "name": default.name,
             "content": default.content,
+            "rule_format": default.rule_format,
+            "metadata": default.metadata,
         },
         "user_profiles": [rule_profile_payload(item) for item in profiles],
     }

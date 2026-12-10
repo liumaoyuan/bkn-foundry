@@ -29,6 +29,10 @@ from app.report_graph.rules import (
     resolve_rule_profile,
     rule_catalog,
 )
+from app.report_graph.structured_rules import (
+    STRUCTURED_RULE_EXAMPLE_YAML,
+    compile_structured_rule,
+)
 
 
 SPACE_ID = "rules-test"
@@ -196,6 +200,64 @@ class ReportGraphRulesTest(unittest.TestCase):
         after_delete_body = after_delete.json()
         self.assertEqual(after_delete_body["effective"]["source"], "default")
         self.assertEqual(after_delete_body["user_profiles"], [])
+
+    def test_structured_rule_upload_and_downloadable_template_are_valid(self) -> None:
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_space(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        client = TestClient(app)
+
+        template = client.get(
+            "/api/report-graph/rules/template",
+            params={"rule_format": "yaml"},
+        )
+        self.assertEqual(template.status_code, 200, template.text)
+        template_body = template.json()
+        self.assertTrue(template_body["filename"].endswith(".yaml"))
+        pack = compile_structured_rule(
+            template_body["content"],
+            file_name=template_body["filename"],
+        )
+        self.assertEqual(pack.application_mode, "extend")
+        self.assertGreaterEqual(len(pack.entity_rules), 2)
+        json_template = client.get(
+            "/api/report-graph/rules/template",
+            params={"rule_format": "json"},
+        )
+        self.assertEqual(json_template.status_code, 200, json_template.text)
+        json_template_body = json_template.json()
+        self.assertTrue(json_template_body["filename"].endswith(".json"))
+        compile_structured_rule(
+            json_template_body["content"],
+            file_name=json_template_body["filename"],
+        )
+
+        response = client.post(
+            "/api/report-graph/rules",
+            files={
+                "file": (
+                    "rules.yaml",
+                    STRUCTURED_RULE_EXAMPLE_YAML,
+                    "application/yaml",
+                )
+            },
+            data={"name": "结构化测试规则"},
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        profile = response.json()
+        self.assertEqual(profile["name"], "结构化测试规则")
+        self.assertEqual(profile["rule_format"], "structured-v1")
+        self.assertTrue(profile["no_agent_compatible"])
+        self.assertEqual(profile["application_mode"], "extend")
+        catalog = client.get("/api/report-graph/rules").json()
+        self.assertEqual(catalog["user_profiles"][0]["id"], profile["id"])
+        self.assertEqual(catalog["effective"]["source"], "default")
 
     def test_default_rule_model_failure_falls_back_with_warning(self) -> None:
         evaluation = run_evaluation(

@@ -146,6 +146,13 @@ from .rules import (
     rule_catalog,
     rule_profile_payload,
 )
+from .structured_rules import (
+    STRUCTURED_RULE_FORMAT,
+    compile_structured_rule,
+    parse_structured_rule_document,
+    structured_rule_example,
+    structured_rule_metadata,
+)
 from .service import (
     REPORT_PIPE_CODE,
     create_report_run,
@@ -503,26 +510,48 @@ async def upload_rule(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     filename = Path(file.filename or "rules.md").name
-    if Path(filename).suffix.lower() not in {".txt", ".md", ".docx", ".pdf"}:
+    suffix = Path(filename).suffix.lower()
+    structured_upload = suffix in {".json", ".yaml", ".yml"}
+    if suffix not in {".txt", ".md", ".docx", ".pdf", ".json", ".yaml", ".yml"}:
         raise HTTPException(
             status_code=400,
-            detail="抽取规则只接受 TXT、MD、DOCX 或 PDF",
+            detail="抽取规则只接受 TXT、MD、DOCX、PDF、JSON、YAML 或 YML",
         )
     content = await _read_upload(file)
     try:
-        parsed = await run_upload_parse(parse_report_file, filename, content)
-        profile = create_rule_profile(
-            db,
-            space_id=current_space_id(request),
-            name=name,
-            file_name=filename,
-            media_type=(
+        if structured_upload:
+            document, normalized_content = parse_structured_rule_document(
+                content,
+                file_name=filename,
+            )
+            pack = compile_structured_rule(normalized_content, file_name=filename)
+            stored_content = normalized_content
+            stored_name = name.strip() or document.name
+            media_type = "application/json"
+            metadata = structured_rule_metadata(pack)
+        else:
+            parsed = await run_upload_parse(parse_report_file, filename, content)
+            stored_content = parsed.text
+            stored_name = name
+            media_type = (
                 parsed.media_type
                 or mimetypes.guess_type(filename)[0]
                 or "application/octet-stream"
-            ),
-            content=parsed.text,
+            )
+            metadata = {
+                "rule_format": "natural_language",
+                "no_agent_compatible": False,
+                "application_mode": "model_prompt",
+            }
+        profile = create_rule_profile(
+            db,
+            space_id=current_space_id(request),
+            name=stored_name,
+            file_name=filename,
+            media_type=media_type,
+            content=stored_content,
             created_by=viewer_from_request(request).subject,
+            metadata_json=metadata,
         )
         audit(
             db,
@@ -542,6 +571,13 @@ async def upload_rule(
     except Exception as error:
         db.rollback()
         raise _lookup_error(error) from error
+
+
+@router.get("/rules/template")
+def structured_rule_template(
+    rule_format: Annotated[str, Query(pattern="^(yaml|json)$")] = "yaml",
+) -> dict[str, str]:
+    return structured_rule_example(rule_format)
 
 
 @router.delete("/rules/{profile_id}", status_code=204)
@@ -620,10 +656,29 @@ async def ingest_report(
     except Exception as error:
         raise _lookup_error(error) from error
     explicit_user_rule = rule_selection.source == "user"
-    if extraction_mode == "rules" and explicit_user_rule:
+    if (
+        extraction_mode == "rules"
+        and explicit_user_rule
+        and rule_selection.rule_format != STRUCTURED_RULE_FORMAT
+    ):
         raise HTTPException(
             status_code=400,
-            detail="“仅内置规则”模式不能同时指定用户规则；请改用 auto 或 model。",
+            detail=(
+                "“仅内置规则”模式不能执行自然语言 Markdown 用户规则；"
+                "请改用 Agent 抽取或结构化 JSON/YAML 规则。"
+            ),
+        )
+    if (
+        extraction_mode in {"auto", "model"}
+        and explicit_user_rule
+        and rule_selection.rule_format == STRUCTURED_RULE_FORMAT
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "结构化用户规则只用于确定性 rules 抽取；"
+                "Agent 模型抽取请选择自然语言 Markdown 规则。"
+            ),
         )
     options = ReportIngestOptions(
         title=title,

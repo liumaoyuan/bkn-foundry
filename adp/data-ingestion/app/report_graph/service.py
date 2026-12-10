@@ -7,12 +7,14 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from threading import BoundedSemaphore
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..models import utc_now
+from ..config import REPORT_GRAPH_EXTRACTION_WORKERS_TOTAL
 from ..storage import storage
 from .alignment import (
     EntityReranker,
@@ -44,6 +46,7 @@ from .extractor import (
     StructuredModelRunner,
     _canonicalize_bundle,
     _find_time_text,
+    apply_structured_rule_pack,
     combine_model_and_rules,
 )
 from .graph_projection import (
@@ -92,6 +95,7 @@ from .models import (
 )
 from .schemas import ReportIngestOptions
 from .security import Viewer, audit, initial_acl
+from .rules import compile_rule_metadata
 from .revisions import record_fact_revision
 from .temporal import parse_temporal_expression
 from .template import PIPELINE_VERSION
@@ -110,6 +114,7 @@ EXTRACTION_WORKERS = max(
     1,
     min(16, int(os.getenv("REPORT_GRAPH_EXTRACTION_WORKERS", "4"))),
 )
+_EXTRACTION_SLOTS = BoundedSemaphore(REPORT_GRAPH_EXTRACTION_WORKERS_TOTAL)
 EXTRACTION_BATCH_SIZE = max(
     1,
     min(
@@ -1029,6 +1034,11 @@ def _persist_extraction(
         )
         for item in active_terms(db, space_id, scope=report.security_scope)
     ]
+    structured_rule_pack = compile_rule_metadata(
+        db,
+        space_id=space_id,
+        rule_metadata=rule_profile,
+    )
     rule_extractor = RuleBasedExtractor(terms)
     model_extractor = (
         StructuredModelExtractor(model_runner) if model_runner is not None else None
@@ -1057,6 +1067,22 @@ def _persist_extraction(
         )
 
     def extract_chunk(chunk) -> ExtractionBundle:
+        def extract_rules() -> ExtractionBundle:
+            with _EXTRACTION_SLOTS:
+                base_bundle = (
+                    ExtractionBundle()
+                    if structured_rule_pack is not None
+                    and structured_rule_pack.application_mode == "replace"
+                    else rule_extractor.extract(chunk)
+                )
+                if structured_rule_pack is None:
+                    return base_bundle
+                return apply_structured_rule_pack(
+                    base_bundle,
+                    chunk,
+                    structured_rule_pack,
+                )
+
         bundle = EXTRACTION_CACHE.get_or_create(
             (
                 "rules",
@@ -1066,8 +1092,11 @@ def _persist_extraction(
                 rule_extractor.version,
                 str(rule_profile.get("checksum") or ""),
                 str(rule_profile.get("version") or ""),
+                structured_rule_pack.application_mode
+                if structured_rule_pack is not None
+                else "",
             ),
-            lambda: rule_extractor.extract(chunk),
+            extract_rules,
         )
         assert isinstance(bundle, ExtractionBundle)
         if model_extractor is not None:
@@ -1136,6 +1165,7 @@ def _persist_extraction(
         completed_chunks=0,
         total_chunks=len(chunks),
         workers=min(EXTRACTION_WORKERS, max(1, len(chunks))),
+        global_worker_limit=REPORT_GRAPH_EXTRACTION_WORKERS_TOTAL,
         batch_size=EXTRACTION_BATCH_SIZE,
     )
     _raise_if_cancelled(db, run)

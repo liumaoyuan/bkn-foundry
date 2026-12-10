@@ -34,6 +34,7 @@ from .data_asset_batch_service import (
 from .database import current_space_id, get_db, resolve_data_space
 from .report_graph.schemas import CancelRunRequest
 from .report_graph.security import viewer_from_request, visible_report_ids
+from .report_graph.rules import resolve_no_agent_rule_profile
 
 
 REPORT_SUFFIXES = {".txt", ".md", ".docx", ".pdf"}
@@ -109,6 +110,7 @@ async def create_report_extraction_batch(
     request: Request,
     files: Annotated[list[UploadFile], File()],
     graph_id: Annotated[str, Form()],
+    rule_profile_id: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     if not files:
@@ -123,6 +125,16 @@ async def create_report_extraction_batch(
         validate_graph_id(db, space_id=space_id, graph_id=graph_id)
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    try:
+        rule_selection = resolve_no_agent_rule_profile(
+            db,
+            space_id=space_id,
+            profile_id=rule_profile_id,
+        )
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
     batch_id = uuid4().hex
     viewer = viewer_from_request(request)
@@ -154,6 +166,7 @@ async def create_report_extraction_batch(
                 batch_id=batch_id,
                 batch_index=index,
                 batch_size=len(files),
+                rule_profile_id=rule_selection.rule_profile_id,
             )
             if not created.reused:
                 from .report_graph.router import _run_background
@@ -203,6 +216,16 @@ async def create_report_extraction_batch(
         "status": "accepted" if accepted == len(files) else "partial",
         "max_files": MAX_REPORT_BATCH_FILES,
         "concurrency": REPORT_EXTRACTION_TASK_WORKERS,
+        "rule": {
+            "source": rule_selection.source,
+            "profile_id": rule_selection.rule_profile_id,
+            "version": rule_selection.version,
+            "checksum": rule_selection.checksum,
+            "rule_format": rule_selection.rule_format,
+            "application_mode": str(
+                rule_selection.metadata.get("application_mode") or "builtin"
+            ),
+        },
         "items": items,
     }
 

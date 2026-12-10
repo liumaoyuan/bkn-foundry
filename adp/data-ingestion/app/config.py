@@ -198,6 +198,10 @@ REPORT_EXTRACTION_TASK_WORKERS = max(
     1,
     min(16, int(os.getenv("REPORT_EXTRACTION_TASK_WORKERS", "2"))),
 )
+REPORT_GRAPH_EXTRACTION_WORKERS_TOTAL = max(
+    1,
+    min(32, int(os.getenv("REPORT_GRAPH_EXTRACTION_WORKERS_TOTAL", "4"))),
+)
 AUTO_SCAN_ENABLED = os.getenv("AUTO_SCAN_ENABLED", "true").lower() in {
     "1",
     "true",

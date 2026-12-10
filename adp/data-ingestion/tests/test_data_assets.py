@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -32,6 +33,11 @@ from app.report_graph.models import (
 )
 from app.report_graph.security import Viewer
 from app.report_graph.service import process_extraction_run
+from app.report_graph.rules import create_rule_profile
+from app.report_graph.structured_rules import (
+    compile_structured_rule,
+    structured_rule_metadata,
+)
 from app.storage import storage
 
 
@@ -459,6 +465,153 @@ class DataAssetApiTest(unittest.TestCase):
             if item["asset_type"] == "report_graph_collection"
         )
         self.assertGreaterEqual(graph_asset["metrics"]["reports"], 1)
+
+    def test_no_agent_batch_uses_explicit_structured_rule(self) -> None:
+        stored: dict[str, bytes] = {}
+        rule_payload = {
+            "schema_version": "1",
+            "name": "测试舰艇规则",
+            "application_mode": "replace",
+            "entity_rules": [
+                {
+                    "id": "ship",
+                    "entity_type": "Equipment",
+                    "canonical": "{value}",
+                    "terms": ["临海舰"],
+                },
+                {
+                    "id": "port",
+                    "entity_type": "Facility",
+                    "canonical": "{value}",
+                    "terms": ["青龙港"],
+                },
+            ],
+            "relation_rules": [
+                {
+                    "id": "transit",
+                    "predicate": "驶往",
+                    "patterns": [r"(?P<subject>临海舰)驶往(?P<object>青龙港)"],
+                    "subject_types": ["Equipment"],
+                    "object_types": ["Facility"],
+                }
+            ],
+            "event_rules": [
+                {
+                    "id": "move",
+                    "event_type": "舰艇机动",
+                    "triggers": ["驶往"],
+                    "participant_types": ["Equipment"],
+                    "location_types": ["Facility"],
+                }
+            ],
+        }
+        pack = compile_structured_rule(
+            json.dumps(rule_payload, ensure_ascii=False),
+            file_name="structured.json",
+        )
+        profile = create_rule_profile(
+            self.db,
+            space_id=SPACE_ID,
+            name=pack.name,
+            file_name="structured.json",
+            media_type="application/json",
+            content=pack.canonical_content,
+            created_by="analyst",
+            metadata_json=structured_rule_metadata(pack),
+        )
+        self.db.commit()
+
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://structured-{len(stored) + 1}"
+            stored[uri] = content
+            return uri
+
+        def run_inline(_function, **kwargs):
+            return process_extraction_run(
+                self.db,
+                run_id=kwargs["run_id"],
+                space_id=kwargs["space_id"],
+                timezone=kwargs["timezone"],
+            )
+
+        content = "2026年12月3日09时15分，临海舰驶往青龙港。".encode("utf-8")
+        with (
+            patch.object(storage, "save_bytes", side_effect=save_bytes),
+            patch.object(
+                storage,
+                "read_bytes",
+                side_effect=lambda uri: stored[uri],
+            ),
+            patch(
+                "app.data_asset_api.viewer_from_request",
+                return_value=Viewer(subject="analyst", is_admin=True),
+            ),
+            patch(
+                "app.data_asset_api.submit_tracked_report_extraction",
+                side_effect=run_inline,
+            ),
+            patch(
+                "app.data_asset_api.resolve_data_space",
+                return_value=SimpleNamespace(
+                    id=SPACE_ID,
+                    name="资产测试空间",
+                    database_label="sqlite:///test.db",
+                ),
+            ),
+        ):
+            response = self.client().post(
+                "/api/data-assets/report-extraction-batches",
+                data={
+                    "graph_id": "graph-main",
+                    "rule_profile_id": profile.id,
+                },
+                files=[("files", ("report.txt", content, "text/plain"))],
+            )
+
+        self.assertEqual(response.status_code, 202, response.text)
+        body = response.json()
+        self.assertEqual(body["rule"]["profile_id"], profile.id)
+        self.assertEqual(body["rule"]["rule_format"], "structured-v1")
+        run_id = body["items"][0]["run_id"]
+        self.db.expire_all()
+        run = self.db.get(ExtractionRun, run_id)
+        self.assertIsNotNone(run)
+        self.assertIn(run.status, {"success", "success_with_warnings"})
+        self.assertEqual(
+            run.stage_status["rule_profile"]["profile_id"],
+            profile.id,
+        )
+        self.assertGreaterEqual(int((run.counts or {}).get("entities", 0)), 2)
+        self.assertGreaterEqual(int((run.counts or {}).get("relations", 0)), 1)
+        self.assertGreaterEqual(int((run.counts or {}).get("events", 0)), 1)
+
+    def test_no_agent_batch_rejects_natural_language_rule(self) -> None:
+        profile = create_rule_profile(
+            self.db,
+            space_id=SPACE_ID,
+            name="只适用于 Agent 的规则",
+            file_name="agent.md",
+            media_type="text/markdown",
+            content="# 用户规则\n优先识别舰船舷号。",
+            created_by="analyst",
+            metadata_json={
+                "rule_format": "natural_language",
+                "no_agent_compatible": False,
+            },
+        )
+        self.db.commit()
+
+        response = self.client().post(
+            "/api/data-assets/report-extraction-batches",
+            data={
+                "graph_id": "graph-main",
+                "rule_profile_id": profile.id,
+            },
+            files=[("files", ("report.txt", b"report", "text/plain"))],
+        )
+
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("无 Agent", response.json()["detail"])
 
     def test_queued_no_agent_task_can_be_cancelled_and_resumed(self) -> None:
         report = self.db.get(Report, "report-main")

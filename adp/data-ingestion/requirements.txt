@@ -20,3 +20,4 @@ psycopg[binary]>=3.2,<4.0
 croniter>=3.0,<4.0
 tzdata>=2025.1
 pypinyin>=0.53,<1.0
+PyYAML>=6.0,<7.0
