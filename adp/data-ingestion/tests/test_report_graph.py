@@ -2524,6 +2524,17 @@ class ReportGraphTest(unittest.TestCase):
         )
         self.db.add(version)
         self.db.flush()
+        run = ExtractionRun(
+            id="independent-detail-run",
+            space_id=SPACE_ID,
+            report_id=report.id,
+            report_version_id=version.id,
+            dedupe_key="independent-detail-dedupe",
+            status="success_with_warnings",
+            warnings=[{"code": "facts_require_review", "message": "待审核 1 项"}],
+        )
+        self.db.add(run)
+        self.db.flush()
         event = ReportEvent(
             id="independent-detail-event",
             space_id=SPACE_ID,
@@ -2589,6 +2600,9 @@ class ReportGraphTest(unittest.TestCase):
         )
         self.assertEqual(report_summary["event_count"], 1)
         self.assertEqual(report_summary["time_count"], 1)
+        self.assertEqual(detail["latest_run"]["id"], run.id)
+        self.assertEqual(detail["latest_run"]["warnings"][0]["code"], "facts_require_review")
+        self.assertEqual(detail["graph_sync_status"], "not_started")
 
     def test_graph_collections_scope_reports_and_share_storage(self) -> None:
         default_result = self.ingest()

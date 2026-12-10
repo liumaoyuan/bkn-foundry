@@ -1233,6 +1233,16 @@ def report_detail(
     section_totals["review_items"] = int(
         pending_entity_count + pending_assertion_count + pending_event_count
     )
+    report_sync = db.scalar(
+        select(GraphOutbox)
+        .where(
+            GraphOutbox.space_id == space_id,
+            GraphOutbox.aggregate_type == "report",
+            GraphOutbox.aggregate_id == report.id,
+        )
+        .order_by(GraphOutbox.created_at.desc())
+        .limit(1)
+    )
     return {
         "id": report.id,
         "graph_id": report.graph_id,
@@ -1250,6 +1260,9 @@ def report_detail(
         "page_count": report.page_count,
         "pending_review_count": int(
             pending_entity_count + pending_assertion_count + pending_event_count
+        ),
+        "graph_sync_status": (
+            report_sync.status if report_sync is not None else "not_started"
         ),
         "issued_at": _dt(report.issued_at),
         "received_at": _dt(report.received_at),
@@ -1271,6 +1284,7 @@ def report_detail(
             if version
             else None
         ),
+        "latest_run": _serialize_run(current_run),
         "runs": [_serialize_run(item) for item in runs],
         "section_totals": section_totals,
         "section_page_size": max(1, min(200, page_size)),
