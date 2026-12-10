@@ -19,6 +19,10 @@ from .report_graph.models import (
     ReportGraphCollection,
     ReportVersion,
 )
+from .report_graph.warning_policy import (
+    report_status_for_warnings,
+    serialize_warning_details,
+)
 
 
 class DataAssetMetrics(BaseModel):
@@ -72,6 +76,7 @@ class UnifiedTaskOut(BaseModel):
     started_at: datetime | None = None
     finished_at: datetime | None = None
     error_message: str = ""
+    warnings: list[dict[str, str]] = Field(default_factory=list)
     progress: int = 0
     can_cancel: bool = False
     can_resume: bool = False
@@ -541,12 +546,19 @@ def list_unified_tasks(
             continue
         run = extraction_runs.get(task_id)
         rule_metadata = _extraction_rule_metadata(run) if run else {}
+        raw_warnings = list(run.warnings or []) if run else []
+        warning_details = serialize_warning_details(raw_warnings)
+        normalized_status = (
+            report_status_for_warnings(raw_warnings)
+            if row.status == "success_with_warnings"
+            else row.status
+        )
         tasks.append(
             UnifiedTaskOut(
                 task_key=f"report_extraction:{task_id}",
                 id=task_id,
                 task_type="report_extraction",
-                status=row.status,
+                status=normalized_status,
                 current_stage=row.current_stage,
                 asset_key=f"report_graph:{row.asset_id}",
                 asset_id=str(row.asset_id),
@@ -566,6 +578,7 @@ def list_unified_tasks(
                 started_at=row.started_at,
                 finished_at=row.finished_at,
                 error_message=row.error_message or "",
+                warnings=warning_details,
                 progress=_extraction_progress(run) if run else 0,
                 can_cancel=row.status in {"queued", "running"},
                 can_resume=False,

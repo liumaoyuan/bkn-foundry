@@ -100,16 +100,10 @@ from .revisions import record_fact_revision
 from .temporal import parse_temporal_expression
 from .template import PIPELINE_VERSION
 from .validation import validate_bundle, validate_chunks
+from .warning_policy import report_status_for_warnings
 
 
 REPORT_PIPE_CODE = "report_graph_standard"
-REPORT_INFORMATIONAL_WARNING_CODES = frozenset(
-    {
-        "facts_require_review",
-        "non_canonical_entities_filtered",
-        "quality_gate_nonblocking",
-    }
-)
 EXTRACTION_WORKERS = max(
     1,
     min(16, int(os.getenv("REPORT_GRAPH_EXTRACTION_WORKERS", "4"))),
@@ -154,16 +148,15 @@ def _raise_if_cancelled(db: Session, run: ExtractionRun) -> None:
         raise ExtractionCancelled("抽取已按请求取消")
 
 
-def report_status_for_warnings(warnings: list[dict[str, Any]]) -> str:
-    warning_codes = {
-        str(item.get("code") or "") for item in warnings if isinstance(item, dict)
-    }
-    actionable_codes = warning_codes.difference(REPORT_INFORMATIONAL_WARNING_CODES)
-    return "warning" if actionable_codes else "success"
-
-
 def repair_informational_report_statuses(db: Session) -> int:
     repaired = 0
+    runs = db.scalars(
+        select(ExtractionRun).where(ExtractionRun.status == "success_with_warnings")
+    ).all()
+    for run in runs:
+        if report_status_for_warnings(run.warnings or []) == "success":
+            run.status = "success"
+            repaired += 1
     reports = db.scalars(select(Report).where(Report.parse_status == "warning")).all()
     for report in reports:
         run = db.scalar(
@@ -787,11 +780,14 @@ def process_extraction_run(
             ]
         )
         report.parse_error = ""
+        all_warnings = [*parsed.warnings, *warnings]
         run.status = (
-            "success_with_warnings" if parsed.warnings or warnings else "success"
+            "success_with_warnings"
+            if report_status_for_warnings(all_warnings) == "warning"
+            else "success"
         )
         run.counts = counts
-        run.warnings = [*parsed.warnings, *warnings]
+        run.warnings = all_warnings
         run.error_message = ""
         run.finished_at = utc_now()
         _set_stage(run, "verify", "success", counts=counts)

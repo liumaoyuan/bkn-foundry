@@ -33,6 +33,10 @@ from app.report_graph.structured_rules import (
     STRUCTURED_RULE_EXAMPLE_YAML,
     compile_structured_rule,
 )
+from app.report_graph.warning_policy import (
+    report_status_for_warnings,
+    serialize_warning_details,
+)
 
 
 SPACE_ID = "rules-test"
@@ -57,6 +61,21 @@ class ReportGraphRulesTest(unittest.TestCase):
         self.assertIn("MMSI", DEFAULT_EXTRACTION_RULES)
         self.assertIn("AIS 航迹", DEFAULT_EXTRACTION_RULES)
         self.assertIn("国家/所属力量冲突时禁止自动合并", DEFAULT_EXTRACTION_RULES)
+
+    def test_informational_rule_notice_does_not_mark_run_as_warning(self) -> None:
+        warnings = [
+            {
+                "code": "user_structured_rules_replaced_builtin",
+                "message": "用户规则已替换内置业务规则。",
+            }
+        ]
+        self.assertEqual(report_status_for_warnings(warnings), "success")
+        details = serialize_warning_details(warnings)
+        self.assertEqual(details[0]["severity"], "info")
+        self.assertEqual(
+            report_status_for_warnings([{"code": "ocr_required", "message": ""}]),
+            "warning",
+        )
         for heading in (
             "## 3. 实体",
             "## 4. 事件",

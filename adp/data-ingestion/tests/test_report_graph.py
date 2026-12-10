@@ -3372,6 +3372,8 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(sync.json()["active_projection_version"], version_a)
         self.assertEqual(sync.json()["failed"], 1)
         self.assertEqual(sync.json()["dead_letter_count"], 1)
+        self.assertEqual(len(sync.json()["failure_details"]), 1)
+        self.assertEqual(sync.json()["failure_details"][0]["count"], 1)
 
         dead_letters = client.get(
             "/api/report-graph/sync/dead-letters",

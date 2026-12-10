@@ -79,9 +79,9 @@ def projection_storage_version(graph_id: str, version: str) -> str:
     version = version or LIVE_PROJECTION_VERSION
     if graph_id == "default" and version == LIVE_PROJECTION_VERSION:
         return LIVE_PROJECTION_VERSION
-    suffix = hashlib.sha256(
-        "\0".join((graph_id, version)).encode("utf-8")
-    ).hexdigest()[:16]
+    suffix = hashlib.sha256("\0".join((graph_id, version)).encode("utf-8")).hexdigest()[
+        :16
+    ]
     return f"pv-{suffix}"
 
 
@@ -813,6 +813,7 @@ class OutboxStatus:
     synced: int
     lag_seconds: float
     dead_letter_count: int
+    failure_details: list[dict[str, Any]]
 
 
 def _json_safe(value: Any) -> Any:
@@ -839,11 +840,7 @@ def outbox_event(
     payload: dict[str, Any],
 ) -> GraphOutbox:
     payload = _json_safe(payload)
-    graph_id = (
-        graph_id
-        or str(payload.get("graph_id") or "")
-        or "default"
-    )
+    graph_id = graph_id or str(payload.get("graph_id") or "") or "default"
     payload = {"graph_id": graph_id, **payload}
     encoded = json.dumps(
         payload,
@@ -1103,6 +1100,34 @@ def sync_status(
     dead_letter_count = (
         db.scalar(select(func.count(GraphDeadLetter.id)).where(*dead_filters)) or 0
     )
+    failure_details = [
+        {
+            "error": str(error or "未记录失败原因"),
+            "aggregate_type": str(aggregate_type or ""),
+            "operation": str(operation or ""),
+            "count": int(count or 0),
+            "oldest_at": oldest_at,
+            "latest_at": latest_at,
+        }
+        for error, aggregate_type, operation, count, oldest_at, latest_at in db.execute(
+            select(
+                GraphOutbox.last_error,
+                GraphOutbox.aggregate_type,
+                GraphOutbox.operation,
+                func.count(GraphOutbox.id),
+                func.min(GraphOutbox.created_at),
+                func.max(GraphOutbox.created_at),
+            )
+            .where(*filters, GraphOutbox.status == "failed")
+            .group_by(
+                GraphOutbox.last_error,
+                GraphOutbox.aggregate_type,
+                GraphOutbox.operation,
+            )
+            .order_by(func.count(GraphOutbox.id).desc())
+            .limit(10)
+        ).all()
+    ]
     return OutboxStatus(
         pending=counts.get("pending", 0),
         processing=counts.get("processing", 0),
@@ -1111,6 +1136,7 @@ def sync_status(
         synced=counts.get("synced", 0),
         lag_seconds=round(lag, 1),
         dead_letter_count=int(dead_letter_count),
+        failure_details=failure_details,
     )
 
 
