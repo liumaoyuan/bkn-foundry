@@ -82,7 +82,24 @@ export type ImportOptions = {
   writeMode?: ImportWriteMode;
   watermark?: ImportWatermark;
   sheetName?: string;
+  /** 原始行号（从 0 开始）→ 剔除不写入。 */
+  excludeIndexes?: number[];
+  /** 原始行号 → 覆盖单元格（列名 → 新值），写入前应用。 */
+  overrides?: Record<number, Record<string, unknown>>;
 };
+
+export function applyImportRowEdits(
+  items: Array<Record<string, unknown>>,
+  options: Pick<ImportOptions, "excludeIndexes" | "overrides"> = {},
+): Array<Record<string, unknown>> {
+  const excluded = new Set(options.excludeIndexes ?? []);
+  const overrides = options.overrides ?? {};
+  return items.flatMap((item, index) => {
+    if (excluded.has(index)) return [];
+    const patch = overrides[index];
+    return [patch ? { ...item, ...patch } : item];
+  });
+}
 
 export type TransformIssue = { row: number; field?: string; message: string };
 
@@ -1326,14 +1343,15 @@ async function runImport(
   const watermark = watermarkField
     ? { field: watermarkField, value: watermarkValue }
     : undefined;
+  const edited = applyImportRowEdits(items, options);
   const filtered =
     writeMode === "upsert" && watermark?.value
-      ? items.filter(
+      ? edited.filter(
           (item) =>
             compareWatermark(item[watermark.field], watermark.value as string) >
             0,
         )
-      : items;
+      : edited;
   const report: ImportReport = {
     ok: false,
     networkId,
@@ -1561,6 +1579,209 @@ export async function importDataset(
     },
     options,
   );
+}
+
+export type MergeSheetSpec = {
+  datasetId: string;
+  sheetName?: string;
+  label?: string;
+};
+
+export type SheetLink = {
+  leftDatasetId: string;
+  leftLabel: string;
+  rightDatasetId: string;
+  rightLabel: string;
+  column: string;
+  matchRate: number;
+};
+
+export type MergeSheetsResult = {
+  joinKey: string;
+  sourceCount: number;
+  recordCount: number;
+  links: SheetLink[];
+  report: ImportReport;
+};
+
+/** 探测多个数据集之间可连接的列（按值重叠率）。 */
+export function detectSheetLinks(
+  items: Array<{ datasetId: string; label: string; rows: Array<Record<string, unknown>> }>,
+): SheetLink[] {
+  const links: SheetLink[] = [];
+  for (let leftIndex = 0; leftIndex < items.length; leftIndex += 1) {
+    for (let rightIndex = leftIndex + 1; rightIndex < items.length; rightIndex += 1) {
+      const left = items[leftIndex];
+      const right = items[rightIndex];
+      const leftColumns = new Set<string>();
+      left.rows.forEach((row) => Object.keys(row).forEach((key) => leftColumns.add(key)));
+      const rightColumns = new Set<string>();
+      right.rows.forEach((row) => Object.keys(row).forEach((key) => rightColumns.add(key)));
+      let best: { column: string; matchRate: number } | null = null;
+      for (const column of leftColumns) {
+        if (!rightColumns.has(column)) continue;
+        const leftValues = new Set<string>();
+        left.rows.forEach((row) => {
+          const value = row[column];
+          if (value !== undefined && value !== null && String(value) !== "") {
+            leftValues.add(String(value));
+          }
+        });
+        const rightValues = new Set<string>();
+        right.rows.forEach((row) => {
+          const value = row[column];
+          if (value !== undefined && value !== null && String(value) !== "") {
+            rightValues.add(String(value));
+          }
+        });
+        if (leftValues.size === 0 || rightValues.size === 0) continue;
+        let overlap = 0;
+        leftValues.forEach((value) => {
+          if (rightValues.has(value)) overlap += 1;
+        });
+        const matchRate = overlap / Math.min(leftValues.size, rightValues.size);
+        if (!best || matchRate > best.matchRate) {
+          best = { column, matchRate };
+        }
+      }
+      if (best && best.matchRate >= 0.4) {
+        links.push({
+          leftDatasetId: left.datasetId,
+          leftLabel: left.label,
+          rightDatasetId: right.datasetId,
+          rightLabel: right.label,
+          column: best.column,
+          matchRate: Number(best.matchRate.toFixed(3)),
+        });
+      }
+    }
+  }
+  return links;
+}
+
+function stripInternal(record: Record<string, unknown>) {
+  const output: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (!key.startsWith("__")) output[key] = value;
+  }
+  return output;
+}
+
+function pickJoinKey(tables: Array<Array<Record<string, unknown>>>): string {
+  const [base, ...others] = tables;
+  if (!base || others.length === 0) return "";
+  const common = Object.keys(base[0] ?? {}).filter((key) =>
+    others.every((table) => table.some((row) => key in row)),
+  );
+  let best = "";
+  let bestScore = 0;
+  for (const key of common) {
+    const values = base
+      .map((row) => String(row[key] ?? ""))
+      .filter((value) => value !== "");
+    if (values.length === 0) continue;
+    let score = 0;
+    for (const table of others) {
+      const set = new Set(
+        table.map((row) => String(row[key] ?? "")).filter((value) => value !== ""),
+      );
+      const hit = values.filter((value) => set.has(value)).length;
+      score += hit / values.length;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = key;
+    }
+  }
+  return best;
+}
+
+export async function importMergedSheets(
+  token: string,
+  spaceId: string,
+  networkId: string,
+  sheets: MergeSheetSpec[],
+  mapping: ImportMapping | undefined,
+  options: ImportOptions = {},
+): Promise<MergeSheetsResult> {
+  if (sheets.length < 2) {
+    throw new Error("至少需要两个数据集或工作表才能合并导入");
+  }
+  const tables = await Promise.all(
+    sheets.map((sheet) =>
+      collectDatasetRecords(token, spaceId, sheet.datasetId, {
+        sheetName: sheet.sheetName,
+      }).then((records) => records.map(stripInternal)),
+    ),
+  );
+  const joinKey = pickJoinKey(tables);
+  if (!joinKey) {
+    throw new Error("这些数据集之间没有可用于合并的公共列");
+  }
+  const [base, ...others] = tables;
+  const indexes = others.map((table) => {
+    const map = new Map<string, Record<string, unknown>>();
+    for (const row of table) {
+      const value = String(row[joinKey] ?? "");
+      if (value !== "" && !map.has(value)) map.set(value, row);
+    }
+    return map;
+  });
+  const merged: Array<Record<string, unknown>> = base.map((row) => {
+    const output: Record<string, unknown> = { ...row };
+    const key = String(row[joinKey] ?? "");
+    others.forEach((_table, index) => {
+      const other = indexes[index].get(key);
+      if (!other) return;
+      for (const [column, value] of Object.entries(other)) {
+        if (column === joinKey) continue;
+        const target = column in output ? `${sheets[index + 1].label ?? column}:${column}` : column;
+        output[target] = value;
+      }
+    });
+    return output;
+  });
+  let effectiveMapping = mapping;
+  if (!effectiveMapping || effectiveMapping.objects.length === 0) {
+    const profile: DatasetProfile = {
+      dataset: {
+        id: sheets.map((sheet) => sheet.datasetId).join("+"),
+        name: sheets.map((sheet) => sheet.label ?? sheet.sheetName ?? sheet.datasetId).join(" + "),
+        dataType: "table",
+        description: "",
+        recordCount: merged.length,
+        targetTable: "",
+      },
+      total: merged.length,
+      sampled: merged.length,
+      fields: profileRecords(merged),
+    };
+    const suggestion = await suggestMappingByProfile(token, networkId, profile);
+    effectiveMapping = suggestion.mapping as ImportMapping;
+  }
+  const report = await runImport(
+    token,
+    networkId,
+    effectiveMapping,
+    merged,
+    {
+      datasetId: sheets
+        .map((sheet) => `${sheet.datasetId}${sheet.sheetName ? "::" + sheet.sheetName : ""}`)
+        .join("+"),
+      sourceLabel: `合并导入 ${sheets.length} 个数据集（连接列 ${joinKey}）`,
+      sourceKind: "dataset",
+      sourceName: sheets.map((sheet) => sheet.label ?? sheet.sheetName ?? sheet.datasetId).join(" + "),
+    },
+    options,
+  );
+  const links = detectSheetLinks(
+    sheets.map((sheet, index) => ({
+      datasetId: sheet.datasetId,
+      label: sheet.label ?? sheet.sheetName ?? sheet.datasetId,
+      rows: tables[index] ?? [],
+    })),
+  );
+  return { joinKey, sourceCount: sheets.length, recordCount: merged.length, links, report };
 }
 
 export async function importFileRecords(
