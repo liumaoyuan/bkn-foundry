@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from email.header import decode_header
 from pathlib import Path
 from typing import Annotated, Any
 from uuid import uuid4
@@ -37,7 +38,23 @@ from .report_graph.security import viewer_from_request, visible_report_ids
 from .report_graph.rules import resolve_no_agent_rule_profile
 
 
-REPORT_SUFFIXES = {".txt", ".md", ".docx", ".pdf"}
+REPORT_SUFFIXES = {
+    ".txt",
+    ".md",
+    ".docx",
+    ".pdf",
+    ".csv",
+    ".xlsx",
+    ".xlsm",
+    ".zip",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".bmp",
+    ".tif",
+    ".tiff",
+}
 
 
 router = APIRouter(prefix="/api/data-assets", tags=["data-assets"])
@@ -52,6 +69,21 @@ async def _read_upload(file: UploadFile) -> bytes:
             raise HTTPException(status_code=413, detail="文件超过上传大小限制")
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _upload_filename(value: str, fallback: str) -> str:
+    """Decode RFC 2047 multipart filenames used by some clients."""
+
+    decoded: list[str] = []
+    try:
+        for part, charset in decode_header(value):
+            if isinstance(part, bytes):
+                decoded.append(part.decode(charset or "utf-8", errors="replace"))
+            else:
+                decoded.append(part)
+    except Exception:  # noqa: BLE001
+        decoded = [value]
+    return Path("".join(decoded) or fallback).name
 
 
 @router.get("", response_model=DataAssetPageOut)
@@ -146,7 +178,10 @@ async def create_report_extraction_batch(
     viewer = viewer_from_request(request)
     items: list[dict[str, Any]] = []
     for index, upload in enumerate(files, start=1):
-        filename = Path(upload.filename or f"report-{index}.txt").name
+        filename = _upload_filename(
+            upload.filename or f"report-{index}.txt",
+            f"report-{index}.txt",
+        )
         if Path(filename).suffix.lower() not in REPORT_SUFFIXES:
             items.append(
                 {
@@ -156,7 +191,9 @@ async def create_report_extraction_batch(
                     "report_id": "",
                     "run_id": "",
                     "reused": False,
-                    "error": "仅支持 TXT、MD、DOCX 或 PDF 报文",
+                    "error": (
+                        "仅支持 TXT、MD、DOCX、PDF、射击公告 CSV/Excel/ZIP 或带标注图片"
+                    ),
                 }
             )
             continue

@@ -395,6 +395,63 @@ class DataAssetApiTest(unittest.TestCase):
         self.assertEqual(len(body["items"]), 2)
         self.assertEqual(submit.call_count, 2)
 
+    def test_report_batch_accepts_shooting_bulletins_and_annotated_images(
+        self,
+    ) -> None:
+        created = [
+            SimpleNamespace(
+                report=SimpleNamespace(id=f"report-{index}", graph_id="graph-main"),
+                run=SimpleNamespace(
+                    id=f"run-{index}",
+                    timezone="Asia/Shanghai",
+                    stage_status={},
+                ),
+                reused=False,
+            )
+            for index in range(4)
+        ]
+        with (
+            patch(
+                "app.data_asset_api.viewer_from_request",
+                return_value=Viewer(subject="analyst", is_admin=True),
+            ),
+            patch(
+                "app.data_asset_api.create_no_agent_report_run",
+                new=AsyncMock(side_effect=created),
+            ),
+            patch("app.data_asset_api.submit_tracked_report_extraction"),
+        ):
+            response = self.client().post(
+                "/api/data-assets/report-extraction-batches",
+                data={"graph_id": "graph-main"},
+                files=[
+                    ("files", ("notice.csv", b"Announce,Unit\n", "text/csv")),
+                    (
+                        "files",
+                        (
+                            "notice.xlsx",
+                            b"PK",
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        ),
+                    ),
+                    (
+                        "files",
+                        (
+                            "=?utf-8?B?5bCE5Ye75YWs5ZGK5Y6f5aeL5pWw5o2uLnppcA==?=",
+                            b"PK",
+                            "application/zip",
+                        ),
+                    ),
+                    ("files", ("situation.png", b"\x89PNG", "image/png")),
+                ],
+            )
+
+        self.assertEqual(response.status_code, 202, response.text)
+        body = response.json()
+        self.assertEqual(body["status"], "accepted")
+        self.assertEqual([item["status"] for item in body["items"]], ["accepted"] * 4)
+        self.assertEqual(body["items"][2]["filename"], "射击公告原始数据.zip")
+
     def test_no_agent_batch_endpoint_creates_visible_extraction_task(self) -> None:
         stored: dict[str, bytes] = {}
 

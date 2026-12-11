@@ -39,6 +39,7 @@ from .document import (
     report_parser_cache_key,
     segment_document,
 )
+from .deterministic import build_deterministic_bundle
 from .evaluation import ensure_quality_gate
 from .extractor import (
     ExtractionBundle,
@@ -285,6 +286,17 @@ def _media_type(filename: str) -> str:
         ".docx": (
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         ),
+        ".csv": "text/csv",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".xlsm": "application/vnd.ms-excel.sheet.macroEnabled.12",
+        ".zip": "application/zip",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".bmp": "image/bmp",
+        ".tif": "image/tiff",
+        ".tiff": "image/tiff",
     }.get(suffix, "application/octet-stream")
 
 
@@ -1744,6 +1756,9 @@ def _persist_extraction(
         )
 
     def extract_chunk(chunk) -> ExtractionBundle:
+        if parsed.deterministic_records:
+            return build_deterministic_bundle(chunk, parsed.deterministic_records)
+
         def extract_rules() -> ExtractionBundle:
             with _EXTRACTION_SLOTS:
                 base_bundle = (
@@ -2199,6 +2214,11 @@ def _persist_extraction(
                 space_id,
                 relation.predicate_raw if relation is not None else "",
             )
+            explicit_event_type = str(
+                event_candidate.attributes.get("event_type") or ""
+            ).strip()
+            if explicit_event_type:
+                canonical_event_type = explicit_event_type
             aligned_event = align_event(
                 db,
                 space_id=space_id,
@@ -2250,8 +2270,8 @@ def _persist_extraction(
                     space_id=space_id,
                     projection_version=projection_version,
                 )
-            if relation is not None:
-                event_by_relation[(chunk.chunk_index, relation.relation_id)] = (
+            for relation_id in event_candidate.relation_ids:
+                event_by_relation[(chunk.chunk_index, relation_id)] = (
                     aligned_event.event
                 )
             aligned_event_ids.add(aligned_event.event.id)

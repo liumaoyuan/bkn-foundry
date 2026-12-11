@@ -239,6 +239,49 @@ class ReportGraphTest(unittest.TestCase):
             self.assertEqual(len(chunk.text_hash), 64)
             self.assertFalse(chunk.metadata.get("document_truncated", False))
 
+    def test_deterministic_shooting_bulletin_builds_entities_relations_and_event(
+        self,
+    ) -> None:
+        content = (
+            "Announce,AnnounceNo,Unit,Date,Start,End,Coords,Height,Url\n"
+            "实弹射击,R-18,海军司令部,2026-12-05,000000,090000,"
+            "\"[[119.2,22.8],[119.3,22.8],[119.3,22.7],[119.2,22.7],"
+            "[119.2,22.8]]\",25000呎,https://example.test/notice\n"
+        ).encode("utf-8-sig")
+
+        result = self.ingest(
+            content=content,
+            title="射击公告",
+            filename="shooting.csv",
+        )
+
+        self.assertIn(result.run.status, {"success", "success_with_warnings"})
+        self.assertGreaterEqual(result.counts.get("events", 0), 1)
+        self.assertGreaterEqual(result.counts.get("relations", 0), 2)
+        names = {
+            item.canonical_name
+            for item in self.db.scalars(
+                select(Entity).where(Entity.space_id == SPACE_ID)
+            ).all()
+        }
+        self.assertTrue(
+            {"海军司令部", "R-18限制区", "实弹射击"} <= names,
+            f"status={result.run.status} counts={result.counts} names={sorted(names)} "
+            f"warnings={result.run.warnings}",
+        )
+        event = self.db.scalar(
+            select(ReportEvent).where(ReportEvent.title.contains("R-18"))
+        )
+        assert event is not None
+        self.assertEqual(event.event_type, "实弹射击")
+        self.assertIsNotNone(event.location_entity_id)
+        self.assertTrue(event.participant_entity_ids)
+        assertions = self.db.scalars(
+            select(Assertion).where(Assertion.space_id == SPACE_ID)
+        ).all()
+        self.assertEqual(len(assertions), 2)
+        self.assertTrue(all(item.event_id == event.id for item in assertions))
+
     def test_naive_report_time_uses_declared_timezone(self) -> None:
         parsed = _parse_datetime(
             "2026-10-20T18:10:00",
