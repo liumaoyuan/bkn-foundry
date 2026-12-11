@@ -993,6 +993,30 @@ def page_dedicated_records(
         params["run_id"] = run_id.strip()
     where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
     quoted = _quote_table(table_name, engine)
+    available_columns = {
+        column["name"] for column in inspect(engine).get_columns(table_name)
+    }
+    selected_columns = [
+        "id",
+        "run_id",
+        "fingerprint",
+        "record_key" if "record_key" in available_columns else "'' AS record_key",
+        "data_type",
+        "asset_path",
+        "source_id" if "source_id" in available_columns else "NULL AS source_id",
+        (
+            "source_object"
+            if "source_object" in available_columns
+            else "'' AS source_object"
+        ),
+        (
+            "source_locator"
+            if "source_locator" in available_columns
+            else "NULL AS source_locator"
+        ),
+        "payload",
+        "created_at",
+    ]
     with engine.connect() as connection:
         total = int(
             connection.scalar(
@@ -1003,8 +1027,7 @@ def page_dedicated_records(
         )
         rows = connection.execute(
             text(
-                f"SELECT id, run_id, fingerprint, record_key, data_type, asset_path, "
-                f"source_id, source_object, source_locator, payload, created_at "
+                f"SELECT {', '.join(selected_columns)} "
                 f"FROM {quoted}{where} "
                 "ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset"
             ),
