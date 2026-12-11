@@ -90,6 +90,8 @@ import {
   profileRecords,
   suggestMappingByProfile,
   transformRecords,
+  importMergedSheets,
+  detectSheetLinks,
   buildNetworkProvenance,
   findLastImport,
   listRelationMappings,
@@ -99,6 +101,13 @@ import {
   type ImportMapping,
   type ImportOptions,
 } from "../data-import.js";
+import {
+  addInstanceRelations,
+  deleteInstanceRelation,
+  instanceRelationsEnabled,
+  listInstanceRelations,
+  updateInstanceRelation,
+} from "../instance-relations.js";
 import {
   clearStoredSettings,
   isHttpUrl,
@@ -649,6 +658,7 @@ export async function copilotRoutes(app: FastifyInstance) {
         objectTypes: suggestion.objectTypes,
         sourceFields: profile.fields,
         warnings,
+        rows: sampledItems,
         watermarkCandidates: watermarkCandidates(profile),
         lastImport: findLastImport(body.networkId, datasetLabel),
         stats: transformed.stats,
@@ -660,6 +670,57 @@ export async function copilotRoutes(app: FastifyInstance) {
         ),
         issues: transformed.issues.slice(0, 50),
       };
+    } catch (error) {
+      return reply.code(502).send({ ok: false, error: dataImportError(error) });
+    }
+  });
+
+  app.post("/data/rows", async (request, reply) => {
+    const token = readToken(
+      request as unknown as { headers: Record<string, unknown> },
+    );
+    if (!token)
+      return reply
+        .code(401)
+        .send({ ok: false, error: "需要登录平台后才能读取数据" });
+    const body = (request.body ?? {}) as {
+      spaceId?: string;
+      datasetId?: string;
+      sheetName?: string;
+      limit?: number;
+    };
+    if (!body.datasetId) {
+      return reply.code(400).send({ ok: false, error: "缺少 datasetId" });
+    }
+    const spaceId = body.spaceId ?? "default";
+    const sheetName = String(body.sheetName ?? "").trim();
+    const limit = Math.min(Math.max(Number(body.limit ?? 50), 1), 200);
+    try {
+      let items: Array<Record<string, unknown>> = [];
+      if (sheetName) {
+        items = await collectDatasetRecords(token, spaceId, body.datasetId, {
+          sheetName,
+          maxRecords: limit,
+        });
+      } else {
+        items = (
+          await fetchDatasetRecords(token, spaceId, body.datasetId, 1, limit)
+        ).items;
+        if (items.length === 0) {
+          const sheets = await listDatasetSheets(token, spaceId, body.datasetId).catch(
+            () => [],
+          );
+          for (const sheet of sheets) {
+            if (items.length >= limit) break;
+            const rows = await collectDatasetRecords(token, spaceId, body.datasetId, {
+              sheetName: sheet.name,
+              maxRecords: limit - items.length,
+            }).catch(() => []);
+            items = items.concat(rows);
+          }
+        }
+      }
+      return { ok: true, rows: items.slice(0, limit) };
     } catch (error) {
       return reply.code(502).send({ ok: false, error: dataImportError(error) });
     }
@@ -713,8 +774,175 @@ export async function copilotRoutes(app: FastifyInstance) {
     }
   });
 
-  app.get("/data/imports", async () => ({
-    ok: true,
+  app.post("/data/merge", async (request, reply) => {
+    const token = readToken(
+      request as unknown as { headers: Record<string, unknown> },
+    );
+    if (!token)
+      return reply
+        .code(401)
+        .send({ ok: false, error: "需要登录平台后才能合并导入数据" });
+    const body = (request.body ?? {}) as {
+      spaceId?: string;
+      networkId?: string;
+      mapping?: ImportMapping;
+      sheets?: Array<{ datasetId?: string; sheetName?: string; label?: string }>;
+      writeMode?: string;
+      watermarkField?: string;
+      watermarkValue?: string;
+    };
+    const sheets = (body.sheets ?? [])
+      .filter((sheet) => Boolean(sheet.datasetId))
+      .map((sheet) => ({
+        datasetId: String(sheet.datasetId),
+        sheetName: sheet.sheetName,
+        label: sheet.label,
+      }));
+    if (!body.networkId || sheets.length < 2) {
+      return reply
+        .code(400)
+        .send({ ok: false, error: "缺少 networkId / 至少两个数据集" });
+    }
+    try {
+      const result = await importMergedSheets(
+        token,
+        body.spaceId ?? "default",
+        body.networkId,
+        sheets,
+        body.mapping,
+        readImportOptions(body),
+      );
+      return { ok: result.report.ok, joinKey: result.joinKey, sourceCount: result.sourceCount, recordCount: result.recordCount, links: result.links, report: result.report };
+    } catch (error) {
+      return reply.code(502).send({ ok: false, error: dataImportError(error) });
+    }
+  });
+
+  app.get("/data/instance-relations", async (request) => {
+    const { networkId, asOf } = request.query as {
+      networkId?: string;
+      asOf?: string;
+    };
+    return {
+      ok: true,
+      enabled: instanceRelationsEnabled(),
+      items: networkId
+        ? await listInstanceRelations(networkId, asOf || undefined)
+        : [],
+    };
+  });
+
+  app.post("/data/instance-relations", async (request, reply) => {
+    const body = (request.body ?? {}) as {
+      networkId?: string;
+      relations?: Array<{
+        relationTypeId?: string;
+        sourceTypeId?: string;
+        sourceInstanceId?: string;
+        targetTypeId?: string;
+        targetInstanceId?: string;
+        properties?: Record<string, unknown>;
+        validFrom?: string | null;
+        validTo?: string | null;
+      }>;
+    };
+    if (!body.networkId || !Array.isArray(body.relations)) {
+      return reply.code(400).send({ ok: false, error: "缺少 networkId / relations" });
+    }
+    const items = body.relations
+      .filter(
+        (item) =>
+          item.relationTypeId &&
+          item.sourceTypeId &&
+          item.sourceInstanceId &&
+          item.targetTypeId &&
+          item.targetInstanceId,
+      )
+      .map((item) => ({
+        relationTypeId: String(item.relationTypeId),
+        sourceTypeId: String(item.sourceTypeId),
+        sourceInstanceId: String(item.sourceInstanceId),
+        targetTypeId: String(item.targetTypeId),
+        targetInstanceId: String(item.targetInstanceId),
+        properties: item.properties,
+        validFrom: item.validFrom ? String(item.validFrom) : null,
+        validTo: item.validTo ? String(item.validTo) : null,
+      }));
+    try {
+      const written = await addInstanceRelations(body.networkId, items);
+      return { ok: true, written };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.put("/data/instance-relations/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const { networkId } = request.query as { networkId?: string };
+    const body = (request.body ?? {}) as { properties?: Record<string, unknown> };
+    if (!networkId) {
+      return reply.code(400).send({ ok: false, error: "缺少 networkId" });
+    }
+    const updated = await updateInstanceRelation(
+      networkId,
+      id,
+      body.properties ?? {},
+    );
+    return { ok: updated };
+  });
+
+  app.delete("/data/instance-relations/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const { networkId } = request.query as { networkId?: string };
+    if (!networkId) {
+      return reply.code(400).send({ ok: false, error: "缺少 networkId" });
+    }
+    const deleted = await deleteInstanceRelation(networkId, id);
+    return { ok: deleted };
+  });
+
+  app.post("/data/sheet-links", async (request, reply) => {
+    const token = readToken(
+      request as unknown as { headers: Record<string, unknown> },
+    );
+    if (!token)
+      return reply.code(401).send({ ok: false, error: "需要登录平台后才能探测关系" });
+    const body = (request.body ?? {}) as {
+      spaceId?: string;
+      datasets?: Array<{ datasetId?: string; label?: string }>;
+    };
+    const datasets = (body.datasets ?? []).filter((item) => Boolean(item.datasetId));
+    if (datasets.length < 2) {
+      return reply.code(400).send({ ok: false, error: "至少需要两个数据集" });
+    }
+    try {
+      const tables = await Promise.all(
+        datasets.map((item) =>
+          collectDatasetRecords(token, body.spaceId ?? "default", String(item.datasetId)).then(
+            (rows) => rows.map((row) => ({ ...row })),
+          ),
+        ),
+      );
+      const links = detectSheetLinks(
+        datasets.map((item, index) => ({
+          datasetId: String(item.datasetId),
+          label: item.label ?? String(item.datasetId),
+          rows: tables[index],
+        })),
+      );
+      return { ok: true, links };
+    } catch (error) {
+      return reply.code(502).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get("/data/imports", async () => ({    ok: true,
     items: listImportHistory(),
   }));
 
@@ -843,17 +1071,33 @@ export async function copilotRoutes(app: FastifyInstance) {
     watermarkField?: string;
     watermarkValue?: string;
     sheetName?: string;
+    excludeIndexes?: unknown;
+    overrides?: unknown;
   }): ImportOptions => {
     const writeMode = body.writeMode === "upsert" ? "upsert" : "replace";
     const field = String(body.watermarkField ?? "").trim();
     const value = String(body.watermarkValue ?? "").trim();
     const sheetName = String(body.sheetName ?? "").trim();
+    const excludeIndexes = Array.isArray(body.excludeIndexes)
+      ? (body.excludeIndexes as unknown[])
+          .map((item) => Number(item))
+          .filter((item) => Number.isInteger(item) && item >= 0)
+      : undefined;
+    const overrides =
+      body.overrides && typeof body.overrides === "object"
+        ? (body.overrides as Record<number, Record<string, unknown>>)
+        : undefined;
+    const extra = {
+      ...(excludeIndexes && excludeIndexes.length > 0 ? { excludeIndexes } : {}),
+      ...(overrides && Object.keys(overrides).length > 0 ? { overrides } : {}),
+    };
     if (writeMode !== "upsert")
-      return sheetName ? { writeMode, sheetName } : { writeMode };
+      return sheetName ? { writeMode, sheetName, ...extra } : { writeMode, ...extra };
     return {
       writeMode,
       watermark: field ? { field, value: value || undefined } : undefined,
       sheetName: sheetName || undefined,
+      ...extra,
     };
   };
 

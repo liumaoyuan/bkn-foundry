@@ -7,7 +7,7 @@ from __future__ import annotations
 import unittest
 from datetime import UTC, datetime
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
 from app.config import DEDICATED_RECORD_THRESHOLD
@@ -116,6 +116,60 @@ class DedicatedRecordStorageTest(unittest.TestCase):
         self.assertEqual(total, 1)
         self.assertEqual(items[0]["payload"]["station"], "A1")
         drop_dedicated_table(engine, table_name)
+
+    def test_pages_legacy_table_without_provenance_columns(self) -> None:
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        table_name = "di_records_legacy_schema"
+        try:
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        f"CREATE TABLE {table_name} ("
+                        "id VARCHAR(32) NOT NULL, "
+                        "run_id VARCHAR(32) NOT NULL, "
+                        "fingerprint VARCHAR(96) NOT NULL, "
+                        "record_key VARCHAR(96) NOT NULL DEFAULT '', "
+                        "data_type VARCHAR(32) NOT NULL, "
+                        "asset_path TEXT NOT NULL, "
+                        "row_index BIGINT NOT NULL DEFAULT 0, "
+                        "payload TEXT NOT NULL, "
+                        "created_at DATETIME NOT NULL, "
+                        "PRIMARY KEY (id, created_at)"
+                        ")"
+                    )
+                )
+                connection.execute(
+                    text(
+                        f"INSERT INTO {table_name} "
+                        "(id, run_id, fingerprint, record_key, data_type, "
+                        "asset_path, row_index, payload, created_at) VALUES "
+                        "(:id, :run_id, :fingerprint, '', 'row', '', 0, "
+                        ":payload, :created_at)"
+                    ),
+                    {
+                        "id": "legacy-record",
+                        "run_id": "legacy-run",
+                        "fingerprint": "legacy-fingerprint",
+                        "payload": '{"fleet_id":"F001"}',
+                        "created_at": datetime(2026, 12, 7, 8, 0),
+                    },
+                )
+
+            total, items = page_dedicated_records(
+                engine,
+                table_name,
+                page=1,
+                page_size=50,
+                query="",
+            )
+
+            self.assertEqual(total, 1)
+            self.assertEqual(items[0]["payload"], {"fleet_id": "F001"})
+            self.assertIsNone(items[0]["source_id"])
+            self.assertEqual(items[0]["source_object"], "")
+            self.assertEqual(items[0]["source_locator"], {})
+        finally:
+            engine.dispose()
 
     def test_auto_mode_materializes_shared_records_at_threshold(self) -> None:
         engine = create_engine("sqlite+pysqlite:///:memory:")
