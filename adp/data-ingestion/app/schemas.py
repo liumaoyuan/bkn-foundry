@@ -147,6 +147,7 @@ class DatasetOut(ORMModel):
     physical_table: str
     partition_mode: str
     record_count: int
+    current_run_id: str = ""
 
 
 class DatasetPageOut(BaseModel):
@@ -358,6 +359,9 @@ class RunOut(ORMModel):
     source_context: dict[str, Any] | None
     file_size: int
     fingerprint: str
+    version_number: int = 0
+    is_current: bool = False
+    activated_at: datetime | None = None
     fetched_count: int
     inserted_count: int
     updated_count: int
@@ -387,6 +391,9 @@ class RunListItem(ORMModel):
     source_object: str
     source_context: dict[str, Any] | None
     file_size: int
+    version_number: int = 0
+    is_current: bool = False
+    activated_at: datetime | None = None
     fetched_count: int
     inserted_count: int
     updated_count: int

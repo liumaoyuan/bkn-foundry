@@ -1033,6 +1033,174 @@ def list_reports(
     )
 
 
+def _version_relation_snapshot(
+    db: Session,
+    *,
+    report: Report,
+    version: ReportVersion,
+) -> dict[str, dict[str, Any]]:
+    entity_names = {
+        item.id: item.canonical_name
+        for item in db.scalars(
+            select(Entity).where(
+                Entity.space_id == report.space_id,
+                Entity.graph_id == report.graph_id,
+            )
+        ).all()
+    }
+    predicate_names = {
+        item.id: item.canonical_name
+        for item in db.scalars(
+            select(Predicate).where(Predicate.space_id == report.space_id)
+        ).all()
+    }
+    snapshots: dict[str, dict[str, Any]] = {}
+    revisions = list(
+        db.scalars(
+            select(FactRevision)
+            .where(
+                FactRevision.space_id == report.space_id,
+                FactRevision.target_type == "assertion",
+                FactRevision.report_version_id == version.id,
+            )
+            .order_by(
+                FactRevision.asserted_at.asc(),
+                FactRevision.revision_no.asc(),
+            )
+        ).all()
+    )
+    for revision in revisions:
+        snapshot = dict(revision.after_snapshot or {})
+        if snapshot:
+            snapshots[
+                str(snapshot.get("assertion_key") or revision.target_id)
+            ] = snapshot
+    for assertion in db.scalars(
+        select(Assertion).where(
+            Assertion.report_version_id == version.id,
+            Assertion.deleted_at.is_(None),
+        )
+    ).all():
+        snapshots[assertion.assertion_key] = {
+            "assertion_key": assertion.assertion_key,
+            "subject_entity_id": assertion.subject_entity_id,
+            "predicate_id": assertion.predicate_id,
+            "object_entity_id": assertion.object_entity_id,
+            "occurred_at": _dt(assertion.occurred_at),
+            "valid_from": _dt(assertion.valid_from),
+            "valid_to": _dt(assertion.valid_to),
+            "modality": assertion.modality,
+            "status": assertion.status,
+            "confidence": assertion.confidence,
+        }
+    serialized: dict[str, dict[str, Any]] = {}
+    for key, snapshot in snapshots.items():
+        subject_id = str(snapshot.get("subject_entity_id") or "")
+        predicate_id = str(snapshot.get("predicate_id") or "")
+        object_id = str(snapshot.get("object_entity_id") or "")
+        occurred_at = snapshot.get("occurred_at") or snapshot.get("valid_from")
+        valid_from = snapshot.get("valid_from")
+        valid_to = snapshot.get("valid_to")
+        modality = snapshot.get("modality") or "unknown"
+        semantic_key = hashlib.sha256(
+            "\0".join(
+                (
+                    subject_id,
+                    predicate_id,
+                    object_id,
+                    str(occurred_at or ""),
+                    str(valid_from or ""),
+                    str(valid_to or ""),
+                    str(modality),
+                )
+            ).encode("utf-8")
+        ).hexdigest()
+        serialized[semantic_key] = {
+            "key": semantic_key,
+            "subject": entity_names.get(subject_id, subject_id or "—"),
+            "predicate": predicate_names.get(predicate_id, predicate_id or "—"),
+            "object": entity_names.get(object_id, object_id or "—"),
+            "occurred_at": occurred_at,
+            "valid_from": valid_from,
+            "valid_to": valid_to,
+            "modality": modality,
+            "status": snapshot.get("status") or "unknown",
+            "confidence": float(snapshot.get("confidence") or 0),
+        }
+    return serialized
+
+
+def _report_version_relation_changes(
+    db: Session,
+    *,
+    report: Report,
+    versions: list[ReportVersion],
+) -> dict[str, Any]:
+    current = next(
+        (item for item in versions if item.id == report.current_version_id),
+        versions[0] if versions else None,
+    )
+    if current is None:
+        return {
+            "from_version_id": "",
+            "to_version_id": "",
+            "added": [],
+            "removed": [],
+            "unchanged_count": 0,
+        }
+    previous = next(
+        (
+            item
+            for item in sorted(
+                versions,
+                key=lambda row: row.version_number,
+                reverse=True,
+            )
+            if item.version_number < current.version_number
+        ),
+        None,
+    )
+    current_snapshot = _version_relation_snapshot(
+        db,
+        report=report,
+        version=current,
+    )
+    if previous is None:
+        return {
+            "from_version_id": "",
+            "to_version_id": current.id,
+            "added": [],
+            "removed": [],
+            "unchanged_count": len(current_snapshot),
+        }
+    previous_snapshot = _version_relation_snapshot(
+        db,
+        report=report,
+        version=previous,
+    )
+    current_keys = set(current_snapshot)
+    previous_keys = set(previous_snapshot)
+    added = [
+        current_snapshot[key]
+        for key in sorted(current_keys - previous_keys)
+    ][:200]
+    removed = [
+        previous_snapshot[key]
+        for key in sorted(previous_keys - current_keys)
+    ][:200]
+    return {
+        "from_version_id": previous.id,
+        "from_version_number": previous.version_number,
+        "to_version_id": current.id,
+        "to_version_number": current.version_number,
+        "added": added,
+        "removed": removed,
+        "unchanged_count": len(current_keys & previous_keys),
+        "truncated": len(current_keys - previous_keys) > len(added)
+        or len(previous_keys - current_keys) > len(removed),
+    }
+
+
 def report_detail(
     db: Session,
     *,
@@ -1057,6 +1225,13 @@ def report_detail(
             select(ExtractionRun)
             .where(ExtractionRun.report_id == report.id)
             .order_by(ExtractionRun.created_at.desc())
+        ).all()
+    )
+    versions = list(
+        db.scalars(
+            select(ReportVersion)
+            .where(ReportVersion.report_id == report.id)
+            .order_by(ReportVersion.version_number.desc())
         ).all()
     )
     current_run = next(
@@ -1243,9 +1418,75 @@ def report_detail(
         .order_by(GraphOutbox.created_at.desc())
         .limit(1)
     )
+    version_history = []
+    for item in versions:
+        relation_count = int(
+            db.scalar(
+                select(func.count(Assertion.id)).where(
+                    Assertion.report_version_id == item.id,
+                    Assertion.deleted_at.is_(None),
+                )
+            )
+            or 0
+        )
+        if relation_count == 0:
+            relation_count = int(
+                db.scalar(
+                    select(func.count(func.distinct(FactRevision.target_id))).where(
+                        FactRevision.target_type == "assertion",
+                        FactRevision.report_version_id == item.id,
+                    )
+                )
+                or 0
+            )
+        version_runs = [run for run in runs if run.report_version_id == item.id]
+        version_history.append(
+            {
+                "id": item.id,
+                "version_number": item.version_number,
+                "original_name": item.original_name,
+                "file_fingerprint": item.file_fingerprint,
+                "file_size": item.file_size,
+                "status": item.status,
+                "is_current": item.id == report.current_version_id,
+                "parser_version": item.parser_version,
+                "pipeline_version": item.pipeline_version,
+                "model_version": item.model_version,
+                "prompt_version": item.prompt_version,
+                "lexicon_version": item.lexicon_version,
+                "ontology_version": item.ontology_version,
+                "parse_metadata": item.parse_metadata or {},
+                "parse_warnings": item.parse_warnings or [],
+                "created_at": _dt(item.created_at),
+                "activated_at": _dt(item.activated_at),
+                "relation_count": relation_count,
+                "run_count": len(version_runs),
+                "latest_run_status": (
+                    version_runs[0].status if version_runs else "not_started"
+                ),
+            }
+        )
+    version_changes = (
+        _report_version_relation_changes(
+            db,
+            report=report,
+            versions=versions,
+        )
+        if len(versions) > 1
+        else {
+            "from_version_id": "",
+            "to_version_id": report.current_version_id,
+            "added": [],
+            "removed": [],
+            "unchanged_count": version_history[0]["relation_count"]
+            if version_history
+            else 0,
+        }
+    )
     return {
         "id": report.id,
         "graph_id": report.graph_id,
+        "document_key": report.document_key,
         "title": report.title,
         "report_type": report.report_type,
         "issuer": report.issuer,
@@ -1271,6 +1512,10 @@ def report_detail(
             {
                 "id": version.id,
                 "version_number": version.version_number,
+                "original_name": version.original_name,
+                "file_fingerprint": version.file_fingerprint,
+                "file_size": version.file_size,
+                "status": version.status,
                 "parser_version": version.parser_version,
                 "pipeline_version": version.pipeline_version,
                 "model_version": version.model_version,
@@ -1280,10 +1525,13 @@ def report_detail(
                 "parse_metadata": version.parse_metadata or {},
                 "parse_warnings": version.parse_warnings or [],
                 "created_at": _dt(version.created_at),
+                "activated_at": _dt(version.activated_at),
             }
             if version
             else None
         ),
+        "versions": version_history,
+        "version_changes": version_changes,
         "latest_run": _serialize_run(current_run),
         "runs": [_serialize_run(item) for item in runs],
         "section_totals": section_totals,
@@ -2600,6 +2848,8 @@ def _report_event_ids_for_version(
         .where(Evidence.report_id == report_id)
     )
     return select(ReportEvent.id).where(
+        ReportEvent.deleted_at.is_(None),
+        ReportEvent.status.notin_(("rejected", "withdrawn", "superseded", "merged")),
         or_(
             ReportEvent.id.in_(
                 select(Assertion.event_id).where(

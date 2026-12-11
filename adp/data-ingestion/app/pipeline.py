@@ -25,6 +25,7 @@ from .file_inspector import (
     inspect_file,
     read_csv_rows,
 )
+from .ingestion_service import activate_dataset_version
 from .tabular_plan import SheetParsePlan, parse_tabular_rows
 from .database import load_pipeline_template
 from .models import (
@@ -751,6 +752,7 @@ def _run_report_graph_pipeline(
     if dataset is not None:
         dataset.record_count += run.inserted_count
         dataset.last_ingested_at = utc_now()
+    activate_dataset_version(db, run)
     asset_exists = db.scalar(
         select(DataAsset.id).where(
             DataAsset.run_id == run.id,
@@ -885,6 +887,7 @@ def run_pipeline(
             run.error_count = 0
             run.status = "success"
             run.finished_at = utc_now()
+            activate_dataset_version(db, run)
             db.commit()
             return None
 
@@ -1471,6 +1474,7 @@ def run_pipeline(
         run.status = "success"
         run.finished_at = utc_now()
         run.error_count = 0
+        activate_dataset_version(db, run)
         db.commit()
         return snapshot_fingerprints
     except IngestionCancelled:

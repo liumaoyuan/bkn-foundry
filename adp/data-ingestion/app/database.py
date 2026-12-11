@@ -310,6 +310,7 @@ def init_database() -> None:
                 recover_interrupted_extraction_runs,
                 repair_informational_report_statuses,
             )
+            from .ingestion_service import backfill_dataset_versions
 
             space_db = session_factory_for_space(space.id)()
             try:
@@ -327,6 +328,7 @@ def init_database() -> None:
                 recover_interrupted_batch_plans(space_db)
                 recover_interrupted_extraction_runs(space_db)
                 repair_informational_report_statuses(space_db)
+                backfill_dataset_versions(space_db)
                 space_db.query(AgentSession).filter(
                     AgentSession.status == "running"
                 ).update(
@@ -771,6 +773,24 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
             "'default'",
         ),
         (
+            "report_graph_report",
+            "document_key",
+            "VARCHAR(64) NOT NULL DEFAULT ''",
+            "''",
+        ),
+        (
+            "report_graph_report_version",
+            "status",
+            "VARCHAR(24) NOT NULL DEFAULT 'active'",
+            "'active'",
+        ),
+        (
+            "report_graph_report_version",
+            "activated_at",
+            "DATETIME NULL",
+            "NULL",
+        ),
+        (
             "report_graph_entity",
             "graph_id",
             "VARCHAR(32) NOT NULL DEFAULT 'default'",
@@ -1120,6 +1140,28 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
             constraint_name="uq_report_graph_projection_storage_version",
             columns=("space_id", "storage_version"),
         )
+    report_columns = {
+        column["name"]
+        for column in inspect(target_engine).get_columns("report_graph_report")
+    } if inspect(target_engine).has_table("report_graph_report") else set()
+    required_report_columns = {
+        "id",
+        "space_id",
+        "graph_id",
+        "current_version_id",
+        "document_key",
+        "title",
+        "classification",
+        "security_scope",
+        "owner_subject",
+        "deleted_at",
+        "created_at",
+    }
+    if required_report_columns.issubset(report_columns):
+        from .report_graph.service import backfill_report_document_keys
+
+        with Session(target_engine) as db:
+            backfill_report_document_keys(db)
     _backfill_report_graph_fact_revisions(target_engine)
 
 
@@ -1603,6 +1645,9 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
     tables = set(inspector.get_table_names())
     json_type = "JSON" if target_engine.dialect.name != "sqlite" else "TEXT"
     additions = {
+        "datasets": {
+            "current_run_id": "VARCHAR(32) NOT NULL DEFAULT ''",
+        },
         "ingestion_runs": {
             "updated_count": "INTEGER NOT NULL DEFAULT 0",
             "source_object": "VARCHAR(255) NOT NULL DEFAULT ''",
@@ -1612,6 +1657,9 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
             "extraction_status": "VARCHAR(24) NOT NULL DEFAULT ''",
             "quality_metadata": f"{json_type} NULL",
             "dedupe_fingerprint": "VARCHAR(64) NOT NULL DEFAULT ''",
+            "version_number": "INTEGER NOT NULL DEFAULT 0",
+            "is_current": "BOOLEAN NOT NULL DEFAULT FALSE",
+            "activated_at": "DATETIME NULL",
             "cancel_requested": "BOOLEAN NOT NULL DEFAULT FALSE",
         },
         "dataset_records": {
@@ -1654,6 +1702,24 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
                     text(
                         "CREATE INDEX ix_ingestion_runs_dedupe_fingerprint "
                         "ON ingestion_runs (dedupe_fingerprint)"
+                    )
+                )
+            if "ix_ingestion_runs_dataset_version" not in index_names:
+                connection.execute(
+                    text(
+                        "CREATE INDEX ix_ingestion_runs_dataset_version "
+                        "ON ingestion_runs (dataset_id, version_number)"
+                    )
+                )
+        if "datasets" in tables:
+            dataset_indexes = {
+                item["name"] for item in inspect(target_engine).get_indexes("datasets")
+            }
+            if "ix_datasets_current_run_id" not in dataset_indexes:
+                connection.execute(
+                    text(
+                        "CREATE INDEX ix_datasets_current_run_id "
+                        "ON datasets (current_run_id)"
                     )
                 )
 

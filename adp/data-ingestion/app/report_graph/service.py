@@ -9,8 +9,9 @@ import os
 from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Any
+import unicodedata
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..models import utc_now
@@ -79,6 +80,7 @@ from .models import (
     Evidence,
     EvaluationRun,
     ExtractionRun,
+    FactRevision,
     GraphOutbox,
     LexiconVersion,
     ModelVersion,
@@ -381,6 +383,104 @@ def _dedupe_key(
     ).hexdigest()
 
 
+def report_document_key(
+    *,
+    owner_subject: str,
+    graph_id: str,
+    filename: str,
+    classification: str,
+    security_scope: str,
+    explicit_key: str = "",
+) -> str:
+    normalized_name = unicodedata.normalize(
+        "NFKC",
+        Path(filename or "unnamed").name,
+    ).strip().casefold()
+    return sha256(
+        "\0".join(
+            (
+                owner_subject,
+                graph_id,
+                classification,
+                security_scope,
+                explicit_key.strip() or f"filename:{normalized_name}",
+            )
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _remember_report_source_alias(
+    version: ReportVersion,
+    filename: str,
+) -> None:
+    normalized = Path(filename or "unnamed").name
+    metadata = dict(version.parse_metadata or {})
+    aliases = [
+        str(item)
+        for item in (metadata.get("source_aliases") or [])
+        if isinstance(item, str) and item.strip()
+    ]
+    if normalized and normalized not in aliases:
+        aliases.append(normalized)
+    metadata["source_aliases"] = aliases
+    version.parse_metadata = metadata
+
+
+def backfill_report_document_keys(db: Session) -> int:
+    reports = list(
+        db.scalars(
+            select(Report)
+            .where(Report.deleted_at.is_(None))
+            .order_by(Report.created_at.asc())
+        ).all()
+    )
+    changed = 0
+    for report in reports:
+        versions = list(
+            db.scalars(
+                select(ReportVersion)
+                .where(ReportVersion.report_id == report.id)
+                .order_by(ReportVersion.version_number.desc())
+            ).all()
+        )
+        if not report.document_key:
+            source_name = next(
+                (
+                    item.original_name
+                    for item in versions
+                    if item.id == report.current_version_id and item.original_name
+                ),
+                versions[0].original_name if versions else report.title,
+            )
+            report.document_key = report_document_key(
+                owner_subject=report.owner_subject,
+                graph_id=report.graph_id,
+                filename=source_name,
+                classification=report.classification,
+                security_scope=report.security_scope,
+            )
+            changed += 1
+        for version in versions:
+            expected_status = (
+                "active"
+                if version.id == report.current_version_id
+                else "superseded"
+            )
+            if version.status in {"active", "superseded"} and (
+                version.status != expected_status
+            ):
+                version.status = expected_status
+                changed += 1
+            if (
+                version.status == "active"
+                and version.activated_at is None
+            ):
+                version.activated_at = version.created_at
+    if changed:
+        db.commit()
+    return changed
+
+
 def create_report_run(
     db: Session,
     *,
@@ -436,6 +536,14 @@ def create_report_run(
                 "当前模型与规则版本未通过质量评测门槛；auto 模式继续执行。"
             )
     fingerprint = sha256(content).hexdigest()
+    document_key = report_document_key(
+        owner_subject=viewer.subject,
+        graph_id=options.graph_id,
+        filename=filename,
+        classification=options.classification,
+        security_scope=options.security_scope,
+        explicit_key=options.document_key,
+    )
     dedupe_key = _dedupe_key(
         owner_subject=viewer.subject,
         fingerprint=fingerprint,
@@ -466,7 +574,19 @@ def create_report_run(
     if existing_run is not None:
         report = db.get(Report, existing_run.report_id)
         if report is not None:
+            existing_version = db.get(ReportVersion, existing_run.report_version_id)
+            if existing_version is not None:
+                _remember_report_source_alias(existing_version, filename)
+                if report.current_version_id == "":
+                    report.current_version_id = existing_version.id
+                    existing_version.status = "active"
+                    existing_version.activated_at = (
+                        existing_version.activated_at or existing_run.created_at
+                    )
             if existing_run.status in {"queued", "running"}:
+                db.commit()
+                db.refresh(existing_run)
+                db.refresh(report)
                 return ReportRunResult(
                     report=report,
                     run=existing_run,
@@ -512,6 +632,9 @@ def create_report_run(
                     reused=False,
                     counts={},
                 )
+            db.commit()
+            db.refresh(existing_run)
+            db.refresh(report)
             return ReportRunResult(
                 report=report,
                 run=existing_run,
@@ -519,25 +642,61 @@ def create_report_run(
                 counts=existing_run.counts or {},
             )
 
-    report = db.scalar(
-        select(Report)
-        .where(
-            Report.space_id == space_id,
-            Report.graph_id == options.graph_id,
-            Report.file_fingerprint == fingerprint,
-            Report.owner_subject == viewer.subject,
-            Report.classification == options.classification,
-            Report.security_scope == options.security_scope,
-            Report.deleted_at.is_(None),
+    report = None
+    if options.target_report_id:
+        report = db.scalar(
+            select(Report)
+            .where(
+                Report.id == options.target_report_id,
+                Report.space_id == space_id,
+                Report.graph_id == options.graph_id,
+                Report.deleted_at.is_(None),
+            )
+            .limit(1)
         )
-        .order_by(Report.created_at.desc())
-        .limit(1)
-    )
+        if report is None:
+            raise LookupError("要更新的报文不存在或不属于当前图谱库")
+        if not viewer.is_admin and report.owner_subject != viewer.subject:
+            raise PermissionError("只能更新自己拥有的报文")
+        if (
+            report.classification != options.classification
+            or report.security_scope != options.security_scope
+        ):
+            raise ValueError("更新报文版本不能同时修改密级或安全作用域")
+    if report is None:
+        report = db.scalar(
+            select(Report)
+            .where(
+                Report.space_id == space_id,
+                Report.graph_id == options.graph_id,
+                Report.document_key == document_key,
+                Report.owner_subject == viewer.subject,
+                Report.deleted_at.is_(None),
+            )
+            .order_by(Report.created_at.desc())
+            .limit(1)
+        )
+    if report is None:
+        report = db.scalar(
+            select(Report)
+            .where(
+                Report.space_id == space_id,
+                Report.graph_id == options.graph_id,
+                Report.file_fingerprint == fingerprint,
+                Report.owner_subject == viewer.subject,
+                Report.classification == options.classification,
+                Report.security_scope == options.security_scope,
+                Report.deleted_at.is_(None),
+            )
+            .order_by(Report.created_at.desc())
+            .limit(1)
+        )
     if report is None:
         report = Report(
             space_id=space_id,
             graph_id=options.graph_id,
             title=options.title.strip() or Path(filename).stem,
+            document_key=document_key,
             report_type=options.report_type,
             issuer=options.issuer,
             receiver=options.receiver,
@@ -566,14 +725,10 @@ def create_report_run(
             )
         )
     else:
-        report.title = options.title.strip() or report.title
-        report.report_type = options.report_type
-        report.issuer = options.issuer
-        report.receiver = options.receiver
-        report.issued_at = options.issued_at or report.issued_at
-        report.received_at = options.received_at or report.received_at
         report.classification = options.classification
         report.security_scope = options.security_scope
+        if not report.document_key:
+            report.document_key = document_key
         report.extraction_model = effective_model_version
         report.prompt_version = options.prompt_version
         report.lexicon_version = options.lexicon_version
@@ -581,40 +736,71 @@ def create_report_run(
         report.parse_status = "queued"
         report.parse_error = ""
 
-    version_number = (
-        db.scalar(
-            select(ReportVersion.version_number)
-            .where(ReportVersion.report_id == report.id)
-            .order_by(ReportVersion.version_number.desc())
-            .limit(1)
+    version = db.scalar(
+        select(ReportVersion)
+        .where(
+            ReportVersion.report_id == report.id,
+            ReportVersion.file_fingerprint == fingerprint,
         )
-        or 0
-    ) + 1
-    version = ReportVersion(
-        report_id=report.id,
-        version_number=version_number,
-        original_name=filename,
-        source_uri=source_uri,
-        file_fingerprint=fingerprint,
-        media_type=_media_type(filename),
-        file_size=len(content),
-        parser_version=REPORT_PARSER_VERSION,
-        pipeline_version=PIPELINE_VERSION,
-        model_version=effective_model_version,
-        prompt_version=options.prompt_version,
-        lexicon_version=options.lexicon_version,
-        ontology_version=options.ontology_version,
-        parse_metadata={
-            "extraction_rules": {
-                "source": options.rule_source,
-                "profile_id": options.rule_profile_id,
-                "version": options.rule_version,
-                "checksum": options.rule_checksum,
-            }
-        },
+        .order_by(ReportVersion.version_number.desc())
+        .limit(1)
     )
-    db.add(version)
-    db.flush()
+    created_version = version is None
+    if version is None:
+        version_number = (
+            db.scalar(
+                select(ReportVersion.version_number)
+                .where(ReportVersion.report_id == report.id)
+                .order_by(ReportVersion.version_number.desc())
+                .limit(1)
+            )
+            or 0
+        ) + 1
+        version = ReportVersion(
+            report_id=report.id,
+            version_number=version_number,
+            original_name=filename,
+            source_uri=source_uri,
+            file_fingerprint=fingerprint,
+            media_type=_media_type(filename),
+            file_size=len(content),
+            parser_version=REPORT_PARSER_VERSION,
+            pipeline_version=PIPELINE_VERSION,
+            model_version=effective_model_version,
+            prompt_version=options.prompt_version,
+            lexicon_version=options.lexicon_version,
+            ontology_version=options.ontology_version,
+            status="queued",
+            parse_metadata={
+                "extraction_rules": {
+                    "source": options.rule_source,
+                    "profile_id": options.rule_profile_id,
+                    "version": options.rule_version,
+                    "checksum": options.rule_checksum,
+                },
+                "report_metadata": {
+                    "title": options.title.strip() or Path(filename).stem,
+                    "report_type": options.report_type,
+                    "issuer": options.issuer,
+                    "receiver": options.receiver,
+                    "issued_at": (
+                        options.issued_at.isoformat()
+                        if options.issued_at is not None
+                        else ""
+                    ),
+                    "received_at": (
+                        options.received_at.isoformat()
+                        if options.received_at is not None
+                        else ""
+                    ),
+                    "classification": options.classification,
+                    "security_scope": options.security_scope,
+                },
+            },
+        )
+        db.add(version)
+        db.flush()
+    _remember_report_source_alias(version, filename)
     run = ExtractionRun(
         space_id=space_id,
         report_id=report.id,
@@ -698,15 +884,20 @@ def create_report_run(
         "报文实体和关系白名单版本",
     )
     db.flush()
-    stored_uri = storage.save_bytes(
-        "report-graph",
-        report.id,
-        f"v{version.version_number}-{Path(filename).name}",
-        content,
-    )
-    version.source_uri = stored_uri
-    report.source_uri = stored_uri
-    report.current_version_id = version.id
+    if created_version:
+        stored_uri = storage.save_bytes(
+            "report-graph",
+            report.id,
+            f"v{version.version_number}-{Path(filename).name}",
+            content,
+        )
+        version.source_uri = stored_uri
+    else:
+        stored_uri = version.source_uri
+    if not report.current_version_id:
+        report.current_version_id = version.id
+    if not report.source_uri:
+        report.source_uri = stored_uri
     audit(
         db,
         space_id=space_id,
@@ -718,6 +909,7 @@ def create_report_run(
             "filename": filename,
             "fingerprint": fingerprint,
             "report_version_id": version.id,
+            "report_version_number": version.version_number,
             "extraction_run_id": run.id,
         },
     )
@@ -742,6 +934,334 @@ def _set_stage(
     run.stage_status = stages
 
 
+def _apply_report_version_metadata(
+    report: Report,
+    version: ReportVersion,
+) -> None:
+    metadata = dict((version.parse_metadata or {}).get("report_metadata") or {})
+    report.title = str(metadata.get("title") or report.title)
+    report.report_type = str(metadata.get("report_type") or report.report_type)
+    report.issuer = str(metadata.get("issuer") or "")
+    report.receiver = str(metadata.get("receiver") or "")
+    issued_at = str(metadata.get("issued_at") or "")
+    received_at = str(metadata.get("received_at") or "")
+    if issued_at:
+        report.issued_at = datetime.fromisoformat(issued_at)
+    if received_at:
+        report.received_at = datetime.fromisoformat(received_at)
+    report.classification = str(
+        metadata.get("classification") or report.classification
+    )
+    report.security_scope = str(
+        metadata.get("security_scope") or report.security_scope
+    )
+
+
+def _activate_report_version(
+    db: Session,
+    *,
+    report: Report,
+    version: ReportVersion,
+    run: ExtractionRun,
+) -> None:
+    _apply_report_version_metadata(report, version)
+    report.source_uri = version.source_uri
+    report.file_fingerprint = version.file_fingerprint
+    report.media_type = version.media_type
+    report.extraction_model = run.model_version
+    report.extraction_version = run.pipeline_version
+    report.prompt_version = run.prompt_version
+    report.lexicon_version = run.lexicon_version
+    report.ontology_version = run.ontology_version
+    report.current_version_id = version.id
+    now = utc_now()
+    for item in db.scalars(
+        select(ReportVersion).where(ReportVersion.report_id == report.id)
+    ).all():
+        if item.id == version.id:
+            item.status = "active"
+        elif item.status in {"active", "superseded", "ready"}:
+            item.status = "superseded"
+    version.status = "active"
+    version.activated_at = now
+
+
+def _retire_previous_report_version_facts(
+    db: Session,
+    *,
+    space_id: str,
+    report: Report,
+    current_version_id: str,
+    projection_version: str,
+) -> None:
+    previous_versions = list(
+        db.scalars(
+            select(ReportVersion).where(
+                ReportVersion.report_id == report.id,
+                ReportVersion.id != current_version_id,
+            )
+        ).all()
+    )
+    previous_version_ids = {item.id for item in previous_versions}
+    if not previous_version_ids:
+        return
+    previous_evidence_ids = set(
+        db.scalars(
+            select(Evidence.id)
+            .join(ReportChunk, ReportChunk.id == Evidence.chunk_id)
+            .where(
+                Evidence.report_id == report.id,
+                ReportChunk.report_version_id.in_(previous_version_ids),
+            )
+        ).all()
+    )
+    previous_relation_mention_ids = set(
+        db.scalars(
+            select(RelationMention.id)
+            .join(ReportChunk, ReportChunk.id == RelationMention.chunk_id)
+            .where(
+                RelationMention.report_id == report.id,
+                ReportChunk.report_version_id.in_(previous_version_ids),
+            )
+        ).all()
+    )
+    assertions = list(
+        db.scalars(
+            select(Assertion).where(
+                Assertion.space_id == space_id,
+                Assertion.graph_id == report.graph_id,
+                Assertion.report_version_id.in_(previous_version_ids),
+                Assertion.deleted_at.is_(None),
+            )
+        ).all()
+    )
+    if assertions and previous_evidence_ids:
+        db.execute(
+            delete(AssertionEvidence).where(
+                AssertionEvidence.assertion_id.in_(
+                    [item.id for item in assertions]
+                ),
+                AssertionEvidence.evidence_id.in_(previous_evidence_ids),
+            )
+        )
+    if assertions and previous_relation_mention_ids:
+        db.execute(
+            delete(AssertionRelationMention).where(
+                AssertionRelationMention.assertion_id.in_(
+                    [item.id for item in assertions]
+                ),
+                AssertionRelationMention.relation_mention_id.in_(
+                    previous_relation_mention_ids
+                ),
+            )
+        )
+    for assertion in assertions:
+        remaining_evidence_count = int(
+            db.scalar(
+                select(func.count(AssertionEvidence.evidence_id)).where(
+                    AssertionEvidence.assertion_id == assertion.id
+                )
+            )
+            or 0
+        )
+        if remaining_evidence_count == 0:
+            assertion.status = "withdrawn"
+            assertion.superseded_at = utc_now()
+            assertion.version += 1
+            assertion.graph_sync_status = "pending"
+            _queue_delete(
+                db,
+                space_id=space_id,
+                graph_id=report.graph_id,
+                aggregate_type="assertion",
+                aggregate_id=assertion.id,
+                version=assertion.version,
+                projection_version=projection_version,
+            )
+            record_fact_revision(
+                db,
+                target=assertion,
+                change_type="withdraw",
+                changed_fields=("status", "superseded_at"),
+                changed_by="system:report-version",
+                change_reason="文档新版本不再包含该关系",
+            )
+            continue
+        remaining_relations = list(
+            db.scalars(
+                select(RelationMention)
+                .join(
+                    AssertionRelationMention,
+                    AssertionRelationMention.relation_mention_id
+                    == RelationMention.id,
+                )
+                .where(AssertionRelationMention.assertion_id == assertion.id)
+            ).all()
+        )
+        assertion.evidence_count = remaining_evidence_count
+        assertion.support_count = sum(
+            1 for item in remaining_relations if item.modality != "denied"
+        )
+        assertion.contradict_count = sum(
+            1 for item in remaining_relations if item.modality == "denied"
+        )
+        assertion.version += 1
+        assertion.graph_sync_status = "pending"
+        if assertion.status == "published":
+            _queue_assertion(
+                db,
+                assertion,
+                space_id=space_id,
+                projection_version=projection_version,
+            )
+
+    old_event_ids = set(
+        db.scalars(
+            select(FactRevision.target_id).where(
+                FactRevision.space_id == space_id,
+                FactRevision.target_type == "event",
+                FactRevision.report_version_id.in_(previous_version_ids),
+            )
+        ).all()
+    )
+    for event_id in old_event_ids:
+        event = db.get(ReportEvent, event_id)
+        if event is None or event.deleted_at is not None:
+            continue
+        still_used = int(
+            db.scalar(
+                select(func.count(Assertion.id)).where(
+                    Assertion.event_id == event.id,
+                    Assertion.deleted_at.is_(None),
+                    Assertion.status.notin_(("withdrawn", "rejected")),
+                )
+            )
+            or 0
+        )
+        other_sources = int(
+            db.scalar(
+                select(func.count(FactRevision.id)).where(
+                    FactRevision.space_id == space_id,
+                    FactRevision.target_type == "event",
+                    FactRevision.target_id == event.id,
+                    FactRevision.report_version_id.notin_(previous_version_ids),
+                )
+            )
+            or 0
+        )
+        if still_used or other_sources:
+            continue
+        event.status = "superseded"
+        event.superseded_at = utc_now()
+        event.version += 1
+        _queue_delete(
+            db,
+            space_id=space_id,
+            graph_id=report.graph_id,
+            aggregate_type="event",
+            aggregate_id=event.id,
+            version=event.version,
+            projection_version=projection_version,
+        )
+        record_fact_revision(
+            db,
+            target=event,
+            change_type="supersede",
+            changed_fields=("status", "superseded_at"),
+            changed_by="system:report-version",
+            change_reason="文档新版本不再包含该事件",
+            report_version_id=current_version_id,
+        )
+
+
+def _report_version_has_newer_inflight(
+    db: Session,
+    *,
+    report_id: str,
+    version_number: int,
+) -> bool:
+    return bool(
+        db.scalar(
+            select(func.count(ReportVersion.id)).where(
+                ReportVersion.report_id == report_id,
+                ReportVersion.version_number > version_number,
+                ReportVersion.status.in_(("queued", "running")),
+            )
+        )
+        or 0
+    )
+
+
+def _promote_report_version(
+    db: Session,
+    *,
+    space_id: str,
+    report: Report,
+    version: ReportVersion,
+    run: ExtractionRun,
+) -> None:
+    previous_version_id = report.current_version_id
+    if previous_version_id != version.id:
+        _retire_previous_report_version_facts(
+            db,
+            space_id=space_id,
+            report=report,
+            current_version_id=version.id,
+            projection_version=current_projection_version(
+                db,
+                space_id=space_id,
+                graph_id=report.graph_id,
+            ),
+        )
+    _activate_report_version(
+        db,
+        report=report,
+        version=version,
+        run=run,
+    )
+    report.parse_status = (
+        "warning" if run.status == "success_with_warnings" else "success"
+    )
+    report.parse_error = ""
+
+
+def _activate_latest_successful_version(
+    db: Session,
+    *,
+    space_id: str,
+    report: Report,
+) -> None:
+    versions = list(
+        db.scalars(
+            select(ReportVersion)
+            .where(ReportVersion.report_id == report.id)
+            .order_by(ReportVersion.version_number.desc())
+        ).all()
+    )
+    for version in versions:
+        latest_run = db.scalar(
+            select(ExtractionRun)
+            .where(
+                ExtractionRun.report_id == report.id,
+                ExtractionRun.report_version_id == version.id,
+            )
+            .order_by(ExtractionRun.created_at.desc())
+            .limit(1)
+        )
+        if latest_run is not None and (
+            version.status in {"active", "ready"}
+            or latest_run.status in {"success", "success_with_warnings"}
+        ):
+            _promote_report_version(
+                db,
+                space_id=space_id,
+                report=report,
+                version=version,
+                run=latest_run,
+            )
+            return
+
+
 def process_extraction_run(
     db: Session,
     *,
@@ -764,6 +1284,9 @@ def process_extraction_run(
         raise ExtractionCancelled("抽取已按请求取消")
 
     timezone = run.timezone or timezone
+    prior_current_version_id = report.current_version_id
+    if prior_current_version_id != version.id:
+        version.status = "running"
     run.status = "running"
     run.started_at = run.started_at or utc_now()
     run.error_message = ""
@@ -774,6 +1297,7 @@ def process_extraction_run(
     db.commit()
 
     try:
+        _apply_report_version_metadata(report, version)
         content = storage.read_bytes(version.source_uri)
         filename = version.original_name or Path(version.source_uri).name
         parsed = DOCUMENT_CACHE.get_or_create(
@@ -894,6 +1418,27 @@ def process_extraction_run(
         run.error_message = ""
         run.finished_at = utc_now()
         _set_stage(run, "verify", "success", counts=counts)
+        if prior_current_version_id == version.id:
+            _activate_report_version(
+                db,
+                report=report,
+                version=version,
+                run=run,
+            )
+        elif _report_version_has_newer_inflight(
+            db,
+            report_id=report.id,
+            version_number=version.version_number,
+        ):
+            version.status = "ready"
+        else:
+            _promote_report_version(
+                db,
+                space_id=space_id,
+                report=report,
+                version=version,
+                run=run,
+            )
         audit(
             db,
             space_id=space_id,
@@ -917,9 +1462,21 @@ def process_extraction_run(
         run.status = terminal_status
         run.error_message = f"{error.code}: {error}"
         run.finished_at = utc_now()
+        if report.current_version_id != version.id:
+            version.status = terminal_status
         report.parse_status = terminal_status
         report.parse_error = run.error_message
         _set_stage(run, run.current_stage or "parse", "failed", error=run.error_message)
+        if not _report_version_has_newer_inflight(
+            db,
+            report_id=report.id,
+            version_number=version.version_number,
+        ):
+            _activate_latest_successful_version(
+                db,
+                space_id=space_id,
+                report=report,
+            )
         db.commit()
         return ReportRunResult(report, run, False, {})
     except ExtractionCancelled:
@@ -931,6 +1488,8 @@ def process_extraction_run(
         run.status = "cancelled"
         run.error_message = "抽取已按请求取消，可重新排队完整执行"
         run.finished_at = utc_now()
+        if report.current_version_id != version.id:
+            version.status = "cancelled"
         report.parse_status = "cancelled"
         report.parse_error = run.error_message
         _set_stage(
@@ -941,6 +1500,16 @@ def process_extraction_run(
             execution_mode="full_restart",
             checkpoint_resume=False,
         )
+        if not _report_version_has_newer_inflight(
+            db,
+            report_id=report.id,
+            version_number=version.version_number,
+        ):
+            _activate_latest_successful_version(
+                db,
+                space_id=space_id,
+                report=report,
+            )
         db.commit()
         return ReportRunResult(report, run, False, {})
     except Exception as error:
@@ -952,11 +1521,23 @@ def process_extraction_run(
         run.status = "failed"
         run.error_message = f"{type(error).__name__}: {error}"
         run.finished_at = utc_now()
+        if report.current_version_id != version.id:
+            version.status = "failed"
         report.parse_status = "failed"
         report.parse_error = run.error_message
         _set_stage(
             run, run.current_stage or "persist", "failed", error=run.error_message
         )
+        if not _report_version_has_newer_inflight(
+            db,
+            report_id=report.id,
+            version_number=version.version_number,
+        ):
+            _activate_latest_successful_version(
+                db,
+                space_id=space_id,
+                report=report,
+            )
         db.commit()
         return ReportRunResult(report, run, False, {})
 
@@ -1076,6 +1657,9 @@ def recover_interrupted_extraction_runs(db: Session) -> int:
         run.error_message = message
         report = db.get(Report, run.report_id)
         if report is not None:
+            version = db.get(ReportVersion, run.report_version_id)
+            if version is not None and report.current_version_id != version.id:
+                version.status = "failed"
             report.parse_status = "failed"
             report.parse_error = message
     db.commit()
@@ -1100,6 +1684,12 @@ def _persist_extraction(
         space_id=space_id,
         graph_id=report.graph_id,
     )
+    report_version_owners = {
+        item.id: item.report_id
+        for item in db.scalars(
+            select(ReportVersion).where(ReportVersion.report_id == report.id)
+        ).all()
+    }
     rule_profile = (run.stage_status or {}).get("rule_profile") or {}
     extraction_warnings: list[dict[str, Any]] = []
     extraction_warnings.extend(
@@ -1885,6 +2475,16 @@ def _persist_extraction(
                 )
                 assertion_count += 1
             else:
+                if (
+                    report_version_owners.get(assertion.report_version_id)
+                    == report.id
+                    and assertion.report_version_id != version.id
+                ):
+                    assertion.report_version_id = version.id
+                    assertion.extraction_run_id = run.id
+                    assertion.superseded_at = None
+                    if status == "published":
+                        assertion.status = "published"
                 assertion.evidence_count += 1
                 if relation.modality == "denied" or relation.source_stance == "denied":
                     assertion.contradict_count += 1

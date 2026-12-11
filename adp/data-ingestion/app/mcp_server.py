@@ -985,6 +985,8 @@ def get_report_graph_report(report_id: str) -> dict[str, Any]:
 def ingest_report_file(
     file_path: str,
     title: str = "",
+    document_key: str = "",
+    target_report_id: str = "",
     report_type: str = "report",
     issuer: str = "",
     receiver: str = "",
@@ -1023,6 +1025,8 @@ def ingest_report_file(
         },
         data={
             "title": title,
+            "document_key": document_key,
+            "target_report_id": target_report_id,
             "report_type": report_type,
             "issuer": issuer,
             "receiver": receiver,

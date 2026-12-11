@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -23,6 +24,7 @@ from sqlalchemy.orm import sessionmaker
 from starlette.testclient import TestClient
 
 from app.database import get_db
+from app.data_asset_batch_service import create_no_agent_report_run
 from app.models import Base
 from app.models import utc_now
 from app.report_graph import models as _report_graph_models  # noqa: F401
@@ -183,6 +185,7 @@ class ReportGraphTest(unittest.TestCase):
         content: bytes = SAMPLE_TEXT,
         title: str = "东海方向情况通报",
         graph_id: str = "default",
+        filename: str = "report.txt",
     ):
         def save_bytes(_kind, _run_id, _filename, content):
             uri = f"memory://{len(self.storage_values) + 1}"
@@ -200,7 +203,7 @@ class ReportGraphTest(unittest.TestCase):
             created = create_report_run(
                 self.db,
                 space_id=SPACE_ID,
-                filename="report.txt",
+                filename=filename,
                 content=content,
                 options=ReportIngestOptions(
                     title=title,
@@ -824,6 +827,7 @@ class ReportGraphTest(unittest.TestCase):
         second = self.ingest(
             content=SAMPLE_TEXT + "另有补给舰向东南方向移动。".encode("utf-8"),
             title="东海方向续报",
+            filename="independent-report.txt",
         )
         app = FastAPI()
 
@@ -2305,6 +2309,7 @@ class ReportGraphTest(unittest.TestCase):
         second = self.ingest(
             content=SAMPLE_TEXT + "第二份报文补充。".encode("utf-8"),
             title="第二份报文",
+            filename="independent-event-report.txt",
         )
         first_assertion = self.db.scalar(
             select(Assertion).where(
@@ -2949,6 +2954,363 @@ class ReportGraphTest(unittest.TestCase):
             )
         self.assertTrue(reused.reused)
         self.assertEqual(reused.run.id, first.run.id)
+
+    def test_same_filename_changed_content_creates_next_document_version(
+        self,
+    ) -> None:
+        first = self.ingest()
+        changed_text = (
+            "2026年12月3日凌晨，东海舰队下辖第3驱逐舰支队，驻泊在宁波基地。"
+            "张三于2026年12月3日调往北部战区。"
+        ).encode("utf-8")
+
+        changed = self.ingest(content=changed_text)
+
+        versions = list(
+            self.db.scalars(
+                select(ReportVersion)
+                .where(ReportVersion.report_id == first.report.id)
+                .order_by(ReportVersion.version_number.asc())
+            ).all()
+        )
+        self.assertEqual(changed.report.id, first.report.id)
+        self.assertEqual([item.version_number for item in versions], [1, 2])
+        self.assertEqual(changed.report.current_version_id, versions[1].id)
+        self.assertEqual(versions[0].status, "superseded")
+        self.assertEqual(versions[1].status, "active")
+        detail = report_detail(
+            self.db,
+            space_id=SPACE_ID,
+            report_id=first.report.id,
+            viewer=VIEWER,
+        )
+        self.assertEqual(len(detail["versions"]), 2)
+        self.assertEqual(detail["version_changes"]["to_version_number"], 2)
+        self.assertTrue(detail["version_changes"]["added"])
+        self.assertTrue(detail["version_changes"]["removed"])
+
+    def test_explicit_document_key_links_renamed_changed_document(self) -> None:
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://{len(self.storage_values) + 1}"
+            self.storage_values[uri] = content
+            return uri
+
+        base_options = {
+            "title": "远海行动通报",
+            "issued_at": ANCHOR,
+            "classification": "secret",
+            "security_scope": "east",
+            "document_key": "operation-alpha-message",
+        }
+        with patch.object(storage, "save_bytes", side_effect=save_bytes):
+            first = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="report-v1.txt",
+                content=SAMPLE_TEXT,
+                options=ReportIngestOptions(**base_options),
+                viewer=VIEWER,
+            )
+            second = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="renamed-report-v2.txt",
+                content=(SAMPLE_TEXT + "补充：新增海上补给关系。".encode("utf-8")),
+                options=ReportIngestOptions(**base_options),
+                viewer=VIEWER,
+            )
+
+        versions = list(
+            self.db.scalars(
+                select(ReportVersion)
+                .where(ReportVersion.report_id == first.report.id)
+                .order_by(ReportVersion.version_number.asc())
+            ).all()
+        )
+        self.assertEqual(second.report.id, first.report.id)
+        self.assertEqual([item.version_number for item in versions], [1, 2])
+        self.assertEqual(versions[1].original_name, "renamed-report-v2.txt")
+
+    def test_no_agent_same_filename_revision_shares_report_versions(self) -> None:
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://{len(self.storage_values) + 1}"
+            self.storage_values[uri] = content
+            return uri
+
+        with patch.object(storage, "save_bytes", side_effect=save_bytes):
+            first = asyncio.run(
+                create_no_agent_report_run(
+                    self.db,
+                    space_id=SPACE_ID,
+                    graph_id="default",
+                    filename="no-agent-report.txt",
+                    content=SAMPLE_TEXT,
+                    viewer=VIEWER,
+                    batch_id="batch-1",
+                    batch_index=1,
+                    batch_size=1,
+                )
+            )
+            second = asyncio.run(
+                create_no_agent_report_run(
+                    self.db,
+                    space_id=SPACE_ID,
+                    graph_id="default",
+                    filename="no-agent-report.txt",
+                    content=(
+                        SAMPLE_TEXT + "第二版新增核对结果。".encode("utf-8")
+                    ),
+                    viewer=VIEWER,
+                    batch_id="batch-2",
+                    batch_index=1,
+                    batch_size=1,
+                )
+            )
+        self.assertEqual(second.report.id, first.report.id)
+        self.assertEqual(
+            self.db.scalar(
+                select(func.count(ReportVersion.id)).where(
+                    ReportVersion.report_id == first.report.id
+                )
+            ),
+            2,
+        )
+
+    def test_failed_new_document_version_keeps_previous_current_version(
+        self,
+    ) -> None:
+        first = self.ingest()
+        first_version_id = first.report.current_version_id
+        changed_text = (
+            "2026年12月3日凌晨，东海舰队下辖第3驱逐舰支队，驻泊在宁波基地。"
+            "张三于2026年12月3日调往北部战区。"
+        ).encode("utf-8")
+
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://{len(self.storage_values) + 1}"
+            self.storage_values[uri] = content
+            return uri
+
+        with patch.object(storage, "save_bytes", side_effect=save_bytes):
+            pending = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="report.txt",
+                content=changed_text,
+                options=ReportIngestOptions(
+                    title="失败的新版本",
+                    issued_at=ANCHOR,
+                    received_at=ANCHOR,
+                    classification="secret",
+                    security_scope="east",
+                ),
+                viewer=VIEWER,
+            )
+        self.assertEqual(pending.report.current_version_id, first_version_id)
+        with (
+            patch.object(
+                storage,
+                "read_bytes",
+                side_effect=lambda uri: self.storage_values[uri],
+            ),
+            patch(
+                "app.report_graph.service.parse_report_file",
+                side_effect=RuntimeError("模拟新版本解析失败"),
+            ),
+        ):
+            failed = process_extraction_run(
+                self.db,
+                run_id=pending.run.id,
+                space_id=SPACE_ID,
+            )
+        self.assertEqual(failed.run.status, "failed")
+        self.assertEqual(failed.report.current_version_id, first_version_id)
+        self.assertEqual(
+            self.db.get(ReportVersion, pending.run.report_version_id).status,
+            "failed",
+        )
+
+    def test_rule_change_adds_extraction_run_without_document_version(
+        self,
+    ) -> None:
+        first = self.ingest()
+        first_version_id = self.db.scalar(
+            select(ReportVersion.id).where(
+                ReportVersion.report_id == first.report.id
+            )
+        )
+
+        with (
+            patch.object(storage, "save_bytes") as save_bytes,
+            patch.object(storage, "read_bytes") as read_bytes,
+        ):
+            second = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="report.txt",
+                content=SAMPLE_TEXT,
+                options=ReportIngestOptions(
+                    title="另一规则抽取",
+                    issued_at=ANCHOR,
+                    received_at=ANCHOR,
+                    classification="secret",
+                    security_scope="east",
+                    extraction_mode="rules",
+                    rule_source="user",
+                    rule_version="user-rule-v2",
+                    rule_checksum="a" * 64,
+                ),
+                viewer=VIEWER,
+            )
+            save_bytes.assert_not_called()
+            read_bytes.assert_not_called()
+
+        self.assertEqual(second.report.id, first.report.id)
+        self.assertEqual(second.run.report_version_id, first_version_id)
+        self.assertEqual(
+            self.db.scalar(
+                select(func.count(ReportVersion.id)).where(
+                    ReportVersion.report_id == first.report.id
+                )
+            ),
+            1,
+        )
+        self.assertEqual(
+            self.db.scalar(
+                select(func.count(ExtractionRun.id)).where(
+                    ExtractionRun.report_id == first.report.id
+                )
+            ),
+            2,
+        )
+
+    def test_newer_pending_version_prevents_older_activation(self) -> None:
+        first = self.ingest()
+        first_version_id = first.report.current_version_id
+
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://{len(self.storage_values) + 1}"
+            self.storage_values[uri] = content
+            return uri
+
+        options = ReportIngestOptions(
+            title="并发版本",
+            issued_at=ANCHOR,
+            received_at=ANCHOR,
+            classification="secret",
+            security_scope="east",
+        )
+        with patch.object(storage, "save_bytes", side_effect=save_bytes):
+            second = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="report.txt",
+                content=(SAMPLE_TEXT + "第二版。".encode("utf-8")),
+                options=options,
+                viewer=VIEWER,
+            )
+            third = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="report.txt",
+                content=(SAMPLE_TEXT + "第三版。".encode("utf-8")),
+                options=options,
+                viewer=VIEWER,
+            )
+        with patch.object(
+            storage,
+            "read_bytes",
+            side_effect=lambda uri: self.storage_values[uri],
+        ):
+            processed_second = process_extraction_run(
+                self.db,
+                run_id=second.run.id,
+                space_id=SPACE_ID,
+            )
+        self.assertEqual(
+            processed_second.report.current_version_id,
+            first_version_id,
+        )
+        self.assertEqual(
+            self.db.get(ReportVersion, second.run.report_version_id).status,
+            "ready",
+        )
+        with patch.object(
+            storage,
+            "read_bytes",
+            side_effect=lambda uri: self.storage_values[uri],
+        ):
+            processed_third = process_extraction_run(
+                self.db,
+                run_id=third.run.id,
+                space_id=SPACE_ID,
+            )
+        self.assertEqual(
+            processed_third.report.current_version_id,
+            third.run.report_version_id,
+        )
+        self.assertEqual(
+            self.db.get(ReportVersion, first_version_id).status,
+            "superseded",
+        )
+        self.assertEqual(
+            self.db.get(ReportVersion, second.run.report_version_id).status,
+            "superseded",
+        )
+
+    def test_new_document_version_retires_removed_relations(self) -> None:
+        first = self.ingest()
+        first_version_id = first.report.current_version_id
+        first_assertions = list(
+            self.db.scalars(
+                select(Assertion).where(
+                    Assertion.report_version_id == first_version_id
+                )
+            ).all()
+        )
+        self.assertTrue(first_assertions)
+        changed_text = (
+            "2026年12月3日凌晨，东海舰队下辖第3驱逐舰支队，驻泊在宁波基地。"
+        ).encode("utf-8")
+
+        changed = self.ingest(content=changed_text)
+
+        changed_version_id = changed.report.current_version_id
+        self.assertNotEqual(changed_version_id, first_version_id)
+        retired = list(
+            self.db.scalars(
+                select(Assertion).where(
+                    Assertion.id.in_([item.id for item in first_assertions])
+                )
+            ).all()
+        )
+        self.assertTrue(
+            any(
+                item.status == "withdrawn" and item.superseded_at is not None
+                for item in retired
+            )
+        )
+        self.assertTrue(
+            self.db.scalar(
+                select(func.count(GraphOutbox.id)).where(
+                    GraphOutbox.aggregate_type == "assertion",
+                    GraphOutbox.operation == "delete",
+                    GraphOutbox.aggregate_id.in_(
+                        [item.id for item in retired]
+                    ),
+                )
+            )
+        )
+        detail = report_detail(
+            self.db,
+            space_id=SPACE_ID,
+            report_id=first.report.id,
+            viewer=VIEWER,
+        )
+        self.assertTrue(detail["version_changes"]["removed"])
+        self.assertFalse(
+            any("调往东海舰队" in item["title"] for item in detail["events"])
+        )
 
     def test_same_input_reuses_active_extraction_without_duplicate_insert(self) -> None:
         def save_bytes(_kind, _run_id, _filename, content):

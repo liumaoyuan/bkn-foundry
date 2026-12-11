@@ -166,6 +166,8 @@ class ReportIngestOptions(BaseModel):
 
     title: str = Field(default="", max_length=500)
     graph_id: str = Field(default="default", min_length=1, max_length=32)
+    document_key: str = Field(default="", max_length=200)
+    target_report_id: str = Field(default="", max_length=32)
     report_type: str = Field(default="report", max_length=64)
     issuer: str = Field(default="", max_length=255)
     receiver: str = Field(default="", max_length=255)

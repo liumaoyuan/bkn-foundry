@@ -106,6 +106,7 @@ class Dataset(Base):
     physical_table: Mapped[str] = mapped_column(String(80), default="")
     partition_mode: Mapped[str] = mapped_column(String(24), default="")
     record_count: Mapped[int] = mapped_column(Integer, default=0)
+    current_run_id: Mapped[str] = mapped_column(String(32), default="", index=True)
     last_ingested_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(),
@@ -370,6 +371,9 @@ class IngestionRun(Base):
     file_size: Mapped[int] = mapped_column(BigInteger, default=0)
     fingerprint: Mapped[str] = mapped_column(String(64), default="", index=True)
     dedupe_fingerprint: Mapped[str] = mapped_column(String(64), default="", index=True)
+    version_number: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    is_current: Mapped[bool] = mapped_column(default=False, index=True)
+    activated_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     source_path: Mapped[str] = mapped_column(Text, default="")
     artifact_path: Mapped[str] = mapped_column(Text, default="")
     fetched_count: Mapped[int] = mapped_column(Integer, default=0)

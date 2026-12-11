@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS report_graph_report (
   space_id VARCHAR(64) NOT NULL,
   graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
   current_version_id VARCHAR(32) NOT NULL,
+  document_key VARCHAR(64) NOT NULL DEFAULT '',
   title VARCHAR(500) NOT NULL,
   report_type VARCHAR(64) NOT NULL,
   issuer VARCHAR(255) NOT NULL,
@@ -119,6 +120,8 @@ CREATE TABLE IF NOT EXISTS report_graph_report_version (
   prompt_version VARCHAR(120) NOT NULL,
   lexicon_version VARCHAR(120) NOT NULL,
   ontology_version VARCHAR(120) NOT NULL,
+  status VARCHAR(24) NOT NULL DEFAULT 'active',
+  activated_at DATETIME NULL,
   parse_metadata JSON NOT NULL,
   parse_warnings JSON NOT NULL,
   created_at DATETIME NOT NULL,
@@ -865,6 +868,12 @@ CREATE INDEX IF NOT EXISTS ix_report_graph_collection_space_status
 
 CREATE INDEX IF NOT EXISTS ix_report_graph_report_graph_id
   ON report_graph_report (graph_id);
+
+CREATE INDEX IF NOT EXISTS ix_report_graph_report_document_key
+  ON report_graph_report (space_id, graph_id, owner_subject, document_key);
+
+CREATE INDEX IF NOT EXISTS ix_report_graph_report_version_status
+  ON report_graph_report_version (report_id, status);
 CREATE INDEX IF NOT EXISTS ix_report_graph_run_space_status
   ON report_graph_extraction_run (space_id, status);
 CREATE INDEX IF NOT EXISTS ix_report_graph_chunk_hash

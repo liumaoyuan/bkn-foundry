@@ -473,6 +473,94 @@ class IngestionServiceTest(unittest.TestCase):
         finally:
             db.close()
 
+    def test_dataset_versions_activate_only_for_changed_content(self) -> None:
+        db = SessionLocal()
+        try:
+            suffix = str(time_ns())
+            dataset = Dataset(
+                name=f"Versioned dataset {suffix}",
+                slug=f"versioned-dataset-{suffix}",
+                description="",
+                data_type="tabular",
+                target_table="versioned_dataset",
+                storage_mode="shared",
+            )
+            db.add(dataset)
+            db.commit()
+            db.refresh(dataset)
+            first = create_ingestion_run(
+                db,
+                filename="same-name.csv",
+                content=b"id,name\n1,alpha\n",
+                dataset_id=dataset.id,
+                template_code="tabular_standard",
+            )
+            run_pipeline(first.id, "default")
+            second = create_ingestion_run(
+                db,
+                filename="same-name.csv",
+                content=b"id,name\n1,alpha\n2,beta\n",
+                dataset_id=dataset.id,
+                template_code="tabular_standard",
+            )
+            run_pipeline(second.id, "default")
+            db.expire_all()
+            dataset = db.get(Dataset, dataset.id)
+            first = db.get(IngestionRun, first.id)
+            second = db.get(IngestionRun, second.id)
+            self.assertEqual(first.version_number, 1)
+            self.assertFalse(first.is_current)
+            self.assertEqual(second.version_number, 2)
+            self.assertTrue(second.is_current)
+            self.assertEqual(dataset.current_run_id, second.id)
+            self.assertEqual(
+                db.scalar(
+                    select(func.count(IngestionRun.id)).where(
+                        IngestionRun.dataset_id == dataset.id,
+                        IngestionRun.version_number > 0,
+                    )
+                ),
+                2,
+            )
+        finally:
+            db.close()
+
+    def test_same_content_from_different_filename_and_source_is_duplicate(self) -> None:
+        db = SessionLocal()
+        try:
+            suffix = str(time_ns())
+            dataset = Dataset(
+                name=f"Cross-name duplicate {suffix}",
+                slug=f"cross-name-duplicate-{suffix}",
+                description="",
+                data_type="tabular",
+                target_table="cross_name_duplicate",
+                storage_mode="shared",
+            )
+            db.add(dataset)
+            db.commit()
+            db.refresh(dataset)
+            content = b"id,name\n1,alpha\n"
+            first = create_ingestion_run(
+                db,
+                filename="first-name.csv",
+                content=content,
+                dataset_id=dataset.id,
+                template_code="tabular_standard",
+                source_object="source-a",
+            )
+            run_pipeline(first.id, "default")
+            duplicate = find_duplicate_ingestion_run(
+                db,
+                dataset_id=dataset.id,
+                fingerprint=content_fingerprint(content),
+                source_object="source-b",
+            )
+            self.assertIsNotNone(duplicate)
+            self.assertEqual(duplicate.id, first.id)
+        finally:
+            db.close()
+
     def test_duplicate_rows_inside_one_file_are_skipped_atomically(self) -> None:
         db = SessionLocal()
         try:

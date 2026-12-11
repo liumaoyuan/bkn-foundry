@@ -126,6 +126,7 @@ class Report(Base, TimestampMixin):
         index=True,
     )
     current_version_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    document_key: Mapped[str] = mapped_column(String(64), default="", index=True)
     title: Mapped[str] = mapped_column(String(500), nullable=False)
     report_type: Mapped[str] = mapped_column(String(64), default="report", index=True)
     issuer: Mapped[str] = mapped_column(String(255), default="")
@@ -191,6 +192,8 @@ class ReportVersion(Base):
     prompt_version: Mapped[str] = mapped_column(String(120), default="")
     lexicon_version: Mapped[str] = mapped_column(String(120), default="")
     ontology_version: Mapped[str] = mapped_column(String(120), default="")
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    activated_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     parse_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     parse_warnings: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(

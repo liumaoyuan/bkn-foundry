@@ -5,12 +5,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from .database import load_pipeline_template
 from .file_inspector import inspect_file
-from .models import Dataset, IngestionRun, StageRun
+from .models import Dataset, IngestionRun, StageRun, utc_now
 from .storage import storage
 
 
@@ -106,10 +106,13 @@ def find_duplicate_ingestion_run(
     if not effective_fingerprint:
         return None
     fingerprint_match = IngestionRun.dedupe_fingerprint == effective_fingerprint
-    if not dedupe_fingerprint:
-        # A content-hash lookup intentionally ignores the parse plan. This
-        # keeps callers that only know the raw file hash working across both
-        # legacy runs and new header-aware runs.
+    normalized_fingerprint = fingerprint.strip()
+    if normalized_fingerprint:
+        fingerprint_match = or_(
+            fingerprint_match,
+            IngestionRun.fingerprint == normalized_fingerprint,
+        )
+    elif not dedupe_fingerprint:
         fingerprint_match = or_(
             fingerprint_match,
             IngestionRun.fingerprint == effective_fingerprint,
@@ -119,17 +122,82 @@ def find_duplicate_ingestion_run(
         fingerprint_match,
         IngestionRun.status.in_(["queued", "running", "success"]),
     )
-    if source_id is not None:
-        statement = statement.where(IngestionRun.source_id == source_id)
-    if source_object is not None:
-        statement = statement.where(
-            IngestionRun.source_object == source_object
-        )
     return db.scalar(
         statement
         .order_by(IngestionRun.created_at.desc())
         .limit(1)
     )
+
+
+def activate_dataset_version(
+    db: Session,
+    run: IngestionRun,
+) -> IngestionRun:
+    dataset = db.get(Dataset, run.dataset_id)
+    if dataset is None:
+        return run
+    if run.is_current and run.version_number > 0:
+        dataset.current_run_id = run.id
+        return run
+    next_version = int(
+        db.scalar(
+            select(func.max(IngestionRun.version_number)).where(
+                IngestionRun.dataset_id == run.dataset_id,
+                IngestionRun.version_number > 0,
+            )
+        )
+        or 0
+    ) + 1
+    db.query(IngestionRun).filter(
+        IngestionRun.dataset_id == run.dataset_id,
+        IngestionRun.is_current.is_(True),
+    ).update(
+        {
+            IngestionRun.is_current: False,
+        },
+        synchronize_session=False,
+    )
+    run.version_number = next_version
+    run.is_current = True
+    run.activated_at = utc_now()
+    dataset.current_run_id = run.id
+    return run
+
+
+def backfill_dataset_versions(db: Session) -> int:
+    changed = 0
+    datasets = list(db.scalars(select(Dataset)).all())
+    for dataset in datasets:
+        runs = list(
+            db.scalars(
+                select(IngestionRun)
+                .where(IngestionRun.dataset_id == dataset.id)
+                .order_by(IngestionRun.created_at.asc(), IngestionRun.id.asc())
+            ).all()
+        )
+        successful = [item for item in runs if item.status == "success"]
+        next_number = max(
+            (int(item.version_number or 0) for item in successful),
+            default=0,
+        )
+        for run in successful:
+            if int(run.version_number or 0) == 0:
+                next_number += 1
+                run.version_number = next_number
+                changed += 1
+        current = successful[-1] if successful else None
+        for run in runs:
+            expected = run.id == (current.id if current is not None else "")
+            if bool(run.is_current) != expected:
+                run.is_current = expected
+                changed += 1
+        expected_current_run_id = current.id if current is not None else ""
+        if dataset.current_run_id != expected_current_run_id:
+            dataset.current_run_id = expected_current_run_id
+            changed += 1
+    if changed:
+        db.commit()
+    return changed
 
 
 class IngestionValidationError(RuntimeError):

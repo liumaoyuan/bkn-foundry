@@ -615,6 +615,8 @@ async def ingest_report(
     file: Annotated[UploadFile, File()],
     title: Annotated[str, Form()] = "",
     graph_id: Annotated[str, Form()] = "",
+    document_key: Annotated[str, Form()] = "",
+    target_report_id: Annotated[str, Form()] = "",
     report_type: Annotated[str, Form()] = "report",
     issuer: Annotated[str, Form()] = "",
     receiver: Annotated[str, Form()] = "",
@@ -683,6 +685,8 @@ async def ingest_report(
     options = ReportIngestOptions(
         title=title,
         graph_id=target_graph_id,
+        document_key=document_key,
+        target_report_id=target_report_id,
         report_type=report_type,
         issuer=issuer,
         receiver=receiver,

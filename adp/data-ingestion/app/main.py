@@ -1981,7 +1981,7 @@ async def create_run(
     duplicate = find_duplicate_ingestion_run(
         db,
         dataset_id=dataset_id,
-        fingerprint="",
+        fingerprint=content_fingerprint(content),
         dedupe_fingerprint=dedupe_fingerprint,
     )
     if duplicate is not None:
