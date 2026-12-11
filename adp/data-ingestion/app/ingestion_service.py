@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 from typing import Any
+import unicodedata
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
@@ -136,6 +137,12 @@ def activate_dataset_version(
     dataset = db.get(Dataset, run.dataset_id)
     if dataset is None:
         return run
+    resource_key = run.resource_key.strip() or f"run:{run.id}"
+    member_key = run.member_key.strip() or dataset_file_member_key(
+        run.original_name
+    )
+    run.resource_key = resource_key
+    run.member_key = member_key
     if run.is_current and run.version_number > 0:
         dataset.current_run_id = run.id
         return run
@@ -143,6 +150,8 @@ def activate_dataset_version(
         db.scalar(
             select(func.max(IngestionRun.version_number)).where(
                 IngestionRun.dataset_id == run.dataset_id,
+                IngestionRun.resource_key == resource_key,
+                IngestionRun.member_key == member_key,
                 IngestionRun.version_number > 0,
             )
         )
@@ -150,6 +159,8 @@ def activate_dataset_version(
     ) + 1
     db.query(IngestionRun).filter(
         IngestionRun.dataset_id == run.dataset_id,
+        IngestionRun.resource_key == resource_key,
+        IngestionRun.member_key == member_key,
         IngestionRun.is_current.is_(True),
     ).update(
         {
@@ -164,6 +175,14 @@ def activate_dataset_version(
     return run
 
 
+def dataset_file_member_key(filename: str) -> str:
+    return (
+        unicodedata.normalize("NFKC", Path(filename or "unnamed").name)
+        .strip()
+        .casefold()
+    )
+
+
 def backfill_dataset_versions(db: Session) -> int:
     changed = 0
     datasets = list(db.scalars(select(Dataset)).all())
@@ -176,21 +195,34 @@ def backfill_dataset_versions(db: Session) -> int:
             ).all()
         )
         successful = [item for item in runs if item.status == "success"]
-        next_number = max(
-            (int(item.version_number or 0) for item in successful),
-            default=0,
-        )
+        grouped: dict[tuple[str, str], list[IngestionRun]] = {}
         for run in successful:
-            if int(run.version_number or 0) == 0:
-                next_number += 1
-                run.version_number = next_number
+            resource_key = run.resource_key.strip() or f"run:{run.id}"
+            member_key = run.member_key.strip() or dataset_file_member_key(
+                run.original_name
+            )
+            if run.resource_key != resource_key:
+                run.resource_key = resource_key
                 changed += 1
-        current = successful[-1] if successful else None
+            if run.member_key != member_key:
+                run.member_key = member_key
+                changed += 1
+            grouped.setdefault((resource_key, member_key), []).append(run)
+        current_ids: set[str] = set()
+        for group in grouped.values():
+            group.sort(key=lambda item: (item.created_at, item.id))
+            current = group[-1]
+            current_ids.add(current.id)
+            for version_number, run in enumerate(group, start=1):
+                if int(run.version_number or 0) != version_number:
+                    run.version_number = version_number
+                    changed += 1
         for run in runs:
-            expected = run.id == (current.id if current is not None else "")
+            expected = run.id in current_ids
             if bool(run.is_current) != expected:
                 run.is_current = expected
                 changed += 1
+        current = successful[-1] if successful else None
         expected_current_run_id = current.id if current is not None else ""
         if dataset.current_run_id != expected_current_run_id:
             dataset.current_run_id = expected_current_run_id
@@ -239,6 +271,8 @@ def create_ingestion_run(
     source_id: str | None = None,
     space_id: str = "default",
     source_object: str = "",
+    resource_key: str = "",
+    member_key: str = "",
     source_context: dict[str, Any] | None = None,
     inspection_override: dict[str, Any] | None = None,
     source_path_override: str = "",
@@ -292,6 +326,8 @@ def create_ingestion_run(
         fingerprint=fingerprint,
         dedupe_fingerprint=dedupe_fingerprint or fingerprint,
         source_object=source_object or safe_filename,
+        resource_key=resource_key.strip()[:160],
+        member_key=member_key.strip()[:160],
         source_context=source_context or {},
         file_type=inspection["file_type"],
         media_type=inspection["media_type"],

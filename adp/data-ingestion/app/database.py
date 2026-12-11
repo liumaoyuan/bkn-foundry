@@ -1657,6 +1657,8 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
             "extraction_status": "VARCHAR(24) NOT NULL DEFAULT ''",
             "quality_metadata": f"{json_type} NULL",
             "dedupe_fingerprint": "VARCHAR(64) NOT NULL DEFAULT ''",
+            "resource_key": "VARCHAR(160) NOT NULL DEFAULT ''",
+            "member_key": "VARCHAR(160) NOT NULL DEFAULT ''",
             "version_number": "INTEGER NOT NULL DEFAULT 0",
             "is_current": "BOOLEAN NOT NULL DEFAULT FALSE",
             "activated_at": "DATETIME NULL",
@@ -1709,6 +1711,13 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
                     text(
                         "CREATE INDEX ix_ingestion_runs_dataset_version "
                         "ON ingestion_runs (dataset_id, version_number)"
+                    )
+                )
+            if "ix_ingestion_runs_resource_member" not in index_names:
+                connection.execute(
+                    text(
+                        "CREATE INDEX ix_ingestion_runs_resource_member "
+                        "ON ingestion_runs (dataset_id, resource_key, member_key)"
                     )
                 )
         if "datasets" in tables:

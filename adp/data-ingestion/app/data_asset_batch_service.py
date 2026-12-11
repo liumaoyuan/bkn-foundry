@@ -50,6 +50,7 @@ async def create_no_agent_report_run(
     batch_index: int,
     batch_size: int,
     rule_profile_id: str = "",
+    target_report_id: str = "",
 ):
     rule_selection = resolve_no_agent_rule_profile(
         db,
@@ -59,6 +60,7 @@ async def create_no_agent_report_run(
     options = ReportIngestOptions(
         title=Path(filename).stem,
         graph_id=graph_id,
+        target_report_id=target_report_id,
         extraction_mode="rules",
         rule_profile_id=rule_selection.rule_profile_id,
         rule_source=rule_selection.source,

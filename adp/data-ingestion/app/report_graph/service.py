@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Any
-import unicodedata
+from uuid import uuid4
 
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
@@ -392,10 +392,6 @@ def report_document_key(
     security_scope: str,
     explicit_key: str = "",
 ) -> str:
-    normalized_name = unicodedata.normalize(
-        "NFKC",
-        Path(filename or "unnamed").name,
-    ).strip().casefold()
     return sha256(
         "\0".join(
             (
@@ -403,7 +399,7 @@ def report_document_key(
                 graph_id,
                 classification,
                 security_scope,
-                explicit_key.strip() or f"filename:{normalized_name}",
+                explicit_key.strip() or f"upload:{uuid4().hex}",
             )
         ).encode("utf-8")
     ).hexdigest()
@@ -444,18 +440,10 @@ def backfill_report_document_keys(db: Session) -> int:
             ).all()
         )
         if not report.document_key:
-            source_name = next(
-                (
-                    item.original_name
-                    for item in versions
-                    if item.id == report.current_version_id and item.original_name
-                ),
-                versions[0].original_name if versions else report.title,
-            )
             report.document_key = report_document_key(
                 owner_subject=report.owner_subject,
                 graph_id=report.graph_id,
-                filename=source_name,
+                filename=f"legacy-report:{report.id}",
                 classification=report.classification,
                 security_scope=report.security_scope,
             )

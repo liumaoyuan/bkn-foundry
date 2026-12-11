@@ -1930,6 +1930,8 @@ async def create_run(
     template_code: Annotated[str, Form()] = "tabular_standard",
     source_id: Annotated[str | None, Form()] = None,
     parse_plan: Annotated[str, Form()] = "",
+    resource_key: Annotated[str, Form()] = "",
+    member_key: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     viewer = viewer_from_request(request)
@@ -2000,9 +2002,13 @@ async def create_run(
             source_id=source_id,
             space_id=current_space_id(request),
             source_object=source.name if source is not None else filename,
+            resource_key=resource_key,
+            member_key=member_key,
             source_context={
                 "kind": "file",
                 "filename": filename,
+                "resource_key": resource_key,
+                "member_key": member_key,
                 "owner_subject": viewer.subject,
                 "owner_is_admin": viewer.is_admin,
                 **resolved_plan.as_dict(),
@@ -2037,6 +2043,8 @@ async def create_excel_sheet_runs(
     source_id: Annotated[str | None, Form()] = None,
     sheet_names: Annotated[str, Form()] = "[]",
     sheet_plans: Annotated[str, Form()] = "",
+    resource_key: Annotated[str, Form()] = "",
+    member_key: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     filename = Path(file.filename or "unnamed").name
@@ -2091,6 +2099,8 @@ async def create_excel_sheet_runs(
                 source_id=source_id,
                 space_id=current_space_id(request),
                 source_object=source.name if source is not None else filename,
+                resource_key=resource_key,
+                member_key=member_key,
                 sheet_names=requested_names,
                 source_context={
                     "kind": "file",

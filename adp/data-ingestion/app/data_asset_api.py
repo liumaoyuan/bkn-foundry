@@ -111,6 +111,7 @@ async def create_report_extraction_batch(
     files: Annotated[list[UploadFile], File()],
     graph_id: Annotated[str, Form()],
     rule_profile_id: Annotated[str, Form()] = "",
+    target_report_id: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     if not files:
@@ -119,6 +120,11 @@ async def create_report_extraction_batch(
         raise HTTPException(
             status_code=413,
             detail=f"单次最多提交 {MAX_REPORT_BATCH_FILES} 份报文",
+        )
+    if target_report_id and len(files) != 1:
+        raise HTTPException(
+            status_code=400,
+            detail="更新已有报文时每次只能提交一个文件",
         )
     space_id = current_space_id(request)
     try:
@@ -167,6 +173,7 @@ async def create_report_extraction_batch(
                 batch_index=index,
                 batch_size=len(files),
                 rule_profile_id=rule_selection.rule_profile_id,
+                target_report_id=target_report_id,
             )
             if not created.reused:
                 from .report_graph.router import _run_background

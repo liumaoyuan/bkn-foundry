@@ -186,6 +186,7 @@ class ReportGraphTest(unittest.TestCase):
         title: str = "东海方向情况通报",
         graph_id: str = "default",
         filename: str = "report.txt",
+        document_key: str = "",
     ):
         def save_bytes(_kind, _run_id, _filename, content):
             uri = f"memory://{len(self.storage_values) + 1}"
@@ -208,6 +209,7 @@ class ReportGraphTest(unittest.TestCase):
                 options=ReportIngestOptions(
                     title=title,
                     graph_id=graph_id,
+                    document_key=document_key,
                     report_type="intelligence",
                     issuer="东海舰队",
                     issued_at=ANCHOR,
@@ -2958,13 +2960,16 @@ class ReportGraphTest(unittest.TestCase):
     def test_same_filename_changed_content_creates_next_document_version(
         self,
     ) -> None:
-        first = self.ingest()
+        first = self.ingest(document_key="document-version-key")
         changed_text = (
             "2026年12月3日凌晨，东海舰队下辖第3驱逐舰支队，驻泊在宁波基地。"
             "张三于2026年12月3日调往北部战区。"
         ).encode("utf-8")
 
-        changed = self.ingest(content=changed_text)
+        changed = self.ingest(
+            content=changed_text,
+            document_key="document-version-key",
+        )
 
         versions = list(
             self.db.scalars(
@@ -2988,6 +2993,35 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(detail["version_changes"]["to_version_number"], 2)
         self.assertTrue(detail["version_changes"]["added"])
         self.assertTrue(detail["version_changes"]["removed"])
+
+    def test_same_filename_without_stable_identity_creates_independent_reports(
+        self,
+    ) -> None:
+        first = self.ingest()
+        second = self.ingest(
+            content=(SAMPLE_TEXT + "另一份独立文件。".encode("utf-8"))
+        )
+        self.assertNotEqual(first.report.id, second.report.id)
+        self.assertNotEqual(
+            first.report.document_key,
+            second.report.document_key,
+        )
+        self.assertEqual(
+            self.db.scalar(
+                select(func.count(ReportVersion.id)).where(
+                    ReportVersion.report_id == first.report.id
+                )
+            ),
+            1,
+        )
+        self.assertEqual(
+            self.db.scalar(
+                select(func.count(ReportVersion.id)).where(
+                    ReportVersion.report_id == second.report.id
+                )
+            ),
+            1,
+        )
 
     def test_explicit_document_key_links_renamed_changed_document(self) -> None:
         def save_bytes(_kind, _run_id, _filename, content):
@@ -3064,6 +3098,7 @@ class ReportGraphTest(unittest.TestCase):
                     batch_id="batch-2",
                     batch_index=1,
                     batch_size=1,
+                    target_report_id=first.report.id,
                 )
             )
         self.assertEqual(second.report.id, first.report.id)
@@ -3079,7 +3114,7 @@ class ReportGraphTest(unittest.TestCase):
     def test_failed_new_document_version_keeps_previous_current_version(
         self,
     ) -> None:
-        first = self.ingest()
+        first = self.ingest(document_key="failed-version-document")
         first_version_id = first.report.current_version_id
         changed_text = (
             "2026年12月3日凌晨，东海舰队下辖第3驱逐舰支队，驻泊在宁波基地。"
@@ -3103,6 +3138,7 @@ class ReportGraphTest(unittest.TestCase):
                     received_at=ANCHOR,
                     classification="secret",
                     security_scope="east",
+                    document_key="failed-version-document",
                 ),
                 viewer=VIEWER,
             )
@@ -3185,7 +3221,7 @@ class ReportGraphTest(unittest.TestCase):
         )
 
     def test_newer_pending_version_prevents_older_activation(self) -> None:
-        first = self.ingest()
+        first = self.ingest(document_key="concurrent-version-document")
         first_version_id = first.report.current_version_id
 
         def save_bytes(_kind, _run_id, _filename, content):
@@ -3199,6 +3235,7 @@ class ReportGraphTest(unittest.TestCase):
             received_at=ANCHOR,
             classification="secret",
             security_scope="east",
+            document_key="concurrent-version-document",
         )
         with patch.object(storage, "save_bytes", side_effect=save_bytes):
             second = create_report_run(
@@ -3259,7 +3296,7 @@ class ReportGraphTest(unittest.TestCase):
         )
 
     def test_new_document_version_retires_removed_relations(self) -> None:
-        first = self.ingest()
+        first = self.ingest(document_key="removed-relation-document")
         first_version_id = first.report.current_version_id
         first_assertions = list(
             self.db.scalars(
@@ -3273,7 +3310,10 @@ class ReportGraphTest(unittest.TestCase):
             "2026年12月3日凌晨，东海舰队下辖第3驱逐舰支队，驻泊在宁波基地。"
         ).encode("utf-8")
 
-        changed = self.ingest(content=changed_text)
+        changed = self.ingest(
+            content=changed_text,
+            document_key="removed-relation-document",
+        )
 
         changed_version_id = changed.report.current_version_id
         self.assertNotEqual(changed_version_id, first_version_id)

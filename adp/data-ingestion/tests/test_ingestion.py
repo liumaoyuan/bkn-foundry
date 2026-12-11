@@ -494,6 +494,8 @@ class IngestionServiceTest(unittest.TestCase):
                 content=b"id,name\n1,alpha\n",
                 dataset_id=dataset.id,
                 template_code="tabular_standard",
+                resource_key="equipment-dataset",
+                member_key="equipment-table",
             )
             run_pipeline(first.id, "default")
             second = create_ingestion_run(
@@ -502,6 +504,8 @@ class IngestionServiceTest(unittest.TestCase):
                 content=b"id,name\n1,alpha\n2,beta\n",
                 dataset_id=dataset.id,
                 template_code="tabular_standard",
+                resource_key="equipment-dataset",
+                member_key="equipment-table",
             )
             run_pipeline(second.id, "default")
             db.expire_all()
@@ -558,6 +562,98 @@ class IngestionServiceTest(unittest.TestCase):
             )
             self.assertIsNotNone(duplicate)
             self.assertEqual(duplicate.id, first.id)
+        finally:
+            db.close()
+
+    def test_different_filenames_in_same_dataset_are_independent_v1_files(
+        self,
+    ) -> None:
+        db = SessionLocal()
+        try:
+            suffix = str(time_ns())
+            dataset = Dataset(
+                name=f"Independent file versions {suffix}",
+                slug=f"independent-file-versions-{suffix}",
+                description="",
+                data_type="tabular",
+                target_table="independent_file_versions",
+                storage_mode="shared",
+            )
+            db.add(dataset)
+            db.commit()
+            db.refresh(dataset)
+            first = create_ingestion_run(
+                db,
+                filename="equipment-a.csv",
+                content=b"id,name\n1,alpha\n",
+                dataset_id=dataset.id,
+                template_code="tabular_standard",
+            )
+            run_pipeline(first.id, "default")
+            second = create_ingestion_run(
+                db,
+                filename="equipment-b.csv",
+                content=b"id,name\n2,beta\n",
+                dataset_id=dataset.id,
+                template_code="tabular_standard",
+            )
+            run_pipeline(second.id, "default")
+            db.expire_all()
+            first = db.get(IngestionRun, first.id)
+            second = db.get(IngestionRun, second.id)
+            self.assertEqual(first.version_number, 1)
+            self.assertTrue(first.is_current)
+            self.assertEqual(second.version_number, 1)
+            self.assertTrue(second.is_current)
+            self.assertNotEqual(first.resource_key, second.resource_key)
+        finally:
+            db.close()
+
+    def test_same_filename_in_different_resource_groups_are_independent(
+        self,
+    ) -> None:
+        db = SessionLocal()
+        try:
+            suffix = str(time_ns())
+            dataset = Dataset(
+                name=f"Independent image groups {suffix}",
+                slug=f"independent-image-groups-{suffix}",
+                description="",
+                data_type="tabular",
+                target_table="independent_image_groups",
+                storage_mode="shared",
+            )
+            db.add(dataset)
+            db.commit()
+            db.refresh(dataset)
+            first = create_ingestion_run(
+                db,
+                filename="view-1.csv",
+                content=b"id,name\n1,group-a\n",
+                dataset_id=dataset.id,
+                template_code="tabular_standard",
+                resource_key="equipment-group-a",
+                member_key="view-1",
+            )
+            run_pipeline(first.id, "default")
+            second = create_ingestion_run(
+                db,
+                filename="view-1.csv",
+                content=b"id,name\n1,group-b\n",
+                dataset_id=dataset.id,
+                template_code="tabular_standard",
+                resource_key="equipment-group-b",
+                member_key="view-1",
+            )
+            run_pipeline(second.id, "default")
+            db.expire_all()
+            first = db.get(IngestionRun, first.id)
+            second = db.get(IngestionRun, second.id)
+            self.assertEqual(first.version_number, 1)
+            self.assertTrue(first.is_current)
+            self.assertEqual(second.version_number, 1)
+            self.assertTrue(second.is_current)
+            self.assertNotEqual(first.resource_key, second.resource_key)
         finally:
             db.close()
 

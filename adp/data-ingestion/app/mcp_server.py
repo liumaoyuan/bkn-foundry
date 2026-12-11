@@ -370,6 +370,8 @@ def ingest_local_file(
     dataset_id: str,
     template_code: str = "auto",
     source_id: str | None = None,
+    resource_key: str = "",
+    member_key: str = "",
     wait: bool = False,
 ) -> dict[str, Any]:
     """
@@ -389,6 +391,10 @@ def ingest_local_file(
     }
     if source_id:
         data["source_id"] = source_id
+    if resource_key:
+        data["resource_key"] = resource_key
+    if member_key:
+        data["member_key"] = member_key
     endpoint = (
         "/api/runs/excel-sheets" if inspection["file_type"] == "excel" else "/api/runs"
     )

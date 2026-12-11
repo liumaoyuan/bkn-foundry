@@ -2309,6 +2309,8 @@ class AutoScanScheduler:
             source_id=job.source_id,
             space_id=space_id,
             source_object=source_object,
+            resource_key=f"source:{job.source_id}:{source_object}",
+            member_key="snapshot",
             source_context=source_context,
             inspection_override=inspection,
             dedupe_fingerprint=dedupe_fingerprint,

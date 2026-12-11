@@ -359,6 +359,8 @@ class RunOut(ORMModel):
     source_context: dict[str, Any] | None
     file_size: int
     fingerprint: str
+    resource_key: str = ""
+    member_key: str = ""
     version_number: int = 0
     is_current: bool = False
     activated_at: datetime | None = None
@@ -391,6 +393,8 @@ class RunListItem(ORMModel):
     source_object: str
     source_context: dict[str, Any] | None
     file_size: int
+    resource_key: str = ""
+    member_key: str = ""
     version_number: int = 0
     is_current: bool = False
     activated_at: datetime | None = None

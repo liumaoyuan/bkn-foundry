@@ -1011,6 +1011,8 @@ def _execute_item(item_id: str, space_id: str) -> str:
                 template_code=template_code,
                 space_id=space_id,
                 source_object=item.filename,
+                resource_key=f"agent:{item.file_path or item.attachment_id}",
+                member_key=item.filename,
                 source_context={
                     "kind": "agent_batch",
                     "batch_plan_id": plan.id,
@@ -1043,6 +1045,8 @@ def _execute_item(item_id: str, space_id: str) -> str:
             source_id=None,
             space_id=space_id,
             source_object=item.filename,
+            resource_key=f"agent:{item.file_path or item.attachment_id}",
+            member_key=item.filename,
             sheet_names=item.sheet_names or None,
             source_context={
                 "kind": "agent_batch",

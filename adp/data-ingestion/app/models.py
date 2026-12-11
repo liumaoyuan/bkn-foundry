@@ -371,6 +371,8 @@ class IngestionRun(Base):
     file_size: Mapped[int] = mapped_column(BigInteger, default=0)
     fingerprint: Mapped[str] = mapped_column(String(64), default="", index=True)
     dedupe_fingerprint: Mapped[str] = mapped_column(String(64), default="", index=True)
+    resource_key: Mapped[str] = mapped_column(String(160), default="", index=True)
+    member_key: Mapped[str] = mapped_column(String(160), default="", index=True)
     version_number: Mapped[int] = mapped_column(Integer, default=0, index=True)
     is_current: Mapped[bool] = mapped_column(default=False, index=True)
     activated_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
