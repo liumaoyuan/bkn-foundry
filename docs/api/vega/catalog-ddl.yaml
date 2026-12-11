@@ -1,0 +1,461 @@
+---
+openapi: 3.1.1
+info:
+  title: VEGA 引擎 · 目录数据库结构变更 API
+  description: |
+    Vega Backend Catalog database DDL API.
+
+    These endpoints apply **structured** schema changes to a physical Catalog;
+    they never accept raw SQL. Each request is validated against a closed type
+    whitelist and identifier rules before a connector renders the statement.
+
+    Supported connectors: MariaDB/MySQL (namespace = database) and PostgreSQL
+    (namespace = schema). PostgreSQL namespace endpoints create and drop
+    schemas only; creating a PostgreSQL database requires a new connection and
+    is out of scope.
+
+    Constraints:
+
+    - Only physical, non-built-in, enabled Catalogs are accepted.
+    - System namespaces (`information_schema`, `mysql`, `sys`, `pg_catalog`,
+      `pg_toast`, ...) are rejected. When the Catalog declares a database or
+      schema scope, namespace creation/drop is rejected and table operations
+      must stay inside that scope.
+    - Namespace changes require `modify` and `resource_manage` on the Catalog;
+      table changes require `resource_manage`.
+    - Dropping an object requires `confirm_name` to exactly match its name.
+    - After a successful change the backend queues a full-sync discover task so
+      Catalog metadata reflects the new schema. If the task cannot be queued,
+      the response still reports success and sets `warning`.
+
+    Every external endpoint has a matching internal version under
+    `/api/vega-backend/in/v1` with identical request and response structures.
+    Only authentication differs. This document describes external APIs only.
+  version: 0.1.0
+servers:
+  - url: /api/vega-backend/v1
+security:
+  - OAuth2: []
+paths:
+  /catalogs/{id}/ddl/namespaces:
+    parameters:
+      - $ref: "#/components/parameters/CatalogID"
+    post:
+      summary: Create a database or schema
+      description: |
+        Creates a database on MariaDB/MySQL, or a schema on PostgreSQL.
+        Rejected when the Catalog is scoped to configured databases/schemas.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NamespaceCreateRequest"
+      responses:
+        "200":
+          description: Namespace created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DDLResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "406":
+          $ref: "#/components/responses/NotAcceptable"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+  /catalogs/{id}/ddl/namespaces/drop:
+    parameters:
+      - $ref: "#/components/parameters/CatalogID"
+    post:
+      summary: Drop a database or schema
+      description: |
+        Drops the namespace and every object inside it. This cannot be undone;
+        `confirm_name` must exactly match `namespace`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NamespaceDropRequest"
+      responses:
+        "200":
+          description: Namespace dropped
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DDLResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "406":
+          $ref: "#/components/responses/NotAcceptable"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+  /catalogs/{id}/ddl/tables:
+    parameters:
+      - $ref: "#/components/parameters/CatalogID"
+    post:
+      summary: Create a table
+      description: |
+        Creates one table from structured column definitions. At least one
+        column is required; at most 500 columns and one auto-increment column
+        are accepted. The auto-increment column must be a primary key.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TableCreateRequest"
+      responses:
+        "200":
+          description: Table created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DDLResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "406":
+          $ref: "#/components/responses/NotAcceptable"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+  /catalogs/{id}/ddl/tables/drop:
+    parameters:
+      - $ref: "#/components/parameters/CatalogID"
+    post:
+      summary: Drop a table
+      description: |
+        Drops one table and its data. This cannot be undone; `confirm_name`
+        must exactly match `name`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TableDropRequest"
+      responses:
+        "200":
+          description: Table dropped
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DDLResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "406":
+          $ref: "#/components/responses/NotAcceptable"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+  /catalogs/{id}/ddl/tables/columns:
+    parameters:
+      - $ref: "#/components/parameters/CatalogID"
+    post:
+      summary: Add a column
+      description: |
+        Appends one column to an existing table. `primary_key` and
+        `auto_increment` are rejected for this operation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ColumnAddRequest"
+      responses:
+        "200":
+          description: Column added
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DDLResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "406":
+          $ref: "#/components/responses/NotAcceptable"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+components:
+  securitySchemes:
+    OAuth2:
+      $ref: "../_shared/auth.yaml#/components/securitySchemes/OAuth2"
+  parameters:
+    CatalogID:
+      name: id
+      description: Physical Catalog ID
+      in: path
+      required: true
+      schema:
+        type: string
+  responses:
+    BadRequest:
+      description: |
+        Invalid request body or DDL target. Errcode:
+        - `VegaBackend.CatalogDDL.InvalidParameter.Namespace`
+        - `VegaBackend.CatalogDDL.InvalidParameter.Table`
+        - `VegaBackend.CatalogDDL.InvalidParameter.Column`
+        - `VegaBackend.CatalogDDL.InvalidParameter.Type`
+        - `VegaBackend.CatalogDDL.InvalidParameter.ConfirmName`
+        - `VegaBackend.CatalogDDL.InvalidParameter.Target`
+        - `VegaBackend.CatalogDDL.UnsupportedConnector`
+        - `VegaBackend.Catalog.InvalidParameter.Type`: the Catalog is not physical
+        - `VegaBackend.InvalidParameter.RequestBody`: the body is not valid JSON
+      content:
+        application/json:
+          schema:
+            $ref: "../_shared/errors.yaml#/components/schemas/Error"
+    Unauthorized:
+      description: Unauthorized because OAuth token validation failed
+      content:
+        application/json:
+          schema:
+            $ref: "../_shared/errors.yaml#/components/schemas/Error"
+    Forbidden:
+      description: |
+        Insufficient Catalog permission, a built-in Catalog, or the data source
+        account was refused. Errcode:
+        - `PublicError.Forbidden`
+        - `VegaBackend.CatalogDDL.SourceForbidden`
+        - `VegaBackend.Connector.EntitlementDenied`
+      content:
+        application/json:
+          schema:
+            $ref: "../_shared/errors.yaml#/components/schemas/Error"
+    NotFound:
+      description: The Catalog does not exist. Errcode: `VegaBackend.Catalog.NotFound`
+      content:
+        application/json:
+          schema:
+            $ref: "../_shared/errors.yaml#/components/schemas/Error"
+    NotAcceptable:
+      description: Content-Type is not application/json
+      content:
+        application/json:
+          schema:
+            $ref: "../_shared/errors.yaml#/components/schemas/Error"
+    Conflict:
+      description: |
+        The target Catalog or connector state does not allow the change. Errcode:
+        - `VegaBackend.Catalog.IsDisabled`: the Catalog is disabled
+        - `VegaBackend.Connector.Disabled`: the connector is disabled
+      content:
+        application/json:
+          schema:
+            $ref: "../_shared/errors.yaml#/components/schemas/Error"
+    InternalServerError:
+      description: |
+        Connection, rendering or execution failure. Errcode:
+        - `VegaBackend.CatalogDDL.InternalError`
+        - `VegaBackend.Catalog.InternalError.GetFailed`
+      content:
+        application/json:
+          schema:
+            $ref: "../_shared/errors.yaml#/components/schemas/Error"
+  schemas:
+    NamespaceCreateRequest:
+      type: object
+      required:
+        - namespace
+      properties:
+        namespace:
+          description: Database name (MariaDB/MySQL) or schema name (PostgreSQL). Must start with a letter or underscore, contain only letters, digits and underscores, and be at most 63 bytes
+          type: string
+          maxLength: 63
+        if_not_exists:
+          description: Render `IF NOT EXISTS`; defaults to false
+          type: boolean
+          default: false
+    NamespaceDropRequest:
+      type: object
+      required:
+        - namespace
+        - confirm_name
+      properties:
+        namespace:
+          type: string
+          maxLength: 63
+        confirm_name:
+          description: Must exactly match `namespace`
+          type: string
+    ColumnDefinition:
+      type: object
+      required:
+        - name
+        - type
+      properties:
+        name:
+          type: string
+          maxLength: 63
+        type:
+          description: Unified column type
+          type: string
+          enum:
+            - integer
+            - unsigned integer
+            - large_integer
+            - float
+            - decimal
+            - string
+            - text
+            - date
+            - time
+            - datetime
+            - timestamp
+            - boolean
+            - binary
+            - json
+        length:
+          description: Length for `string` and `binary`; defaults to 255 and must be between 1 and 65535
+          type: integer
+          minimum: 1
+          maximum: 65535
+        precision:
+          description: Precision for `decimal`; defaults to 10 and must be between 1 and 65
+          type: integer
+          minimum: 1
+          maximum: 65
+        scale:
+          description: Scale for `decimal`; must be between 0 and precision
+          type: integer
+          minimum: 0
+        nullable:
+          description: Defaults to true; a primary-key column is always NOT NULL
+          type: boolean
+        primary_key:
+          description: Adds the column to the primary key; rejected when adding a column to an existing table
+          type: boolean
+          default: false
+        auto_increment:
+          description: Identity column; requires an integer type and `primary_key`, forbids a default value, and is accepted only when creating a table
+          type: boolean
+          default: false
+        default_value:
+          description: |
+            Type-checked literal, `NULL` for a nullable column, or one of
+            `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `NOW()`,
+            `LOCALTIMESTAMP` for temporal columns. MariaDB does not accept
+            defaults for `text` or `json`.
+          type: string
+        comment:
+          description: Table or column comment; at most 1024 bytes
+          type: string
+          maxLength: 1024
+    TableCreateRequest:
+      type: object
+      required:
+        - namespace
+        - name
+        - columns
+      properties:
+        namespace:
+          type: string
+          maxLength: 63
+        name:
+          type: string
+          maxLength: 63
+        comment:
+          type: string
+          maxLength: 1024
+        if_not_exists:
+          type: boolean
+          default: false
+        columns:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            $ref: "#/components/schemas/ColumnDefinition"
+    TableDropRequest:
+      type: object
+      required:
+        - namespace
+        - name
+        - confirm_name
+      properties:
+        namespace:
+          type: string
+          maxLength: 63
+        name:
+          type: string
+          maxLength: 63
+        confirm_name:
+          description: Must exactly match `name`
+          type: string
+    ColumnAddRequest:
+      type: object
+      required:
+        - namespace
+        - table
+        - column
+      properties:
+        namespace:
+          type: string
+          maxLength: 63
+        table:
+          type: string
+          maxLength: 63
+        column:
+          $ref: "#/components/schemas/ColumnDefinition"
+    DDLResult:
+      description: Result of a schema change and its metadata synchronization task
+      type: object
+      required:
+        - catalog_id
+        - object_type
+        - namespace
+      properties:
+        catalog_id:
+          type: string
+        object_type:
+          type: string
+          enum: [namespace, table]
+        namespace:
+          type: string
+        table:
+          type: string
+        column:
+          type: string
+        discover_task_id:
+          description: Full-sync discover task queued after the change; empty when task creation failed
+          type: string
+        warning:
+          description: Set when the change was applied but the metadata synchronization task could not be queued
+          type: string

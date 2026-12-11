@@ -387,11 +387,11 @@ func newPostgresqlConnectorMock(t *testing.T, schemas []string) (*PostgresqlConn
 	require.NoError(t, err)
 
 	return &PostgresqlConnector{
-			config:        &postgresqlConfig{Schemas: schemas},
-			db:            db,
-			compatibility: postgresqlCompatibility{lateral: true, withOrdinality: true},
-		}, mock, func() {
-			mock.ExpectClose()
-			require.NoError(t, db.Close())
-		}
+		config:        &postgresqlConfig{Schemas: schemas},
+		db:            db,
+		compatibility: postgresqlCompatibility{lateral: true, withOrdinality: true},
+	}, mock, func() {
+		mock.ExpectClose()
+		require.NoError(t, db.Close())
+	}
 }

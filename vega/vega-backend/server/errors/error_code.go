@@ -121,4 +121,5 @@ func init() {
 	rest.Register(DiscoverScheduleErrCodeList)
 	rest.Register(SemanticUnderstandingTaskErrCodeList)
 	rest.Register(IndexCapabilityErrCodeList)
+	rest.Register(CatalogDDLErrCodeList)
 }

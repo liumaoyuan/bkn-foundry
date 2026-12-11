@@ -431,10 +431,10 @@ func newMariaDBConnectorMock(t *testing.T, databases []string) (*MariaDBConnecto
 	require.NoError(t, err)
 
 	return &MariaDBConnector{
-			config: &mariadbConfig{Databases: databases},
-			db:     db,
-		}, mock, func() {
-			mock.ExpectClose()
-			require.NoError(t, db.Close())
-		}
+		config: &mariadbConfig{Databases: databases},
+		db:     db,
+	}, mock, func() {
+		mock.ExpectClose()
+		require.NoError(t, db.Close())
+	}
 }

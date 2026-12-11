@@ -24,6 +24,11 @@ type DiscoverTaskService interface {
 	// (cannot be skipped); any missing id returns 404 unless ignoreMissing=true.
 	DeleteByIDs(ctx context.Context, ids []string, ignoreMissing bool) error
 
+	// InternalCreate creates a DiscoverTask for internal callers that have
+	// already authorized the catalog operation (for example a DDL service that
+	// refreshes metadata after a schema change). It skips the task_manage check
+	// and must never be exposed directly to an HTTP handler.
+	InternalCreate(ctx context.Context, req *CreateDiscoverTaskRequest) (string, error)
 	// InternalGetByID retrieves a DiscoverTask by ID for internal workers.
 	InternalGetByID(ctx context.Context, id string) (*DiscoverTask, error)
 	// InternalList returns task summaries for the local database-backed worker.

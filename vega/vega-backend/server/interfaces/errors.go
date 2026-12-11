@@ -125,6 +125,64 @@ func (e *SourceQueryInvalidParameterError) Error() string {
 }
 func (e *SourceQueryInvalidParameterError) Unwrap() error { return e.Cause }
 
+// CatalogDDLErrorReason identifies a caller-safe DDL rejection category.
+// Callers map the reason to an HTTP status instead of parsing the message.
+type CatalogDDLErrorReason string
+
+const (
+	// CatalogDDLInvalidNamespace reports a malformed or empty namespace.
+	CatalogDDLInvalidNamespace CatalogDDLErrorReason = "invalid_namespace"
+	// CatalogDDLInvalidTable reports a malformed or empty table name.
+	CatalogDDLInvalidTable CatalogDDLErrorReason = "invalid_table"
+	// CatalogDDLInvalidColumn reports a malformed column definition.
+	CatalogDDLInvalidColumn CatalogDDLErrorReason = "invalid_column"
+	// CatalogDDLUnsupportedType reports a type outside the DDL whitelist.
+	CatalogDDLUnsupportedType CatalogDDLErrorReason = "unsupported_type"
+	// CatalogDDLConfirmMismatch reports a destructive request whose
+	// confirm_name does not exactly match the target object.
+	CatalogDDLConfirmMismatch CatalogDDLErrorReason = "confirm_mismatch"
+	// CatalogDDLTargetNotAllowed reports a system namespace or a namespace
+	// outside the connector's configured discovery scope.
+	CatalogDDLTargetNotAllowed CatalogDDLErrorReason = "target_not_allowed"
+	// CatalogDDLUnsupportedConnector reports a connector without DDL capability.
+	CatalogDDLUnsupportedConnector CatalogDDLErrorReason = "unsupported_connector"
+)
+
+// CatalogDDLError reports a structured DDL request rejected before or by the
+// source. Field, Object and Detail carry machine-readable context; Cause keeps
+// the driver failure for diagnostics only.
+type CatalogDDLError struct {
+	Reason CatalogDDLErrorReason
+	Object string
+	Field  string
+	Detail string
+	Cause  error
+}
+
+// NewCatalogDDLError preserves the reason and source failure for diagnostics.
+func NewCatalogDDLError(reason CatalogDDLErrorReason, object, field, detail string, cause error) *CatalogDDLError {
+	return &CatalogDDLError{Reason: reason, Object: object, Field: field, Detail: detail, Cause: cause}
+}
+
+func (e *CatalogDDLError) Error() string {
+	msg := "catalog DDL rejected: " + string(e.Reason)
+	if e.Object != "" {
+		msg += fmt.Sprintf(" (object %q)", e.Object)
+	}
+	if e.Field != "" {
+		msg += fmt.Sprintf(" (field %q)", e.Field)
+	}
+	if e.Detail != "" {
+		msg += ": " + e.Detail
+	}
+	if e.Cause != nil {
+		msg += ": " + e.Cause.Error()
+	}
+	return msg
+}
+
+func (e *CatalogDDLError) Unwrap() error { return e.Cause }
+
 // UnsupportedOperationError reports an unsupported operator with a caller-safe explanation.
 type UnsupportedOperationError struct {
 	Operation string

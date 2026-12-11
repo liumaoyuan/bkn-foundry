@@ -11,6 +11,7 @@
 |---|---|---|
 | [catalog.yaml](catalog.yaml) | Catalog | `GET/POST /catalogs`, `GET/PUT/DELETE /catalogs/{id(s)}`, `POST /catalogs/test-connection`, `POST .../enable`, `POST .../disable`, `GET /catalogs/{id}/health-status`, `POST /catalogs/{id}/test-connection` |
 | [catalog-health-check-schedule.yaml](catalog-health-check-schedule.yaml) | CatalogHealthCheckSchedule | `GET/PUT /catalogs/{id}/health-check-schedule` |
+| [catalog-ddl.yaml](catalog-ddl.yaml) | Catalog DDL | `POST /catalogs/{id}/ddl/namespaces[/drop]`, `POST /catalogs/{id}/ddl/tables[/drop]`, `POST /catalogs/{id}/ddl/tables/columns` |
 | [connector-type.yaml](connector-type.yaml) | ConnectorType | `GET/POST /connector-types`, `GET/PUT/DELETE /connector-types/{type}`, `POST .../enable`, `POST .../disable` |
 | [discover-task.yaml](discover-task.yaml) | DiscoverTask | `POST /catalogs/{id}/discover`, `GET /discover-tasks`, `GET /discover-tasks/{id}`, `DELETE /discover-tasks/{ids}` |
 | [discover-schedule.yaml](discover-schedule.yaml) | DiscoverSchedule | `GET/POST /discover-schedules`, `GET/PUT/DELETE /discover-schedules/{id}`, `POST .../enable`, `POST .../disable` |

@@ -1,0 +1,49 @@
+[VegaBackend.CatalogDDL.InvalidParameter]
+Description = "无效的数据库结构变更参数"
+Solution = "请检查请求体中的命名空间、表和列定义"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.InvalidParameter.Namespace]
+Description = "无效的命名空间"
+Solution = "命名空间必须以字母或下划线开头，仅包含字母、数字和下划线，且不超过 63 字节"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.InvalidParameter.Table]
+Description = "无效的表定义"
+Solution = "表名必须以字母或下划线开头，仅包含字母、数字和下划线，且至少包含一列"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.InvalidParameter.Column]
+Description = "无效的列定义"
+Solution = "请检查列名、类型参数、默认值和自增约束是否匹配"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.InvalidParameter.Type]
+Description = "不支持的列类型"
+Solution = "请使用受支持的统一类型（整数、小数、字符串、时间、布尔、二进制、JSON）"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.InvalidParameter.ConfirmName]
+Description = "删除确认名称不匹配"
+Solution = "请在 confirm_name 中完整填写待删除对象的名称"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.InvalidParameter.Target]
+Description = "不允许对目标执行该操作"
+Solution = "请不要对系统库、系统 schema 或作用域外的对象执行变更"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.UnsupportedConnector]
+Description = "当前连接器不支持数据库结构变更"
+Solution = "请选择支持结构变更的连接器（MySQL/MariaDB 或 PostgreSQL）"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.SourceForbidden]
+Description = "数据源账号无权执行该结构变更"
+Solution = "请使用具备相应 DDL 权限的数据源账号"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.InternalError]
+Description = "数据库结构变更执行失败"
+Solution = "请检查数据源连接和数据库状态后重试"
+ErrorLink = ""

@@ -88,6 +88,18 @@ func (dts *discoverTaskService) RequestDispatch() {
 //	-string: The task ID created
 //	-error: Error message, which returns an error if the creation fails
 func (dts *discoverTaskService) Create(ctx context.Context, req *interfaces.CreateDiscoverTaskRequest) (string, error) {
+	return dts.create(ctx, req, true)
+}
+
+// InternalCreate creates a discovery task for a caller that already authorized
+// the catalog operation. It skips the task_manage check; HTTP handlers must not
+// route user requests directly here.
+func (dts *discoverTaskService) InternalCreate(ctx context.Context, req *interfaces.CreateDiscoverTaskRequest) (string, error) {
+	return dts.create(ctx, req, false)
+}
+
+func (dts *discoverTaskService) create(ctx context.Context, req *interfaces.CreateDiscoverTaskRequest,
+	enforcePermission bool) (string, error) {
 	// Create a distributed tracing span for the service call.
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "DiscoverTaskService.Create")
 	defer span.End() // End the span when the function returns.
@@ -104,16 +116,18 @@ func (dts *discoverTaskService) Create(ctx context.Context, req *interfaces.Crea
 		accountInfo = ai
 	}
 
-	// 探查任务是对目录的写操作（#269）。
-	allowed, _, err := dts.cs.CheckCatalogPermission(ctx, req.CatalogID,
-		[]string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true)
-	if err != nil {
-		span.SetStatus(codes.Error, "Permission denied")
-		return "", err
-	}
-	if !allowed {
-		span.SetStatus(codes.Error, "Permission denied")
-		return "", rest.NewHTTPError(ctx, http.StatusForbidden, rest.PublicError_Forbidden)
+	if enforcePermission {
+		// 探查任务是对目录的写操作（#269）。
+		allowed, _, err := dts.cs.CheckCatalogPermission(ctx, req.CatalogID,
+			[]string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true)
+		if err != nil {
+			span.SetStatus(codes.Error, "Permission denied")
+			return "", err
+		}
+		if !allowed {
+			span.SetStatus(codes.Error, "Permission denied")
+			return "", rest.NewHTTPError(ctx, http.StatusForbidden, rest.PublicError_Forbidden)
+		}
 	}
 
 	// 在持久化和通知调度前校验单资源纯计数能力，所有创建入口共用此检查。

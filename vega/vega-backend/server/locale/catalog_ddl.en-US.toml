@@ -1,0 +1,49 @@
+[VegaBackend.CatalogDDL.InvalidParameter]
+Description = "Invalid database schema change parameter"
+Solution = "Check the namespace, table and column definitions in the request body"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.InvalidParameter.Namespace]
+Description = "Invalid namespace"
+Solution = "A namespace must start with a letter or underscore, contain only letters, digits and underscores, and be at most 63 bytes"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.InvalidParameter.Table]
+Description = "Invalid table definition"
+Solution = "A table name must start with a letter or underscore, contain only letters, digits and underscores, and declare at least one column"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.InvalidParameter.Column]
+Description = "Invalid column definition"
+Solution = "Check that the column name, type parameters, default value and identity constraints are consistent"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.InvalidParameter.Type]
+Description = "Unsupported column type"
+Solution = "Use a supported unified type (integer, decimal, string, temporal, boolean, binary or JSON)"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.InvalidParameter.ConfirmName]
+Description = "Delete confirmation name does not match"
+Solution = "Set confirm_name to the exact name of the object being dropped"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.InvalidParameter.Target]
+Description = "The operation is not allowed on this target"
+Solution = "Do not modify system databases, system schemas or objects outside the configured scope"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.UnsupportedConnector]
+Description = "The connector does not support schema changes"
+Solution = "Use a connector that supports schema changes (MySQL/MariaDB or PostgreSQL)"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.SourceForbidden]
+Description = "The data source account is not allowed to perform this schema change"
+Solution = "Use a data source account that has the required DDL privileges"
+ErrorLink = ""
+
+[VegaBackend.CatalogDDL.InternalError]
+Description = "Failed to execute the schema change"
+Solution = "Check the data source connection and database state, then retry"
+ErrorLink = ""

@@ -26,6 +26,7 @@ func TestErrCodeLists(t *testing.T) {
 		"logical_view":      LogicalViewErrCodeList,
 		"dataset":           DatasetErrCodeList,
 		"discover_schedule": DiscoverScheduleErrCodeList,
+		"catalog_ddl":       CatalogDDLErrCodeList,
 	}
 
 	allCodes := make(map[string]string)

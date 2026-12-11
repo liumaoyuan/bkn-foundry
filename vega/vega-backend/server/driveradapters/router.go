@@ -30,6 +30,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/auth"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/build_task"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/catalog"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/catalog_ddl"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/catalog_health_check_schedule"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/connector_type"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/dataset"
@@ -58,6 +59,7 @@ type restHandler struct {
 	as                 interfaces.AuthService
 	bts                interfaces.BuildTaskService
 	cs                 interfaces.CatalogService
+	cds                interfaces.CatalogDDLService
 	cts                interfaces.ConnectorTypeService
 	ds                 interfaces.DatasetService
 	dss                interfaces.DiscoverScheduleService
@@ -77,6 +79,7 @@ func NewRestHandler(appSetting *common.AppSetting, auditRecorder operationAuditR
 	auditRecorder = normalizeOperationAuditRecorder(auditRecorder)
 	as := auth.NewAuthService(appSetting)
 	cs := catalog.NewCatalogService(appSetting)
+	cds := catalog_ddl.NewCatalogDDLService(appSetting)
 	cts := connector_type.NewConnectorTypeService(appSetting)
 	ds := dataset.NewDatasetService(appSetting)
 	dts := discover_task.NewDiscoverTaskService(appSetting)
@@ -97,6 +100,7 @@ func NewRestHandler(appSetting *common.AppSetting, auditRecorder operationAuditR
 		as:             as,
 		bts:            bts,
 		cs:             cs,
+		cds:            cds,
 		cts:            cts,
 		ds:             ds,
 		dss:            dss,
@@ -152,6 +156,13 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 			catalogs.PUT("/:id/health-check-schedule", r.verifyJsonContentType(), r.UpdateCatalogHealthCheckScheduleByEx)
 			catalogs.POST("/:id/test-connection", r.TestConnectionByEx)
 			catalogs.POST("/:id/discover", r.DiscoverCatalogResourcesByEx)
+
+			// Structured database DDL; never accepts raw SQL.
+			catalogs.POST("/:id/ddl/namespaces", r.verifyJsonContentType(), r.CreateCatalogDDLNamespaceByEx)
+			catalogs.POST("/:id/ddl/namespaces/drop", r.verifyJsonContentType(), r.DropCatalogDDLNamespaceByEx)
+			catalogs.POST("/:id/ddl/tables", r.verifyJsonContentType(), r.CreateCatalogDDLTableByEx)
+			catalogs.POST("/:id/ddl/tables/drop", r.verifyJsonContentType(), r.DropCatalogDDLTableByEx)
+			catalogs.POST("/:id/ddl/tables/columns", r.verifyJsonContentType(), r.AddCatalogDDLColumnByEx)
 
 			catalogs.GET("/stats/by-connector-type", r.ListCatalogConnectorTypeStatsByEx)
 			catalogs.POST("/test-connection", r.verifyJsonContentType(), r.TestConnectionConfigByEx)
@@ -266,6 +277,13 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 			catalogs.PUT("/:id/health-check-schedule", r.verifyJsonContentType(), r.UpdateCatalogHealthCheckScheduleByIn)
 			catalogs.POST("/:id/test-connection", r.TestConnectionByIn)
 			catalogs.POST("/:id/discover", r.DiscoverCatalogResourcesByIn)
+
+			// Structured database DDL; never accepts raw SQL.
+			catalogs.POST("/:id/ddl/namespaces", r.verifyJsonContentType(), r.CreateCatalogDDLNamespaceByIn)
+			catalogs.POST("/:id/ddl/namespaces/drop", r.verifyJsonContentType(), r.DropCatalogDDLNamespaceByIn)
+			catalogs.POST("/:id/ddl/tables", r.verifyJsonContentType(), r.CreateCatalogDDLTableByIn)
+			catalogs.POST("/:id/ddl/tables/drop", r.verifyJsonContentType(), r.DropCatalogDDLTableByIn)
+			catalogs.POST("/:id/ddl/tables/columns", r.verifyJsonContentType(), r.AddCatalogDDLColumnByIn)
 
 			catalogs.GET("/stats/by-connector-type", r.ListCatalogConnectorTypeStatsByIn)
 			catalogs.POST("/test-connection", r.verifyJsonContentType(), r.TestConnectionConfigByIn)
