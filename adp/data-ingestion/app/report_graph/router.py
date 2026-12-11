@@ -2153,6 +2153,7 @@ def batch_review(
                             ),
                             reason=payload.reason,
                         ),
+                        reject_hard_conflict=payload.decision != "reject",
                     )
                 elif item.target_type == "event_alignment":
                     result = decide_event_alignment(

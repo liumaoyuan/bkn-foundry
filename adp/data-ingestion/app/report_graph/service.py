@@ -11,7 +11,7 @@ from threading import BoundedSemaphore
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from ..models import utc_now
@@ -1971,7 +1971,16 @@ def _persist_extraction(
             alignment_surface = str(
                 mention.attributes.get("canonical_surface") or mention.surface
             )
-            alignment_key = (mention.candidate_type, alignment_surface)
+            alignment_key = (
+                mention.candidate_type,
+                alignment_surface,
+                json.dumps(
+                    mention.attributes,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    default=str,
+                ),
+            )
             alignment = entity_alignment_cache.get(alignment_key)
             if alignment is None:
                 alignment = align_entity(
@@ -1982,6 +1991,7 @@ def _persist_extraction(
                     entity_type=mention.candidate_type,
                     extraction_confidence=mention.confidence,
                     reranker=reranker,
+                    attributes=mention.attributes,
                 )
                 entity_alignment_cache[alignment_key] = alignment
             entity = alignment.entity

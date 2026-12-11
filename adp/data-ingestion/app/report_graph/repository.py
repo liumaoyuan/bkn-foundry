@@ -77,6 +77,13 @@ from .revisions import (
     event_snapshot,
     record_fact_revision,
 )
+from .review_policy import (
+    REVIEW_POLICY_VERSION,
+    assertion_policy,
+    conflict_messages,
+    identity_checks,
+    thresholds_for,
+)
 from .security import (
     Viewer,
     audit,
@@ -1072,9 +1079,9 @@ def _version_relation_snapshot(
     for revision in revisions:
         snapshot = dict(revision.after_snapshot or {})
         if snapshot:
-            snapshots[
-                str(snapshot.get("assertion_key") or revision.target_id)
-            ] = snapshot
+            snapshots[str(snapshot.get("assertion_key") or revision.target_id)] = (
+                snapshot
+            )
     for assertion in db.scalars(
         select(Assertion).where(
             Assertion.report_version_id == version.id,
@@ -1180,14 +1187,12 @@ def _report_version_relation_changes(
     )
     current_keys = set(current_snapshot)
     previous_keys = set(previous_snapshot)
-    added = [
-        current_snapshot[key]
-        for key in sorted(current_keys - previous_keys)
-    ][:200]
-    removed = [
-        previous_snapshot[key]
-        for key in sorted(previous_keys - current_keys)
-    ][:200]
+    added = [current_snapshot[key] for key in sorted(current_keys - previous_keys)][
+        :200
+    ]
+    removed = [previous_snapshot[key] for key in sorted(previous_keys - current_keys)][
+        :200
+    ]
     return {
         "from_version_id": previous.id,
         "from_version_number": previous.version_number,
@@ -1389,8 +1394,7 @@ def report_detail(
     )
     pending_event_count = (
         db.scalar(
-            select(func.count(ReportEvent.id))
-            .where(
+            select(func.count(ReportEvent.id)).where(
                 ReportEvent.id.in_(
                     _report_event_ids_for_version(
                         report_id=report.id,
@@ -2874,7 +2878,7 @@ def _report_event_ids_for_version(
                     EventAlignment.id.in_(alignment_ids)
                 )
             ),
-        )
+        ),
     )
 
 
@@ -3190,6 +3194,33 @@ def _serialize_assertion(
                 "evidence_ids": snapshot.get("evidence_ids") or [],
             }
         )
+    policy_confidence = float(result.get("confidence") or 0.0)
+    policy_status = str(result.get("status") or "candidate")
+    source_types = set(
+        (predicate.source_type_constraint if predicate is not None else []) or []
+    )
+    target_types = set(
+        (predicate.target_type_constraint if predicate is not None else []) or []
+    )
+    result["review_policy"] = assertion_policy(
+        confidence=policy_confidence,
+        predicate_registered=(
+            predicate is not None and predicate.review_status == "approved"
+        ),
+        source_type_ok=(
+            not source_types
+            or (subject is not None and subject.entity_type in source_types)
+        ),
+        target_type_ok=(
+            not target_types or obj is None or obj.entity_type in target_types
+        ),
+        entities_approved=(
+            subject is not None
+            and subject.review_status == "approved"
+            and (obj is None or obj.review_status == "approved")
+        ),
+        status=policy_status,
+    )
     return result
 
 
@@ -7126,6 +7157,62 @@ def graph_overview(
     }
 
 
+def _entity_candidate_evidence(
+    *,
+    source: Entity,
+    candidate: Entity | None,
+    item: EntityResolutionCandidate,
+    candidate_margin: float,
+) -> dict[str, Any]:
+    evidence = dict(item.evidence_json or {})
+    policy = dict(evidence.get("policy") or {})
+    checks = policy.get("checks")
+    if not isinstance(checks, list):
+        checks = [
+            {
+                "code": "same_type",
+                "label": "实体主类型",
+                "status": "passed",
+                "passed": True,
+                "message": "候选仅从同主类型实体中召回",
+            },
+            *identity_checks(
+                incoming_attributes=source.attributes_json or {},
+                existing_attributes=(
+                    candidate.attributes_json if candidate is not None else {}
+                ),
+                entity_type=source.entity_type,
+            ),
+        ]
+    blockers = policy.get("candidate_blockers")
+    if not isinstance(blockers, list):
+        blockers = conflict_messages(checks)
+    policy.update(
+        {
+            "version": policy.get("version") or REVIEW_POLICY_VERSION,
+            "mode": policy.get("mode") or "candidate_ranking",
+            "thresholds": policy.get("thresholds") or thresholds_for("entity"),
+            "candidate_margin": policy.get(
+                "candidate_margin",
+                candidate_margin,
+            ),
+            "candidate_blockers": blockers,
+            "checks": checks,
+            "score_breakdown": policy.get("score_breakdown")
+            or {
+                "lexical": item.lexical_score,
+                "bm25": item.bm25_score,
+                "character_hash_vector": item.vector_score,
+                "phonetic": item.rule_score,
+                "model": item.model_score,
+                "combined": item.total_score,
+            },
+        }
+    )
+    evidence["policy"] = policy
+    return evidence
+
+
 def list_entity_alignments(
     db: Session,
     *,
@@ -7208,6 +7295,13 @@ def list_entity_alignments(
             .order_by(EntityResolutionDecision.created_at.desc())
             .limit(1)
         )
+        candidate_margin = (
+            max(0.0, candidates[0].total_score - candidates[1].total_score)
+            if len(candidates) > 1
+            else 1.0
+            if candidates
+            else 0.0
+        )
         entries.append(
             {
                 "source_entity": {
@@ -7234,14 +7328,10 @@ def list_entity_alignments(
                         "id": item.id,
                         "candidate_entity_id": item.candidate_entity_id,
                         "candidate_name": (
-                            db.get(Entity, item.candidate_entity_id).canonical_name
-                            if db.get(Entity, item.candidate_entity_id)
-                            else ""
+                            candidate_entity.canonical_name if candidate_entity else ""
                         ),
                         "candidate_type": (
-                            db.get(Entity, item.candidate_entity_id).entity_type
-                            if db.get(Entity, item.candidate_entity_id)
-                            else ""
+                            candidate_entity.entity_type if candidate_entity else ""
                         ),
                         "rank": item.rank,
                         "recall_source": item.recall_source,
@@ -7251,9 +7341,15 @@ def list_entity_alignments(
                         "vector_score": item.vector_score,
                         "model_score": item.model_score,
                         "total_score": item.total_score,
-                        "evidence": item.evidence_json or {},
+                        "evidence": _entity_candidate_evidence(
+                            source=source,
+                            candidate=candidate_entity,
+                            item=item,
+                            candidate_margin=candidate_margin,
+                        ),
                     }
                     for item in candidates
+                    for candidate_entity in [db.get(Entity, item.candidate_entity_id)]
                 ],
             }
         )
@@ -7272,6 +7368,7 @@ def decide_entity_alignment(
     graph_id: str,
     viewer: Viewer,
     payload: EntityAlignmentDecisionRequest,
+    reject_hard_conflict: bool = False,
 ) -> dict[str, Any]:
     source = db.scalar(
         select(Entity).where(Entity.id == payload.source_entity_id).with_for_update()
@@ -7304,6 +7401,16 @@ def decide_entity_alignment(
     )
     if relation is None:
         raise LookupError("实体对齐候选不存在")
+    policy = (relation.evidence_json or {}).get("policy") or {}
+    blockers = [
+        str(item)
+        for item in (policy.get("candidate_blockers") or policy.get("blockers") or [])
+        if item
+    ]
+    if payload.decision == "approve" and reject_hard_conflict and blockers:
+        raise ValueError(
+            "该候选命中硬冲突，不能批量确认，请逐项人工核对：" + "；".join(blockers)
+        )
     report = _find_report_for_target(
         db,
         target_type="entity",
@@ -7437,9 +7544,20 @@ def list_event_alignments(
         ).all()
     )
     entries = []
+    event_thresholds = thresholds_for("event")
     for item in rows:
         source = db.get(ReportEvent, item.source_event_id)
         target = db.get(ReportEvent, item.target_event_id)
+        rationale = item.rationale
+        if "自动阈值" not in rationale:
+            rationale = (
+                f"{rationale}；阈值解释：总分 {item.score:.3f}；"
+                f"自动合并阈值 {float(event_thresholds['auto']):.3f}；"
+                f"人工审核阈值 {float(event_thresholds['review']):.3f}；"
+                f"安全分差 {float(event_thresholds['min_margin']):.3f}；"
+                f"自动合并还要求抽取置信度≥0.90，且时间、地点、"
+                f"关键参与方无冲突；当前状态为{('自动通过' if item.review_status == 'approved' else '人工审核')}"
+            )
         entries.append(
             {
                 "id": item.id,
@@ -7449,7 +7567,7 @@ def list_event_alignments(
                 "same_event": item.same_event,
                 "method": item.method,
                 "score": item.score,
-                "rationale": item.rationale,
+                "rationale": rationale,
                 "model_reason": item.model_reason,
                 "review_status": item.review_status,
                 "created_at": _dt(item.created_at),

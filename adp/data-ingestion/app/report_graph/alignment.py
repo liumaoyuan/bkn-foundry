@@ -26,10 +26,24 @@ from .models import (
     ReportEvent,
 )
 from .lexicon import resolve_predicate
+from .review_policy import (
+    ENTITY_AUTO_THRESHOLD,
+    ENTITY_REVIEW_THRESHOLD,
+    EVENT_AUTO_MIN_MARGIN,
+    EVENT_AUTO_THRESHOLD,
+    EVENT_EXTRACTION_AUTO_THRESHOLD,
+    EVENT_REVIEW_THRESHOLD,
+    REVIEW_POLICY_VERSION,
+    conflict_messages,
+    entity_decision_reason,
+    identity_checks,
+    identity_signature,
+    thresholds_for,
+)
 
 
-HIGH_THRESHOLD = 0.92
-MEDIUM_THRESHOLD = 0.72
+HIGH_THRESHOLD = ENTITY_AUTO_THRESHOLD
+MEDIUM_THRESHOLD = ENTITY_REVIEW_THRESHOLD
 
 try:
     from pypinyin import lazy_pinyin
@@ -205,9 +219,11 @@ def align_entity(
     entity_type: str,
     extraction_confidence: float,
     reranker: EntityReranker | None = None,
+    attributes: dict[str, Any] | None = None,
 ) -> EntityAlignment:
     normalized = normalize_entity(surface)
     canonical_key = canonical_entity_key(entity_type, surface)
+    incoming_attributes = dict(attributes or {})
     entities = list(
         db.scalars(
             select(Entity).where(
@@ -244,22 +260,83 @@ def align_entity(
         assert entity is not None
         method = "canonical_exact" if exact is not None else "alias_exact"
         confidence = 1.0 if exact is not None else 0.98
-        db.add(
-            EntityResolutionDecision(
-                space_id=space_id,
-                graph_id=graph_id,
-                source_entity_id=entity.id,
-                selected_entity_id=entity.id,
-                decision="auto_merge",
-                confidence=confidence,
-                automatic=True,
-                threshold_high=HIGH_THRESHOLD,
-                threshold_medium=MEDIUM_THRESHOLD,
-                rationale=method,
-                review_status="approved",
+        checks = [
+            {
+                "code": "same_type",
+                "label": "实体主类型",
+                "status": "passed",
+                "passed": True,
+                "message": "候选仅从同主类型实体中召回",
+            },
+            *identity_checks(
+                incoming_attributes=incoming_attributes,
+                existing_attributes=entity.attributes_json or {},
+                entity_type=entity_type,
+            ),
+        ]
+        blockers = conflict_messages(checks)
+        if not blockers:
+            db.add(
+                EntityResolutionDecision(
+                    space_id=space_id,
+                    graph_id=graph_id,
+                    source_entity_id=entity.id,
+                    selected_entity_id=entity.id,
+                    decision="auto_merge",
+                    confidence=confidence,
+                    automatic=True,
+                    threshold_high=HIGH_THRESHOLD,
+                    threshold_medium=MEDIUM_THRESHOLD,
+                    rationale=(
+                        f"{method}；规范名称或已审核别名精确一致，"
+                        "身份字段未发现冲突，自动关联"
+                    ),
+                    model_reason="",
+                    review_status="approved",
+                )
             )
+            return EntityAlignment(entity, method, confidence, "auto_merge", 1)
+        canonical_key = sha256(
+            (
+                f"{canonical_key}\0"
+                + identity_signature(
+                    attributes=incoming_attributes,
+                    entity_type=entity_type,
+                )
+            ).encode("utf-8")
+        ).hexdigest()
+        same_identity = next(
+            (
+                item
+                for item in entities
+                if item.canonical_key == canonical_key and item.id != entity.id
+            ),
+            None,
         )
-        return EntityAlignment(entity, method, confidence, "auto_merge", 1)
+        if same_identity is not None:
+            db.add(
+                EntityResolutionDecision(
+                    space_id=space_id,
+                    graph_id=graph_id,
+                    source_entity_id=same_identity.id,
+                    selected_entity_id=entity.id,
+                    decision="review",
+                    confidence=confidence,
+                    automatic=False,
+                    threshold_high=HIGH_THRESHOLD,
+                    threshold_medium=MEDIUM_THRESHOLD,
+                    rationale=f"{method}；命中硬冲突：{'；'.join(blockers)}",
+                    model_reason="",
+                    review_status="pending",
+                )
+            )
+            return EntityAlignment(
+                same_identity,
+                "identity_variant_review",
+                confidence,
+                "review",
+                1,
+            )
 
     corpus = {
         item.id: " ".join([item.canonical_name, *(aliases.get(item.id, []))])
@@ -298,6 +375,20 @@ def align_entity(
             lexical,
             0.45 * bm25_score + 0.25 * vector + 0.2 * lexical + 0.1 * phonetic,
         )
+        checks = [
+            {
+                "code": "same_type",
+                "label": "实体主类型",
+                "status": "passed",
+                "passed": True,
+                "message": "候选仅从同主类型实体中召回",
+            },
+            *identity_checks(
+                incoming_attributes=incoming_attributes,
+                existing_attributes=entity.attributes_json or {},
+                entity_type=entity_type,
+            ),
+        ]
         ranked.append(
             {
                 "entity": entity,
@@ -308,44 +399,97 @@ def align_entity(
                 "model_score": 0.0,
                 "total_score": total,
                 "recall_source": "bm25_vector_phonetic_lexical",
+                "checks": checks,
             }
         )
     ranked.sort(key=lambda item: item["total_score"], reverse=True)
     ranked = ranked[:20]
     rerank_reason = ""
     if reranker is not None and ranked:
-        reranked = reranker(
-            surface,
-            entity_type,
-            [
-                {
-                    "entity_id": item["entity"].id,
-                    "canonical_name": item["entity"].canonical_name,
-                    "aliases": aliases.get(item["entity"].id, []),
-                    "lexical_score": item["lexical_score"],
-                    "bm25_score": item["bm25_score"],
-                    "vector_score": item["vector_score"],
-                }
-                for item in ranked
-            ],
-        )
-        model_scores = reranked.get("scores")
-        rerank_reason = str(reranked.get("reason") or "")
-        if isinstance(model_scores, dict):
-            for item in ranked:
-                model_score = model_scores.get(item["entity"].id, 0.0)
-                if isinstance(model_score, (int, float)):
-                    item["model_score"] = max(0.0, min(1.0, float(model_score)))
-                    item["total_score"] = (
-                        0.65 * float(item["total_score"]) + 0.35 * item["model_score"]
-                    )
-            ranked.sort(key=lambda item: item["total_score"], reverse=True)
+        try:
+            reranked = reranker(
+                surface,
+                entity_type,
+                [
+                    {
+                        "entity_id": item["entity"].id,
+                        "canonical_name": item["entity"].canonical_name,
+                        "aliases": aliases.get(item["entity"].id, []),
+                        "lexical_score": item["lexical_score"],
+                        "bm25_score": item["bm25_score"],
+                        "vector_score": item["vector_score"],
+                    }
+                    for item in ranked
+                ],
+            )
+            model_scores = reranked.get("scores")
+            rerank_reason = str(reranked.get("reason") or "")
+            if isinstance(model_scores, dict):
+                for item in ranked:
+                    model_score = model_scores.get(item["entity"].id, 0.0)
+                    if isinstance(model_score, (int, float)):
+                        item["model_score"] = max(0.0, min(1.0, float(model_score)))
+                        item["total_score"] = (
+                            0.65 * float(item["total_score"])
+                            + 0.35 * item["model_score"]
+                        )
+                ranked.sort(key=lambda item: item["total_score"], reverse=True)
+        except Exception as error:
+            rerank_reason = f"model_rerank_unavailable: {error}"
     best = ranked[0] if ranked else None
     best_score = float(best["total_score"]) if best else 0.0
+    second_score = float(ranked[1]["total_score"]) if len(ranked) > 1 else 0.0
+    margin = (
+        max(0.0, best_score - second_score)
+        if len(ranked) > 1
+        else 1.0
+        if best is not None
+        else 0.0
+    )
+    best_blockers = conflict_messages(best["checks"]) if best else []
+    status, decision_reason = entity_decision_reason(
+        best_score=best_score,
+        margin=margin,
+        extraction_confidence=extraction_confidence,
+        blockers=best_blockers,
+        has_candidates=best is not None,
+    )
+    review_status = "approved" if status == "active" else "pending"
+    thresholds = thresholds_for("entity")
 
-    if best is not None and best_score >= HIGH_THRESHOLD:
+    def candidate_evidence(candidate: dict[str, Any]) -> dict[str, Any]:
+        candidate_blockers = conflict_messages(candidate["checks"])
+        return {
+            "surface": surface,
+            "normalized": normalized,
+            "number_only_recall": True,
+            "policy": {
+                "version": REVIEW_POLICY_VERSION,
+                "mode": "candidate_ranking",
+                "thresholds": thresholds,
+                "candidate_margin": margin,
+                "candidate_blockers": candidate_blockers,
+                "checks": candidate["checks"],
+                "score_breakdown": {
+                    "lexical": candidate["lexical_score"],
+                    "bm25": candidate["bm25_score"],
+                    "character_hash_vector": candidate["vector_score"],
+                    "phonetic": candidate["rule_score"],
+                    "model": candidate["model_score"],
+                    "combined": candidate["total_score"],
+                },
+            },
+            "ranking_reason": (
+                "候选按词面、BM25、字符哈希向量和拼音召回；"
+                "同类型、名称相似和型号相似只能召回，不能单独触发自动合并"
+            ),
+        }
+
+    if status == "auto_merge":
         entity = best["entity"]
         for rank, candidate in enumerate(ranked, start=1):
+            evidence = candidate_evidence(candidate)
+            evidence["resolved_surface"] = True
             db.add(
                 EntityResolutionCandidate(
                     space_id=space_id,
@@ -360,11 +504,7 @@ def align_entity(
                     vector_score=candidate["vector_score"],
                     model_score=candidate["model_score"],
                     total_score=candidate["total_score"],
-                    evidence_json={
-                        "surface": surface,
-                        "resolved_surface": True,
-                        "ranking_reason": "strong match above automatic merge threshold",
-                    },
+                    evidence_json=evidence,
                 )
             )
         db.add(
@@ -378,25 +518,19 @@ def align_entity(
                 automatic=True,
                 threshold_high=HIGH_THRESHOLD,
                 threshold_medium=MEDIUM_THRESHOLD,
-                rationale="候选综合分数超过自动合并阈值",
+                rationale=decision_reason,
                 model_reason=rerank_reason,
                 review_status="approved",
             )
         )
         return EntityAlignment(
-            entity, "hybrid_auto", best_score, "auto_merge", len(ranked)
+            entity,
+            "hybrid_auto",
+            best_score,
+            "auto_merge",
+            len(ranked),
         )
 
-    status = (
-        "review"
-        if best is not None and best_score >= MEDIUM_THRESHOLD
-        else "candidate"
-        if best is not None
-        else "active"
-        if extraction_confidence >= 0.9
-        else "candidate"
-    )
-    review_status = "approved" if status == "active" else "pending"
     entity = Entity(
         space_id=space_id,
         graph_id=graph_id,
@@ -425,21 +559,17 @@ def align_entity(
                 vector_score=candidate["vector_score"],
                 model_score=candidate["model_score"],
                 total_score=candidate["total_score"],
-                evidence_json={
-                    "surface": surface,
-                    "normalized": normalized,
-                    "ranking_reason": (
-                        "lexical + BM25 + hashed character vector; "
-                        "model rerank is zero unless supplied by an adapter"
-                    ),
-                },
+                evidence_json=candidate_evidence(candidate),
             )
         )
     decision = (
-        "review"
-        if best is not None and best_score >= MEDIUM_THRESHOLD
+        "extraction_auto"
+        if status == "active"
+        else "review"
+        if status == "review"
         else "create_candidate"
     )
+    decision_confidence = best_score if best is not None else extraction_confidence
     db.add(
         EntityResolutionDecision(
             space_id=space_id,
@@ -447,22 +577,28 @@ def align_entity(
             source_entity_id=entity.id,
             selected_entity_id=best["entity"].id if best else None,
             decision=decision,
-            confidence=best_score,
+            confidence=decision_confidence,
             automatic=False,
             threshold_high=HIGH_THRESHOLD,
             threshold_medium=MEDIUM_THRESHOLD,
-            rationale=(
-                "中置信度候选需人工确认"
-                if decision == "review"
-                else "低置信度结果保留为候选实体"
-            ),
+            rationale=decision_reason,
             model_reason=rerank_reason,
-            review_status="pending",
+            review_status="approved" if status == "active" else "pending",
         )
     )
     db.flush()
     return EntityAlignment(
-        entity, "hybrid_candidate", best_score, decision, len(ranked)
+        entity,
+        (
+            "hybrid_review"
+            if status == "review"
+            else "hybrid_candidate"
+            if best is not None
+            else "extraction_candidate"
+        ),
+        decision_confidence,
+        decision,
+        len(ranked),
     )
 
 
@@ -602,8 +738,7 @@ def align_event(
         time_granularity=time_granularity,
         time_precision=time_precision,
         validity_state=(
-            validity_state
-            or ("closed" if time_end is not None else "unknown")
+            validity_state or ("closed" if time_end is not None else "unknown")
         ),
         location_entity_id=location_entity_id,
         participant_entity_ids=participant_entity_ids,
@@ -628,9 +763,9 @@ def align_event(
             .limit(30)
         ).all()
     )
-    best: tuple[float, ReportEvent, str] | None = None
-    legacy_match: tuple[float, ReportEvent, str] | None = None
     participants = set(participant_entity_ids)
+    scored_candidates: list[dict[str, Any]] = []
+    legacy_candidates: list[dict[str, Any]] = []
     for candidate in candidates:
         time_score = _overlap_ratio(
             time_start,
@@ -654,10 +789,37 @@ def align_event(
             + 0.25 * participant_score
             + 0.15 * title_score
         )
-        rationale = (
-            f"time={time_score:.2f}, location={location_score:.2f}, "
-            f"participants={participant_score:.2f}, title={title_score:.2f}"
-        )
+        blockers: list[str] = []
+        if (
+            time_start is not None
+            and time_end is not None
+            and candidate.time_start is not None
+            and candidate.time_end is not None
+            and time_score <= 0
+        ):
+            blockers.append("事件时间区间不重叠")
+        if (
+            location_entity_id
+            and candidate.location_entity_id
+            and location_entity_id != candidate.location_entity_id
+        ):
+            blockers.append("事件地点不同")
+        if (
+            participants
+            and other_participants
+            and participants.isdisjoint(other_participants)
+        ):
+            blockers.append("关键参与方没有交集")
+        item = {
+            "event": candidate,
+            "score": score,
+            "time_score": time_score,
+            "location_score": location_score,
+            "participant_score": participant_score,
+            "title_score": title_score,
+            "blockers": blockers,
+        }
+        scored_candidates.append(item)
         if (
             candidate.review_status == "approved"
             and candidate.time_start is None
@@ -665,17 +827,36 @@ def align_event(
             and title_score >= 0.6
         ):
             legacy_score = 0.6 * participant_score + 0.4 * title_score
-            if legacy_match is None or legacy_score > legacy_match[0]:
-                legacy_match = (legacy_score, candidate, rationale)
-        if best is None or score > best[0]:
-            best = (score, candidate, rationale)
+            legacy_candidates.append({**item, "score": legacy_score})
 
-    if (
-        legacy_match is not None
-        and allow_auto_merge
-        and confidence >= 0.72
-    ):
-        _legacy_score, event, rationale = legacy_match
+    def event_rationale(
+        item: dict[str, Any],
+        *,
+        margin: float,
+        decision: str,
+    ) -> str:
+        blockers = list(item["blockers"])
+        condition_text = (
+            f"总分 {item['score']:.3f}；自动阈值 {EVENT_AUTO_THRESHOLD:.3f}；"
+            f"审核阈值 {EVENT_REVIEW_THRESHOLD:.3f}；"
+            f"第一候选领先 {margin:.3f}；"
+            f"时间 {item['time_score']:.3f}、地点 {item['location_score']:.3f}、"
+            f"参与方 {item['participant_score']:.3f}、标题 {item['title_score']:.3f}"
+        )
+        if blockers:
+            condition_text += f"；阻断条件：{'；'.join(blockers)}"
+        if decision == "auto_merge":
+            condition_text += "；决定：分数、分差、抽取置信度和冲突检查均通过，自动合并"
+        elif decision == "review":
+            condition_text += "；决定：保留候选对齐并进入人工审核"
+        return condition_text
+
+    def merge_legacy_event(
+        item: dict[str, Any],
+        *,
+        rationale: str,
+    ) -> EventAlignmentResult:
+        event = item["event"]
         event.time_start = time_start
         event.time_end = time_end
         event.time_granularity = time_granularity
@@ -726,29 +907,104 @@ def align_event(
             "复用历史已通过事件并补齐时间：" + rationale,
         )
 
-    if best is None or best[0] < 0.78:
+    if legacy_candidates:
+        legacy_candidates.sort(key=lambda item: item["score"], reverse=True)
+        best_legacy = legacy_candidates[0]
+        legacy_margin = (
+            best_legacy["score"] - legacy_candidates[1]["score"]
+            if len(legacy_candidates) > 1
+            else 1.0
+        )
+        auto_legacy = (
+            allow_auto_merge
+            and confidence >= EVENT_EXTRACTION_AUTO_THRESHOLD
+            and best_legacy["score"] >= EVENT_AUTO_THRESHOLD
+            and legacy_margin >= EVENT_AUTO_MIN_MARGIN
+            and not best_legacy["blockers"]
+        )
+        rationale = event_rationale(
+            best_legacy,
+            margin=legacy_margin,
+            decision="auto_merge" if auto_legacy else "review",
+        )
+        if auto_legacy:
+            return merge_legacy_event(best_legacy, rationale=rationale)
+        alignment = EventAlignment(
+            space_id=space_id,
+            graph_id=graph_id,
+            source_event_id=proposed.id,
+            target_event_id=best_legacy["event"].id,
+            same_event=True,
+            method="legacy_review_policy_v1",
+            score=float(best_legacy["score"]),
+            rationale=rationale,
+            review_status="pending",
+        )
+        db.add(alignment)
+        db.flush()
+        db.add(
+            EventAlignmentEvidence(
+                alignment_id=alignment.id,
+                evidence_id=evidence_id,
+            )
+        )
+        proposed.status = "review"
+        proposed.review_status = "pending"
+        return EventAlignmentResult(
+            proposed,
+            alignment,
+            False,
+            rationale,
+        )
+
+    if not scored_candidates:
         return EventAlignmentResult(
             proposed,
             None,
             False,
             "未发现足够相似的历史事件",
         )
-
-    score, event, rationale = best
+    scored_candidates.sort(key=lambda item: item["score"], reverse=True)
+    best_candidate = scored_candidates[0]
+    score = float(best_candidate["score"])
+    if score < EVENT_REVIEW_THRESHOLD:
+        return EventAlignmentResult(
+            proposed,
+            None,
+            False,
+            (
+                f"最高分 {score:.3f} 低于事件审核阈值 "
+                f"{EVENT_REVIEW_THRESHOLD:.3f}，未建立事件对齐候选"
+            ),
+        )
+    margin = (
+        score - float(scored_candidates[1]["score"])
+        if len(scored_candidates) > 1
+        else 1.0
+    )
+    auto_merge = (
+        allow_auto_merge
+        and confidence >= EVENT_EXTRACTION_AUTO_THRESHOLD
+        and score >= EVENT_AUTO_THRESHOLD
+        and margin >= EVENT_AUTO_MIN_MARGIN
+        and not best_candidate["blockers"]
+    )
+    rationale = event_rationale(
+        best_candidate,
+        margin=margin,
+        decision="auto_merge" if auto_merge else "review",
+    )
+    event = best_candidate["event"]
     alignment = EventAlignment(
         space_id=space_id,
         graph_id=graph_id,
         source_event_id=proposed.id,
         target_event_id=event.id,
         same_event=True,
-        method="hybrid",
+        method="hybrid_review_policy_v1",
         score=score,
         rationale=rationale,
-        review_status=(
-            "pending"
-            if score < 0.9 or not allow_auto_merge
-            else "approved"
-        ),
+        review_status="approved" if auto_merge else "pending",
     )
     db.add(alignment)
     db.flush()
@@ -758,14 +1014,14 @@ def align_event(
             evidence_id=evidence_id,
         )
     )
-    if score < 0.9 or not allow_auto_merge:
+    if not auto_merge:
         proposed.status = "review"
         proposed.review_status = "pending"
         return EventAlignmentResult(
             proposed,
             alignment,
             False,
-            rationale + "；候选对齐等待人工确认",
+            rationale,
         )
 
     participants_union = sorted(set(event.participant_entity_ids or []) | participants)

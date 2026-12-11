@@ -248,7 +248,9 @@ class ReportGraphTest(unittest.TestCase):
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed.isoformat(), "2026-10-20T10:10:00+00:00")
 
-    def test_repairs_a_chunk_limit_warning_when_chunk_count_is_below_limit(self) -> None:
+    def test_repairs_a_chunk_limit_warning_when_chunk_count_is_below_limit(
+        self,
+    ) -> None:
         report = Report(
             id="spurious-chunk-report",
             space_id=SPACE_ID,
@@ -1577,7 +1579,9 @@ class ReportGraphTest(unittest.TestCase):
             )
         )
 
-    def test_event_reextraction_enriches_legacy_approved_event(self) -> None:
+    def test_event_reextraction_requires_review_before_enriching_legacy_event(
+        self,
+    ) -> None:
         legacy = ReportEvent(
             space_id=SPACE_ID,
             graph_id="default",
@@ -1607,10 +1611,55 @@ class ReportGraphTest(unittest.TestCase):
             confidence=0.8,
         )
 
+        self.assertFalse(result.merged)
+        self.assertIsNotNone(result.alignment)
+        self.assertEqual(result.alignment.target_event_id, legacy.id)
+        self.assertEqual(result.alignment.review_status, "pending")
+        self.assertEqual(result.event.review_status, "pending")
+        self.assertIn("自动阈值 0.950", result.rationale)
+        self.assertIsNone(legacy.time_start)
+
+    def test_event_alignment_auto_merge_requires_all_safe_conditions(self) -> None:
+        self.ingest()
+        evidence = self.db.scalar(select(Evidence).limit(1))
+        self.assertIsNotNone(evidence)
+        location_id = self.db.scalar(select(Entity.id).limit(1))
+        self.assertIsNotNone(location_id)
+        target = ReportEvent(
+            space_id=SPACE_ID,
+            graph_id="default",
+            event_type="exercise",
+            title="联合演训",
+            time_start=ANCHOR,
+            time_end=ANCHOR + timedelta(hours=1),
+            location_entity_id=location_id,
+            participant_entity_ids=["event-safe-entity"],
+            status="active",
+            review_status="approved",
+            confidence=0.99,
+        )
+        self.db.add(target)
+        self.db.commit()
+
+        result = align_event(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="default",
+            event_type="exercise",
+            title="联合演训",
+            time_start=ANCHOR,
+            time_end=ANCHOR + timedelta(hours=1),
+            location_entity_id=location_id,
+            participant_entity_ids=["event-safe-entity"],
+            evidence_id=evidence.id,
+            confidence=0.99,
+        )
+
         self.assertTrue(result.merged)
-        self.assertEqual(result.event.id, legacy.id)
-        self.assertEqual(result.event.review_status, "approved")
-        self.assertEqual(result.event.time_start, ANCHOR)
+        self.assertEqual(result.event.id, target.id)
+        self.assertIsNotNone(result.alignment)
+        self.assertEqual(result.alignment.review_status, "approved")
+        self.assertIn("自动阈值 0.950", result.rationale)
 
     def test_reextraction_finds_legacy_published_fact_without_assertion_key(
         self,
@@ -2728,7 +2777,9 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(report_summary["event_count"], 1)
         self.assertEqual(report_summary["time_count"], 1)
         self.assertEqual(detail["latest_run"]["id"], run.id)
-        self.assertEqual(detail["latest_run"]["warnings"][0]["code"], "facts_require_review")
+        self.assertEqual(
+            detail["latest_run"]["warnings"][0]["code"], "facts_require_review"
+        )
         self.assertEqual(detail["graph_sync_status"], "not_started")
 
     def test_graph_collections_scope_reports_and_share_storage(self) -> None:
@@ -2998,9 +3049,7 @@ class ReportGraphTest(unittest.TestCase):
         self,
     ) -> None:
         first = self.ingest()
-        second = self.ingest(
-            content=(SAMPLE_TEXT + "另一份独立文件。".encode("utf-8"))
-        )
+        second = self.ingest(content=(SAMPLE_TEXT + "另一份独立文件。".encode("utf-8")))
         self.assertNotEqual(first.report.id, second.report.id)
         self.assertNotEqual(
             first.report.document_key,
@@ -3091,9 +3140,7 @@ class ReportGraphTest(unittest.TestCase):
                     space_id=SPACE_ID,
                     graph_id="default",
                     filename="no-agent-report.txt",
-                    content=(
-                        SAMPLE_TEXT + "第二版新增核对结果。".encode("utf-8")
-                    ),
+                    content=(SAMPLE_TEXT + "第二版新增核对结果。".encode("utf-8")),
                     viewer=VIEWER,
                     batch_id="batch-2",
                     batch_index=1,
@@ -3171,9 +3218,7 @@ class ReportGraphTest(unittest.TestCase):
     ) -> None:
         first = self.ingest()
         first_version_id = self.db.scalar(
-            select(ReportVersion.id).where(
-                ReportVersion.report_id == first.report.id
-            )
+            select(ReportVersion.id).where(ReportVersion.report_id == first.report.id)
         )
 
         with (
@@ -3300,9 +3345,7 @@ class ReportGraphTest(unittest.TestCase):
         first_version_id = first.report.current_version_id
         first_assertions = list(
             self.db.scalars(
-                select(Assertion).where(
-                    Assertion.report_version_id == first_version_id
-                )
+                select(Assertion).where(Assertion.report_version_id == first_version_id)
             ).all()
         )
         self.assertTrue(first_assertions)
@@ -3335,9 +3378,7 @@ class ReportGraphTest(unittest.TestCase):
                 select(func.count(GraphOutbox.id)).where(
                     GraphOutbox.aggregate_type == "assertion",
                     GraphOutbox.operation == "delete",
-                    GraphOutbox.aggregate_id.in_(
-                        [item.id for item in retired]
-                    ),
+                    GraphOutbox.aggregate_id.in_([item.id for item in retired]),
                 )
             )
         )
@@ -3757,6 +3798,41 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(source.status, "active")
         self.assertEqual(source.review_status, "approved")
         self.assertFalse(source.redirect_to_id)
+
+    def test_entity_alignment_batch_cannot_bypass_hard_conflict(self) -> None:
+        source, targets, _, _ = self._entity_alignment_fixture(target_count=1)
+        candidate = self.db.scalar(
+            select(EntityResolutionCandidate).where(
+                EntityResolutionCandidate.source_entity_id == source.id,
+                EntityResolutionCandidate.candidate_entity_id == targets[0].id,
+            )
+        )
+        self.assertIsNotNone(candidate)
+        candidate.evidence_json = {
+            "policy": {
+                "candidate_blockers": ["装备/设施实例编号明确不同，禁止自动合并"]
+            }
+        }
+        self.db.commit()
+
+        with self.assertRaisesRegex(ValueError, "不能批量确认"):
+            decide_entity_alignment(
+                self.db,
+                space_id=SPACE_ID,
+                graph_id="default",
+                viewer=VIEWER,
+                payload=EntityAlignmentDecisionRequest(
+                    source_entity_id=source.id,
+                    candidate_entity_id=targets[0].id,
+                    decision="approve",
+                    reason="批量确认",
+                ),
+                reject_hard_conflict=True,
+            )
+
+        self.db.refresh(source)
+        self.assertEqual(source.status, "review")
+        self.assertEqual(source.review_status, "pending")
 
     def test_entity_alignment_cannot_be_resolved_twice(self) -> None:
         source, targets, _, _ = self._entity_alignment_fixture()
