@@ -63,8 +63,31 @@ from .schemas import (
 
 router = APIRouter(prefix="/api/agent", tags=["agent"])
 SUPPORTED_AGENT_KEYS = set(AGENT_PROFILES)
-REPORT_AGENT_FILE_SUFFIXES = {".txt", ".md", ".docx", ".pdf"}
-REPORT_AGENT_FILE_TYPES = {"txt", "pdf", "document"}
+REPORT_AGENT_FILE_SUFFIXES = {
+    ".txt",
+    ".md",
+    ".docx",
+    ".pdf",
+    ".csv",
+    ".xlsx",
+    ".xlsm",
+    ".zip",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".bmp",
+    ".tif",
+    ".tiff",
+}
+REPORT_AGENT_FILE_TYPES = {
+    "txt",
+    "pdf",
+    "document",
+    "csv",
+    "excel",
+    "image",
+}
 
 STREAM_RESPONSES = {
     200: {
@@ -152,16 +175,24 @@ def validate_agent_attachments(
         str(item.get("filename") or "")
         for item in attachments
         if (
-            not str(item.get("filename") or "")
-            .lower()
-            .endswith(tuple(REPORT_AGENT_FILE_SUFFIXES))
-            or str(item.get("file_type") or "") not in REPORT_AGENT_FILE_TYPES
+            (
+                not str(item.get("filename") or "")
+                .lower()
+                .endswith(tuple(REPORT_AGENT_FILE_SUFFIXES))
+            )
+            or (
+                not str(item.get("filename") or "").lower().endswith(".zip")
+                and str(item.get("file_type") or "") not in REPORT_AGENT_FILE_TYPES
+            )
         )
     ]
     if invalid:
         raise HTTPException(
             status_code=400,
-            detail="报文图谱 Agent 只接受 TXT、MD、DOCX 或 PDF 文件",
+            detail=(
+                "报文图谱 Agent 只接受 TXT、MD、DOCX、PDF、"
+                "射击公告 CSV/Excel/ZIP 或带标注图片"
+            ),
         )
 
 

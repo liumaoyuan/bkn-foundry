@@ -90,6 +90,35 @@ def _clean(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
 
+def _aggregate_warnings(
+    warnings: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for warning in warnings:
+        key = (
+            str(warning.get("code") or ""),
+            str(warning.get("file") or ""),
+        )
+        grouped.setdefault(key, []).append(warning)
+    aggregated: list[dict[str, Any]] = []
+    for items in grouped.values():
+        if len(items) == 1:
+            aggregated.append(items[0])
+            continue
+        first = dict(items[0])
+        first["count"] = len(items)
+        first["message"] = f'{first.get("message") or first["code"]}（共 {len(items)} 条）'
+        first["examples"] = [
+            {
+                "row": item.get("row"),
+                "message": item.get("message"),
+            }
+            for item in items[:5]
+        ]
+        aggregated.append(first)
+    return aggregated
+
+
 def _normalized_header(value: str) -> str:
     return re.sub(r"[\s_\-]+", "", value).casefold()
 
@@ -930,6 +959,7 @@ def parse_shooting_bulletin_entries(
         }
         for _ in ([1] if duplicate_events else [])
     )
+    aggregated_warnings = _aggregate_warnings(warnings)
     metadata = {
         "parser": DETERMINISTIC_PARSER_VERSION,
         "adapter": "shooting_bulletin",
@@ -940,7 +970,7 @@ def parse_shooting_bulletin_entries(
         "row_count": row_count,
         "event_count": len(records),
         "duplicate_event_count": duplicate_events,
-        "warning_count": len(warnings),
+        "warning_count": len(aggregated_warnings),
         "excluded_files": sorted(EXCLUDED_SHOOTING_FILES),
     }
     return DeterministicParseResult(
@@ -948,7 +978,7 @@ def parse_shooting_bulletin_entries(
         text=text,
         blocks=blocks,
         metadata=metadata,
-        warnings=warnings,
+        warnings=aggregated_warnings,
         media_type="text/csv" if source_label.endswith(".csv") else "application/zip",
     )
 

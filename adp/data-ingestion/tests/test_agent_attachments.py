@@ -133,7 +133,7 @@ class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
                 [
                     {
                         "filename": "spoofed.pdf",
-                        "file_type": "image",
+                        "file_type": "video",
                     }
                 ],
             )
@@ -151,6 +151,10 @@ class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
                 {"filename": "report.md", "file_type": "txt"},
                 {"filename": "report.pdf", "file_type": "pdf"},
                 {"filename": "report.docx", "file_type": "document"},
+                {"filename": "bulletin.csv", "file_type": "csv"},
+                {"filename": "bulletin.xlsx", "file_type": "excel"},
+                {"filename": "bulletins.zip", "file_type": "unknown"},
+                {"filename": "annotated.png", "file_type": "image"},
             ],
         )
 

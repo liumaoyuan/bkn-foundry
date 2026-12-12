@@ -1008,7 +1008,8 @@ def ingest_report_file(
     wait: bool = False,
 ) -> dict[str, Any]:
     """
-    把允许目录中的 TXT、MD、DOCX 或 PDF 报文提交到 report_graph_standard。
+    把允许目录中的普通报文、射击公告 CSV/Excel/ZIP 或带标注图片提交到
+    report_graph_standard。
     目标图谱库由用户在页面确认，并通过当前 Agent 会话内部传递。
     extraction_mode=auto 时使用本次明确选择的规则；未选择时使用平台默认规则和平台默认 LLM，
     未指定用户规则时，模型不可用或失败可回退到内置规则；
@@ -1017,8 +1018,26 @@ def ingest_report_file(
     queued/running 不是失败，不得据此建议重新抽取。
     """
     path = _allowed_path(file_path)
-    if path.suffix.lower() not in {".txt", ".md", ".docx", ".pdf"}:
-        raise ValueError("报文图谱只接受 TXT、MD、DOCX 或 PDF")
+    if path.suffix.lower() not in {
+        ".txt",
+        ".md",
+        ".docx",
+        ".pdf",
+        ".csv",
+        ".xlsx",
+        ".xlsm",
+        ".zip",
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+        ".bmp",
+        ".tif",
+        ".tiff",
+    }:
+        raise ValueError(
+            "报文图谱只接受普通报文、射击公告 CSV/Excel/ZIP 或带标注图片"
+        )
     return _request(
         "POST",
         "/api/report-graph/reports",

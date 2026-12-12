@@ -93,6 +93,24 @@ def test_csv_layout_with_coordinate_system_column_is_normalized() -> None:
     assert record.attributes["bbox"] == [119.2, 22.7, 119.3, 22.8]
 
 
+def test_repeated_temporal_warnings_are_aggregated_per_file() -> None:
+    content = (
+        "Date,Start,End\n"
+        "2026-11-31,000000,090000\n"
+        "2026-11-31,000000,090000\n"
+    ).encode("utf-8-sig")
+
+    parsed = parse_report_file("invalid-dates.csv", content)
+
+    temporal = [
+        warning for warning in parsed.warnings if warning["code"] == "invalid_date"
+    ]
+    assert len(temporal) == 1
+    assert temporal[0]["count"] >= 2
+    assert temporal[0]["file"] == "invalid-dates.csv"
+    assert temporal[0]["examples"]
+
+
 def test_excel_date_and_bounds_layout_is_normalized() -> None:
     workbook = Workbook()
     sheet = workbook.active
