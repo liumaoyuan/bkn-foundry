@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+import io
 import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from fastapi import FastAPI
 from sqlalchemy import create_engine
@@ -42,6 +44,14 @@ from app.storage import storage
 
 
 SPACE_ID = "asset-space"
+
+
+def _zip_bytes(files: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
 
 
 class DataAssetApiTest(unittest.TestCase):
@@ -410,6 +420,14 @@ class DataAssetApiTest(unittest.TestCase):
             )
             for index in range(4)
         ]
+        zip_content = _zip_bytes(
+            {
+                "notice.csv": (
+                    b"Announce,Unit,Date,Start,End\n"
+                    b"exercise,navy,2026-12-01,000000,090000\n"
+                )
+            }
+        )
         with (
             patch(
                 "app.data_asset_api.viewer_from_request",
@@ -438,7 +456,7 @@ class DataAssetApiTest(unittest.TestCase):
                         "files",
                         (
                             "=?utf-8?B?5bCE5Ye75YWs5ZGK5Y6f5aeL5pWw5o2uLnppcA==?=",
-                            b"PK",
+                            zip_content,
                             "application/zip",
                         ),
                     ),
@@ -451,6 +469,42 @@ class DataAssetApiTest(unittest.TestCase):
         self.assertEqual(body["status"], "accepted")
         self.assertEqual([item["status"] for item in body["items"]], ["accepted"] * 4)
         self.assertEqual(body["items"][2]["filename"], "射击公告原始数据.zip")
+
+    def test_no_agent_batch_rejects_mixed_zip_before_creating_run(self) -> None:
+        mixed = _zip_bytes(
+            {
+                "notice.csv": b"Date,Start,End\n2026-12-01,000000,090000\n",
+                "frame.png": b"not-an-image",
+            }
+        )
+        with (
+            patch(
+                "app.data_asset_api.viewer_from_request",
+                return_value=Viewer(subject="analyst", is_admin=True),
+            ),
+            patch(
+                "app.data_asset_api.create_no_agent_report_run",
+                new=AsyncMock(),
+            ) as create_run,
+            patch("app.data_asset_api.submit_tracked_report_extraction"),
+        ):
+            response = self.client().post(
+                "/api/data-assets/report-extraction-batches",
+                data={"graph_id": "graph-main"},
+                files=[
+                    (
+                        "files",
+                        ("mixed.zip", mixed, "application/zip"),
+                    ),
+                ],
+            )
+
+        self.assertEqual(response.status_code, 202, response.text)
+        body = response.json()
+        self.assertEqual(body["status"], "partial")
+        self.assertEqual(body["items"][0]["status"], "failed")
+        self.assertIn("混合类型 ZIP", body["items"][0]["error"])
+        create_run.assert_not_awaited()
 
     def test_no_agent_batch_endpoint_creates_visible_extraction_task(self) -> None:
         stored: dict[str, bytes] = {}

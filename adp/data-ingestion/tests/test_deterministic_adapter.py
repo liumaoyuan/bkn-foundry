@@ -3,11 +3,14 @@ from __future__ import annotations
 import csv
 import io
 import unittest
+from unittest.mock import patch
 from zipfile import ZIP_DEFLATED, ZipFile
 
+import pytest
 from openpyxl import Workbook
 
 from app.report_graph.deterministic import (
+    DeterministicParseResult,
     build_deterministic_bundle,
     extract_image_records_from_ocr,
 )
@@ -90,6 +93,110 @@ def test_csv_layout_with_coordinate_system_column_is_normalized() -> None:
     assert record.attributes["bbox"] == [119.2, 22.7, 119.3, 22.8]
 
 
+def test_excel_date_and_bounds_layout_is_normalized() -> None:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "射击公告"
+    sheet.append(
+        [
+            "公告标题",
+            "公告编号",
+            "发布单位",
+            "开始日期",
+            "开始时间",
+            "结束日期",
+            "结束时间",
+            "危险空域高度(英尺)",
+            "经度最小",
+            "经度最大",
+            "纬度最小",
+            "纬度最大",
+            "来源文件",
+        ]
+    )
+    sheet.append(
+        [
+            "海军射击公告",
+            "R-18",
+            "海军司令部",
+            "2026-12-01",
+            "08:00",
+            "2026-12-01",
+            "17:00",
+            "25000",
+            "120.091390",
+            "120.274720",
+            "22.648330",
+            "22.715000",
+            "notice.csv",
+        ]
+    )
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+
+    parsed = parse_report_file("notice.xlsx", buffer.getvalue())
+
+    assert parsed.metadata["adapter"] == "shooting_bulletin"
+    assert parsed.metadata["event_count"] == 1
+    record = parsed.deterministic_records[0]
+    assert record.attributes["notice_number"] == "R-18"
+    assert record.attributes["source_file"].endswith("notice.xlsx#射击公告.csv")
+    assert record.attributes["geometry_type"] == "Polygon"
+    assert record.attributes["bbox"] == [120.09139, 22.64833, 120.27472, 22.715]
+
+
+def test_homogeneous_image_zip_is_parsed_as_one_report() -> None:
+    archive = _zip_bytes(
+        {
+            "frames/port-01.png": b"image-one",
+            "frames/port-02.png": b"image-two",
+        }
+    )
+
+    def fake_parse(filename: str, content: bytes) -> DeterministicParseResult:
+        assert content in {b"image-one", b"image-two"}
+        return DeterministicParseResult(
+            records=[],
+            text="",
+            blocks=[],
+            metadata={"source_file": filename},
+            warnings=[],
+            media_type="image/png",
+        )
+
+    with patch(
+        "app.report_graph.deterministic.parse_annotated_image",
+        side_effect=fake_parse,
+    ):
+        parsed = parse_report_file("annotated-images.zip", archive)
+
+    assert parsed.metadata["adapter"] == "image_annotation_zip"
+    assert parsed.metadata["source_file_count"] == 2
+    assert parsed.metadata["image_files"] == [
+        "frames/port-01.png",
+        "frames/port-02.png",
+    ]
+
+
+def test_mixed_type_zip_is_rejected_before_parsing() -> None:
+    archive = _zip_bytes(
+        {
+            "notice.csv": b"Date,Start,End\n2026-12-01,000000,090000\n",
+            "annotated.png": b"not-an-image",
+        }
+    )
+
+    with pytest.raises(ValueError, match="混合类型 ZIP"):
+        parse_report_file("mixed.zip", archive)
+
+
+def test_zip_path_traversal_is_rejected() -> None:
+    archive = _zip_bytes({"../escape.csv": b"Date,Start,End\n"})
+
+    with pytest.raises(ValueError, match="路径穿越"):
+        parse_report_file("unsafe.zip", archive)
+
+
 def test_image_ocr_records_associate_hulls_with_boxes_and_activity() -> None:
     result = extract_image_records_from_ocr(
         filename="port.png",
@@ -152,6 +259,43 @@ def test_image_ocr_records_associate_hulls_with_boxes_and_activity() -> None:
     assert result.records[0].attributes["bbox_px"] == [280.0, 190.0, 95.0, 22.0]
     assert result.records[1].attributes["activity"] == "出港警戒"
     assert all(item.startswith("2026-06-01") for item in (result.records[0].sentence,))
+
+
+def test_image_ocr_rejects_truncated_hulls_and_reuses_no_box() -> None:
+    result = extract_image_records_from_ocr(
+        filename="dense-labels.png",
+        width=1200,
+        height=800,
+        observed_at="2026-06-01T10:00:00+08:00",
+        ocr_lines=[
+            {
+                "text": "F-1101",
+                "x": 310,
+                "y": 210,
+                "width": 60,
+                "height": 18,
+            },
+            {
+                "text": "P-607",
+                "x": 312,
+                "y": 212,
+                "width": 56,
+                "height": 18,
+            },
+            {
+                "text": "F-120",
+                "x": 410,
+                "y": 260,
+                "width": 52,
+                "height": 18,
+            },
+        ],
+        rectangles=[[280, 190, 95, 22]],
+    )
+
+    assert len(result.records) == 1
+    assert result.records[0].mentions[0].surface == "F-1101"
+    assert all(record.mentions[0].surface != "F-120" for record in result.records)
 
 
 def test_all_known_shooting_bulletin_header_variants_are_recognized() -> None:

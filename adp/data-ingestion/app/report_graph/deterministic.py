@@ -11,13 +11,13 @@ import math
 import os
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
-from zipfile import BadZipFile, ZipFile
 
+from ..homogeneous_zip import HomogeneousZipArchive, expand_homogeneous_zip
 from .document import ReportChunkData, TextBlock
 from .extractor import (
     ExtractionBundle,
@@ -105,8 +105,10 @@ HEADER_ALIASES = {
     "announce_no": {"announceno", "公告编号", "公告号", "通报编号"},
     "unit": {"unit", "单位", "发布单位", "發布單位", "發佈單位"},
     "date": {"date", "日期"},
-    "start": {"start", "startdate", "开始", "开始时间"},
-    "end": {"end", "enddate", "结束", "结束时间"},
+    "start": {"start", "开始", "开始时间"},
+    "end": {"end", "结束", "结束时间"},
+    "start_date": {"startdate", "开始日期", "開始日期", "起始日期"},
+    "end_date": {"enddate", "结束日期", "結束日期", "终止日期"},
     "cause": {"cause", "碍航原因", "礙航原因", "事由"},
     "category": {"category", "碍航类别", "礙航類別", "类别", "類別"},
     "central": {"central", "区域中心", "區域中心", "中心"},
@@ -115,6 +117,10 @@ HEADER_ALIASES = {
     "height": {"height", "限制高度"},
     "url": {"url", "公告网址", "公告網址"},
     "phone": {"phone", "电话", "電話"},
+    "lon_min": {"lonmin", "经度最小", "經度最小", "最小经度"},
+    "lon_max": {"lonmax", "经度最大", "經度最大", "最大经度"},
+    "lat_min": {"latmin", "纬度最小", "緯度最小", "最小纬度"},
+    "lat_max": {"latmax", "纬度最大", "緯度最大", "最大纬度"},
 }
 NORMALIZED_ALIASES = {
     key: {_normalized_header(alias) for alias in aliases}
@@ -273,6 +279,8 @@ def _time_range(
 ) -> tuple[datetime | None, datetime | None, list[dict[str, Any]]]:
     warnings: list[dict[str, Any]] = []
     date_text = _get(row, columns, "date")
+    start_date_text = _get(row, columns, "start_date")
+    end_date_text = _get(row, columns, "end_date")
     start_text = _get(row, columns, "start")
     end_text = _get(row, columns, "end")
     for invalid_token in _invalid_date_tokens(date_text):
@@ -298,6 +306,65 @@ def _time_range(
                 )
                 end = start
             return start, end, warnings
+
+    if not date_text and (start_date_text or end_date_text):
+        start_dates = _extract_dates(start_date_text)
+        end_dates = _extract_dates(end_date_text)
+        if not start_dates:
+            warnings.append(
+                {
+                    "code": "invalid_date",
+                    "message": (
+                        "无法识别开始日期："
+                        f"{start_date_text or end_date_text or '(空)'}"
+                    ),
+                }
+            )
+            return None, None, warnings
+        start_clock, _ = _parse_clock(start_text)
+        end_clock, _ = _parse_clock(end_text)
+        start = datetime.combine(
+            start_dates[0],
+            start_clock or time.min,
+            tzinfo=_timezone(timezone_name),
+        )
+        end = datetime.combine(
+            end_dates[0] if end_dates else start_dates[0],
+            end_clock or time(23, 59, 59),
+            tzinfo=_timezone(timezone_name),
+        )
+        if start_clock is None:
+            warnings.append(
+                {
+                    "code": "missing_start_time",
+                    "message": (
+                        "开始时间缺失或非法，已按当日 00:00 标记："
+                        f"{start_text or '(空)'}"
+                    ),
+                }
+            )
+        if end_clock is None:
+            warnings.append(
+                {
+                    "code": "missing_end_time",
+                    "message": (
+                        "结束时间缺失或非法，已按当日 23:59:59 标记："
+                        f"{end_text or '(空)'}"
+                    ),
+                }
+            )
+        if end <= start:
+            warnings.append(
+                {
+                    "code": "non_positive_duration",
+                    "message": (
+                        "开始时间和结束时间没有形成正时长："
+                        f"{_format_datetime(start)} 至 {_format_datetime(end)}"
+                    ),
+                }
+            )
+            end = start
+        return start, end, warnings
 
     dates = _extract_dates(date_text)
     if not dates:
@@ -419,6 +486,44 @@ def _geometry(value: str, central: str) -> dict[str, Any] | None:
             round(max(ys), 6),
         ],
         "geometry_hash": geometry_hash,
+    }
+
+
+def _geometry_from_bounds(
+    lon_min: str,
+    lon_max: str,
+    lat_min: str,
+    lat_max: str,
+) -> dict[str, Any] | None:
+    try:
+        west, east, south, north = (
+            float(lon_min),
+            float(lon_max),
+            float(lat_min),
+            float(lat_max),
+        )
+    except (TypeError, ValueError):
+        return None
+    if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
+        return None
+    points = [
+        [round(west, 6), round(south, 6)],
+        [round(east, 6), round(south, 6)],
+        [round(east, 6), round(north, 6)],
+        [round(west, 6), round(north, 6)],
+        [round(west, 6), round(south, 6)],
+    ]
+    return {
+        "geometry_type": "Polygon",
+        "coordinates": [points],
+        "centroid": [
+            round((west + east) / 2, 6),
+            round((south + north) / 2, 6),
+        ],
+        "bbox": [west, south, east, north],
+        "geometry_hash": sha256(
+            json.dumps(points, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:12],
     }
 
 
@@ -612,6 +717,13 @@ def parse_shooting_bulletin_entries(
                 crs = crs or area_raw
                 area_raw = ""
             geometry = _geometry(area_raw, central_raw)
+            if geometry is None:
+                geometry = _geometry_from_bounds(
+                    _get(row, columns, "lon_min"),
+                    _get(row, columns, "lon_max"),
+                    _get(row, columns, "lat_min"),
+                    _get(row, columns, "lat_max"),
+                )
             if area_raw and geometry is None:
                 warnings.append(
                     {
@@ -623,6 +735,17 @@ def parse_shooting_bulletin_entries(
                 )
             if geometry and not crs:
                 crs = "WGS84"
+            raw_time = (
+                _get(row, columns, "date")
+                or "~".join(
+                    part
+                    for part in (
+                        _get(row, columns, "start_date"),
+                        _get(row, columns, "end_date"),
+                    )
+                    if part
+                )
+            )
             if "~" not in _get(row, columns, "date"):
                 dates = _extract_dates(_get(row, columns, "date"))
                 if len(dates) > 1:
@@ -655,7 +778,7 @@ def parse_shooting_bulletin_entries(
                                 "geometry": geometry,
                                 "start": expanded_start,
                                 "end": expanded_end,
-                                "raw_time": _get(row, columns, "date"),
+                                "raw_time": raw_time,
                             }
                         )
                     continue
@@ -674,7 +797,7 @@ def parse_shooting_bulletin_entries(
                     "geometry": geometry,
                     "start": start,
                     "end": end,
-                    "raw_time": _get(row, columns, "date"),
+                    "raw_time": raw_time,
                 }
             )
 
@@ -901,31 +1024,48 @@ def parse_shooting_bulletin_zip(
     filename: str,
     content: bytes,
 ) -> DeterministicParseResult:
+    archive = expand_homogeneous_zip(
+        filename,
+        content,
+        allowed_groups={"tabular_group"},
+        ignored_names=EXCLUDED_SHOOTING_FILES,
+    )
     entries: list[tuple[str, bytes]] = []
-    try:
-        with ZipFile(io.BytesIO(content)) as archive:
-            for member in archive.infolist():
-                if member.is_dir():
-                    continue
-                basename = Path(member.filename).name
-                if basename in EXCLUDED_SHOOTING_FILES:
-                    continue
-                if Path(basename).suffix.lower() not in {".csv", ".xlsx", ".xlsm"}:
-                    continue
-                if Path(basename).suffix.lower() in {".xlsx", ".xlsm"}:
-                    entries.extend(
-                        _xlsx_csv_entries(
-                            Path(member.filename).name,
-                            archive.read(member),
-                        )
-                    )
-                else:
-                    entries.append((member.filename, archive.read(member)))
-    except BadZipFile as error:
-        raise ValueError("ZIP 文件损坏或格式不正确") from error
-    return parse_shooting_bulletin_entries(
+    for member in archive.members:
+        if member.file_type == "excel":
+            entries.extend(
+                _xlsx_csv_entries(member.filename, member.content)
+            )
+        else:
+            entries.append((member.path, member.content))
+    result = parse_shooting_bulletin_entries(
         entries,
         source_label=filename,
+    )
+    warnings = list(result.warnings)
+    if archive.ignored_files:
+        warnings.append(
+            {
+                "code": "zip_members_ignored",
+                "message": (
+                    f"ZIP 内跳过 {len(archive.ignored_files)} 个汇总或系统文件："
+                    + "、".join(archive.ignored_files)
+                ),
+            }
+        )
+    return DeterministicParseResult(
+        records=result.records,
+        text=result.text,
+        blocks=result.blocks,
+        metadata={
+            **result.metadata,
+            "archive_member_count": len(archive.members),
+            "archive_ignored_files": archive.ignored_files,
+            "archive_uncompressed_size": archive.uncompressed_size,
+        },
+        warnings=warnings,
+        media_type=result.media_type,
+        page_count=result.page_count,
     )
 
 
@@ -939,7 +1079,17 @@ def extract_image_records_from_ocr(
     rectangles: list[list[float]],
 ) -> DeterministicParseResult:
     warnings: list[dict[str, Any]] = []
-    hull_pattern = re.compile(r"\b([A-Z]{1,4}-\d{2,6})\b", re.IGNORECASE)
+    hull_pattern = re.compile(
+        r"\b("
+        r"D-\d{3}|"
+        r"F-(?:9\d{2}|1[12]\d{2})|"
+        r"P-\d{3}|"
+        r"M-\d{3}|"
+        r"L-\d{4}|"
+        r"A-\d{3}"
+        r")\b",
+        re.IGNORECASE,
+    )
     class_patterns = (
         ("驱逐", "驱逐舰"),
         ("巡防", "巡防舰"),
@@ -993,6 +1143,8 @@ def extract_image_records_from_ocr(
     records: list[DeterministicRecord] = []
     cursor = 0
     seen_hulls: set[str] = set()
+    unused_rectangles = list(enumerate(rectangles))
+    had_rectangles = bool(rectangles)
     for line in sorted(ocr_lines, key=lambda item: (item["y"], item["x"])):
         text = _clean(line.get("text"))
         match = hull_pattern.search(text)
@@ -1004,19 +1156,30 @@ def extract_image_records_from_ocr(
         seen_hulls.add(hull)
         x = float(line["x"])
         y = float(line["y"])
-        box_x, box_y, box_w, box_h = min(
-            rectangles,
-            key=lambda rect: math.hypot(
-                rect[0] + rect[2] / 2 - x,
-                rect[1] + rect[3] / 2 - y,
-            ),
-            default=[
+        if unused_rectangles:
+            rectangle_position, (_, (box_x, box_y, box_w, box_h)) = min(
+                enumerate(unused_rectangles),
+                key=lambda entry: math.hypot(
+                    entry[1][1][0] + entry[1][1][2] / 2 - x,
+                    entry[1][1][1] + entry[1][1][3] / 2 - y,
+                ),
+            )
+            distance_to_box = math.hypot(
+                box_x + box_w / 2 - x,
+                box_y + box_h / 2 - y,
+            )
+            if distance_to_box > 220:
+                continue
+            unused_rectangles.pop(rectangle_position)
+        elif had_rectangles:
+            continue
+        else:
+            box_x, box_y, box_w, box_h = (
                 x,
                 y,
                 float(line.get("width") or 20),
                 float(line.get("height") or 10),
-            ],
-        )
+            )
         local_lines = [
             item
             for item in ocr_lines
@@ -1369,6 +1532,130 @@ def parse_annotated_image(
         ocr_lines=ocr_lines,
         rectangles=rectangles,
     )
+
+
+def _merge_annotated_image_zip(
+    filename: str,
+    archive: HomogeneousZipArchive,
+    results: list[DeterministicParseResult],
+) -> DeterministicParseResult:
+    records: list[DeterministicRecord] = []
+    blocks: list[TextBlock] = []
+    warnings: list[dict[str, Any]] = []
+    cursor = 0
+    for result in results:
+        source_file = str(result.metadata.get("source_file") or "")
+        warnings.extend(
+            {
+                **warning,
+                "file": source_file,
+            }
+            for warning in result.warnings
+        )
+        for record in result.records:
+            normalized = replace(
+                record,
+                record_id=f"image-{len(records) + 1}",
+                char_start=cursor,
+            )
+            records.append(normalized)
+            blocks.append(
+                TextBlock(
+                    start=cursor,
+                    end=cursor + len(normalized.sentence),
+                    page=1,
+                    paragraph=len(blocks) + 1,
+                    kind="deterministic",
+                )
+            )
+            cursor += len(normalized.sentence) + 2
+    if archive.ignored_files:
+        warnings.append(
+            {
+                "code": "zip_members_ignored",
+                "message": (
+                    f"ZIP 内跳过 {len(archive.ignored_files)} 个系统文件："
+                    + "、".join(archive.ignored_files)
+                ),
+            }
+        )
+    return DeterministicParseResult(
+        records=records,
+        text="\n\n".join(record.sentence for record in records),
+        blocks=blocks,
+        metadata={
+            "parser": DETERMINISTIC_PARSER_VERSION,
+            "adapter": "image_annotation_zip",
+            "source_label": filename,
+            "source_file_count": len(archive.members),
+            "image_files": [member.path for member in archive.members],
+            "event_count": len(records),
+            "warning_count": len(warnings),
+            "archive_uncompressed_size": archive.uncompressed_size,
+        },
+        warnings=warnings,
+        media_type="application/zip",
+    )
+
+
+def parse_homogeneous_report_zip(
+    filename: str,
+    content: bytes,
+) -> DeterministicParseResult:
+    archive = expand_homogeneous_zip(
+        filename,
+        content,
+        allowed_groups={"tabular_group", "media_group"},
+        ignored_names=EXCLUDED_SHOOTING_FILES,
+    )
+    if archive.data_type_group == "tabular_group":
+        entries: list[tuple[str, bytes]] = []
+        for member in archive.members:
+            if member.file_type == "excel":
+                entries.extend(
+                    _xlsx_csv_entries(member.filename, member.content)
+                )
+            else:
+                entries.append((member.path, member.content))
+        if not entries:
+            raise ValueError("ZIP 内没有可识别的射击公告表格")
+        result = parse_shooting_bulletin_entries(
+            entries,
+            source_label=filename,
+        )
+        warnings = list(result.warnings)
+        if archive.ignored_files:
+            warnings.append(
+                {
+                    "code": "zip_members_ignored",
+                    "message": (
+                        f"ZIP 内跳过 {len(archive.ignored_files)} 个汇总或系统文件："
+                        + "、".join(archive.ignored_files)
+                    ),
+                }
+            )
+        return DeterministicParseResult(
+            records=result.records,
+            text=result.text,
+            blocks=result.blocks,
+            metadata={
+                **result.metadata,
+                "archive_member_count": len(archive.members),
+                "archive_ignored_files": archive.ignored_files,
+                "archive_uncompressed_size": archive.uncompressed_size,
+            },
+            warnings=warnings,
+            media_type="application/zip",
+            page_count=result.page_count,
+        )
+
+    if any(member.file_type != "image" for member in archive.members):
+        raise ValueError("图片 ZIP 中只能包含图片文件")
+    results = [
+        parse_annotated_image(member.path, member.content)
+        for member in archive.members
+    ]
+    return _merge_annotated_image_zip(filename, archive, results)
 
 
 def build_deterministic_bundle(

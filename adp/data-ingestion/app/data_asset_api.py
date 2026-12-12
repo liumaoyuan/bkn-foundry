@@ -36,6 +36,7 @@ from .database import current_space_id, get_db, resolve_data_space
 from .report_graph.schemas import CancelRunRequest
 from .report_graph.security import viewer_from_request, visible_report_ids
 from .report_graph.rules import resolve_no_agent_rule_profile
+from .homogeneous_zip import expand_homogeneous_zip
 
 
 REPORT_SUFFIXES = {
@@ -199,6 +200,20 @@ async def create_report_extraction_batch(
             continue
         try:
             content = await _read_upload(upload)
+            if Path(filename).suffix.lower() == ".zip":
+                archive = expand_homogeneous_zip(
+                    filename,
+                    content,
+                    allowed_groups={"tabular_group", "media_group"},
+                )
+                if (
+                    archive.data_type_group == "media_group"
+                    and any(
+                        member.file_type != "image"
+                        for member in archive.members
+                    )
+                ):
+                    raise ValueError("图片 ZIP 中只能包含图片文件")
             created = await create_no_agent_report_run(
                 db,
                 space_id=space_id,

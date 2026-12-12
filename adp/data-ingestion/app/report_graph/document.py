@@ -465,9 +465,9 @@ def parse_report_file(filename: str, content: bytes) -> ParsedDocument:
             from .deterministic import (
                 IMAGE_SUFFIXES,
                 parse_annotated_image,
+                parse_homogeneous_report_zip,
                 parse_shooting_bulletin_csv,
                 parse_shooting_bulletin_xlsx,
-                parse_shooting_bulletin_zip,
             )
 
             if suffix == ".csv":
@@ -475,7 +475,7 @@ def parse_report_file(filename: str, content: bytes) -> ParsedDocument:
             elif suffix in {".xlsx", ".xlsm"}:
                 deterministic = parse_shooting_bulletin_xlsx(filename, content)
             elif suffix == ".zip":
-                deterministic = parse_shooting_bulletin_zip(filename, content)
+                deterministic = parse_homogeneous_report_zip(filename, content)
             elif suffix in IMAGE_SUFFIXES:
                 deterministic = parse_annotated_image(filename, content)
             else:
