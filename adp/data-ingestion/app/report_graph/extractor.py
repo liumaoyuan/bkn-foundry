@@ -95,7 +95,27 @@ GENERIC_ENTITY_SURFACES = {
     "目标群",
     "地区A",
     "地区B",
+    "责任区",
+    "责任区域",
+    "协同单位",
+    "协同单位类别",
+    "活动区",
+    "测试区",
+    "训练区",
+    "文档说明",
+    "测试文档信息",
+    "数据字典",
+    "入库校验项",
+    "使用说明",
+    "用于检查系统",
 }
+GENERIC_ENTITY_MARKERS = (
+    "通常围绕",
+    "用于检查",
+    "更适合按照",
+    "字段说明",
+    "以下记录用于",
+)
 EXTRACTION_ENTITY_TYPES = (*CANONICAL_ENTITY_TYPES, "Event")
 NON_ENTITY_SURFACE_PATTERNS = (
     re.compile(r"(?:MMSI|IMO|呼号)\s*[:：]?\s*[A-Z0-9-]+", re.IGNORECASE),
@@ -115,12 +135,36 @@ NON_ENTITY_SURFACE_PATTERNS = (
 )
 
 
+def _is_generic_entity_surface(
+    surface: str,
+    candidate_types: set[str] | tuple[str, ...] | list[str],
+) -> bool:
+    normalized = re.sub(r"\s+", " ", surface or "").strip()
+    if not normalized:
+        return True
+    if normalized in GENERIC_ENTITY_SURFACES:
+        return True
+    if re.fullmatch(
+        r"(?:在)?(?:某|该|本|相关|所属)?"
+        r"(?:责任区|责任区域|协同单位|活动区|测试区|训练区)",
+        normalized,
+    ):
+        return True
+    if any(marker in normalized for marker in GENERIC_ENTITY_MARKERS):
+        return True
+    return bool(
+        set(candidate_types).intersection({"Location", "Facility", "Equipment"})
+        and re.search(r"(?:通常|用于|关注|按照|适合|检查|包括)", normalized)
+    )
+
+
 def _canonicalize_bundle(
     bundle: ExtractionBundle,
 ) -> tuple[ExtractionBundle, int]:
     mentions: list[ExtractionMention] = []
     attributes_to_attach: list[ExtractionMention] = []
     dropped = 0
+    source_mentions = list(bundle.mentions)
     for mention in bundle.mentions:
         canonical_type = (
             mention.candidate_type
@@ -139,11 +183,26 @@ def _canonicalize_bundle(
             not canonical_type
             or not surface
             or len(surface) > 80
-            or surface in GENERIC_ENTITY_SURFACES
+            or _is_generic_entity_surface(surface, mention.candidate_types)
             or any(
                 pattern.fullmatch(surface) for pattern in NON_ENTITY_SURFACE_PATTERNS
             )
         ):
+            dropped += 1
+            attributes_to_attach.append(mention)
+            continue
+        dominated_by_specific = (
+            mention.confidence <= 0.8
+            and len(surface) <= 8
+            and any(
+                other is not mention
+                and other.candidate_type == canonical_type
+                and other.surface.strip().startswith(surface)
+                and len(other.surface.strip()) > len(surface)
+                for other in source_mentions
+            )
+        )
+        if dominated_by_specific:
             dropped += 1
             attributes_to_attach.append(mention)
             continue
@@ -1464,6 +1523,18 @@ def _find_time_text(sentence: str) -> str:
     return ""
 
 
+def _is_generic_model_mention(item: dict[str, Any]) -> bool:
+    candidate_types = {
+        str(value)
+        for value in item.get("candidate_types") or [item.get("candidate_type")]
+        if str(value)
+    }
+    return _is_generic_entity_surface(
+        str(item.get("surface") or ""),
+        candidate_types,
+    )
+
+
 def _repair_model_payload(
     payload: dict[str, Any],
     text: str,
@@ -1520,6 +1591,7 @@ def _repair_model_payload(
         if (
             not mention_id
             or mention_id in mention_ids
+            or _is_generic_model_mention(item)
             or not repair_evidence(item, str(item.get("surface") or ""))
         ):
             continue

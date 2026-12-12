@@ -630,7 +630,7 @@ async def ingest_report(
     model_name: Annotated[str, Form()] = "",
     rule_profile_id: Annotated[str, Form()] = "",
     model_version: Annotated[str, Form()] = "rules-report-extractor-v3",
-    prompt_version: Annotated[str, Form()] = "report-graph-prompt-v1",
+    prompt_version: Annotated[str, Form()] = "report-graph-prompt-v5",
     lexicon_version: Annotated[str, Form()] = "report-graph-lexicon-v1",
     ontology_version: Annotated[str, Form()] = "report-graph-ontology-v1",
     wait: Annotated[bool, Form()] = False,

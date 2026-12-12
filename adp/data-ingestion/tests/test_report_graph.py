@@ -282,6 +282,28 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(len(assertions), 2)
         self.assertTrue(all(item.event_id == event.id for item in assertions))
 
+    def test_event_without_valid_entity_still_persists_for_review(self) -> None:
+        content = "2026年12月5日，在某责任区进行联合演练。".encode("utf-8")
+
+        result = self.ingest(
+            content=content,
+            title="泛化地点事件",
+            filename="generic-event.txt",
+        )
+
+        self.assertIn(result.run.status, {"success", "success_with_warnings"})
+        event = self.db.scalar(
+            select(ReportEvent).where(
+                ReportEvent.title.contains("联合演练"),
+                ReportEvent.deleted_at.is_(None),
+            )
+        )
+        assert event is not None
+        self.assertEqual(event.status, "review")
+        self.assertEqual(event.review_status, "pending")
+        self.assertFalse(event.participant_entity_ids)
+        self.assertIsNone(event.location_entity_id)
+
     def test_naive_report_time_uses_declared_timezone(self) -> None:
         parsed = _parse_datetime(
             "2026-10-20T18:10:00",
@@ -689,6 +711,103 @@ class ReportGraphTest(unittest.TestCase):
 
         self.assertEqual(len(bundle.events), 1)
         self.assertTrue(bundle.events[0].evidence.quote)
+
+    def test_generic_model_mentions_are_filtered_before_validation(self) -> None:
+        text = (
+            "台湾海军通常围绕海域掌握开展工作，用于检查系统。"
+            "台湾海军在责任区活动，协同单位参与。"
+        )
+
+        def mention(
+            mention_id: str,
+            surface: str,
+            candidate_type: str,
+        ) -> dict:
+            start = text.index(surface)
+            return {
+                "mention_id": mention_id,
+                "surface": surface,
+                "candidate_type": candidate_type,
+                "candidate_types": [candidate_type],
+                "attributes": {},
+                "evidence": {
+                    "quote": surface,
+                    "char_start": start,
+                    "char_end": start + len(surface),
+                },
+                "confidence": 0.78,
+            }
+
+        repaired = _repair_model_payload(
+            {
+                "mentions": [
+                    mention("m1", "台湾海军", "Organization"),
+                    mention("m2", "台湾海军通常围绕海域", "Location"),
+                    mention("m3", "用于检查系统", "Equipment"),
+                    mention("m4", "责任区", "Location"),
+                    mention("m5", "协同单位", "Organization"),
+                ],
+                "relations": [],
+                "events": [],
+            },
+            text,
+        )
+
+        self.assertEqual(
+            [item["mention_id"] for item in repaired["mentions"]],
+            ["m1"],
+        )
+
+    def test_generic_rule_fallback_mentions_are_filtered(self) -> None:
+        text = (
+            "台湾海军通常围绕海域掌握开展工作，用于检查系统。"
+            "台湾海军在责任区活动，协同单位参与。"
+            "测试海域甲和测试港区丙属于测试海域和测试港区。"
+        )
+
+        def mention(
+            mention_id: str,
+            surface: str,
+            candidate_type: str,
+        ) -> ExtractionMention:
+            start = text.index(surface)
+            return ExtractionMention(
+                mention_id=mention_id,
+                surface=surface,
+                candidate_type=candidate_type,
+                candidate_types=(candidate_type,),
+                attributes={},
+                evidence=ExtractionEvidence(
+                    quote=surface,
+                    char_start=start,
+                    char_end=start + len(surface),
+                    page_number=1,
+                    paragraph_number=1,
+                ),
+                confidence=0.78,
+            )
+
+        canonical, dropped = _canonicalize_bundle(
+            ExtractionBundle(
+                mentions=[
+                    mention("m1", "台湾海军", "Organization"),
+                    mention("m2", "台湾海军通常围绕海域", "Location"),
+                    mention("m3", "用于检查系统", "Equipment"),
+                    mention("m4", "责任区", "Location"),
+                    mention("m5", "协同单位", "Organization"),
+                    mention("m6", "测试海域甲", "Location"),
+                    mention("m7", "测试港区丙", "Facility"),
+                    mention("m8", "测试海域", "Location"),
+                    mention("m9", "测试港区", "Facility"),
+                ]
+            )
+        )
+
+        self.assertEqual(
+            [item.mention_id for item in canonical.mentions],
+            ["m1", "m6", "m7"],
+        )
+        self.assertEqual(dropped, 6)
 
     def test_extraction_guard_serializes_same_graph_runs(self) -> None:
         result = self.ingest()

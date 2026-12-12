@@ -2175,8 +2175,6 @@ def _persist_extraction(
                 None,
             )
             participant_ids = event_candidate.participant_mention_ids
-            if not participant_ids and not event_candidate.location_mention_id:
-                continue
             time = _parse_time_cached(
                 _relation_time_expression(
                     relation if relation is not None else event_candidate,
@@ -2206,9 +2204,23 @@ def _persist_extraction(
                 evidence_lookup = mention_map.get(
                     (chunk.chunk_index, event_candidate.location_mention_id)
                 )
-            if evidence_lookup is None:
-                continue
-            evidence = evidence_lookup[2]
+            evidence = (
+                evidence_lookup[2]
+                if evidence_lookup is not None
+                else _create_evidence(
+                    db,
+                    space_id=space_id,
+                    report=report,
+                    version=version,
+                    run=run,
+                    chunk=chunk_row,
+                    quote=event_candidate.evidence.quote,
+                    local_start=event_candidate.evidence.char_start,
+                    local_end=event_candidate.evidence.char_end,
+                    page_number=event_candidate.evidence.page_number,
+                    paragraph_number=event_candidate.evidence.paragraph_number,
+                )
+            )
             _predicate, canonical_event_type, _inverse = resolve_predicate(
                 db,
                 space_id,
@@ -2235,7 +2247,8 @@ def _persist_extraction(
                 time_granularity=time.granularity,
                 time_precision=time.time_precision,
                 validity_state=time.validity_state,
-                allow_auto_merge=all(
+                allow_auto_merge=bool(participant_entities or location_entity)
+                and all(
                     item.review_status == "approved" for item in participant_entities
                 )
                 and (
@@ -2260,6 +2273,8 @@ def _persist_extraction(
             ) or (
                 location_entity is not None
                 and location_entity.review_status != "approved"
+            ) or (
+                not participant_entities and location_entity is None
             ):
                 aligned_event.event.status = "review"
                 aligned_event.event.review_status = "pending"
