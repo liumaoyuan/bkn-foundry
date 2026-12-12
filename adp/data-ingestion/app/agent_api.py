@@ -171,6 +171,11 @@ def validate_agent_attachments(
 ) -> None:
     if session.agent_key != REPORT_AGENT_KEY:
         return
+    for attachment in attachments:
+        if str(attachment.get("filename") or "").lower().endswith(
+            tuple(REPORT_AGENT_FILE_SUFFIXES)
+        ):
+            attachment["recommended_pipeline"] = "report_graph_standard"
     invalid = [
         str(item.get("filename") or "")
         for item in attachments

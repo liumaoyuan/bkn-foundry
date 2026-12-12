@@ -146,7 +146,7 @@ class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
         )
         validate_agent_attachments(
             session,
-            [
+            supported := [
                 {"filename": "report.txt", "file_type": "txt"},
                 {"filename": "report.md", "file_type": "txt"},
                 {"filename": "report.pdf", "file_type": "pdf"},
@@ -156,6 +156,12 @@ class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
                 {"filename": "bulletins.zip", "file_type": "unknown"},
                 {"filename": "annotated.png", "file_type": "image"},
             ],
+        )
+        self.assertTrue(
+            all(
+                item["recommended_pipeline"] == "report_graph_standard"
+                for item in supported
+            )
         )
 
     async def test_stream_cleanup_preserves_persisted_attachment_only(
