@@ -11,6 +11,7 @@ from openpyxl import Workbook
 
 from app.report_graph.deterministic import (
     DeterministicParseResult,
+    _merge_ocr_lines_by_row,
     build_deterministic_bundle,
     extract_image_records_from_ocr,
 )
@@ -95,9 +96,7 @@ def test_csv_layout_with_coordinate_system_column_is_normalized() -> None:
 
 def test_repeated_temporal_warnings_are_aggregated_per_file() -> None:
     content = (
-        "Date,Start,End\n"
-        "2026-11-31,000000,090000\n"
-        "2026-11-31,000000,090000\n"
+        "Date,Start,End\n2026-11-31,000000,090000\n2026-11-31,000000,090000\n"
     ).encode("utf-8-sig")
 
     parsed = parse_report_file("invalid-dates.csv", content)
@@ -277,6 +276,38 @@ def test_image_ocr_records_associate_hulls_with_boxes_and_activity() -> None:
     assert result.records[0].attributes["bbox_px"] == [280.0, 190.0, 95.0, 22.0]
     assert result.records[1].attributes["activity"] == "出港警戒"
     assert all(item.startswith("2026-06-01") for item in (result.records[0].sentence,))
+
+
+def test_image_ocr_merges_fragmented_hull_label_on_same_row() -> None:
+    lines = [
+        {
+            "text": "A-310",
+            "x": 100,
+            "y": 120,
+            "width": 42,
+            "height": 14,
+        },
+        {
+            "text": "1",
+            "x": 148,
+            "y": 121,
+            "width": 8,
+            "height": 14,
+        },
+        {
+            "text": "位于码头",
+            "x": 100,
+            "y": 180,
+            "width": 60,
+            "height": 14,
+        },
+    ]
+
+    merged = _merge_ocr_lines_by_row(lines)
+
+    assert len(merged) == 1
+    assert merged[0]["text"] == "A-3101"
+    assert merged[0]["x"] == 124
 
 
 def test_image_ocr_rejects_truncated_hulls_and_reuses_no_box() -> None:

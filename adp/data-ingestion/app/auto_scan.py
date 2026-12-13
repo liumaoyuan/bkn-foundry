@@ -18,7 +18,14 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from croniter import croniter
-from sqlalchemy import create_engine, func, inspect as sqlalchemy_inspect, or_, select, text
+from sqlalchemy import (
+    create_engine,
+    func,
+    inspect as sqlalchemy_inspect,
+    or_,
+    select,
+    text,
+)
 
 from .config import (
     AUTO_SCAN_CONCURRENCY,
@@ -172,9 +179,7 @@ class AutoScanScheduler:
             db = None
             try:
                 db = session_for_space(space.id)
-                db.query(AutoScanRun).filter(
-                    AutoScanRun.status == "running"
-                ).update(
+                db.query(AutoScanRun).filter(AutoScanRun.status == "running").update(
                     {
                         AutoScanRun.status: "failed",
                         AutoScanRun.error_message: "服务重启导致扫描执行中断",
@@ -182,9 +187,7 @@ class AutoScanScheduler:
                     },
                     synchronize_session=False,
                 )
-                db.query(AutoScanJob).filter(
-                    AutoScanJob.status == "running"
-                ).update(
+                db.query(AutoScanJob).filter(AutoScanJob.status == "running").update(
                     {
                         AutoScanJob.status: "error",
                         AutoScanJob.last_error: "服务重启导致扫描中断",
@@ -228,8 +231,7 @@ class AutoScanScheduler:
         for space in list_data_spaces():
             try:
                 job_refs.extend(
-                    (space.id, job_id)
-                    for job_id in self._claim_due_jobs(space.id)
+                    (space.id, job_id) for job_id in self._claim_due_jobs(space.id)
                 )
             except Exception:
                 logger.exception("Unable to scan data space %s", space.id)
@@ -626,9 +628,7 @@ class AutoScanScheduler:
     ) -> None:
         config = resolved_source_config(source)
         allowed_roots = [
-            Path(item).expanduser().resolve()
-            for item in MCP_ALLOWED_ROOTS
-            if item
+            Path(item).expanduser().resolve() for item in MCP_ALLOWED_ROOTS if item
         ]
         if not allowed_roots:
             raise PermissionError("未配置允许扫描的本地根目录")
@@ -640,7 +640,11 @@ class AutoScanScheduler:
             raise PermissionError(f"扫描目录不在允许范围内：{root}")
         if not root.is_dir():
             raise FileNotFoundError(f"扫描目录不存在：{root}")
-        iterator = root.rglob(job.file_pattern) if job.recursive else root.glob(job.file_pattern)
+        iterator = (
+            root.rglob(job.file_pattern)
+            if job.recursive
+            else root.glob(job.file_pattern)
+        )
         candidates = [
             resolved_path
             for path in iterator
@@ -768,10 +772,14 @@ class AutoScanScheduler:
                 )
             except (OSError, SourceSizeLimitExceeded) as error:
                 attempted += 1
-                job.last_error = str(error) if isinstance(
-                    error,
-                    SourceSizeLimitExceeded,
-                ) else f"{resolved_path.name}: {type(error).__name__}: {error}"
+                job.last_error = (
+                    str(error)
+                    if isinstance(
+                        error,
+                        SourceSizeLimitExceeded,
+                    )
+                    else f"{resolved_path.name}: {type(error).__name__}: {error}"
+                )
                 self._record_event(
                     db,
                     scan_run,
@@ -842,13 +850,9 @@ class AutoScanScheduler:
                 item_type="file",
                 item_name=resolved_path.name,
                 source_identity=source_object,
-                previous_source_identity=previous_identity[
-                    len("local:"):
-                ],
+                previous_source_identity=previous_identity[len("local:") :],
                 change_type=(
-                    change_type
-                    if succeeded or confirmation_pending
-                    else "failed"
+                    change_type if succeeded or confirmation_pending else "failed"
                 ),
                 status=(
                     "succeeded"
@@ -1009,10 +1013,14 @@ class AutoScanScheduler:
                             )
                     except Exception as error:
                         attempted += 1
-                        job.last_error = str(error) if isinstance(
-                            error,
-                            SourceSizeLimitExceeded,
-                        ) else f"{filename}: {type(error).__name__}: {error}"
+                        job.last_error = (
+                            str(error)
+                            if isinstance(
+                                error,
+                                SourceSizeLimitExceeded,
+                            )
+                            else f"{filename}: {type(error).__name__}: {error}"
+                        )
                         self._record_event(
                             db,
                             scan_run,
@@ -1073,9 +1081,7 @@ class AutoScanScheduler:
                         item_type="file",
                         item_name=filename,
                         source_identity=full_path,
-                        previous_source_identity=previous_identity.rsplit(
-                            ":", 1
-                        )[-1]
+                        previous_source_identity=previous_identity.rsplit(":", 1)[-1]
                         if previous_identity
                         else "",
                         change_type=(
@@ -1228,10 +1234,14 @@ class AutoScanScheduler:
                         )
                     except Exception as error:
                         attempted += 1
-                        job.last_error = str(error) if isinstance(
-                            error,
-                            SourceSizeLimitExceeded,
-                        ) else f"{filename}: {type(error).__name__}: {error}"
+                        job.last_error = (
+                            str(error)
+                            if isinstance(
+                                error,
+                                SourceSizeLimitExceeded,
+                            )
+                            else f"{filename}: {type(error).__name__}: {error}"
+                        )
                         self._record_event(
                             db,
                             scan_run,
@@ -1292,9 +1302,7 @@ class AutoScanScheduler:
                         item_type="file",
                         item_name=filename,
                         source_identity=full_path,
-                        previous_source_identity=previous_identity.rsplit(
-                            ":", 1
-                        )[-1]
+                        previous_source_identity=previous_identity.rsplit(":", 1)[-1]
                         if previous_identity
                         else "",
                         change_type=(
@@ -1386,9 +1394,7 @@ class AutoScanScheduler:
                     if self._is_cancelled(job.id):
                         return
                     source_object = (
-                        f"{schema_name}.{table_name}"
-                        if schema_name
-                        else table_name
+                        f"{schema_name}.{table_name}" if schema_name else table_name
                     )
                     if table_name not in available_tables:
                         continue
@@ -1415,9 +1421,9 @@ class AutoScanScheduler:
                                 schema=schema_name or None,
                             )
                         ]
-                        configured_sync_mode = str(
-                            config.get("sync_mode") or "full"
-                        ).strip().lower()
+                        configured_sync_mode = (
+                            str(config.get("sync_mode") or "full").strip().lower()
+                        )
                         watermark_column = str(
                             config.get("watermark_column") or ""
                         ).strip()
@@ -1429,16 +1435,13 @@ class AutoScanScheduler:
                             and primary_keys
                             and not full_due
                         )
-                        cursor = (
-                            str(table_cursors.get(source_object) or "")
-                            or str(config.get("initial_cursor") or "")
+                        cursor = str(table_cursors.get(source_object) or "") or str(
+                            config.get("initial_cursor") or ""
                         )
                         query_config = {
                             **config,
                             "table_name": table_name,
-                            "sync_mode": (
-                                "incremental" if incremental else "full"
-                            ),
+                            "sync_mode": ("incremental" if incremental else "full"),
                             "watermark_column": watermark_column,
                             "initial_cursor": cursor,
                         }
@@ -1573,40 +1576,28 @@ class AutoScanScheduler:
             dataset = lock_dataset_for_write(db, dataset.id) or dataset
             if not list(dataset.upsert_keys or []) and primary_keys:
                 usable_keys = [
-                    key
-                    for key in primary_keys
-                    if not rows or key in rows[0]
+                    key for key in primary_keys if not rows or key in rows[0]
                 ]
                 if usable_keys:
                     dataset.upsert_keys = usable_keys
                     db.commit()
-            column_names = sorted(
-                str(column["name"]) for column in columns
-            )
+            column_names = sorted(str(column["name"]) for column in columns)
             previous = (
                 table_schemas.get(source_object)
                 if isinstance(table_schemas.get(source_object), dict)
                 else {}
             )
-            previous_columns = {
-                str(item) for item in previous.get("columns", [])
-            }
-            previous_pks = [
-                str(item) for item in previous.get("primary_keys", [])
-            ]
-            removed_columns = sorted(
-                previous_columns - set(column_names)
-            ) if previous_columns else []
+            previous_columns = {str(item) for item in previous.get("columns", [])}
+            previous_pks = [str(item) for item in previous.get("primary_keys", [])]
+            removed_columns = (
+                sorted(previous_columns - set(column_names)) if previous_columns else []
+            )
             schema_changed = bool(
                 previous_columns and previous_columns != set(column_names)
-            ) or bool(
-                previous_pks and previous_pks != primary_keys
-            )
+            ) or bool(previous_pks and previous_pks != primary_keys)
             if schema_changed:
                 requires_remapping = bool(
-                    removed_columns or (
-                        previous_pks and previous_pks != primary_keys
-                    )
+                    removed_columns or (previous_pks and previous_pks != primary_keys)
                 )
                 message = (
                     "数据库表字段或主键发生变化，需要重新确认字段映射。"
@@ -1705,10 +1696,7 @@ class AutoScanScheduler:
             writer.writeheader()
             for row in rows:
                 writer.writerow(
-                    {
-                        key: _json_value(row.get(key))
-                        for key in column_names
-                    }
+                    {key: _json_value(row.get(key)) for key in column_names}
                 )
             content = buffer.getvalue().encode("utf-8-sig")
             digest = hashlib.sha256(content).hexdigest()
@@ -1817,8 +1805,7 @@ class AutoScanScheduler:
                                         row.get(watermark_column)
                                         for row in rows
                                         if watermark_column
-                                        and row.get(watermark_column)
-                                        not in (None, "")
+                                        and row.get(watermark_column) not in (None, "")
                                     ),
                                     default="",
                                 )
@@ -1862,9 +1849,7 @@ class AutoScanScheduler:
         if api_state.get("etag"):
             conditional_headers["If-None-Match"] = str(api_state["etag"])
         if api_state.get("last_modified"):
-            conditional_headers["If-Modified-Since"] = str(
-                api_state["last_modified"]
-            )
+            conditional_headers["If-Modified-Since"] = str(api_state["last_modified"])
         request_config["headers"] = conditional_headers
         response_metadata: dict[str, Any] = {}
         filename, content, row_count = request_api_source(
@@ -1982,9 +1967,7 @@ class AutoScanScheduler:
             item_type="api",
             item_name=source.name,
             source_identity=source_object,
-            change_type=(
-                "modified" if succeeded or confirmation_pending else "failed"
-            ),
+            change_type=("modified" if succeeded or confirmation_pending else "failed"),
             status=(
                 "succeeded"
                 if succeeded
@@ -2045,11 +2028,7 @@ class AutoScanScheduler:
         try:
             event = db.get(AutoScanEvent, event_id)
             scan_run = db.get(AutoScanRun, scan_run_id)
-            if (
-                event is None
-                or scan_run is None
-                or event.scan_run_id != scan_run.id
-            ):
+            if event is None or scan_run is None or event.scan_run_id != scan_run.id:
                 raise LookupError("扫描事件不存在")
             if event.item_type != "file":
                 raise ValueError("单项重试目前只支持文件扫描项")
@@ -2101,9 +2080,7 @@ class AutoScanScheduler:
                 transport.connect(
                     username=str(config.get("username") or ""),
                     password=(
-                        None
-                        if private_key
-                        else str(config.get("password") or "")
+                        None if private_key else str(config.get("password") or "")
                     ),
                     pkey=load_sftp_private_key(private_key) if private_key else None,
                 )
@@ -2116,8 +2093,7 @@ class AutoScanScheduler:
                             self._oversized_file_error(filename, size)
                         )
                     modified_ns = int(
-                        float(getattr(attr, "st_mtime", 0) or 0)
-                        * 1_000_000_000
+                        float(getattr(attr, "st_mtime", 0) or 0) * 1_000_000_000
                     )
                     with client.open(source_identity, "rb") as handle:
                         content = self._read_limited_stream(
@@ -2227,9 +2203,7 @@ class AutoScanScheduler:
 
     @staticmethod
     def _has_pending_confirmations(job: AutoScanJob) -> bool:
-        return bool(
-            dict((job.scan_state or {}).get("pending_confirmations") or {})
-        )
+        return bool(dict((job.scan_state or {}).get("pending_confirmations") or {}))
 
     @staticmethod
     def _succeeded_from_persisted_run(db, job: AutoScanJob, succeeded: bool) -> bool:
@@ -2450,7 +2424,11 @@ class AutoScanScheduler:
             if not plan.duplicate:
                 snapshot_fingerprints = run_pipeline(run.id, space_id)
                 db.refresh(run)
-                if run.status == "success" and replace_source_object and snapshot_fingerprints is not None:
+                if (
+                    run.status == "success"
+                    and replace_source_object
+                    and snapshot_fingerprints is not None
+                ):
                     self._replace_source_object_records(
                         db,
                         job,
@@ -2635,9 +2613,9 @@ class AutoScanScheduler:
                 if record.fingerprint not in fingerprints
             ]
             if stale_ids:
-                db.query(DatasetRecord).filter(
-                    DatasetRecord.id.in_(stale_ids)
-                ).delete(synchronize_session=False)
+                db.query(DatasetRecord).filter(DatasetRecord.id.in_(stale_ids)).delete(
+                    synchronize_session=False
+                )
         self._refresh_dataset_record_count(db, dataset)
 
     def _reconcile_missing_objects(
@@ -2653,14 +2631,10 @@ class AutoScanScheduler:
         state = dict(job.scan_state or {})
         tracked_by_type = dict(state.get("tracked_objects") or {})
         tracked = {
-            str(item)
-            for item in tracked_by_type.get(item_type, [])
-            if str(item)
+            str(item) for item in tracked_by_type.get(item_type, []) if str(item)
         }
         missing_counts = dict(state.get("missing_objects") or {})
-        pending_confirmations = dict(
-            state.get("pending_confirmations") or {}
-        )
+        pending_confirmations = dict(state.get("pending_confirmations") or {})
         missing = sorted((tracked | active_source_objects) - active_source_objects)
         for source_object in active_source_objects:
             missing_counts.pop(source_object, None)
@@ -2752,9 +2726,8 @@ class AutoScanScheduler:
     @staticmethod
     def _is_temporary_file(filename: str) -> bool:
         lower = filename.casefold()
-        return (
-            lower.startswith("~$")
-            or lower.endswith((".tmp", ".part", ".crdownload"))
+        return lower.startswith("~$") or lower.endswith(
+            (".tmp", ".part", ".crdownload")
         )
 
     @staticmethod
@@ -2763,8 +2736,7 @@ class AutoScanScheduler:
         time.sleep(max(0.0, AUTO_SCAN_FILE_STABILITY_SECONDS))
         after = path.stat()
         return (
-            before.st_size == after.st_size
-            and before.st_mtime_ns == after.st_mtime_ns
+            before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns
         )
 
     @staticmethod
@@ -2780,10 +2752,9 @@ class AutoScanScheduler:
         if not isinstance(metadata, dict):
             return False
         try:
-            unchanged = (
-                int(metadata.get("size") or -1) == int(size)
-                and int(metadata.get("modified_ns") or -1) == int(modified_ns)
-            )
+            unchanged = int(metadata.get("size") or -1) == int(size) and int(
+                metadata.get("modified_ns") or -1
+            ) == int(modified_ns)
             checked_at = datetime.fromisoformat(
                 str(metadata.get("hash_checked_at") or "")
             )
@@ -2791,9 +2762,9 @@ class AutoScanScheduler:
             return False
         if not unchanged:
             return False
-        return (
-            utc_now() - checked_at
-        ).total_seconds() < max(0, AUTO_SCAN_FULL_HASH_INTERVAL_SECONDS)
+        return (utc_now() - checked_at).total_seconds() < max(
+            0, AUTO_SCAN_FULL_HASH_INTERVAL_SECONDS
+        )
 
     @staticmethod
     def _mark_file_metadata(
@@ -2851,9 +2822,7 @@ class AutoScanScheduler:
                 parsed = parsed.replace(tzinfo=UTC)
         except (TypeError, ValueError):
             return True
-        return (
-            utc_now() - parsed
-        ).total_seconds() >= max(
+        return (utc_now() - parsed).total_seconds() >= max(
             0,
             AUTO_SCAN_DATABASE_FULL_SNAPSHOT_INTERVAL_SECONDS,
         )
@@ -2865,9 +2834,7 @@ class AutoScanScheduler:
             return None
         for fmt in ("%Y%m%d%H%M%S", "%Y%m%d%H%M%S.%f"):
             try:
-                return datetime.strptime(text, fmt).replace(
-                    tzinfo=UTC
-                ).timestamp()
+                return datetime.strptime(text, fmt).replace(tzinfo=UTC).timestamp()
             except ValueError:
                 continue
         return None
@@ -2948,9 +2915,8 @@ class AutoScanScheduler:
 
     @staticmethod
     def _allowed_filename(filename: str, pattern: str) -> bool:
-        return (
-            Path(filename).suffix.lower() in SUPPORTED_SUFFIXES
-            and fnmatch.fnmatch(filename, pattern or "*")
+        return Path(filename).suffix.lower() in SUPPORTED_SUFFIXES and fnmatch.fnmatch(
+            filename, pattern or "*"
         )
 
     @staticmethod

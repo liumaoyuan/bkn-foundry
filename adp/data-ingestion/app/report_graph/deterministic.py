@@ -27,11 +27,23 @@ from .extractor import (
     ExtractionRelation,
 )
 
-DETERMINISTIC_PARSER_VERSION = "deterministic-adapter-v1"
+DETERMINISTIC_PARSER_VERSION = "deterministic-adapter-v6"
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 MAX_DETERMINISTIC_EVENTS = max(
     1,
     min(100_000, int(os.getenv("REPORT_GRAPH_MAX_DETERMINISTIC_EVENTS", "50000"))),
+)
+HULL_NUMBER_PATTERN = re.compile(
+    r"\b("
+    r"D-\d{3,4}|"
+    r"F-(?:9\d{2,3}|1[12]\d{2,3})|"
+    r"P-\d{3,4}|"
+    r"M-\d{3,4}|"
+    r"L-\d{3,4}|"
+    r"S-\d{3,4}|"
+    r"A-\d{3,4}"
+    r")\b",
+    re.IGNORECASE,
 )
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 EXCLUDED_SHOOTING_FILES = {
@@ -107,7 +119,9 @@ def _aggregate_warnings(
             continue
         first = dict(items[0])
         first["count"] = len(items)
-        first["message"] = f'{first.get("message") or first["code"]}（共 {len(items)} 条）'
+        first["message"] = (
+            f"{first.get('message') or first['code']}（共 {len(items)} 条）"
+        )
         first["examples"] = [
             {
                 "row": item.get("row"),
@@ -764,16 +778,13 @@ def parse_shooting_bulletin_entries(
                 )
             if geometry and not crs:
                 crs = "WGS84"
-            raw_time = (
-                _get(row, columns, "date")
-                or "~".join(
-                    part
-                    for part in (
-                        _get(row, columns, "start_date"),
-                        _get(row, columns, "end_date"),
-                    )
-                    if part
+            raw_time = _get(row, columns, "date") or "~".join(
+                part
+                for part in (
+                    _get(row, columns, "start_date"),
+                    _get(row, columns, "end_date"),
                 )
+                if part
             )
             if "~" not in _get(row, columns, "date"):
                 dates = _extract_dates(_get(row, columns, "date"))
@@ -1063,9 +1074,7 @@ def parse_shooting_bulletin_zip(
     entries: list[tuple[str, bytes]] = []
     for member in archive.members:
         if member.file_type == "excel":
-            entries.extend(
-                _xlsx_csv_entries(member.filename, member.content)
-            )
+            entries.extend(_xlsx_csv_entries(member.filename, member.content))
         else:
             entries.append((member.path, member.content))
     result = parse_shooting_bulletin_entries(
@@ -1109,17 +1118,7 @@ def extract_image_records_from_ocr(
     rectangles: list[list[float]],
 ) -> DeterministicParseResult:
     warnings: list[dict[str, Any]] = []
-    hull_pattern = re.compile(
-        r"\b("
-        r"D-\d{3}|"
-        r"F-(?:9\d{2}|1[12]\d{2})|"
-        r"P-\d{3}|"
-        r"M-\d{3}|"
-        r"L-\d{4}|"
-        r"A-\d{3}"
-        r")\b",
-        re.IGNORECASE,
-    )
+    hull_pattern = HULL_NUMBER_PATTERN
     class_patterns = (
         ("驱逐", "驱逐舰"),
         ("巡防", "巡防舰"),
@@ -1175,7 +1174,55 @@ def extract_image_records_from_ocr(
     seen_hulls: set[str] = set()
     unused_rectangles = list(enumerate(rectangles))
     had_rectangles = bool(rectangles)
-    for line in sorted(ocr_lines, key=lambda item: (item["y"], item["x"])):
+    hull_lines: list[tuple[dict[str, Any], str]] = []
+    for item in ocr_lines:
+        match = hull_pattern.search(_clean(item.get("text")).upper())
+        if match:
+            hull_lines.append((item, match.group(1).upper()))
+    truncated_lines: set[tuple[str, int, int]] = set()
+    for item, hull in hull_lines:
+        prefix, _, digits = hull.partition("-")
+        if not digits:
+            continue
+        for other_item, other_hull in hull_lines:
+            other_prefix, _, other_digits = other_hull.partition("-")
+            if (
+                other_prefix == prefix
+                and len(other_digits) > len(digits)
+                and other_digits.startswith(digits)
+                and math.hypot(
+                    float(item["x"]) - float(other_item["x"]),
+                    float(item["y"]) - float(other_item["y"]),
+                )
+                <= 180
+            ):
+                truncated_lines.add(
+                    (
+                        hull,
+                        round(float(item["x"]) / 12),
+                        round(float(item["y"]) / 12),
+                    )
+                )
+                break
+    filtered_ocr_lines: list[dict[str, Any]] = []
+    for item in ocr_lines:
+        match = hull_pattern.search(_clean(item.get("text")).upper())
+        key = (
+            match.group(1).upper() if match else "",
+            round(float(item["x"]) / 12),
+            round(float(item["y"]) / 12),
+        )
+        if key not in truncated_lines:
+            filtered_ocr_lines.append(item)
+    ocr_lines = filtered_ocr_lines
+    for line in sorted(
+        ocr_lines,
+        key=lambda item: (
+            round(float(item["y"]) / 12),
+            round(float(item["x"]) / 12),
+            -len(str(item.get("text") or "")),
+        ),
+    ):
         text = _clean(line.get("text"))
         match = hull_pattern.search(text)
         if not match:
@@ -1198,7 +1245,7 @@ def extract_image_records_from_ocr(
                 box_x + box_w / 2 - x,
                 box_y + box_h / 2 - y,
             )
-            if distance_to_box > 220:
+            if distance_to_box > 120:
                 continue
             unused_rectangles.pop(rectangle_position)
         elif had_rectangles:
@@ -1414,6 +1461,77 @@ def extract_image_records_from_ocr(
     )
 
 
+def _merge_ocr_lines_by_row(
+    lines: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Join OCR fragments on the same visual line before hull matching."""
+    ordered = sorted(
+        lines,
+        key=lambda item: (float(item["y"]), float(item["x"])),
+    )
+    rows: list[list[dict[str, Any]]] = []
+    for item in ordered:
+        item_height = max(1.0, float(item.get("height") or 10))
+        if not rows:
+            rows.append([item])
+            continue
+        current = rows[-1]
+        current_y = sum(float(value["y"]) for value in current) / len(current)
+        current_height = max(
+            item_height,
+            *(float(value.get("height") or 10) for value in current),
+        )
+        previous_x = max(float(value["x"]) for value in current)
+        current_x = float(item["x"])
+        if abs(float(item["y"]) - current_y) <= max(
+            10.0, current_height * 0.8
+        ) and current_x - previous_x <= max(48.0, current_height * 3.5):
+            current.append(item)
+        else:
+            rows.append([item])
+
+    merged: list[dict[str, Any]] = []
+    for row in rows:
+        if len(row) < 2:
+            continue
+        ordered_row = sorted(row, key=lambda item: float(item["x"]))
+        left = min(float(item["x"]) for item in ordered_row)
+        right = max(float(item["x"]) for item in ordered_row)
+        merged.append(
+            {
+                "text": "".join(str(item.get("text") or "") for item in ordered_row),
+                "x": (left + right) / 2,
+                "y": sum(float(item["y"]) for item in ordered_row) / len(ordered_row),
+                "width": max(1.0, right - left),
+                "height": max(float(item.get("height") or 10) for item in ordered_row),
+            }
+        )
+    return merged
+
+
+def _hull_candidates_from_ocr(
+    text: str,
+) -> list[str]:
+    normalized = _clean(text).upper()
+    candidates = [
+        match.group(1).upper() for match in HULL_NUMBER_PATTERN.finditer(normalized)
+    ]
+    for match in re.finditer(r"(?<![A-Z0-9])([A-Z])(\d{3,4})(?![0-9])", normalized):
+        prefix, digits = match.groups()
+        if prefix in {"D", "F", "P", "M", "L", "S", "A"}:
+            candidates.append(f"{prefix}-{digits}")
+    for match in re.finditer(r"\b[5$]\s*-\s*(\d{4})\b", normalized):
+        candidates.append(f"S-{match.group(1)}")
+    return sorted(
+        {
+            candidate
+            for candidate in candidates
+            if HULL_NUMBER_PATTERN.fullmatch(candidate)
+        },
+        key=lambda value: (-len(value), value),
+    )
+
+
 def parse_annotated_image(
     filename: str,
     content: bytes,
@@ -1478,7 +1596,77 @@ def parse_annotated_image(
             )
         return lines
 
+    def read_hull_label_lines() -> list[dict[str, Any]]:
+        """OCR dark label plaques separately so small hull numbers stay intact."""
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        dark = cv2.inRange(gray, 0, 58)
+        dark = cv2.morphologyEx(
+            dark,
+            cv2.MORPH_CLOSE,
+            np.ones((3, 3), np.uint8),
+        )
+        contours, _ = cv2.findContours(
+            dark,
+            cv2.RETR_LIST,
+            cv2.CHAIN_APPROX_SIMPLE,
+        )
+        labels: list[dict[str, Any]] = []
+        seen: set[tuple[int, int, int, int]] = set()
+        for contour in contours:
+            x, y, box_w, box_h = cv2.boundingRect(contour)
+            if not (28 <= box_w <= 220 and 12 <= box_h <= 48):
+                continue
+            ratio = box_w / max(1, box_h)
+            fill = cv2.contourArea(contour) / max(1, box_w * box_h)
+            if not (1.2 <= ratio <= 12) or fill < 0.25:
+                continue
+            rect_key = (x // 4, y // 4, box_w // 4, box_h // 4)
+            if rect_key in seen:
+                continue
+            crop = image[y : y + box_h, x : x + box_w]
+            enlarged = cv2.resize(
+                crop,
+                None,
+                fx=5,
+                fy=5,
+                interpolation=cv2.INTER_CUBIC,
+            )
+            enlarged_gray = cv2.cvtColor(enlarged, cv2.COLOR_BGR2GRAY)
+            _, binary = cv2.threshold(
+                enlarged_gray,
+                0,
+                255,
+                cv2.THRESH_BINARY + cv2.THRESH_OTSU,
+            )
+            try:
+                text = pytesseract.image_to_string(
+                    cv2.bitwise_not(binary),
+                    lang="eng",
+                    config=(
+                        "--psm 7 "
+                        "-c tessedit_char_whitelist="
+                        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-"
+                    ),
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            match = HULL_NUMBER_PATTERN.search(_clean(text).upper())
+            if not match:
+                continue
+            seen.add(rect_key)
+            labels.append(
+                {
+                    "text": match.group(1).upper(),
+                    "x": x + box_w / 2,
+                    "y": y + box_h / 2,
+                    "width": float(box_w),
+                    "height": float(box_h),
+                }
+            )
+        return labels
+
     ocr_lines = read_ocr_lines(image)
+    ocr_lines.extend(read_hull_label_lines())
     # Small painted hull labels are frequently missed by whole-image OCR.
     # Retry enlarged overlapping tiles and merge the detected text lines.
     for offset_y in range(0, height, 700):
@@ -1511,6 +1699,80 @@ def parse_annotated_image(
         seen_lines.add(key)
         deduplicated_lines.append(item)
     ocr_lines = deduplicated_lines
+    for item in _merge_ocr_lines_by_row(deduplicated_lines):
+        key = (_clean(item["text"]), round(item["x"] / 24), round(item["y"] / 24))
+        if key in seen_lines:
+            continue
+        seen_lines.add(key)
+        ocr_lines.append(item)
+    partial_hull_pattern = re.compile(
+        r"\b[A-Z]{1,2}\s*-\s*\d{1,6}\b",
+        re.IGNORECASE,
+    )
+    refined_lines: list[dict[str, Any]] = []
+    for item in list(ocr_lines):
+        text = _clean(item.get("text"))
+        if not partial_hull_pattern.search(text):
+            continue
+        center_x = float(item["x"])
+        center_y = float(item["y"])
+        half_width = max(55.0, float(item.get("width") or 20) * 1.2)
+        half_height = max(24.0, float(item.get("height") or 10) * 1.9)
+        x0 = max(0, int(center_x - half_width))
+        y0 = max(0, int(center_y - half_height))
+        x1 = min(width, int(center_x + half_width))
+        y1 = min(height, int(center_y + half_height))
+        crop = image[y0:y1, x0:x1]
+        if crop.size == 0:
+            continue
+        enlarged = cv2.resize(
+            crop,
+            None,
+            fx=8,
+            fy=8,
+            interpolation=cv2.INTER_CUBIC,
+        )
+        enlarged_gray = cv2.cvtColor(enlarged, cv2.COLOR_BGR2GRAY)
+        _, binary = cv2.threshold(
+            enlarged_gray,
+            0,
+            255,
+            cv2.THRESH_BINARY + cv2.THRESH_OTSU,
+        )
+        refined_matches: list[str] = []
+        for psm in (6, 7, 13):
+            try:
+                refined_text = pytesseract.image_to_string(
+                    cv2.bitwise_not(binary),
+                    lang="eng",
+                    config=(
+                        f"--psm {psm} "
+                        "-c tessedit_char_whitelist="
+                        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-"
+                    ),
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            refined_matches.extend(_hull_candidates_from_ocr(refined_text))
+        if not refined_matches:
+            continue
+        refined = max(refined_matches, key=len)
+        if len(refined) >= len(text):
+            refined_lines.append(
+                {
+                    "text": refined,
+                    "x": center_x,
+                    "y": center_y,
+                    "width": float(item.get("width") or 20),
+                    "height": float(item.get("height") or 10),
+                }
+            )
+    for item in refined_lines:
+        key = (_clean(item["text"]), round(item["x"] / 24), round(item["y"] / 24))
+        if key in seen_lines:
+            continue
+        seen_lines.add(key)
+        ocr_lines.append(item)
     all_ocr_text = " ".join(item["text"] for item in ocr_lines)
     observed_match = re.search(
         r"((?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2})\s+(\d{1,2}:\d{2})",
@@ -1548,10 +1810,10 @@ def parse_annotated_image(
     rectangles: list[list[float]] = []
     for contour in contours:
         x, y, box_w, box_h = cv2.boundingRect(contour)
-        if box_w < 18 or box_h < 8 or box_w * box_h < 260:
+        if box_w < 6 or box_h < 3 or box_w * box_h < 40:
             continue
         ratio = max(box_w, box_h) / max(1, min(box_w, box_h))
-        if not 1.4 <= ratio <= 15:
+        if not 1.4 <= ratio <= 30:
             continue
         rectangles.append([float(x), float(y), float(box_w), float(box_h)])
     return extract_image_records_from_ocr(
@@ -1642,9 +1904,7 @@ def parse_homogeneous_report_zip(
         entries: list[tuple[str, bytes]] = []
         for member in archive.members:
             if member.file_type == "excel":
-                entries.extend(
-                    _xlsx_csv_entries(member.filename, member.content)
-                )
+                entries.extend(_xlsx_csv_entries(member.filename, member.content))
             else:
                 entries.append((member.path, member.content))
         if not entries:
@@ -1682,8 +1942,7 @@ def parse_homogeneous_report_zip(
     if any(member.file_type != "image" for member in archive.members):
         raise ValueError("图片 ZIP 中只能包含图片文件")
     results = [
-        parse_annotated_image(member.path, member.content)
-        for member in archive.members
+        parse_annotated_image(member.path, member.content) for member in archive.members
     ]
     return _merge_annotated_image_zip(filename, archive, results)
 

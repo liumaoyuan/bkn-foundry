@@ -1553,16 +1553,17 @@ def _repair_model_payload(
             expected_start = int(evidence.get("char_start") or 0)
         except (TypeError, ValueError):
             expected_start = 0
+        anchor = anchor.strip()
         if quote:
             occurrences = [
                 match.start() for match in re.finditer(re.escape(quote), text)
             ]
             if occurrences:
                 start = min(occurrences, key=lambda value: abs(value - expected_start))
-                evidence["char_start"] = start
-                evidence["char_end"] = start + len(quote)
-                return True
-        anchor = anchor.strip()
+                if not anchor or anchor in text[start : start + len(quote)]:
+                    evidence["char_start"] = start
+                    evidence["char_end"] = start + len(quote)
+                    return True
         if not anchor:
             return False
         occurrences = [match.start() for match in re.finditer(re.escape(anchor), text)]

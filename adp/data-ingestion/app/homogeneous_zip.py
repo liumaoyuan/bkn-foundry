@@ -105,8 +105,7 @@ def expand_homogeneous_zip(
                     )
                 if (
                     member.compress_size > 0
-                    and member.file_size / member.compress_size
-                    > MAX_COMPRESSION_RATIO
+                    and member.file_size / member.compress_size > MAX_COMPRESSION_RATIO
                 ):
                     raise ValueError(f"ZIP 内文件压缩比异常，已拒绝：{path}")
 
@@ -144,9 +143,7 @@ def expand_homogeneous_zip(
         raise ValueError(f"ZIP 内没有可处理的文件{ignored_suffix}")
     group = next(iter(groups))
     if allowed_groups is not None and group not in allowed_groups:
-        raise ValueError(
-            f"{filename} 的数据组 {group} 不受当前入口支持"
-        )
+        raise ValueError(f"{filename} 的数据组 {group} 不受当前入口支持")
     return HomogeneousZipArchive(
         members=members,
         data_type_group=group,

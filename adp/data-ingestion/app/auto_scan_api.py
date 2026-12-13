@@ -100,10 +100,7 @@ def serialize_scan_run(
         "created_at": scan_run.created_at.isoformat(),
     }
     if include_events:
-        result["events"] = [
-            serialize_scan_event(event)
-            for event in scan_run.events
-        ]
+        result["events"] = [serialize_scan_event(event) for event in scan_run.events]
     return result
 
 
@@ -178,15 +175,11 @@ def validate_scan_requirements(
 
 @router.get("/status")
 def scheduler_status(db: Session = Depends(get_db)) -> dict[str, Any]:
-    enabled = db.scalar(
-        select(AutoScanJob.id).where(AutoScanJob.enabled.is_(True))
-    )
+    enabled = db.scalar(select(AutoScanJob.id).where(AutoScanJob.enabled.is_(True)))
     return {
         "scheduler_enabled": AUTO_SCAN_ENABLED,
         "running_job": bool(
-            db.scalar(
-                select(AutoScanJob.id).where(AutoScanJob.status == "running")
-            )
+            db.scalar(select(AutoScanJob.id).where(AutoScanJob.status == "running"))
         ),
         "has_enabled_jobs": enabled is not None,
         **auto_scan_scheduler.concurrency_status(),
@@ -219,9 +212,7 @@ def list_scan_runs(
     if status:
         statement = statement.where(AutoScanRun.status == status)
     runs = db.scalars(
-        statement.order_by(AutoScanRun.created_at.desc()).limit(
-            max(1, min(limit, 500))
-        )
+        statement.order_by(AutoScanRun.created_at.desc()).limit(max(1, min(limit, 500)))
     ).all()
     return [serialize_scan_run(item) for item in runs]
 
@@ -250,7 +241,7 @@ def get_job(job_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
 def update_concurrency(
     payload: AutoScanConcurrencyUpdate,
 ) -> dict[str, int]:
-    value = auto_scan_scheduler.set_max_concurrency(payload.max_concurrency)
+    auto_scan_scheduler.set_max_concurrency(payload.max_concurrency)
     return auto_scan_scheduler.concurrency_status()
 
 
@@ -269,7 +260,9 @@ def create_job(
         raise HTTPException(status_code=400, detail="不支持的扫描路由模式")
     if payload.routing_mode == "single":
         if not payload.dataset_id:
-            raise HTTPException(status_code=400, detail="单数据集模式必须指定目标数据集")
+            raise HTTPException(
+                status_code=400, detail="单数据集模式必须指定目标数据集"
+            )
         if db.get(Dataset, payload.dataset_id) is None:
             raise HTTPException(status_code=404, detail="目标数据集不存在")
     elif not db.scalar(
@@ -335,7 +328,9 @@ def update_job(
         raise HTTPException(status_code=400, detail="不支持的扫描路由模式")
     if job.routing_mode == "single":
         if not job.dataset_id:
-            raise HTTPException(status_code=400, detail="单数据集模式必须指定目标数据集")
+            raise HTTPException(
+                status_code=400, detail="单数据集模式必须指定目标数据集"
+            )
         if db.get(Dataset, job.dataset_id) is None:
             raise HTTPException(status_code=404, detail="目标数据集不存在")
     elif not db.scalar(
@@ -355,16 +350,19 @@ def update_job(
         job.next_scan_at = next_scan
     if "interval_seconds" in values and job.enabled:
         job.next_scan_at = next_scan_at(job)
-    if any(
-        key in values
-        for key in (
-            "schedule_type",
-            "schedule_time",
-            "weekdays",
-            "cron_expression",
-            "timezone",
+    if (
+        any(
+            key in values
+            for key in (
+                "schedule_type",
+                "schedule_time",
+                "weekdays",
+                "cron_expression",
+                "timezone",
+            )
         )
-    ) and job.enabled:
+        and job.enabled
+    ):
         try:
             job.next_scan_at = next_scan_at(job)
         except ValueError as error:
@@ -382,11 +380,7 @@ async def delete_job(job_id: str, db: Session = Depends(get_db)) -> dict[str, bo
     if not await auto_scan_scheduler.cancel_job(job_id):
         raise HTTPException(status_code=409, detail="扫描任务正在停止，请稍后重试")
     scan_run_ids = select(AutoScanRun.id).where(AutoScanRun.job_id == job_id)
-    db.execute(
-        delete(AutoScanEvent).where(
-            AutoScanEvent.scan_run_id.in_(scan_run_ids)
-        )
-    )
+    db.execute(delete(AutoScanEvent).where(AutoScanEvent.scan_run_id.in_(scan_run_ids)))
     db.execute(delete(AutoScanRun).where(AutoScanRun.job_id == job_id))
     db.delete(job)
     db.commit()

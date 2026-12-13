@@ -100,6 +100,7 @@ from .schemas import ReportIngestOptions
 from .security import Viewer, audit, initial_acl
 from .rules import compile_rule_metadata
 from .revisions import record_fact_revision
+from .review_policy import identity_signature
 from .temporal import parse_temporal_expression
 from .template import PIPELINE_VERSION
 from .validation import validate_bundle, validate_chunks
@@ -462,19 +463,14 @@ def backfill_report_document_keys(db: Session) -> int:
             changed += 1
         for version in versions:
             expected_status = (
-                "active"
-                if version.id == report.current_version_id
-                else "superseded"
+                "active" if version.id == report.current_version_id else "superseded"
             )
             if version.status in {"active", "superseded"} and (
                 version.status != expected_status
             ):
                 version.status = expected_status
                 changed += 1
-            if (
-                version.status == "active"
-                and version.activated_at is None
-            ):
+            if version.status == "active" and version.activated_at is None:
                 version.activated_at = version.created_at
     if changed:
         db.commit()
@@ -949,12 +945,8 @@ def _apply_report_version_metadata(
         report.issued_at = datetime.fromisoformat(issued_at)
     if received_at:
         report.received_at = datetime.fromisoformat(received_at)
-    report.classification = str(
-        metadata.get("classification") or report.classification
-    )
-    report.security_scope = str(
-        metadata.get("security_scope") or report.security_scope
-    )
+    report.classification = str(metadata.get("classification") or report.classification)
+    report.security_scope = str(metadata.get("security_scope") or report.security_scope)
 
 
 def _activate_report_version(
@@ -1038,9 +1030,7 @@ def _retire_previous_report_version_facts(
     if assertions and previous_evidence_ids:
         db.execute(
             delete(AssertionEvidence).where(
-                AssertionEvidence.assertion_id.in_(
-                    [item.id for item in assertions]
-                ),
+                AssertionEvidence.assertion_id.in_([item.id for item in assertions]),
                 AssertionEvidence.evidence_id.in_(previous_evidence_ids),
             )
         )
@@ -1092,8 +1082,7 @@ def _retire_previous_report_version_facts(
                 select(RelationMention)
                 .join(
                     AssertionRelationMention,
-                    AssertionRelationMention.relation_mention_id
-                    == RelationMention.id,
+                    AssertionRelationMention.relation_mention_id == RelationMention.id,
                 )
                 .where(AssertionRelationMention.assertion_id == assertion.id)
             ).all()
@@ -1357,12 +1346,8 @@ def process_extraction_run(
             raise ValueError(
                 "报文分段校验失败：" + "；".join(item.message for item in chunk_issues)
             )
-        chunk_truncated = (
-            len(chunks) >= MAX_REPORT_CHUNKS
-            and any(
-                bool((item.metadata or {}).get("document_truncated"))
-                for item in chunks
-            )
+        chunk_truncated = len(chunks) >= MAX_REPORT_CHUNKS and any(
+            bool((item.metadata or {}).get("document_truncated")) for item in chunks
         )
         segment_warnings = (
             [
@@ -1921,6 +1906,7 @@ def _persist_extraction(
                     graph_id=report.graph_id,
                 ),
             ),
+            known_new=True,
         )
     _queue_projection(
         db,
@@ -1946,7 +1932,8 @@ def _persist_extraction(
     )
 
     mention_map: dict[tuple[int, str], tuple[EntityMention, Entity, Evidence]] = {}
-    entity_alignment_cache: dict[tuple[str, str], Any] = {}
+    entity_alignment_cache: dict[tuple[str, str, str], Any] = {}
+    seen_aliases: set[tuple[str, str]] = set()
     seen_entities: set[str] = set()
     aligned_entity_ids: set[str] = set()
     evidence_count = 0
@@ -1982,6 +1969,7 @@ def _persist_extraction(
                         graph_id=report.graph_id,
                     ),
                 ),
+                known_new=True,
             )
             alignment_surface = str(
                 mention.attributes.get("canonical_surface") or mention.surface
@@ -1989,11 +1977,9 @@ def _persist_extraction(
             alignment_key = (
                 mention.candidate_type,
                 alignment_surface,
-                json.dumps(
-                    mention.attributes,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    default=str,
+                identity_signature(
+                    attributes=mention.attributes,
+                    entity_type=mention.candidate_type,
                 ),
             )
             alignment = entity_alignment_cache.get(alignment_key)
@@ -2078,15 +2064,18 @@ def _persist_extraction(
                 if attribute_evidence:
                     merged_attributes["_attribute_evidence"] = attribute_evidence
                 entity.attributes_json = merged_attributes
-            ensure_alias(
-                db,
-                space_id=space_id,
-                graph_id=report.graph_id,
-                entity=entity,
-                surface=mention.surface,
-                confidence=alignment.confidence or mention.confidence,
-                lexicon_version=version.lexicon_version,
-            )
+            alias_key = (entity.id, mention.surface)
+            if alias_key not in seen_aliases:
+                ensure_alias(
+                    db,
+                    space_id=space_id,
+                    graph_id=report.graph_id,
+                    entity=entity,
+                    surface=mention.surface,
+                    confidence=alignment.confidence or mention.confidence,
+                    lexicon_version=version.lexicon_version,
+                )
+                seen_aliases.add(alias_key)
             mention_status = (
                 "approved" if entity.review_status == "approved" else "review"
             )
@@ -2213,7 +2202,7 @@ def _persist_extraction(
                     report=report,
                     version=version,
                     run=run,
-                    chunk=chunk_row,
+                    chunk=chunk_rows[chunk.chunk_index],
                     quote=event_candidate.evidence.quote,
                     local_start=event_candidate.evidence.char_start,
                     local_end=event_candidate.evidence.char_end,
@@ -2268,13 +2257,13 @@ def _persist_extraction(
                     report_version_id=version.id,
                     initial=True,
                 )
-            if any(
-                item.review_status != "approved" for item in participant_entities
-            ) or (
-                location_entity is not None
-                and location_entity.review_status != "approved"
-            ) or (
-                not participant_entities and location_entity is None
+            if (
+                any(item.review_status != "approved" for item in participant_entities)
+                or (
+                    location_entity is not None
+                    and location_entity.review_status != "approved"
+                )
+                or (not participant_entities and location_entity is None)
             ):
                 aligned_event.event.status = "review"
                 aligned_event.event.review_status = "pending"
@@ -2303,6 +2292,7 @@ def _persist_extraction(
     review_count = 0
     candidate_count = 0
     queued_assertions: set[str] = set()
+    relation_alignment_cache: dict[tuple[str, str, str], Any] = {}
     for chunk in chunks:
         _raise_if_cancelled(db, run)
         bundle = bundles[chunk.chunk_index]
@@ -2317,13 +2307,21 @@ def _persist_extraction(
                 continue
             raw_subject_mention, raw_subject, raw_subject_evidence = subject_lookup
             raw_object_mention, raw_object, raw_object_evidence = object_lookup
-            relation_alignment = align_relation(
-                db,
-                space_id=space_id,
-                predicate_raw=relation.predicate_raw,
-                subject=raw_subject,
-                obj=raw_object,
+            relation_alignment_key = (
+                relation.predicate_raw,
+                raw_subject.entity_type,
+                raw_object.entity_type,
             )
+            relation_alignment = relation_alignment_cache.get(relation_alignment_key)
+            if relation_alignment is None:
+                relation_alignment = align_relation(
+                    db,
+                    space_id=space_id,
+                    predicate_raw=relation.predicate_raw,
+                    subject=raw_subject,
+                    obj=raw_object,
+                )
+                relation_alignment_cache[relation_alignment_key] = relation_alignment
             if relation_alignment.inverse_applied:
                 subject_mention, subject, evidence = object_lookup
                 object_mention, obj, object_evidence = subject_lookup
@@ -2509,8 +2507,7 @@ def _persist_extraction(
                 assertion_count += 1
             else:
                 if (
-                    report_version_owners.get(assertion.report_version_id)
-                    == report.id
+                    report_version_owners.get(assertion.report_version_id) == report.id
                     and assertion.report_version_id != version.id
                 ):
                     assertion.report_version_id = version.id
@@ -3050,7 +3047,15 @@ def _queue_time_point(
     )
 
 
-def _queue_projection(db: Session, event: GraphOutbox) -> bool:
+def _queue_projection(
+    db: Session,
+    event: GraphOutbox,
+    *,
+    known_new: bool = False,
+) -> bool:
+    if known_new:
+        db.add(event)
+        return True
     existing = db.scalar(
         select(GraphOutbox.id)
         .where(

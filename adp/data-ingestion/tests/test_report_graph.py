@@ -245,8 +245,8 @@ class ReportGraphTest(unittest.TestCase):
         content = (
             "Announce,AnnounceNo,Unit,Date,Start,End,Coords,Height,Url\n"
             "实弹射击,R-18,海军司令部,2026-12-05,000000,090000,"
-            "\"[[119.2,22.8],[119.3,22.8],[119.3,22.7],[119.2,22.7],"
-            "[119.2,22.8]]\",25000呎,https://example.test/notice\n"
+            '"[[119.2,22.8],[119.3,22.8],[119.3,22.7],[119.2,22.7],'
+            '[119.2,22.8]]",25000呎,https://example.test/notice\n'
         ).encode("utf-8-sig")
 
         result = self.ingest(
@@ -562,6 +562,63 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(repaired["mentions"][0]["evidence"]["char_end"], 4)
         self.assertEqual(repaired["events"][0]["relation_ids"], ["r1"])
         self.assertEqual(repaired["events"][0]["participant_mention_ids"], ["m1"])
+
+    def test_model_payload_repair_reanchors_mismatched_quote_to_surface(self) -> None:
+        text = "2025-12-16 A-3101 位于苏澳南侧仓库码头，执行近岸警戒。"
+        payload = {
+            "mentions": [
+                {
+                    "mention_id": "m1",
+                    "surface": "A-3101",
+                    "candidate_type": "Equipment",
+                    "candidate_types": ["Equipment"],
+                    "attributes": {},
+                    "evidence": {
+                        "quote": "苏澳南侧仓库码头",
+                        "char_start": text.index("苏澳"),
+                        "char_end": text.index("苏澳") + len("苏澳南侧仓库码头"),
+                    },
+                    "confidence": 0.9,
+                }
+            ],
+            "relations": [],
+            "events": [],
+        }
+
+        repaired = _repair_model_payload(payload, text)
+
+        self.assertEqual([item["mention_id"] for item in repaired["mentions"]], ["m1"])
+        evidence = repaired["mentions"][0]["evidence"]
+        self.assertIn("A-3101", evidence["quote"])
+        self.assertEqual(
+            text[evidence["char_start"] : evidence["char_end"]],
+            evidence["quote"],
+        )
+
+    def test_model_payload_repair_drops_unlocatable_surface(self) -> None:
+        payload = {
+            "mentions": [
+                {
+                    "mention_id": "m1",
+                    "surface": "不存在的舰名",
+                    "candidate_type": "Equipment",
+                    "candidate_types": ["Equipment"],
+                    "attributes": {},
+                    "evidence": {
+                        "quote": "A-3101",
+                        "char_start": 0,
+                        "char_end": 6,
+                    },
+                    "confidence": 0.9,
+                }
+            ],
+            "relations": [],
+            "events": [],
+        }
+
+        repaired = _repair_model_payload(payload, "A-3101 位于码头。")
+
+        self.assertEqual(repaired["mentions"], [])
 
     def test_non_canonical_entities_are_filtered_before_persistence(self) -> None:
         evidence = ExtractionEvidence(

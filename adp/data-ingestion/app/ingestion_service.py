@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 import unicodedata
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .database import load_pipeline_template
@@ -47,9 +47,7 @@ def ingestion_dedupe_fingerprint(
     if isinstance(parse_plans, dict):
         normalized_plans = [parse_plans]
     elif isinstance(parse_plans, list):
-        normalized_plans = [
-            item for item in parse_plans if isinstance(item, dict)
-        ]
+        normalized_plans = [item for item in parse_plans if isinstance(item, dict)]
     normalized_plans.sort(
         key=lambda item: json.dumps(
             item,
@@ -82,15 +80,13 @@ def media_validation_failed(
     if data_type not in {"image", "video"}:
         return False
     metadata = (
-        payload.get("metadata")
-        if isinstance(payload.get("metadata"), dict)
-        else {}
+        payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
     )
-    status = str(
-        metadata.get("validation_status")
-        or payload.get("validation_status")
-        or ""
-    ).strip().lower()
+    status = (
+        str(metadata.get("validation_status") or payload.get("validation_status") or "")
+        .strip()
+        .lower()
+    )
     return status in {"failed", "invalid"}
 
 
@@ -106,28 +102,17 @@ def find_duplicate_ingestion_run(
     effective_fingerprint = (dedupe_fingerprint or fingerprint).strip()
     if not effective_fingerprint:
         return None
-    fingerprint_match = IngestionRun.dedupe_fingerprint == effective_fingerprint
     normalized_fingerprint = fingerprint.strip()
-    if normalized_fingerprint:
-        fingerprint_match = or_(
-            fingerprint_match,
-            IngestionRun.fingerprint == normalized_fingerprint,
-        )
-    elif not dedupe_fingerprint:
-        fingerprint_match = or_(
-            fingerprint_match,
-            IngestionRun.fingerprint == effective_fingerprint,
-        )
+    if dedupe_fingerprint:
+        fingerprint_match = IngestionRun.dedupe_fingerprint == effective_fingerprint
+    elif normalized_fingerprint:
+        fingerprint_match = IngestionRun.fingerprint == normalized_fingerprint
     statement = select(IngestionRun).where(
         IngestionRun.dataset_id == dataset_id,
         fingerprint_match,
         IngestionRun.status.in_(["queued", "running", "success"]),
     )
-    return db.scalar(
-        statement
-        .order_by(IngestionRun.created_at.desc())
-        .limit(1)
-    )
+    return db.scalar(statement.order_by(IngestionRun.created_at.desc()).limit(1))
 
 
 def activate_dataset_version(
@@ -138,25 +123,26 @@ def activate_dataset_version(
     if dataset is None:
         return run
     resource_key = run.resource_key.strip() or f"run:{run.id}"
-    member_key = run.member_key.strip() or dataset_file_member_key(
-        run.original_name
-    )
+    member_key = run.member_key.strip() or dataset_file_member_key(run.original_name)
     run.resource_key = resource_key
     run.member_key = member_key
     if run.is_current and run.version_number > 0:
         dataset.current_run_id = run.id
         return run
-    next_version = int(
-        db.scalar(
-            select(func.max(IngestionRun.version_number)).where(
-                IngestionRun.dataset_id == run.dataset_id,
-                IngestionRun.resource_key == resource_key,
-                IngestionRun.member_key == member_key,
-                IngestionRun.version_number > 0,
+    next_version = (
+        int(
+            db.scalar(
+                select(func.max(IngestionRun.version_number)).where(
+                    IngestionRun.dataset_id == run.dataset_id,
+                    IngestionRun.resource_key == resource_key,
+                    IngestionRun.member_key == member_key,
+                    IngestionRun.version_number > 0,
+                )
             )
+            or 0
         )
-        or 0
-    ) + 1
+        + 1
+    )
     db.query(IngestionRun).filter(
         IngestionRun.dataset_id == run.dataset_id,
         IngestionRun.resource_key == resource_key,
@@ -308,7 +294,9 @@ def create_ingestion_run(
             "image": "图片",
             "video": "视频",
         }
-        supported = "、".join(labels.get(item, item) for item in template.supported_types)
+        supported = "、".join(
+            labels.get(item, item) for item in template.supported_types
+        )
         raise IngestionValidationError(
             400,
             f"{inspection['file_type']} 文件不能使用 {template.name}，"

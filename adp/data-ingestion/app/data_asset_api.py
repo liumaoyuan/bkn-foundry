@@ -206,12 +206,8 @@ async def create_report_extraction_batch(
                     content,
                     allowed_groups={"tabular_group", "media_group"},
                 )
-                if (
-                    archive.data_type_group == "media_group"
-                    and any(
-                        member.file_type != "image"
-                        for member in archive.members
-                    )
+                if archive.data_type_group == "media_group" and any(
+                    member.file_type != "image" for member in archive.members
                 ):
                     raise ValueError("图片 ZIP 中只能包含图片文件")
             created = await create_no_agent_report_run(
