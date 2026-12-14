@@ -115,6 +115,22 @@ GENERIC_ENTITY_MARKERS = (
     "更适合按照",
     "字段说明",
     "以下记录用于",
+    "负责对",
+    "并靠泊",
+)
+_NON_EQUIPMENT_HAO_SUFFIXES = (
+    "信号",
+    "型号",
+    "编号",
+    "序号",
+    "呼号",
+    "舷号",
+    "代号",
+    "符号",
+    "分号",
+    "口号",
+    "账号",
+    "括号",
 )
 EXTRACTION_ENTITY_TYPES = (*CANONICAL_ENTITY_TYPES, "Event")
 NON_ENTITY_SURFACE_PATTERNS = (
@@ -152,6 +168,10 @@ def _is_generic_entity_surface(
     }:
         return True
     if normalized in GENERIC_ENTITY_SURFACES:
+        return True
+    if "Equipment" in candidate_types and normalized.endswith(
+        _NON_EQUIPMENT_HAO_SUFFIXES
+    ):
         return True
     if re.fullmatch(
         r"(?:在)?(?:某|该|本|相关|所属)?"
@@ -478,7 +498,7 @@ def _infer_entity_type(surface: str) -> tuple[str, tuple[str, ...]]:
         ),
         (
             "Organization",
-            r".*(?:指挥部|司令部|舰队|支队|大队|中队|部队|保障中心|观察组|保障队|单位|力量|公司|集团|部门|政府|委员会|研究所)$",
+            r".*(?:指挥部|司令部|舰队|支队|大队|中队|分队|部队|保障中心|观察组|保障队|单位|力量|公司|集团|部门|政府|委员会|研究所)$",
         ),
         ("Report", r"《.*》"),
     )
@@ -514,7 +534,7 @@ def _entity_patterns(
             None,
         ),
         (
-            r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,32}?)(?:指挥部|司令部|舰队|支队|大队|中队|部队|海军|海警|海巡署|空军|陆军|港务中心|协调中心|救援中心|保障中心|保障组|观察组|保障队|单位|力量|公司|集团|委员会|研究所|中心)",
+            r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,32}?)(?:指挥部|司令部|舰队|支队|大队|中队|分队|部队|海军|海警|海巡署|空军|陆军|港务中心|协调中心|救援中心|保障中心|保障组|观察组|保障队|单位|力量|公司|集团|委员会|研究所|中心)",
             "Organization",
             None,
         ),
@@ -699,6 +719,8 @@ def _clean_entity_span(
     while cleaned_start < end and text[cleaned_start] in "“”\"'‘’":
         cleaned_start += 1
     surface = text[cleaned_start:end]
+    if "负责对" in surface:
+        return None
     for action in _ENTITY_LEADING_ACTIONS:
         allowed_types = _ENTITY_ACTION_TYPES.get(action)
         if allowed_types is not None and entity_type not in allowed_types:
@@ -723,6 +745,8 @@ def _clean_entity_span(
             surface = candidate
     cleaned_surface = text[cleaned_start:end]
     if entity_type == "Equipment":
+        if cleaned_surface.endswith(_NON_EQUIPMENT_HAO_SUFFIXES):
+            return None
         code_surface = re.fullmatch(
             r"([A-Z]{1,8}[-－][A-Z0-9]{1,8})"
             r"(?:无人机|无人艇|战机|飞机|平台|装备)",
@@ -934,6 +958,26 @@ def _source_stance(text: str, modality: str) -> str:
     return "unconfirmed"
 
 
+def _relation_modality_text(
+    sentence: str,
+    predicate_offset: int,
+) -> str:
+    cut_points = [
+        position
+        for marker in (
+            "，不能",
+            "；不能",
+            "，不得",
+            "；不得",
+            "，应归一",
+            "，应识别",
+            "，应保留",
+        )
+        if (position := sentence.find(marker, max(0, predicate_offset))) >= 0
+    ]
+    return sentence[: min(cut_points)] if cut_points else sentence
+
+
 def _mention_matches_type(
     mention: ExtractionMention,
     allowed: tuple[str, ...],
@@ -971,7 +1015,7 @@ def _choose_relation_pair(
 
 
 class RuleBasedExtractor:
-    version = "rules-report-extractor-v4"
+    version = "rules-report-extractor-v6"
 
     def __init__(self, terms: list[LexiconTerm]) -> None:
         self.terms = terms
@@ -1206,6 +1250,37 @@ class RuleBasedExtractor:
                     source_types,
                     target_types,
                 )
+            elif canonical == "发送识别信号":
+                recipient_index = max(
+                    (
+                        text.rfind(token, sentence_start, predicate_start)
+                        for token in ("向", "对", "给")
+                    ),
+                    default=-1,
+                )
+                subject_side = [
+                    item
+                    for item in candidates
+                    if item[1] <= recipient_index
+                ]
+                object_side = [
+                    item
+                    for item in candidates
+                    if item[0] >= recipient_index + 1
+                    and item[1] <= predicate_start
+                ]
+                subject_side.sort(key=lambda item: item[1], reverse=True)
+                object_side.sort(key=lambda item: item[0])
+                selected_pair = (
+                    _choose_relation_pair(
+                        subject_side,
+                        object_side,
+                        source_types,
+                        target_types,
+                    )
+                    if recipient_index >= 0
+                    else None
+                )
             elif canonical == "会合":
                 conjunction = max(
                     (
@@ -1324,18 +1399,22 @@ class RuleBasedExtractor:
                 ),
             ) = selected_pair
             time_expression = _find_time_text(sentence)
+            modality_text = _relation_modality_text(
+                sentence,
+                predicate_start - sentence_start,
+            )
+            modality = _modality(modality_text)
             relation_key = (
                 str(subject.attributes.get("normalized") or subject.surface),
                 canonical,
                 str(obj.attributes.get("normalized") or obj.surface),
                 time_expression,
-                _modality(sentence),
+                modality,
             )
             if relation_key in seen_relations:
                 continue
             seen_relations.add(relation_key)
-            modality = _modality(sentence)
-            stance = _source_stance(sentence, modality)
+            stance = _source_stance(modality_text, modality)
             roles = {}
             locations = [
                 item[2]
@@ -1421,7 +1500,11 @@ class RuleBasedExtractor:
                 ExtractionEvent(
                     event_id=f"e{len(events) + 1}",
                     event_type=relation.predicate_raw,
-                    title=_clean_event_title(sentence),
+                    title=_relation_event_title(
+                        subject.surface,
+                        relation.predicate_raw,
+                        obj.surface,
+                    ),
                     time_expression=time_text,
                     location_mention_id=location.mention_id if location else None,
                     participant_mention_ids=(subject.mention_id, obj.mention_id),
@@ -1449,6 +1532,8 @@ class RuleBasedExtractor:
         for sentence_match in re.finditer(r"[^。！？!?；;\n]+", text):
             sentence_start, sentence_end = sentence_match.span()
             sentence = sentence_match.group(0)
+            if _is_document_metadata_sentence(sentence):
+                continue
             if sentence.lstrip().startswith("|") or sentence.count("|") >= 3:
                 continue
             if is_repeated_evidence(sentence_start, sentence_end):
@@ -1600,6 +1685,8 @@ def _find_time_text(sentence: str) -> str:
         r"(?:\s*(?:至|到|—|-)\s*(?:(?:1[0-2]|0?[1-9])\s*月\s*)?"
         r"(?:3[01]|[12]\d|0?[1-9])\s*日?"
         r"(?:\s*(?:凌晨|上午|中午|下午|傍晚|晚上|夜间))?)?",
+        r"(?<!\d)(?:1[0-2]|0?[1-9])[-/.](?:3[01]|[12]\d|0?[1-9])"
+        r"(?:\s+(?:[01]?\d|2[0-3]):[0-5]\d)?(?!\d)",
         r"(?<!\d)(?:1[0-2]|0?[1-9])\s*月\s*"
         r"(?:3[01]|[12]\d|0?[1-9])\s*日?"
         r"(?:\s*(?:凌晨|上午|中午|下午|傍晚|晚上|夜间))?"
@@ -1622,7 +1709,32 @@ def _find_time_text(sentence: str) -> str:
     return ""
 
 
+def _is_document_metadata_sentence(sentence: str) -> bool:
+    text = re.sub(r"\s+", " ", sentence or "").strip()
+    if not text:
+        return True
+    metadata_labels = len(
+        re.findall(
+            r"(?:签发|发布|报送|接收)(?:单位|机关|时间|日期)"
+            r"|(?:密级|数据性质|文档编号|文件编号)\s*[：:]",
+            text,
+        )
+    )
+    if metadata_labels >= 2:
+        return True
+    return bool(
+        len(text) <= 80
+        and not re.search(r"[，,。；;：:]", text)
+        and re.search(
+            r"(?:情况通报|公告|报告|简报|快报)"
+            r"(?:[（(][^）)]*[）)])?\s*$",
+            text,
+        )
+    )
+
+
 def _clean_event_title(sentence: str) -> str:
+    sentence = re.sub(r"^\s*[-*•]\s*", "", sentence)
     title = re.sub(
         r"[（(][^）)]*(?:MMSI|IMO|舷号|呼号)[^）)]*[）)]",
         "",
@@ -1636,6 +1748,18 @@ def _clean_event_title(sentence: str) -> str:
         title,
     )
     title = re.sub(
+        r"^\s*(?:(?:19|20)\d{2}\s*[年./-]\s*\d{1,2}\s*[月./-]\s*\d{1,2}\s*日?"
+        r"(?:\s*(?:凌晨|上午|中午|下午|傍晚|晚上|夜间))?"
+        r"(?:\s*(?:[01]?\d|2[0-3]):[0-5]\d)?"
+        r"|(?:1[0-2]|0?[1-9])\s*月\s*(?:3[01]|[12]\d|0?[1-9])\s*日?"
+        r"(?:\s*(?:[01]?\d|2[0-3]):[0-5]\d)?"
+        r"|(?:1[0-2]|0?[1-9])[-/.](?:3[01]|[12]\d|0?[1-9])"
+        r"(?:\s+(?:[01]?\d|2[0-3]):[0-5]\d)?)"
+        r"\s*[，,；;、:]?\s*",
+        "",
+        title,
+    )
+    title = re.sub(
         r"(?:航向|航速|速度|SOG|COG)?\s*\d+(?:\.\d+)?\s*"
         r"(?:节|度|海里|海裡|公里/小时|km/h|m/s)",
         "",
@@ -1645,6 +1769,19 @@ def _clean_event_title(sentence: str) -> str:
     title = re.sub(r"[，,；;]\s*[，,；;]+", "，", title)
     title = re.sub(r"\s+", " ", title).strip(" ，,；;")
     return (title or sentence.strip())[:120]
+
+
+def _relation_event_title(
+    subject: str,
+    predicate: str,
+    obj: str,
+) -> str:
+    parts = [
+        re.sub(r"\s+", " ", value).strip(" ，,；;")
+        for value in (subject, predicate, obj)
+    ]
+    title = "".join(value for value in parts if value)
+    return title[:120]
 
 
 def _is_generic_model_mention(item: dict[str, Any]) -> bool:

@@ -15,7 +15,6 @@ from sqlalchemy.orm import Session
 
 from ..config import (
     BKN_GATEWAY_URL,
-    INTERNAL_SERVICE_TOKEN,
     REPORT_GRAPH_OUTBOX_LEASE_SECONDS,
 )
 from ..models import utc_now
@@ -119,6 +118,10 @@ def current_projection_version(
 
 
 class GraphProjectionError(RuntimeError):
+    pass
+
+
+class GraphProjectionAuthRequired(GraphProjectionError):
     pass
 
 
@@ -266,8 +269,6 @@ class BKNRestGraphProjectionAdapter:
         }
         if access_token.strip():
             headers["Authorization"] = f"Bearer {access_token.strip()}"
-        elif INTERNAL_SERVICE_TOKEN:
-            headers["Authorization"] = f"Bearer {INTERNAL_SERVICE_TOKEN}"
         self.headers = headers
 
     def _request(
@@ -802,6 +803,8 @@ class OutboxProcessResult:
     skipped: int
     failed: int
     dead_lettered: int
+    deferred: int = 0
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -874,11 +877,33 @@ def process_outbox(
     worker_id: str = "report-graph-worker",
     max_attempts: int = MAX_RETRIES,
 ) -> OutboxProcessResult:
-    now = utc_now()
     target_version = projection_version or LIVE_PROJECTION_VERSION
     adapter_version = str(getattr(adapter, "projection_version", "") or "")
     if adapter_version and adapter_version != target_version:
         raise ValueError("Outbox 目标投影版本与图适配器版本不一致")
+    if (
+        isinstance(adapter, BKNRestGraphProjectionAdapter)
+        and not str(adapter.headers.get("Authorization") or "").strip()
+    ):
+        has_deferred = db.scalar(
+            select(GraphOutbox.id)
+            .where(
+                GraphOutbox.space_id == space_id,
+                GraphOutbox.projection_version == target_version,
+                GraphOutbox.status.in_(("pending", "processing", "failed")),
+            )
+            .limit(1)
+        )
+        return OutboxProcessResult(
+            processed=0,
+            succeeded=0,
+            skipped=0,
+            failed=0,
+            dead_lettered=0,
+            deferred=1 if has_deferred else 0,
+            reason="graph_projection_auth_required",
+        )
+    now = utc_now()
     stale_cutoff = now - timedelta(seconds=max(1, REPORT_GRAPH_OUTBOX_LEASE_SECONDS))
     db.execute(
         update(GraphOutbox)
@@ -914,7 +939,7 @@ def process_outbox(
             .limit(limit)
         ).all()
     )
-    succeeded = skipped = failed = dead_lettered = processed = 0
+    succeeded = skipped = failed = dead_lettered = deferred = processed = 0
     for event_id in candidate_ids:
         claimed = db.execute(
             update(GraphOutbox)
@@ -986,6 +1011,18 @@ def process_outbox(
             mark_aggregate_synced(db, event)
             db.commit()
             succeeded += 1
+        except GraphProjectionAuthRequired as error:
+            db.rollback()
+            event = db.get(GraphOutbox, event_id)
+            if event is None:
+                continue
+            event.status = "pending"
+            event.last_error = f"graph_projection_auth_required: {error}"
+            event.next_retry_at = now
+            event.locked_by = ""
+            event.locked_at = None
+            db.commit()
+            deferred += 1
         except Exception as error:
             db.rollback()
             event = db.get(GraphOutbox, event.id)
@@ -1036,6 +1073,8 @@ def process_outbox(
         skipped=skipped,
         failed=failed,
         dead_lettered=dead_lettered,
+        deferred=deferred,
+        reason="graph_projection_auth_required" if deferred else "",
     )
 
 

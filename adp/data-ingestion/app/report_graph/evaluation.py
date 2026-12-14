@@ -318,7 +318,7 @@ def run_evaluation(
     dataset_version: str = DEFAULT_DATASET_VERSION,
     thresholds: dict[str, float] | None = None,
     model_runner: StructuredModelRunner | None = None,
-    model_version: str = "rules-report-extractor-v3",
+    model_version: str = "rules-report-extractor-v6",
     prompt_version: str = "report-graph-prompt-v1",
     lexicon_version: str = "report-graph-lexicon-v1",
     ontology_version: str = "report-graph-ontology-v1",

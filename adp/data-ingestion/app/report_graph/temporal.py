@@ -176,7 +176,8 @@ def _month_day_pattern(
     text: str,
 ) -> re.Match[str] | None:
     return re.search(
-        r"(?<!\d)(?P<month>1[0-2]|0?[1-9])\s*月\s*"
+        r"(?<!\d)(?P<month>1[0-2]|0?[1-9])"
+        r"(?:\s*月\s*|[-/.])\s*"
         r"(?P<day>3[01]|[12]\d|0?[1-9])\s*日?",
         text,
     )

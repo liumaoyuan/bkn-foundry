@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from email.header import Header
 from hashlib import sha256
 from pathlib import Path
@@ -107,6 +107,7 @@ from app.report_graph.router import (
     _adapter,
     _parse_datetime,
     _report_extraction_guard,
+    _sync_projection_now,
     router,
 )
 from app.report_graph.schemas import (
@@ -118,6 +119,9 @@ from app.report_graph.schemas import (
 from app.report_graph.lexicon import seed_default_lexicon
 from app.report_graph.security import Viewer
 from app.report_graph.service import (
+    _contextual_time_expression,
+    _infer_report_datetime,
+    _relation_time_expression,
     create_report_run,
     process_extraction_run,
     recover_interrupted_extraction_runs,
@@ -194,6 +198,7 @@ class ReportGraphTest(unittest.TestCase):
         filename: str = "report.txt",
         document_key: str = "",
         issued_at: datetime | None = ANCHOR,
+        timezone: str = "Asia/Shanghai",
     ):
         def save_bytes(_kind, _run_id, _filename, content):
             uri = f"memory://{len(self.storage_values) + 1}"
@@ -223,6 +228,7 @@ class ReportGraphTest(unittest.TestCase):
                     received_at=ANCHOR,
                     classification="secret",
                     security_scope="east",
+                    timezone=timezone,
                 ),
                 viewer=VIEWER,
             )
@@ -1974,6 +1980,15 @@ class ReportGraphTest(unittest.TestCase):
             full_range.normalized_end.isoformat(),
             "2026-12-03T23:00:00+00:00",
         )
+        dashed = parse_temporal_expression(
+            "12-04 20:10",
+            ANCHOR,
+            timezone="Asia/Shanghai",
+        )
+        self.assertEqual(
+            dashed.normalized_start.isoformat(),
+            "2026-12-04T12:10:00+00:00",
+        )
 
     def test_relative_time_uses_issued_at_from_report_header(self) -> None:
         result = self.ingest(
@@ -2000,6 +2015,106 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(
             event.time_start.astimezone(ZoneInfo("Asia/Shanghai")).isoformat(),
             "2026-12-04T00:00:00+08:00",
+        )
+
+    def test_relative_time_uses_declared_header_timezone(self) -> None:
+        inferred = _infer_report_datetime(
+            "签发时间：2026-12-05 08:30（Asia/Shanghai）",
+            timezone="UTC",
+        )
+        self.assertIsNotNone(inferred)
+        assert inferred is not None
+        self.assertEqual(
+            inferred.isoformat(),
+            "2026-12-05T00:30:00+00:00",
+        )
+        result = self.ingest(
+            content=(
+                "签发时间：2026-12-05 08:30（Asia/Shanghai）\n\n"
+                "昨日凌晨，海锋一号离开东岸甲训练港。"
+            ).encode("utf-8"),
+            issued_at=None,
+            timezone="UTC",
+        )
+        event = self.db.scalar(
+            select(ReportEvent).where(
+                ReportEvent.title.contains("海锋一号"),
+                ReportEvent.time_start.is_not(None),
+            )
+        )
+        assert event is not None
+        self.assertEqual(
+            event.time_start.isoformat(),
+            "2026-12-03T16:00:00+00:00",
+        )
+
+    def test_clock_only_sentence_inherits_date_from_same_paragraph(self) -> None:
+        self.ingest(
+            content=(
+                "签发时间：2026-12-05 08:30（Asia/Shanghai）\n\n"
+                "2026年12月4日00:10，海锋一号开始巡逻。"
+                "07:00与云雀二号会合。"
+            ).encode("utf-8"),
+            issued_at=None,
+        )
+        event = self.db.scalar(
+            select(ReportEvent).where(
+                ReportEvent.time_start.is_not(None),
+                ReportEvent.time_start
+                == datetime(
+                    2026,
+                    12,
+                    3,
+                    23,
+                    0,
+                    tzinfo=UTC,
+                ),
+            )
+        )
+        assert event is not None
+        self.assertEqual(
+            event.time_start.astimezone(ZoneInfo("Asia/Shanghai")).isoformat(),
+            "2026-12-04T07:00:00+08:00",
+        )
+
+    def test_clock_only_expression_does_not_cross_line_boundaries(self) -> None:
+        same_line = "2026年12月4日00:10开始巡逻，07:00会合。"
+        same_line_start = same_line.index("07:00")
+        self.assertEqual(
+            _contextual_time_expression(
+                "07:00",
+                SimpleNamespace(char_start=same_line_start),
+                same_line,
+            ),
+            "2026年12月4日 07:00",
+        )
+        next_line = "2026年12月4日00:10开始巡逻。\n07:00会合。"
+        next_line_start = next_line.index("07:00")
+        self.assertEqual(
+            _contextual_time_expression(
+                "07:00",
+                SimpleNamespace(char_start=next_line_start),
+                next_line,
+            ),
+            "07:00",
+        )
+
+    def test_event_time_fallback_does_not_borrow_from_adjacent_line(self) -> None:
+        text = "12-04 18:20 海燕三号 离开东岸乙锚地\n海燕三号隶属东岸演练保障队"
+        start = text.index("海燕三号隶属")
+        evidence = SimpleNamespace(
+            char_start=start,
+            char_end=len(text),
+            quote="海燕三号隶属东岸演练保障队",
+        )
+        relation = SimpleNamespace(
+            time_expression="",
+            evidence=evidence,
+        )
+
+        self.assertEqual(
+            _relation_time_expression(relation, text),
+            "",
         )
 
     def test_relation_lexicon_repairs_entered_alias_mapping(self) -> None:
@@ -2449,6 +2564,58 @@ class ReportGraphTest(unittest.TestCase):
             adapter.headers["Authorization"],
             "Bearer user-token",
         )
+
+    def test_projection_without_user_token_is_deferred_without_401_dead_letters(
+        self,
+    ) -> None:
+        self.ingest()
+        projection_version = current_projection_version(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="default",
+        )
+        result = _sync_projection_now(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="default",
+            access_token="",
+        )
+
+        self.assertEqual(result.failed, 0)
+        self.assertEqual(result.dead_lettered, 0)
+        self.assertGreater(result.deferred, 0)
+        self.assertEqual(result.reason, "graph_projection_auth_required")
+        outbox = list(
+            self.db.scalars(
+                select(GraphOutbox).where(
+                    GraphOutbox.space_id == SPACE_ID,
+                    GraphOutbox.graph_id == "default",
+                    GraphOutbox.projection_version == projection_version,
+                )
+            ).all()
+        )
+        self.assertTrue(outbox)
+        self.assertTrue(all(item.status == "pending" for item in outbox))
+        self.assertTrue(
+            all(item.retry_count == 0 for item in outbox)
+        )
+        self.assertFalse(
+            list(
+                self.db.scalars(
+                    select(GraphDeadLetter).where(
+                        GraphDeadLetter.space_id == SPACE_ID
+                    )
+                ).all()
+            )
+        )
+
+    def test_projection_adapter_does_not_reuse_internal_token_as_oauth(self) -> None:
+        adapter = BKNRestGraphProjectionAdapter(
+            space_id=SPACE_ID,
+            graph_id="default",
+        )
+
+        self.assertNotIn("Authorization", adapter.headers)
 
     def test_projection_delta_catches_changes_after_snapshot(self) -> None:
         self.ingest()

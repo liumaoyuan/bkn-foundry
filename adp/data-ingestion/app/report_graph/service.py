@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
@@ -305,9 +306,42 @@ def _media_type(filename: str) -> str:
 
 _REPORT_DATETIME_HINT = re.compile(
     r"(?:签发|发布|发文|报文)(?:时间|日期)?\s*[：:]\s*"
-    r"((?:19|20)\d{2}\s*[年./-]\s*\d{1,2}\s*[月./-]\s*\d{1,2}\s*日?"
+    r"(?P<timestamp>(?:19|20)\d{2}\s*[年./-]\s*\d{1,2}\s*[月./-]\s*\d{1,2}\s*日?"
     r"(?:\s*T?\s*\d{1,2}:\d{2}(?::\d{2})?)?)"
+    r"(?:\s*[（(]\s*(?P<timezone>[A-Za-z][A-Za-z0-9_+./:-]*)\s*[）)])?"
 )
+_CLOCK_ONLY_EXPRESSION = re.compile(
+    r"^\s*(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?\s*$"
+)
+_CONTEXT_DATE_PATTERN = re.compile(
+    r"(?:19|20)\d{2}\s*[年./-]\s*(?:1[0-2]|0?[1-9])\s*[月./-]\s*"
+    r"(?:3[01]|[12]\d|0?[1-9])\s*日?"
+    r"|(?<!\d)(?:1[0-2]|0?[1-9])\s*月\s*"
+    r"(?:3[01]|[12]\d|0?[1-9])\s*日?"
+    r"|(?<!\d)(?:1[0-2]|0?[1-9])[-/.](?:3[01]|[12]\d|0?[1-9])(?!\d)"
+)
+
+
+def _declared_timezone(value: str, fallback: str) -> str:
+    candidate = (value or "").strip()
+    if not candidate:
+        return fallback
+    try:
+        ZoneInfo(candidate)
+        return candidate
+    except (KeyError, ValueError, ZoneInfoNotFoundError):
+        return fallback
+
+
+def _infer_report_timezone(
+    text: str,
+    *,
+    timezone: str,
+) -> str:
+    match = _REPORT_DATETIME_HINT.search(text or "")
+    if match is None:
+        return timezone
+    return _declared_timezone(match.group("timezone") or "", timezone)
 
 
 def _infer_report_datetime(
@@ -319,9 +353,9 @@ def _infer_report_datetime(
     if match is None:
         return None
     parsed = parse_temporal_expression(
-        match.group(1),
+        match.group("timestamp"),
         datetime.now(UTC),
-        timezone=timezone,
+        timezone=_infer_report_timezone(text, timezone=timezone),
     )
     return parsed.normalized_start
 
@@ -358,9 +392,47 @@ def _relation_time_expression(
     evidence = getattr(relation, "evidence", None)
     if evidence is None:
         return ""
-    start = max(0, int(evidence.char_start) - 160)
-    end = min(len(chunk_text), int(evidence.char_end) + 160)
-    return _find_time_text(chunk_text[start:end])
+    quote = str(getattr(evidence, "quote", "") or "")
+    time_text = _find_time_text(quote)
+    if time_text:
+        return time_text
+    start = max(0, int(evidence.char_start))
+    end = min(len(chunk_text), int(evidence.char_end))
+    line_start = max(
+        chunk_text.rfind("\n", 0, start),
+        chunk_text.rfind("\r", 0, start),
+    ) + 1
+    next_newline = [
+        position
+        for position in (
+            chunk_text.find("\n", end),
+            chunk_text.find("\r", end),
+        )
+        if position >= 0
+    ]
+    line_end = min(next_newline) if next_newline else len(chunk_text)
+    return _find_time_text(chunk_text[line_start:line_end])
+
+
+def _contextual_time_expression(
+    expression: str,
+    evidence: Any,
+    chunk_text: str,
+) -> str:
+    if not expression or not _CLOCK_ONLY_EXPRESSION.fullmatch(expression):
+        return expression
+    char_start = max(0, int(getattr(evidence, "char_start", 0) or 0))
+    line_start = max(
+        chunk_text.rfind("\n", 0, char_start),
+        chunk_text.rfind("\r", 0, char_start),
+    )
+    window_start = max(line_start + 1, char_start - 800)
+    prefix = chunk_text[window_start:char_start]
+    date_matches = list(_CONTEXT_DATE_PATTERN.finditer(prefix))
+    if not date_matches:
+        return expression
+    date_text = date_matches[-1].group(0).strip()
+    return f"{date_text} {expression.strip()}"
 
 
 def _ensure_version(
@@ -1298,6 +1370,7 @@ def process_extraction_run(
         raise ExtractionCancelled("抽取已按请求取消")
 
     timezone = run.timezone or timezone
+    effective_timezone = timezone
     prior_current_version_id = report.current_version_id
     if prior_current_version_id != version.id:
         version.status = "running"
@@ -1356,6 +1429,16 @@ def process_extraction_run(
         report_metadata = dict(
             (version.parse_metadata or {}).get("report_metadata") or {}
         )
+        effective_timezone = _infer_report_timezone(
+            parsed.text,
+            timezone=timezone,
+        )
+        if report_metadata.get("timezone") != effective_timezone:
+            report_metadata["timezone"] = effective_timezone
+            version.parse_metadata = {
+                **(version.parse_metadata or {}),
+                "report_metadata": report_metadata,
+            }
         if not str(report_metadata.get("issued_at") or "").strip():
             inferred_issued_at = _infer_report_datetime(
                 parsed.text,
@@ -1445,7 +1528,7 @@ def process_extraction_run(
             chunks=chunks,
             model_runner=model_runner,
             reranker=reranker,
-            timezone=timezone,
+            timezone=effective_timezone,
         )
         report.parse_status = report_status_for_warnings(
             [
@@ -2230,9 +2313,19 @@ def _persist_extraction(
                 None,
             )
             participant_ids = event_candidate.participant_mention_ids
+            event_time_expression = _relation_time_expression(
+                relation if relation is not None else event_candidate,
+                chunk.text,
+            )
+            event_time_evidence = (
+                relation.evidence
+                if relation is not None
+                else event_candidate.evidence
+            )
             time = _parse_time_cached(
-                _relation_time_expression(
-                    relation if relation is not None else event_candidate,
+                _contextual_time_expression(
+                    event_time_expression,
+                    event_time_evidence,
                     chunk.text,
                 ),
                 report.issued_at or report.received_at,
@@ -2434,7 +2527,11 @@ def _persist_extraction(
                 review_count += 1
                 continue
             time = _parse_time_cached(
-                time_expression,
+                _contextual_time_expression(
+                    time_expression,
+                    relation.evidence,
+                    chunk.text,
+                ),
                 report.issued_at or report.received_at,
                 timezone=timezone,
             )

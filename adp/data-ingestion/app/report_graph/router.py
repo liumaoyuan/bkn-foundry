@@ -137,6 +137,7 @@ from .security import (
     can_review_report,
     can_view_audit,
     can_export_report,
+    require_internal_business_actor,
     viewer_from_request,
 )
 from .rules import (
@@ -363,6 +364,26 @@ def _sync_projection_now(
         space_id=space_id,
         graph_id=graph_id,
     )
+    if not access_token.strip():
+        has_deferred = db.scalar(
+            select(GraphOutbox.id)
+            .where(
+                GraphOutbox.space_id == space_id,
+                GraphOutbox.graph_id == graph_id,
+                GraphOutbox.projection_version == projection_version,
+                GraphOutbox.status.in_(("pending", "processing", "failed")),
+            )
+            .limit(1)
+        )
+        return OutboxProcessResult(
+            processed=0,
+            succeeded=0,
+            skipped=0,
+            failed=0,
+            dead_lettered=0,
+            deferred=1 if has_deferred else 0,
+            reason="graph_projection_auth_required",
+        )
     return process_outbox(
         db,
         _adapter(db, space_id, graph_id, access_token),
@@ -394,6 +415,8 @@ def _review_sync_payload(
             "skipped": 0,
             "failed": 0,
             "dead_lettered": 0,
+            "deferred": 0,
+            "reason": "graph_projection_sync_error",
             "error": f"{type(error).__name__}: {error}",
         }
 
@@ -424,12 +447,17 @@ def _run_background(
             )
         run = db.get(ExtractionRun, run_id)
         report = db.get(Report, run.report_id) if run is not None else None
-        _sync_projection_now(
+        sync_result = _sync_projection_now(
             db,
             space_id=space_id,
             graph_id=report.graph_id if report is not None else "default",
             access_token=access_token,
         )
+        if run is not None:
+            stage_status = dict(run.stage_status or {})
+            stage_status["graph_sync"] = sync_result.__dict__
+            run.stage_status = stage_status
+            db.commit()
     finally:
         db.close()
 
@@ -630,13 +658,14 @@ async def ingest_report(
     model_id: Annotated[str, Form()] = "",
     model_name: Annotated[str, Form()] = "",
     rule_profile_id: Annotated[str, Form()] = "",
-    model_version: Annotated[str, Form()] = "rules-report-extractor-v3",
+    model_version: Annotated[str, Form()] = "rules-report-extractor-v6",
     prompt_version: Annotated[str, Form()] = "report-graph-prompt-v5",
     lexicon_version: Annotated[str, Form()] = "report-graph-lexicon-v1",
     ontology_version: Annotated[str, Form()] = "report-graph-ontology-v1",
     wait: Annotated[bool, Form()] = False,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    require_internal_business_actor(request)
     filename = safe_upload_filename(file.filename or "", "unnamed")
     content = await _read_upload(file)
     viewer = viewer_from_request(request)
@@ -2461,25 +2490,39 @@ def rebuild(
         )
     except Exception as error:
         raise _lookup_error(error) from error
-    process_result = process_outbox(
-        db,
-        BKNRestGraphProjectionAdapter(
+    access_token = _request_access_token(request)
+    if access_token.strip():
+        process_result = process_outbox(
+            db,
+            BKNRestGraphProjectionAdapter(
+                space_id=space_id,
+                graph_id=graph_id,
+                projection_version=projection.storage_version,
+                resource_id=projection.resource_id,
+                access_token=access_token,
+            ),
             space_id=space_id,
-            graph_id=graph_id,
             projection_version=projection.storage_version,
-            resource_id=projection.resource_id,
-            access_token=_request_access_token(request),
-        ),
-        space_id=space_id,
-        projection_version=projection.storage_version,
-        limit=100000,
-        worker_id=f"rebuild:{projection.id}",
-    )
+            limit=100000,
+            worker_id=f"rebuild:{projection.id}",
+        )
+    else:
+        process_result = OutboxProcessResult(
+            processed=0,
+            succeeded=0,
+            skipped=0,
+            failed=0,
+            dead_lettered=0,
+            deferred=1,
+            reason="graph_projection_auth_required",
+        )
     processed = process_result.processed
     succeeded = process_result.succeeded
     skipped = process_result.skipped
     failed = process_result.failed
     dead_lettered = process_result.dead_lettered
+    deferred = process_result.deferred
+    deferred_reason = process_result.reason
     for _ in range(3):
         staged = stage_projection_delta(
             db,
@@ -2488,7 +2531,7 @@ def rebuild(
             projection_version=projection.storage_version,
             since=projection.started_at,
         )
-        if staged == 0:
+        if staged == 0 or not access_token.strip():
             break
         delta_result = process_outbox(
             db,
@@ -2509,17 +2552,29 @@ def rebuild(
         skipped += delta_result.skipped
         failed += delta_result.failed
         dead_lettered += delta_result.dead_lettered
+        deferred += delta_result.deferred
+        deferred_reason = deferred_reason or delta_result.reason
     process_result = OutboxProcessResult(
         processed=processed,
         succeeded=succeeded,
         skipped=skipped,
         failed=failed,
         dead_lettered=dead_lettered,
+        deferred=deferred,
+        reason=deferred_reason,
     )
-    projection.status = "partial" if process_result.failed else "ready"
+    projection.status = (
+        "partial"
+        if process_result.failed or process_result.deferred
+        else "ready"
+    )
     db.commit()
     db.refresh(projection)
-    if payload.activate and process_result.failed == 0:
+    if (
+        payload.activate
+        and process_result.failed == 0
+        and process_result.deferred == 0
+    ):
         projection = activate_projection_version(
             db,
             space_id=space_id,
@@ -2604,10 +2659,12 @@ def activate_projection(
             limit=100000,
             worker_id=f"activate:{projection.id}",
         )
-        if initial_drain.failed:
+        if initial_drain.failed or initial_drain.deferred:
             raise HTTPException(
                 status_code=409,
-                detail="投影仍有未同步事件，暂不能激活",
+                detail=(
+                    "投影仍有未同步事件或缺少用户 OAuth 令牌，暂不能激活"
+                ),
             )
         for _ in range(3):
             staged = stage_projection_delta(
@@ -2627,10 +2684,12 @@ def activate_projection(
                 limit=100000,
                 worker_id=f"activate:{projection.id}:catch-up",
             )
-            if catch_up.failed:
+            if catch_up.failed or catch_up.deferred:
                 raise HTTPException(
                     status_code=409,
-                    detail="投影增量追平失败，暂不能激活",
+                    detail=(
+                        "投影增量追平失败或缺少用户 OAuth 令牌，暂不能激活"
+                    ),
                 )
         version = activate_projection_version(
             db,

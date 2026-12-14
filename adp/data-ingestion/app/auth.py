@@ -279,6 +279,7 @@ class PlatformAuthMiddleware(BaseHTTPMiddleware):
                 .lower()
                 in {"1", "true", "yes"},
             )
+            request.state.internal_service_call = True
             response = await call_next(request)
             response.headers["x-trace-id"] = trace_id
             response.headers["x-request-id"] = trace_id

@@ -255,6 +255,103 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
             self.assertLessEqual(len(event.title), 120)
             self.assertNotIn("120度", event.title)
             self.assertNotIn("16节", event.title)
+            self.assertNotIn("2026年12月4日", event.title)
+
+    def test_relation_event_title_is_short_and_structured(self) -> None:
+        bundle = self.extract(
+            "2026年12月4日05:30，海锋一号离开东岸甲训练港。"
+        )
+        relation_event = next(
+            event for event in bundle.events if event.relation_ids
+        )
+
+        self.assertEqual(
+            relation_event.title,
+            "海锋一号离开东岸甲训练港",
+        )
+
+    def test_document_metadata_lines_do_not_become_events(self) -> None:
+        bundle = self.extract(
+            "蓝鲸联合演训情况通报（样本 TW-001）\n"
+            "签发单位：海蓝观察站 签发时间：2026-12-05 08:30 "
+            "数据性质：模拟测试\n"
+            "2026年12月4日05:30，海锋一号离开东岸甲训练港。"
+        )
+
+        self.assertTrue(bundle.events)
+        self.assertTrue(
+            all(
+                "签发单位" not in event.title
+                and "情况通报" not in event.title
+                for event in bundle.events
+            )
+        )
+
+    def test_detachment_is_organization_and_action_phrase_is_not_entity(self) -> None:
+        bundle = self.extract(
+            "雷达保障分队负责对港区外围进行监视。"
+        )
+        mentions = {
+            (item.surface, item.candidate_type)
+            for item in bundle.mentions
+        }
+
+        self.assertIn(("雷达保障分队", "Organization"), mentions)
+        self.assertNotIn(
+            ("雷达保障分队负责对港", "Facility"),
+            mentions,
+        )
+
+    def test_signal_phrase_is_not_an_equipment_entity(self) -> None:
+        bundle = self.extract(
+            "云雀二号向海锋一号发送识别信号。"
+        )
+        surfaces = {
+            item.mention_id: item.surface for item in bundle.mentions
+        }
+        triples = {
+            (
+                surfaces[item.subject_mention_id],
+                item.predicate_raw,
+                surfaces[item.object_mention_id],
+            )
+            for item in bundle.relations
+        }
+
+        self.assertNotIn("识别信号", set(surfaces.values()))
+        self.assertIn(
+            ("云雀二号", "发送", "海锋一号"),
+            triples,
+        )
+
+        bundle = self.extract(
+            "“云雀二号向海锋一号发送识别信号”与"
+            "“海锋一号接收云雀二号识别信号”应识别为同一信号交互，"
+            "不能创建方向相反的两个事实。"
+        )
+        surfaces = {
+            item.mention_id: item.surface for item in bundle.mentions
+        }
+        signal_relations = [
+            item
+            for item in bundle.relations
+            if item.predicate_raw in {"发送", "接收"}
+        ]
+        self.assertTrue(signal_relations)
+        for relation in signal_relations:
+            self.assertEqual(relation.modality, "actual")
+        send_relation = next(
+            item
+            for item in signal_relations
+            if item.predicate_raw == "发送"
+        )
+        self.assertEqual(
+            (
+                surfaces[send_relation.subject_mention_id],
+                surfaces[send_relation.object_mention_id],
+            ),
+            ("云雀二号", "海锋一号"),
+        )
 
     def test_named_vessel_without_numeric_hull_suffix_is_equipment(self) -> None:
         bundle = self.extract(

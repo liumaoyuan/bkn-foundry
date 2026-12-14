@@ -33,7 +33,11 @@ from .data_asset_batch_service import (
 )
 from .database import current_space_id, get_db, resolve_data_space
 from .report_graph.schemas import CancelRunRequest
-from .report_graph.security import viewer_from_request, visible_report_ids
+from .report_graph.security import (
+    require_internal_business_actor,
+    viewer_from_request,
+    visible_report_ids,
+)
 from .report_graph.rules import resolve_no_agent_rule_profile
 from .homogeneous_zip import expand_homogeneous_zip
 from .upload_names import safe_upload_filename
@@ -132,6 +136,7 @@ async def create_report_extraction_batch(
     target_report_id: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    require_internal_business_actor(request)
     if not files:
         raise HTTPException(status_code=400, detail="请选择至少一份报文")
     if len(files) > MAX_REPORT_BATCH_FILES:

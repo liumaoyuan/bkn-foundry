@@ -17,6 +17,7 @@ from app.auth import (
     required_operation,
 )
 from app.auth import CallerIdentity
+from app.report_graph.security import require_internal_business_actor
 
 
 def request(method: str, path: str) -> Request:
@@ -232,6 +233,39 @@ class DataIngestionAuthTest(unittest.TestCase):
                 "is_admin": True,
             },
         )
+
+    def test_internal_report_import_requires_business_actor_subject(self) -> None:
+        with patch("app.auth.INTERNAL_SERVICE_TOKEN", "internal-secret"):
+            app = FastAPI()
+
+            @app.get("/import")
+            def import_report(request: Request) -> dict[str, str]:
+                require_internal_business_actor(request)
+                return {"owner": request.state.caller.subject}
+
+            app.add_middleware(PlatformAuthMiddleware)
+            client = TestClient(app)
+            missing = client.get(
+                "/import",
+                headers={
+                    "x-data-ingestion-internal-token": "internal-secret",
+                },
+            )
+            attributed = client.get(
+                "/import",
+                headers={
+                    "x-data-ingestion-internal-token": "internal-secret",
+                    "x-data-ingestion-actor-subject": "analyst-1",
+                },
+            )
+
+        self.assertEqual(missing.status_code, 400)
+        self.assertIn(
+            "x-data-ingestion-actor-subject",
+            missing.json()["detail"],
+        )
+        self.assertEqual(attributed.status_code, 200)
+        self.assertEqual(attributed.json(), {"owner": "analyst-1"})
 
 
 class AgentToolPermissionTest(unittest.IsolatedAsyncioTestCase):
