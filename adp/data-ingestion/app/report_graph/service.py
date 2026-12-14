@@ -2019,6 +2019,9 @@ def _persist_extraction(
                 )
                 entity_alignment_cache[alignment_key] = alignment
             entity = alignment.entity
+            if mention.attributes.get("deterministic"):
+                entity.status = "active"
+                entity.review_status = "approved"
             public_attributes = {
                 key: value
                 for key, value in mention.attributes.items()
@@ -2691,7 +2694,11 @@ def _persist_extraction(
         and not verified_no_data
     ):
         raise ValueError("抽取未识别到任何实体或事件，已终止本次运行。")
-    if counts["events"] <= 0 and counts["relations"] <= 0:
+    if (
+        counts["events"] <= 0
+        and counts["relations"] <= 0
+        and not verified_no_data
+    ):
         extraction_warnings.append(
             {
                 "code": "entities_without_facts",

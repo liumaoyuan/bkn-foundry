@@ -82,6 +82,7 @@ class UnifiedTaskOut(BaseModel):
     can_resume: bool = False
     can_requeue: bool = False
     execution_mode: str = ""
+    report_id: str = ""
 
 
 class DataTaskQueueOut(BaseModel):
@@ -402,6 +403,7 @@ def list_unified_tasks(
                 Dataset.name.label("asset_name"),
                 IngestionRun.original_name.label("filename"),
                 IngestionRun.source_object.label("source_object"),
+                literal("").label("report_id"),
                 literal("").label("owner_subject"),
                 IngestionRun.created_at.label("created_at"),
                 IngestionRun.started_at.label("started_at"),
@@ -440,6 +442,7 @@ def list_unified_tasks(
                 ReportGraphCollection.name.label("asset_name"),
                 ReportVersion.original_name.label("filename"),
                 Report.title.label("source_object"),
+                Report.id.label("report_id"),
                 Report.owner_subject.label("owner_subject"),
                 ExtractionRun.created_at.label("created_at"),
                 ExtractionRun.started_at.label("started_at"),
@@ -522,6 +525,7 @@ def list_unified_tasks(
                     asset_name=row.asset_name or "",
                     filename=row.filename,
                     source_object=row.source_object or "",
+                    report_id="",
                     owner_subject=str(
                         ((run.source_context or {}) if run else {}).get("owner_subject")
                         or ""
@@ -566,6 +570,7 @@ def list_unified_tasks(
                 asset_name=row.asset_name or "",
                 filename=row.filename or row.source_object or "",
                 source_object=row.source_object or "",
+                report_id=str(row.report_id or ""),
                 owner_subject=row.owner_subject or "",
                 counts={
                     key: int(value)

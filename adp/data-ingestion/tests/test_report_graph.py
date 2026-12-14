@@ -35,6 +35,7 @@ from app.report_graph.document import (
     parse_report_file,
     segment_document,
 )
+from app.report_graph.deterministic import extract_image_records_from_ocr
 from app.report_graph.evaluation import run_evaluation
 from app.report_graph.extractor import (
     ExtractionBundle,
@@ -283,6 +284,69 @@ class ReportGraphTest(unittest.TestCase):
             True,
         )
 
+    def test_image_annotation_relations_are_published_with_port_location(self) -> None:
+        deterministic = extract_image_records_from_ocr(
+            filename="port.jpg",
+            width=1200,
+            height=800,
+            observed_at="2026-06-01T10:00:00+08:00",
+            ocr_lines=[
+                {
+                    "text": "左营港 态势标注",
+                    "x": 600,
+                    "y": 30,
+                    "width": 220,
+                    "height": 24,
+                    "score": 0.96,
+                    "source": "rapidocr",
+                },
+                {
+                    "text": "A-3101",
+                    "x": 310,
+                    "y": 610,
+                    "width": 72,
+                    "height": 18,
+                    "score": 0.9,
+                    "source": "rapidocr",
+                },
+            ],
+            rectangles=[[280, 590, 95, 40]],
+        )
+        parsed = ParsedDocument(
+            text=deterministic.text,
+            media_type=deterministic.media_type,
+            page_count=deterministic.page_count,
+            blocks=deterministic.blocks,
+            metadata=deterministic.metadata,
+            warnings=deterministic.warnings,
+            deterministic_records=deterministic.records,
+        )
+
+        with patch(
+            "app.report_graph.service.DOCUMENT_CACHE.get_or_create",
+            return_value=parsed,
+        ):
+            result = self.ingest(
+                filename="port.jpg",
+                content=b"\xff\xd8\xff\xd9",
+            )
+
+        self.assertIn(result.run.status, {"success", "success_with_warnings"})
+        self.assertEqual(result.counts["relations"], 1)
+        self.assertEqual(result.counts["events"], 1)
+        names = {
+            item.canonical_name
+            for item in self.db.scalars(
+                select(Entity).where(Entity.space_id == SPACE_ID)
+            ).all()
+        }
+        self.assertTrue({"A-3101", "左营港"} <= names)
+        assertion = self.db.scalar(
+            select(Assertion).where(Assertion.space_id == SPACE_ID)
+        )
+        assert assertion is not None
+        self.assertEqual(assertion.status, "published")
+
     def test_deterministic_shooting_bulletin_builds_entities_relations_and_event(
         self,
     ) -> None:
@@ -325,6 +389,10 @@ class ReportGraphTest(unittest.TestCase):
         ).all()
         self.assertEqual(len(assertions), 2)
         self.assertTrue(all(item.event_id == event.id for item in assertions))
+        self.assertTrue(
+            all(item.status == "published" for item in assertions),
+            [(item.id, item.status) for item in assertions],
+        )
 
     def test_event_without_valid_entity_still_persists_for_review(self) -> None:
         content = "2026年12月5日，在某责任区进行联合演练。".encode("utf-8")

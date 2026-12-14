@@ -558,6 +558,45 @@ def test_image_generic_hull_prefix_and_separator_are_supported() -> None:
 
     assert len(result.records) == 1
     assert result.records[0].mentions[0].surface == "DDG-1234"
+    assert result.records[0].relations == ()
+    assert result.records[0].location_key is None
+
+
+def test_image_port_name_links_hull_to_port_location() -> None:
+    result = extract_image_records_from_ocr(
+        filename="port.png",
+        width=1200,
+        height=800,
+        observed_at="2026-06-01T10:00:00+08:00",
+        ocr_lines=[
+            {
+                "text": "左营港 态势标注",
+                "x": 600,
+                "y": 30,
+                "width": 220,
+                "height": 24,
+                "score": 0.96,
+                "source": "rapidocr",
+            },
+            {
+                "text": "A-3101",
+                "x": 310,
+                "y": 610,
+                "width": 72,
+                "height": 18,
+                "score": 0.9,
+                "source": "rapidocr",
+            },
+        ],
+        rectangles=[[280, 590, 95, 40]],
+    )
+
+    assert len(result.records) == 1
+    record = result.records[0]
+    assert "位于左营港" in record.sentence
+    assert record.mentions[1].surface == "左营港"
+    assert record.mentions[1].entity_type == "Location"
+    assert len(record.relations) == 1
 
 
 def test_all_known_shooting_bulletin_header_variants_are_recognized() -> None:

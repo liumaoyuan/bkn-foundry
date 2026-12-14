@@ -1662,6 +1662,23 @@ def extract_image_records_from_ocr(
         "南部修船区",
         "西侧泊位",
     )
+    port_name_pattern = re.compile(
+        r"([\u4e00-\u9fff]{2,10}(?:军港|港区|港口|港|基地))"
+    )
+    detected_port_names: list[str] = []
+    for item in ocr_lines:
+        detected_port_names.extend(port_name_pattern.findall(item["text"]))
+    detected_port_names = list(dict.fromkeys(detected_port_names))
+    global_port_name = (
+        max(
+            detected_port_names,
+            key=lambda name: sum(
+                name in item["text"] for item in ocr_lines
+            ),
+        )
+        if detected_port_names
+        else ""
+    )
     normalized_ocr_lines: list[dict[str, Any]] = []
     for item in ocr_lines:
         text = _clean(item.get("text"))
@@ -1683,11 +1700,13 @@ def extract_image_records_from_ocr(
         normalized_ocr_lines.append(line)
     ocr_lines = normalized_ocr_lines
 
-    location_lines = [
+    location_lines = [item for item in ocr_lines if global_port_name and global_port_name in item["text"]]
+    location_lines.extend(
         item
         for item in ocr_lines
         if any(marker in str(item.get("text") or "") for marker in location_markers)
-    ]
+        and item not in location_lines
+    )
     class_lines = [
         item
         for item in ocr_lines
@@ -1979,24 +1998,27 @@ def extract_image_records_from_ocr(
                     ),
                     "",
                 )
-        location = location or "图像标注区域"
-        if activity == "状态待确认":
+        location = location or global_port_name
+        if activity == "状态待确认" and location:
             activity = (
                 "维修"
                 if "修船" in location
                 else "航行"
                 if "航道" in location
                 else "待命驻泊"
-                if location != "图像标注区域"
-                else "状态待确认"
             )
-        sentence = f"{hull} 位于{location}，执行{activity}。"
+        sentence = (
+            f"{hull} 位于{location}，执行{activity}。"
+            if location
+            else f"{hull} 执行{activity}。"
+        )
         if observed_at:
             sentence = f"{observed_at} {sentence}"
-        shifts = [
-            ("ship", hull, "Equipment", sentence.find(hull)),
-            ("location", location, "Location", sentence.find(location)),
-        ]
+        shifts = [("ship", hull, "Equipment", sentence.find(hull))]
+        if location:
+            shifts.append(
+                ("location", location, "Location", sentence.find(location))
+            )
         mentions = tuple(
             MentionSpec(
                 key=key,
@@ -2020,18 +2042,23 @@ def extract_image_records_from_ocr(
             )
             for key, surface, entity_type, offset in shifts
         )
-        predicate = (
-            "驻泊"
-            if activity in {"靠泊", "靠泊补给", "待命驻泊", "锚泊待命", "编队待命"}
-            else "位于"
-        )
-        relation = RelationSpec(
-            subject_key="ship",
-            predicate_raw=predicate,
-            object_key="location",
-            offset=min(item.offset for item in mentions if item.offset >= 0),
-            time_expression=observed_at,
-        )
+        relations: tuple[RelationSpec, ...] = ()
+        if location:
+            predicate = (
+                "驻泊"
+                if activity
+                in {"靠泊", "靠泊补给", "待命驻泊", "锚泊待命", "编队待命"}
+                else "位于"
+            )
+            relations = (
+                RelationSpec(
+                    subject_key="ship",
+                    predicate_raw=predicate,
+                    object_key="location",
+                    offset=min(item.offset for item in mentions if item.offset >= 0),
+                    time_expression=observed_at,
+                ),
+            )
         record = DeterministicRecord(
             record_id=f"image-{len(records) + 1}",
             sentence=sentence,
@@ -2039,10 +2066,10 @@ def extract_image_records_from_ocr(
             event_type="舰船行动",
             title=f"{hull} {activity}",
             time_expression=observed_at,
-            location_key="location",
+            location_key="location" if location else None,
             participant_keys=("ship",),
             mentions=mentions,
-            relations=(relation,),
+            relations=relations,
             attributes={
                 "ship_class": ship_class,
                 "activity": activity,
@@ -2102,10 +2129,10 @@ def extract_image_records_from_ocr(
                         "normalized_value": location,
                         "source": "ocr_context",
                         "confidence": 0.75
-                        if location != "图像标注区域"
+                        if location
                         else 0.3,
                         "warnings": []
-                        if location != "图像标注区域"
+                        if location
                         else ["location_unresolved"],
                     },
                     "observed_at": {
@@ -3025,6 +3052,8 @@ def build_deterministic_bundle(
                 candidate_types=(spec.entity_type,),
                 attributes={
                     "normalized": re.sub(r"\s+", "", spec.surface),
+                    "deterministic": True,
+                    "deterministic_source": "structured_or_annotation",
                     **spec.attributes,
                 },
                 evidence=evidence,
