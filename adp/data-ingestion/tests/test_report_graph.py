@@ -75,6 +75,7 @@ from app.report_graph.models import (
     GraphSyncState,
     HardCase,
     RelationMention,
+    RelationLexicon,
     Report,
     ReportAcl,
     ReportChunk,
@@ -114,6 +115,7 @@ from app.report_graph.schemas import (
     ReportIngestOptions,
     ReviewRequest,
 )
+from app.report_graph.lexicon import seed_default_lexicon
 from app.report_graph.security import Viewer
 from app.report_graph.service import (
     create_report_run,
@@ -1958,6 +1960,20 @@ class ReportGraphTest(unittest.TestCase):
             timezone="Asia/Shanghai",
         )
         self.assertEqual(prior.expression_type, "fuzzy")
+        full_range = parse_temporal_expression(
+            "2026-12-04 05:30 至 2026-12-04 07:00",
+            ANCHOR,
+            timezone="Asia/Shanghai",
+        )
+        self.assertEqual(full_range.expression_type, "absolute_range")
+        self.assertEqual(
+            full_range.normalized_start.isoformat(),
+            "2026-12-03T21:30:00+00:00",
+        )
+        self.assertEqual(
+            full_range.normalized_end.isoformat(),
+            "2026-12-03T23:00:00+00:00",
+        )
 
     def test_relative_time_uses_issued_at_from_report_header(self) -> None:
         result = self.ingest(
@@ -1984,6 +2000,26 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(
             event.time_start.astimezone(ZoneInfo("Asia/Shanghai")).isoformat(),
             "2026-12-04T00:00:00+08:00",
+        )
+
+    def test_relation_lexicon_repairs_entered_alias_mapping(self) -> None:
+        seed_default_lexicon(self.db, SPACE_ID)
+        relation_term = self.db.scalar(
+            select(RelationLexicon).where(
+                RelationLexicon.space_id == SPACE_ID,
+                RelationLexicon.surface_form == "进入",
+            )
+        )
+        assert relation_term is not None
+        relation_term.canonical_predicate_name = "经过"
+        self.db.commit()
+
+        seed_default_lexicon(self.db, SPACE_ID)
+        self.db.refresh(relation_term)
+
+        self.assertEqual(
+            relation_term.canonical_predicate_name,
+            "进入",
         )
 
     def test_end_to_end_extraction_persists_facts_evidence_and_outbox(self) -> None:

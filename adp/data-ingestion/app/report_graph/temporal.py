@@ -207,6 +207,53 @@ def _safe_date(year: int, month: int, day: int) -> date | None:
         return None
 
 
+def _absolute_datetime_component(
+    value: str,
+    zone: ZoneInfo,
+) -> tuple[datetime, bool] | None:
+    match = re.fullmatch(
+        r"\s*(?P<year>20\d{2})\s*[年./-]\s*"
+        r"(?P<month>1[0-2]|0?[1-9])\s*[月./-]\s*"
+        r"(?P<day>3[01]|[12]\d|0?[1-9])\s*日?"
+        r"(?:\s*T?\s*(?P<hour>[01]?\d|2[0-3]):"
+        r"(?P<minute>[0-5]\d)"
+        r"(?::(?P<second>[0-5]\d))?)?\s*",
+        value,
+    )
+    if match is None:
+        return None
+    try:
+        parsed = datetime(
+            int(match.group("year")),
+            int(match.group("month")),
+            int(match.group("day")),
+            int(match.group("hour") or 0),
+            int(match.group("minute") or 0),
+            int(match.group("second") or 0),
+            tzinfo=zone,
+        )
+    except ValueError:
+        return None
+    return parsed, match.group("hour") is not None
+
+
+def _full_datetime_range(text: str) -> tuple[str, str] | None:
+    component = (
+        r"20\d{2}\s*[年./-]\s*(?:1[0-2]|0?[1-9])\s*[月./-]\s*"
+        r"(?:3[01]|[12]\d|0?[1-9])\s*日?"
+        r"(?:\s*T?\s*(?:[01]?\d|2[0-3]):[0-5]\d"
+        r"(?::[0-5]\d)?)?"
+    )
+    match = re.search(
+        rf"(?P<start>{component})\s*(?:至|到|~|～|—)\s*"
+        rf"(?P<end>{component})",
+        text,
+    )
+    if match is None:
+        return None
+    return match.group("start"), match.group("end")
+
+
 def parse_temporal_expression(
     raw_text: str,
     anchor: datetime | None,
@@ -229,6 +276,26 @@ def parse_temporal_expression(
             inferred_by="none",
             observed_at=observed_at,
         )
+
+    full_range = _full_datetime_range(text)
+    if full_range is not None:
+        start_component = _absolute_datetime_component(full_range[0], zone)
+        end_component = _absolute_datetime_component(full_range[1], zone)
+        if start_component is not None and end_component is not None:
+            start, start_has_time = start_component
+            end, end_has_time = end_component
+            if end >= start:
+                return _result(
+                    raw_text=text,
+                    start=start,
+                    end=end,
+                    granularity="range" if start_has_time or end_has_time else "day",
+                    anchor=anchor_local,
+                    expression_type="absolute_range",
+                    timezone=timezone,
+                    inferred_by="explicit_datetime_range",
+                    observed_at=observed_at,
+                )
 
     absolute = _absolute_date_pattern(text)
     if absolute:

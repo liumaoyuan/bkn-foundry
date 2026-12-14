@@ -266,6 +266,27 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
         self.assertIn(("北辰联合海上指挥部", "Organization"), mentions)
         self.assertIn(("北辰训练港", "Facility"), mentions)
 
+    def test_negated_entering_relation_keeps_vessel_as_subject(self) -> None:
+        bundle = self.extract(
+            "2027年3月1日，玄武保障中心否认赤潮号进入西湾锚地。"
+        )
+        surfaces = {item.mention_id: item.surface for item in bundle.mentions}
+        relations = {
+            (
+                surfaces[item.subject_mention_id],
+                item.predicate_raw,
+                surfaces[item.object_mention_id],
+                item.modality,
+            )
+            for item in bundle.relations
+        }
+
+        self.assertIn(("赤潮号", "进入", "西湾锚地", "denied"), relations)
+        self.assertNotIn(
+            ("玄武保障中心", "进入", "西湾锚地", "denied"),
+            relations,
+        )
+
     def test_large_table_metadata_keeps_bounded_previews(self) -> None:
         tables = [
             {
