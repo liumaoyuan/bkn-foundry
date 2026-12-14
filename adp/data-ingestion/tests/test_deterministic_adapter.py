@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import unittest
+from datetime import date, time
 from unittest.mock import patch
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -11,11 +12,13 @@ from openpyxl import Workbook
 
 from app.report_graph.deterministic import (
     DeterministicParseResult,
+    _image_time_from_text,
     _merge_ocr_lines_by_row,
     build_deterministic_bundle,
     extract_image_records_from_ocr,
 )
 from app.report_graph.document import parse_report_file, segment_document
+from app.report_graph.image_ocr import rapidocr_output_to_lines
 
 
 def _zip_bytes(files: dict[str, bytes]) -> bytes:
@@ -94,6 +97,21 @@ def test_csv_layout_with_coordinate_system_column_is_normalized() -> None:
     assert record.attributes["bbox"] == [119.2, 22.7, 119.3, 22.8]
 
 
+def test_gb18030_semicolon_csv_and_range_words_are_parsed() -> None:
+    content = (
+        "公告编号;日期;开始时间;结束时间;区域\n"
+        'R-31;2026年12月1日至2026年12月2日;0900;1000;'
+        '"[119.2,22.8],[119.3,22.8],[119.3,22.7],[119.2,22.7]"\n'
+    ).encode("gb18030")
+
+    parsed = parse_report_file("legacy-semicolon.csv", content)
+
+    assert parsed.metadata["event_count"] == 1
+    record = parsed.deterministic_records[0]
+    assert record.attributes["notice_number"] == "R-31"
+    assert record.attributes["source_file"] == "legacy-semicolon.csv"
+
+
 def test_repeated_temporal_warnings_are_aggregated_per_file() -> None:
     content = (
         "Date,Start,End\n2026-11-31,000000,090000\n2026-11-31,000000,090000\n"
@@ -160,6 +178,43 @@ def test_excel_date_and_bounds_layout_is_normalized() -> None:
     assert record.attributes["source_file"].endswith("notice.xlsx#射击公告.csv")
     assert record.attributes["geometry_type"] == "Polygon"
     assert record.attributes["bbox"] == [120.09139, 22.64833, 120.27472, 22.715]
+
+
+def test_excel_typed_time_and_forward_filled_merged_values_are_preserved() -> None:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "射击公告"
+    sheet.append(["海军射击公告"])
+    sheet.append(["公告编号", "日期", "开始时间", "结束时间", "区域"])
+    sheet.append(
+        [
+            "R-40",
+            date(2026, 12, 1),
+            time(9, 0),
+            time(10, 30),
+            "[119.2,22.8],[119.3,22.8],[119.3,22.7],[119.2,22.7]",
+        ]
+    )
+    sheet.append(
+        [
+            None,
+            None,
+            time(13, 0),
+            time(14, 0),
+            "[119.4,22.8],[119.5,22.8],[119.5,22.7],[119.4,22.7]",
+        ]
+    )
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+
+    parsed = parse_report_file("typed-times.xlsx", buffer.getvalue())
+
+    assert parsed.metadata["event_count"] == 2
+    records = parsed.deterministic_records
+    assert all(item.attributes["notice_number"] == "R-40" for item in records)
+    assert records[0].attributes["time_precision"] == "minute"
+    assert records[0].time_expression.startswith("2026-12-01T09:00:00")
+    assert records[1].time_expression.startswith("2026-12-01T13:00:00")
 
 
 def test_homogeneous_image_zip_is_parsed_as_one_report() -> None:
@@ -364,9 +419,184 @@ def test_image_ocr_rejects_truncated_hulls_and_reuses_no_box() -> None:
         rectangles=[[280, 190, 95, 22]],
     )
 
+    assert result.records == []
+    assert result.metadata["unrecognized_target_count"] == 1
+    assert result.metadata["unrecognized_targets"][0]["bbox_px"] == [
+        280.0,
+        190.0,
+        95.0,
+        22.0,
+    ]
+    candidate_hulls = {
+        item["hull"]
+        for item in result.metadata["unrecognized_targets"][0]["candidates"]
+    }
+    assert {"F-1101", "P-607"}.issubset(candidate_hulls)
+    assert "image_targets_unresolved" in {
+        warning["code"] for warning in result.warnings
+    }
+
+
+def test_unresolved_geometry_noise_does_not_warn_when_ships_were_extracted() -> None:
+    result = extract_image_records_from_ocr(
+        filename="port.png",
+        width=1200,
+        height=800,
+        observed_at="2026-06-01T10:00:00+08:00",
+        ocr_lines=[
+            {
+                "text": "A-3101",
+                "x": 105,
+                "y": 90,
+                "width": 60,
+                "height": 18,
+                "score": 0.9,
+                "source": "rapidocr",
+            }
+        ],
+        rectangles=[
+            [80, 80, 50, 20],
+            [500, 500, 100, 15],
+        ],
+    )
+
     assert len(result.records) == 1
-    assert result.records[0].mentions[0].surface == "F-1101"
-    assert all(record.mentions[0].surface != "F-120" for record in result.records)
+    assert result.metadata["unrecognized_target_count"] == 1
+    assert result.metadata["ambiguous_unresolved_target_count"] == 0
+    assert "image_targets_unresolved" not in {
+        warning["code"] for warning in result.warnings
+    }
+
+
+def test_rapidocr_polygon_is_normalized_to_common_line_shape() -> None:
+    lines = rapidocr_output_to_lines(
+        boxes=[
+            [[10, 20], [110, 20], [110, 42], [10, 42]],
+            [[0, 0], [5, 0], [5, 5], [0, 5]],
+        ],
+        texts=["F-1202", "低置信"],
+        scores=[0.93, 0.2],
+        text_score=0.5,
+    )
+
+    assert lines == [
+        {
+            "text": "F-1202",
+            "x": 60.0,
+            "y": 31.0,
+            "width": 100.0,
+            "height": 22.0,
+            "score": 0.93,
+            "source": "rapidocr",
+        }
+    ]
+
+
+def test_image_time_missing_stays_empty_and_does_not_use_current_time() -> None:
+    result = extract_image_records_from_ocr(
+        filename="port_capture.png",
+        width=1200,
+        height=800,
+        observed_at="",
+        ocr_lines=[
+            {
+                "text": "A-3101",
+                "x": 310,
+                "y": 210,
+                "width": 60,
+                "height": 18,
+                "score": 0.9,
+                "source": "rapidocr",
+            }
+        ],
+        rectangles=[[280, 190, 95, 22]],
+    )
+
+    assert len(result.records) == 1
+    assert result.records[0].time_expression == ""
+    assert result.records[0].sentence.startswith("A-3101 ")
+    assert result.records[0].attributes["time_assumptions"] == [
+        "observed_at_missing"
+    ]
+    assert result.metadata["observed_at"] == ""
+
+
+def test_image_time_helpers_support_space_and_compact_filename_forms() -> None:
+    assert _image_time_from_text("port_20261214_0302.png") == (
+        "2026-12-14T03:02:00+08:00",
+        "minute",
+    )
+    assert _image_time_from_text("2026年12月14日") == (
+        "2026-12-14T00:00:00+08:00",
+        "day",
+    )
+    assert _image_time_from_text("2026-12-14 03:02:11") == (
+        "2026-12-14T03:02:11+08:00",
+        "second",
+    )
+
+
+def test_image_generic_hull_prefix_and_separator_are_supported() -> None:
+    result = extract_image_records_from_ocr(
+        filename="port.png",
+        width=1200,
+        height=800,
+        observed_at="2026-06-01T10:00:00+08:00",
+        ocr_lines=[
+            {
+                "text": "DDG 1234",
+                "x": 310,
+                "y": 210,
+                "width": 72,
+                "height": 18,
+                "score": 0.88,
+                "source": "rapidocr",
+            }
+        ],
+        rectangles=[[280, 190, 95, 22]],
+    )
+
+    assert len(result.records) == 1
+    assert result.records[0].mentions[0].surface == "DDG-1234"
+    assert result.records[0].relations == ()
+    assert result.records[0].location_key is None
+
+
+def test_image_port_name_links_hull_to_port_location() -> None:
+    result = extract_image_records_from_ocr(
+        filename="port.png",
+        width=1200,
+        height=800,
+        observed_at="2026-06-01T10:00:00+08:00",
+        ocr_lines=[
+            {
+                "text": "左营港 态势标注",
+                "x": 600,
+                "y": 30,
+                "width": 220,
+                "height": 24,
+                "score": 0.96,
+                "source": "rapidocr",
+            },
+            {
+                "text": "A-3101",
+                "x": 310,
+                "y": 610,
+                "width": 72,
+                "height": 18,
+                "score": 0.9,
+                "source": "rapidocr",
+            },
+        ],
+        rectangles=[[280, 590, 95, 40]],
+    )
+
+    assert len(result.records) == 1
+    record = result.records[0]
+    assert "位于左营港" in record.sentence
+    assert record.mentions[1].surface == "左营港"
+    assert record.mentions[1].entity_type == "Location"
+    assert len(record.relations) == 1
 
 
 def test_all_known_shooting_bulletin_header_variants_are_recognized() -> None:

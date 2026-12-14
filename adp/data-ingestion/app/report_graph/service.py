@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 import os
+import re
 from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Any
@@ -17,6 +18,7 @@ from sqlalchemy.orm import Session
 from ..models import utc_now
 from ..config import REPORT_GRAPH_EXTRACTION_WORKERS_TOTAL
 from ..storage import storage
+from ..upload_names import safe_upload_filename
 from .alignment import (
     EntityReranker,
     align_entity,
@@ -39,7 +41,7 @@ from .document import (
     report_parser_cache_key,
     segment_document,
 )
-from .deterministic import build_deterministic_bundle
+from .deterministic import IMAGE_SUFFIXES, build_deterministic_bundle
 from .evaluation import ensure_quality_gate
 from .extractor import (
     ExtractionBundle,
@@ -299,6 +301,29 @@ def _media_type(filename: str) -> str:
         ".tif": "image/tiff",
         ".tiff": "image/tiff",
     }.get(suffix, "application/octet-stream")
+
+
+_REPORT_DATETIME_HINT = re.compile(
+    r"(?:签发|发布|发文|报文)(?:时间|日期)?\s*[：:]\s*"
+    r"((?:19|20)\d{2}\s*[年./-]\s*\d{1,2}\s*[月./-]\s*\d{1,2}\s*日?"
+    r"(?:\s*T?\s*\d{1,2}:\d{2}(?::\d{2})?)?)"
+)
+
+
+def _infer_report_datetime(
+    text: str,
+    *,
+    timezone: str,
+) -> datetime | None:
+    match = _REPORT_DATETIME_HINT.search(text or "")
+    if match is None:
+        return None
+    parsed = parse_temporal_expression(
+        match.group(1),
+        datetime.now(UTC),
+        timezone=timezone,
+    )
+    return parsed.normalized_start
 
 
 def _parse_time_cached(
@@ -1288,7 +1313,10 @@ def process_extraction_run(
     try:
         _apply_report_version_metadata(report, version)
         content = storage.read_bytes(version.source_uri)
-        filename = version.original_name or Path(version.source_uri).name
+        filename = safe_upload_filename(
+            version.original_name or Path(version.source_uri).name,
+            "report",
+        )
         parsed = DOCUMENT_CACHE.get_or_create(
             report_parser_cache_key(
                 filename=filename,
@@ -1325,6 +1353,21 @@ def process_extraction_run(
             **parsed.metadata,
         }
         version.parse_warnings = parsed.warnings
+        report_metadata = dict(
+            (version.parse_metadata or {}).get("report_metadata") or {}
+        )
+        if not str(report_metadata.get("issued_at") or "").strip():
+            inferred_issued_at = _infer_report_datetime(
+                parsed.text,
+                timezone=timezone,
+            )
+            if inferred_issued_at is not None:
+                report.issued_at = inferred_issued_at
+                report_metadata["issued_at"] = inferred_issued_at.isoformat()
+                version.parse_metadata = {
+                    **(version.parse_metadata or {}),
+                    "report_metadata": report_metadata,
+                }
         chunks = CHUNK_CACHE.get_or_create(
             (
                 "chunks",
@@ -1341,7 +1384,15 @@ def process_extraction_run(
             lambda: segment_document(parsed),
         )
         assert isinstance(chunks, list)
-        chunk_issues = validate_chunks(chunks)
+        no_data_image = (
+            not chunks
+            and Path(filename).suffix.lower() in IMAGE_SUFFIXES
+            and any(
+                item.get("code") == "image_annotations_not_found"
+                for item in parsed.warnings
+            )
+        )
+        chunk_issues = [] if no_data_image else validate_chunks(chunks)
         if chunk_issues:
             raise ValueError(
                 "报文分段校验失败：" + "；".join(item.message for item in chunk_issues)
@@ -1360,6 +1411,16 @@ def process_extraction_run(
                 }
             ]
             if chunk_truncated
+            else [
+                {
+                    "code": "image_no_extractable_data",
+                    "message": (
+                        "图片中没有可关联的舰船标注文字，已保留为无数据结果。"
+                    ),
+                    "severity": "info",
+                }
+            ]
+            if no_data_image
             else []
         )
         _set_stage(
@@ -1370,6 +1431,7 @@ def process_extraction_run(
             overlap_chars=180,
             max_chunks=MAX_REPORT_CHUNKS,
             truncated=chunk_truncated,
+            no_data=no_data_image,
             warnings=segment_warnings,
         )
         _raise_if_cancelled(db, run)
@@ -1680,6 +1742,7 @@ def _persist_extraction(
     extraction_warnings.extend(
         (run.stage_status or {}).get("segment", {}).get("warnings") or []
     )
+    ocr_requires_review = bool(parsed.metadata.get("ocr_used"))
     fallback_reason = str(rule_profile.get("fallback_reason") or "").strip()
     if fallback_reason:
         extraction_warnings.append(
@@ -1996,6 +2059,9 @@ def _persist_extraction(
                 )
                 entity_alignment_cache[alignment_key] = alignment
             entity = alignment.entity
+            if mention.attributes.get("deterministic"):
+                entity.status = "active"
+                entity.review_status = "approved"
             public_attributes = {
                 key: value
                 for key, value in mention.attributes.items()
@@ -2237,6 +2303,7 @@ def _persist_extraction(
                 time_precision=time.time_precision,
                 validity_state=time.validity_state,
                 allow_auto_merge=bool(participant_entities or location_entity)
+                and not ocr_requires_review
                 and all(
                     item.review_status == "approved" for item in participant_entities
                 )
@@ -2264,6 +2331,7 @@ def _persist_extraction(
                     and location_entity.review_status != "approved"
                 )
                 or (not participant_entities and location_entity is None)
+                or ocr_requires_review
             ):
                 aligned_event.event.status = "review"
                 aligned_event.event.review_status = "pending"
@@ -2333,7 +2401,10 @@ def _persist_extraction(
                 chunk.text,
             )
             relation_status = (
-                "aligned" if relation_alignment.status == "aligned" else "review"
+                "aligned"
+                if relation_alignment.status == "aligned"
+                and not ocr_requires_review
+                else "review"
             )
             relation_row = RelationMention(
                 space_id=space_id,
@@ -2429,6 +2500,8 @@ def _persist_extraction(
                     and obj.review_status == "approved"
                 ),
             )
+            if ocr_requires_review:
+                status = "review"
             if legacy_published is not None:
                 status = "published"
             if assertion is None:
@@ -2659,9 +2732,20 @@ def _persist_extraction(
         "review_items": review_count,
         "candidates": candidate_count,
     }
-    if counts["entity_mentions"] <= 0 and counts["events"] <= 0:
+    verified_no_data = bool(
+        ((run.stage_status or {}).get("segment") or {}).get("no_data")
+    )
+    if (
+        counts["entity_mentions"] <= 0
+        and counts["events"] <= 0
+        and not verified_no_data
+    ):
         raise ValueError("抽取未识别到任何实体或事件，已终止本次运行。")
-    if counts["events"] <= 0 and counts["relations"] <= 0:
+    if (
+        counts["events"] <= 0
+        and counts["relations"] <= 0
+        and not verified_no_data
+    ):
         extraction_warnings.append(
             {
                 "code": "entities_without_facts",

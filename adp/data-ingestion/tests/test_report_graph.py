@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta
+from email.header import Header
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,9 +32,11 @@ from app.report_graph import models as _report_graph_models  # noqa: F401
 from app.report_graph.alignment import align_entity, align_event
 from app.report_graph.document import (
     ParsedDocument,
+    TextBlock,
     parse_report_file,
     segment_document,
 )
+from app.report_graph.deterministic import extract_image_records_from_ocr
 from app.report_graph.evaluation import run_evaluation
 from app.report_graph.extractor import (
     ExtractionBundle,
@@ -188,6 +191,7 @@ class ReportGraphTest(unittest.TestCase):
         graph_id: str = "default",
         filename: str = "report.txt",
         document_key: str = "",
+        issued_at: datetime | None = ANCHOR,
     ):
         def save_bytes(_kind, _run_id, _filename, content):
             uri = f"memory://{len(self.storage_values) + 1}"
@@ -213,7 +217,7 @@ class ReportGraphTest(unittest.TestCase):
                     document_key=document_key,
                     report_type="intelligence",
                     issuer="东海舰队",
-                    issued_at=ANCHOR,
+                    issued_at=issued_at,
                     received_at=ANCHOR,
                     classification="secret",
                     security_scope="east",
@@ -239,6 +243,155 @@ class ReportGraphTest(unittest.TestCase):
             )
             self.assertEqual(len(chunk.text_hash), 64)
             self.assertFalse(chunk.metadata.get("document_truncated", False))
+
+    def test_rfc2047_upload_filename_is_parsed_as_supported_text(self) -> None:
+        result = self.ingest(filename=Header("情报通报.txt", "utf-8").encode())
+
+        self.assertIn(result.run.status, {"success", "success_with_warnings"})
+        self.assertTrue(result.report.current_version_id)
+
+    def test_no_data_image_finishes_with_warning_instead_of_failed(self) -> None:
+        parsed = ParsedDocument(
+            text="",
+            media_type="image/jpeg",
+            page_count=1,
+            blocks=[],
+            metadata={"parser": "image-annotation"},
+            warnings=[
+                {
+                    "code": "image_annotations_not_found",
+                    "message": "未检测到可关联的舰船舷号和标注框。",
+                }
+            ],
+        )
+
+        with patch(
+            "app.report_graph.service.DOCUMENT_CACHE.get_or_create",
+            return_value=parsed,
+        ):
+            result = self.ingest(
+                filename="cloud-covered.jpg",
+                content=b"\xff\xd8\xff\xd9",
+            )
+
+        self.assertEqual(
+            result.run.status,
+            "success_with_warnings",
+            result.run.error_message,
+        )
+        self.assertEqual(result.run.counts["chunks"], 0)
+        self.assertEqual(result.run.counts["events"], 0)
+        self.assertEqual(
+            result.run.stage_status["segment"]["no_data"],
+            True,
+        )
+
+    def test_image_annotation_relations_are_published_with_port_location(self) -> None:
+        deterministic = extract_image_records_from_ocr(
+            filename="port.jpg",
+            width=1200,
+            height=800,
+            observed_at="2026-06-01T10:00:00+08:00",
+            ocr_lines=[
+                {
+                    "text": "左营港 态势标注",
+                    "x": 600,
+                    "y": 30,
+                    "width": 220,
+                    "height": 24,
+                    "score": 0.96,
+                    "source": "rapidocr",
+                },
+                {
+                    "text": "A-3101",
+                    "x": 310,
+                    "y": 610,
+                    "width": 72,
+                    "height": 18,
+                    "score": 0.9,
+                    "source": "rapidocr",
+                },
+            ],
+            rectangles=[[280, 590, 95, 40]],
+        )
+        parsed = ParsedDocument(
+            text=deterministic.text,
+            media_type=deterministic.media_type,
+            page_count=deterministic.page_count,
+            blocks=deterministic.blocks,
+            metadata=deterministic.metadata,
+            warnings=deterministic.warnings,
+            deterministic_records=deterministic.records,
+        )
+
+        with patch(
+            "app.report_graph.service.DOCUMENT_CACHE.get_or_create",
+            return_value=parsed,
+        ):
+            result = self.ingest(
+                filename="port.jpg",
+                content=b"\xff\xd8\xff\xd9",
+            )
+
+        self.assertIn(result.run.status, {"success", "success_with_warnings"})
+        self.assertEqual(result.counts["relations"], 1)
+        self.assertEqual(result.counts["events"], 1)
+        names = {
+            item.canonical_name
+            for item in self.db.scalars(
+                select(Entity).where(Entity.space_id == SPACE_ID)
+            ).all()
+        }
+        self.assertTrue({"A-3101", "左营港"} <= names)
+        assertion = self.db.scalar(
+            select(Assertion).where(Assertion.space_id == SPACE_ID)
+        )
+        assert assertion is not None
+        self.assertEqual(assertion.status, "published")
+
+    def test_ocr_pdf_relations_require_manual_review(self) -> None:
+        parsed = ParsedDocument(
+            text=(
+                "2026年12月4日，台湾海军成功舰从高雄港出发，"
+                "驶往台湾南部海域。"
+            ),
+            media_type="application/pdf",
+            page_count=1,
+            blocks=[
+                TextBlock(
+                    start=0,
+                    end=200,
+                    page=1,
+                    paragraph=1,
+                )
+            ],
+            metadata={
+                "parser": "pypdf+rapidocr-ocr",
+                "ocr_used": True,
+            },
+            warnings=[
+                {
+                    "code": "pdf_ocr_review_required",
+                    "message": "OCR 结果必须人工复核。",
+                }
+            ],
+        )
+
+        with patch(
+            "app.report_graph.service.DOCUMENT_CACHE.get_or_create",
+            return_value=parsed,
+        ):
+            result = self.ingest(
+                filename="ocr-report.pdf",
+                content=b"%PDF",
+            )
+
+        self.assertEqual(result.run.status, "success_with_warnings")
+        assertions = self.db.scalars(
+            select(Assertion).where(Assertion.space_id == SPACE_ID)
+        ).all()
+        self.assertTrue(assertions)
+        self.assertTrue(all(item.status != "published" for item in assertions))
 
     def test_deterministic_shooting_bulletin_builds_entities_relations_and_event(
         self,
@@ -282,6 +435,10 @@ class ReportGraphTest(unittest.TestCase):
         ).all()
         self.assertEqual(len(assertions), 2)
         self.assertTrue(all(item.event_id == event.id for item in assertions))
+        self.assertTrue(
+            all(item.status == "published" for item in assertions),
+            [(item.id, item.status) for item in assertions],
+        )
 
     def test_event_without_valid_entity_still_persists_for_review(self) -> None:
         content = "2026年12月5日，在某责任区进行联合演练。".encode("utf-8")
@@ -730,6 +887,52 @@ class ReportGraphTest(unittest.TestCase):
         )
         self.assertEqual(len(filtered.relations), 1)
         self.assertIsNone(filtered.relations[0].speaker_mention_id)
+
+    def test_composite_entity_boundaries_and_type_overrides_are_applied(self) -> None:
+        values = [
+            ("完成阵地", "Facility"),
+            ("为临海舰", "Equipment"),
+            ("在2026年10月20日18时以前仍属临海舰", "Equipment"),
+            ("东经120度12分并靠泊白鹭岛保障基地", "Facility"),
+            ("中国海军海风-2026防空分队将海风-21地空导弹阵地", "Facility"),
+            ("日期区", "Location"),
+            ("港口", "Facility"),
+            ("甲型无人艇保障组", "Organization"),
+            ("海蓝观察站", "Facility"),
+        ]
+        mentions = []
+        for index, (surface, candidate_type) in enumerate(values):
+            start = index * 20
+            mentions.append(
+                ExtractionMention(
+                    mention_id=f"m{index + 1}",
+                    surface=surface,
+                    candidate_type=candidate_type,
+                    candidate_types=(candidate_type,),
+                    attributes={},
+                    evidence=ExtractionEvidence(
+                        quote=surface,
+                        char_start=start,
+                        char_end=start + len(surface),
+                        page_number=1,
+                        paragraph_number=1,
+                    ),
+                    confidence=0.9,
+                )
+            )
+
+        filtered, dropped = _canonicalize_bundle(
+            ExtractionBundle(mentions=mentions, relations=[], events=[])
+        )
+
+        self.assertEqual(dropped, 7)
+        self.assertEqual(
+            [(item.surface, item.candidate_type) for item in filtered.mentions],
+            [
+                ("甲型无人艇保障组", "Equipment"),
+                ("海蓝观察站", "Organization"),
+            ],
+        )
 
     def test_model_event_without_relation_uses_chunk_evidence(self) -> None:
         text = "2026年12月6日，海锋一号巡逻。"
@@ -1755,6 +1958,33 @@ class ReportGraphTest(unittest.TestCase):
             timezone="Asia/Shanghai",
         )
         self.assertEqual(prior.expression_type, "fuzzy")
+
+    def test_relative_time_uses_issued_at_from_report_header(self) -> None:
+        result = self.ingest(
+            content=(
+                "签发时间：2026-12-05 08:30\n\n"
+                "昨日凌晨，蓝鲸联合演训指挥部所属海锋一号离开东岸甲训练港。"
+            ).encode("utf-8"),
+            issued_at=None,
+        )
+
+        self.assertEqual(
+            result.report.issued_at.astimezone(
+                ZoneInfo("Asia/Shanghai")
+            ).isoformat(),
+            "2026-12-05T08:30:00+08:00",
+        )
+        event = self.db.scalar(
+            select(ReportEvent).where(
+                ReportEvent.title.contains("海锋一号"),
+                ReportEvent.time_start.is_not(None),
+            )
+        )
+        assert event is not None
+        self.assertEqual(
+            event.time_start.astimezone(ZoneInfo("Asia/Shanghai")).isoformat(),
+            "2026-12-04T00:00:00+08:00",
+        )
 
     def test_end_to_end_extraction_persists_facts_evidence_and_outbox(self) -> None:
         result = self.ingest()

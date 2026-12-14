@@ -10,14 +10,17 @@ import json
 import math
 import os
 import re
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time
 from hashlib import sha256
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
 from ..homogeneous_zip import HomogeneousZipArchive, expand_homogeneous_zip
+from ..config import MAX_TABULAR_ROWS
 from .document import ReportChunkData, TextBlock
 from .extractor import (
     ExtractionBundle,
@@ -26,23 +29,19 @@ from .extractor import (
     ExtractionMention,
     ExtractionRelation,
 )
+from .image_ocr import rapidocr_lines
 
-DETERMINISTIC_PARSER_VERSION = "deterministic-adapter-v6"
+DETERMINISTIC_PARSER_VERSION = "deterministic-adapter-v7"
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 MAX_DETERMINISTIC_EVENTS = max(
     1,
     min(100_000, int(os.getenv("REPORT_GRAPH_MAX_DETERMINISTIC_EVENTS", "50000"))),
 )
 HULL_NUMBER_PATTERN = re.compile(
-    r"\b("
-    r"D-\d{3,4}|"
-    r"F-(?:9\d{2,3}|1[12]\d{2,3})|"
-    r"P-\d{3,4}|"
-    r"M-\d{3,4}|"
-    r"L-\d{3,4}|"
-    r"S-\d{3,4}|"
-    r"A-\d{3,4}"
-    r")\b",
+    r"(?<![A-Z0-9])("
+    r"[A-Z]{1,3}[\s._-]+\d{3,5}|"
+    r"[A-Z]{1,3}\d{3,5}"
+    r")(?![A-Z0-9])",
     re.IGNORECASE,
 )
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
@@ -134,7 +133,9 @@ def _aggregate_warnings(
 
 
 def _normalized_header(value: str) -> str:
-    return re.sub(r"[\s_\-]+", "", value).casefold()
+    normalized = unicodedata.normalize("NFKC", str(value or ""))
+    normalized = re.sub(r"\([^)]*\)|（[^）]*）", "", normalized)
+    return re.sub(r"[^\w\u4e00-\u9fff]+", "", normalized).casefold()
 
 
 HEADER_ALIASES = {
@@ -147,9 +148,9 @@ HEADER_ALIASES = {
     },
     "announce_no": {"announceno", "公告编号", "公告号", "通报编号"},
     "unit": {"unit", "单位", "发布单位", "發布單位", "發佈單位"},
-    "date": {"date", "日期"},
-    "start": {"start", "开始", "开始时间"},
-    "end": {"end", "结束", "结束时间"},
+    "date": {"date", "日期", "射击日期", "公告日期", "通報日期"},
+    "start": {"start", "开始", "开始时间", "起始时间", "開始時間"},
+    "end": {"end", "结束", "结束时间", "终止时间", "結束時間"},
     "start_date": {"startdate", "开始日期", "開始日期", "起始日期"},
     "end_date": {"enddate", "结束日期", "結束日期", "终止日期"},
     "cause": {"cause", "碍航原因", "礙航原因", "事由"},
@@ -157,7 +158,7 @@ HEADER_ALIASES = {
     "central": {"central", "区域中心", "區域中心", "中心"},
     "area": {"area", "coords", "限制区域", "限制區域", "区域", "區域"},
     "crs": {"coord", "座标系统", "座標系統", "coordinatesystem", "crs"},
-    "height": {"height", "限制高度"},
+    "height": {"height", "限制高度", "危险空域高度", "危險空域高度"},
     "url": {"url", "公告网址", "公告網址"},
     "phone": {"phone", "电话", "電話"},
     "lon_min": {"lonmin", "经度最小", "經度最小", "最小经度"},
@@ -173,11 +174,34 @@ NORMALIZED_ALIASES = {
 
 def _column_map(headers: list[str]) -> dict[str, int]:
     result: dict[str, int] = {}
-    for index, header in enumerate(headers):
-        normalized = _normalized_header(header)
-        for canonical, aliases in NORMALIZED_ALIASES.items():
-            if normalized in aliases and canonical not in result:
-                result[canonical] = index
+    normalized_headers = [_normalized_header(header) for header in headers]
+    known_aliases = {
+        alias for aliases in NORMALIZED_ALIASES.values() for alias in aliases
+    }
+    for canonical, aliases in NORMALIZED_ALIASES.items():
+        exact = next(
+            (
+                index
+                for index, normalized in enumerate(normalized_headers)
+                if normalized in aliases
+            ),
+            None,
+        )
+        if exact is not None:
+            result[canonical] = exact
+            continue
+        fuzzy = next(
+            (
+                index
+                for index, normalized in enumerate(normalized_headers)
+                if normalized
+                and normalized not in known_aliases
+                and any(alias and alias in normalized for alias in aliases)
+            ),
+            None,
+        )
+        if fuzzy is not None:
+            result[canonical] = fuzzy
     # In the legacy layout "Coords" sometimes holds WGS84 instead of geometry.
     explicit_area = next(
         (
@@ -219,13 +243,95 @@ def _parse_datetime(value: str, timezone_name: str) -> datetime | None:
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=_timezone(timezone_name))
         return parsed.astimezone(_timezone(timezone_name))
-    for pattern in ("%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M", "%Y/%m/%d"):
+    for pattern in (
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%Y/%m/%d",
+        "%Y年%m月%d日 %H:%M:%S",
+        "%Y年%m月%d日 %H:%M",
+        "%Y年%m月%d日",
+    ):
         try:
             parsed = datetime.strptime(text, pattern)
         except ValueError:
             continue
         return parsed.replace(tzinfo=_timezone(timezone_name))
     return None
+
+
+def _decode_tabular_text(content: bytes) -> tuple[str, str]:
+    for encoding in ("utf-8-sig", "utf-8", "gb18030", "big5"):
+        try:
+            return content.decode(encoding), encoding
+        except UnicodeDecodeError:
+            continue
+    return content.decode("utf-8", errors="replace"), "utf-8-replace"
+
+
+def _detect_csv_delimiter(text: str) -> str:
+    sample = "\n".join(text.splitlines()[:40])
+    if not sample.strip():
+        return ","
+    try:
+        return csv.Sniffer().sniff(sample, delimiters=",\t;").delimiter
+    except csv.Error:
+        return ","
+
+
+def _header_score(columns: dict[str, int]) -> int:
+    weights = {
+        "date": 5,
+        "start_date": 4,
+        "end_date": 4,
+        "start": 3,
+        "end": 3,
+        "area": 3,
+        "central": 2,
+        "unit": 2,
+        "announce_no": 2,
+        "lon_min": 2,
+        "lat_min": 2,
+    }
+    return sum(weight for key, weight in weights.items() if key in columns)
+
+
+def _best_header(
+    rows: list[list[str]],
+) -> tuple[int, list[str], dict[str, int]] | None:
+    best: tuple[int, list[str], dict[str, int]] | None = None
+    best_score = 0
+    for index, row in enumerate(rows[:30]):
+        direct = _column_map(row)
+        direct_score = _header_score(direct)
+        candidates = [(direct_score, row, direct)]
+        if index > 0 and direct_score > 0:
+            parent = rows[index - 1]
+            combined = [
+                (
+                    f"{parent[column].strip()} {current.strip()}".strip()
+                    if column < len(parent)
+                    and parent[column].strip()
+                    and current.strip()
+                    and parent[column].strip() != current.strip()
+                    else current.strip() or (
+                        parent[column].strip() if column < len(parent) else ""
+                    )
+                )
+                for column, current in enumerate(row)
+            ]
+            combined_columns = _column_map(combined)
+            candidates.append(
+                (_header_score(combined_columns), combined, combined_columns)
+            )
+        for score, header_row, columns in candidates:
+            if score > best_score and (
+                "date" in columns
+                or "start_date" in columns
+                or "start" in columns
+            ):
+                best = (index, header_row, columns)
+                best_score = score
+    return best
 
 
 def _timezone(name: str):
@@ -240,11 +346,13 @@ def _timezone(name: str):
 DATE_PATTERNS = (
     re.compile(r"(?<!\d)((?:19|20)\d{6})(?!\d)"),
     re.compile(r"(?<!\d)((?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2})(?!\d)"),
+    re.compile(r"((?:19|20)\d{2}年\d{1,2}月\d{1,2}日)"),
 )
 ALL_DATE_TOKEN_PATTERN = re.compile(
     r"(?<!\d)(?:"
     r"(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}"
     r"|(?:19|20)\d{6}"
+    r"|(?:19|20)\d{2}年\d{1,2}月\d{1,2}日"
     r")(?!\d)"
 )
 
@@ -258,6 +366,8 @@ def _extract_dates(value: str) -> list[date]:
             try:
                 if re.fullmatch(r"\d{8}", token):
                     item = datetime.strptime(token, "%Y%m%d").date()
+                elif "年" in token:
+                    item = datetime.strptime(token, "%Y年%m月%d日").date()
                 else:
                     item = datetime.strptime(
                         re.sub(r"[-/.]", "-", token),
@@ -278,6 +388,8 @@ def _invalid_date_tokens(value: str) -> list[str]:
         try:
             if re.fullmatch(r"\d{8}", token):
                 datetime.strptime(token, "%Y%m%d")
+            elif "年" in token:
+                datetime.strptime(token, "%Y年%m月%d日")
             else:
                 datetime.strptime(
                     re.sub(r"[-/.]", "-", token),
@@ -333,8 +445,12 @@ def _time_range(
                 "message": f"非法日期保留原文并跳过展开：{invalid_token}",
             }
         )
-    if "~" in date_text:
-        parts = [part.strip() for part in date_text.split("~", 1)]
+    range_match = re.search(r"\s*(?:~|～|至|到)\s*", date_text)
+    if range_match is not None:
+        parts = [
+            date_text[: range_match.start()].strip(),
+            date_text[range_match.end() :].strip(),
+        ]
         start = _parse_datetime(parts[0], timezone_name)
         end = _parse_datetime(parts[1], timezone_name)
         if start is not None:
@@ -474,7 +590,7 @@ def _time_range(
 
 PAIR_PATTERN = re.compile(
     r"(?<!\d)([+-]?(?:1[0-7]\d|180|\d{1,2})(?:\.\d+)?)"
-    r"\s*[,，]\s*"
+    r"\s*[,，;；\s]\s*"
     r"([+-]?(?:[0-8]?\d|90)(?:\.\d+)?)(?!\d)"
 )
 
@@ -685,8 +801,9 @@ def parse_shooting_bulletin_entries(
     *,
     timezone_name: str = DEFAULT_TIMEZONE,
     source_label: str = "",
+    initial_warnings: Iterable[dict[str, Any]] = (),
 ) -> DeterministicParseResult:
-    warnings: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = [dict(item) for item in initial_warnings]
     source_entries = list(entries)
     by_hash: dict[str, tuple[str, bytes]] = {}
     duplicate_files = 0
@@ -699,23 +816,27 @@ def parse_shooting_bulletin_entries(
 
     candidate_records: list[dict[str, Any]] = []
     row_count = 0
+    input_diagnostics: list[dict[str, Any]] = []
     for path, content in by_hash.values():
-        try:
-            text = content.decode("utf-8-sig")
-        except UnicodeDecodeError as error:
+        text, encoding = _decode_tabular_text(content)
+        if encoding == "utf-8-replace":
             warnings.append(
                 {
                     "code": "file_encoding_error",
-                    "message": f"{path} 不是 UTF-8 编码：{error}",
+                    "message": f"{path} 未能可靠解码，已使用替换字符继续解析。",
                 }
             )
+        delimiter = _detect_csv_delimiter(text)
+        reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+        preview: list[list[str]] = []
+        for row in reader:
+            preview.append(row)
+            if len(preview) >= 30:
+                break
+        if not preview:
             continue
-        reader = csv.reader(io.StringIO(text))
-        rows = list(reader)
-        if not rows:
-            continue
-        columns = _column_map(rows[0])
-        if not {"date", "start", "end"} & set(columns):
+        selected_header = _best_header(preview)
+        if selected_header is None:
             warnings.append(
                 {
                     "code": "unknown_header",
@@ -723,10 +844,67 @@ def parse_shooting_bulletin_entries(
                 }
             )
             continue
-        for row_number, row in enumerate(rows[1:], start=2):
+        header_index, header_row, columns = selected_header
+        diagnostic = {
+            "file": path,
+            "encoding": encoding,
+            "delimiter": delimiter,
+            "header_row": header_index + 1,
+            "processed_rows": 0,
+            "truncated": False,
+        }
+        input_diagnostics.append(diagnostic)
+        if not {"date", "start", "end"} & set(columns):
+            warnings.append(
+                {
+                    "code": "unknown_header",
+                    "message": f"{path} 表头缺少日期或起止时间，已跳过。",
+                }
+            )
+            continue
+        data_rows = chain(preview[header_index + 1 :], reader)
+        carried_columns = {
+            columns[key]
+            for key in (
+                "announce",
+                "announce_no",
+                "unit",
+                "date",
+                "start_date",
+                "end_date",
+                "area",
+                "central",
+                "height",
+            )
+            if key in columns
+        }
+        carried_values: dict[int, str] = {}
+        for row_number, row in enumerate(data_rows, start=header_index + 2):
             if not any(_clean(cell) for cell in row):
                 continue
+            row = list(row)
+            for column_index in carried_columns:
+                if column_index >= len(row):
+                    continue
+                value = _clean(row[column_index])
+                if value:
+                    carried_values[column_index] = value
+                elif column_index in carried_values:
+                    row[column_index] = carried_values[column_index]
             row_count += 1
+            diagnostic["processed_rows"] += 1
+            if row_count > MAX_TABULAR_ROWS:
+                warnings.append(
+                    {
+                        "code": "tabular_row_limit",
+                        "file": path,
+                        "message": (
+                            f"表格超过 {MAX_TABULAR_ROWS} 行，后续行未处理。"
+                        ),
+                    }
+                )
+                diagnostic["truncated"] = True
+                break
             start, end, row_warnings = _time_range(
                 row,
                 columns,
@@ -786,7 +964,7 @@ def parse_shooting_bulletin_entries(
                 )
                 if part
             )
-            if "~" not in _get(row, columns, "date"):
+            if re.search(r"(?:~|～|至|到)", _get(row, columns, "date")) is None:
                 dates = _extract_dates(_get(row, columns, "date"))
                 if len(dates) > 1:
                     start_clock, _ = _parse_clock(_get(row, columns, "start"))
@@ -816,9 +994,18 @@ def parse_shooting_bulletin_entries(
                                 "url": url,
                                 "crs": crs,
                                 "geometry": geometry,
+                                "raw_area": area_raw,
                                 "start": expanded_start,
                                 "end": expanded_end,
                                 "raw_time": raw_time,
+                                "time_precision": (
+                                    "minute"
+                                    if start_clock and end_clock
+                                    else "day"
+                                ),
+                                "time_assumptions": [
+                                    item["code"] for item in row_warnings
+                                ],
                             }
                         )
                     continue
@@ -835,9 +1022,19 @@ def parse_shooting_bulletin_entries(
                     "url": url,
                     "crs": crs,
                     "geometry": geometry,
+                    "raw_area": area_raw,
                     "start": start,
                     "end": end,
                     "raw_time": raw_time,
+                    "time_precision": (
+                        "minute"
+                        if _parse_clock(_get(row, columns, "start"))[0]
+                        and _parse_clock(_get(row, columns, "end"))[0]
+                        else "day"
+                    ),
+                    "time_assumptions": [
+                        item["code"] for item in row_warnings
+                    ],
                 }
             )
 
@@ -907,10 +1104,40 @@ def parse_shooting_bulletin_entries(
             "source_file": item["file"],
             "source_row": item["row"],
             "time_raw_text": item["raw_time"],
+            "time_precision": item.get("time_precision", "minute"),
+            "time_assumptions": item.get("time_assumptions", []),
             "event_fingerprint": item["fingerprint"],
             "revision_sequence": item.get("revision_sequence", 1),
             "supersedes_event_fingerprint": item.get("supersedes", ""),
             **geometry,
+            "field_evidence": {
+                "notice_number": {
+                    "raw_value": item["announce_no"],
+                    "normalized_value": item["announce_no"],
+                    "source": f"{item['file']}#row:{item['row']}",
+                    "confidence": 0.98,
+                    "warnings": [],
+                },
+                "time": {
+                    "raw_value": item["raw_time"],
+                    "normalized_value": {
+                        "start": item["start"].isoformat(),
+                        "end": item["end"].isoformat() if item["end"] else "",
+                    },
+                    "source": f"{item['file']}#row:{item['row']}",
+                    "confidence": 0.95
+                    if item.get("time_precision") == "minute"
+                    else 0.7,
+                    "warnings": item.get("time_assumptions", []),
+                },
+                "area": {
+                    "raw_value": item["raw_area"],
+                    "normalized_value": _wkt(geometry) if geometry else "",
+                    "source": f"{item['file']}#row:{item['row']}",
+                    "confidence": 0.95 if geometry else 0.0,
+                    "warnings": [] if geometry else ["area_unresolved"],
+                },
+            },
         }
         if geometry:
             attributes["wkt"] = _wkt(geometry)
@@ -981,6 +1208,7 @@ def parse_shooting_bulletin_entries(
         "row_count": row_count,
         "event_count": len(records),
         "duplicate_event_count": duplicate_events,
+        "input_diagnostics": input_diagnostics,
         "warning_count": len(aggregated_warnings),
         "excluded_files": sorted(EXCLUDED_SHOOTING_FILES),
     }
@@ -1004,10 +1232,22 @@ def parse_shooting_bulletin_csv(
     )
 
 
-def _xlsx_csv_entries(
+def _excel_cell_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        return value.isoformat(sep=" ", timespec="seconds")
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, time):
+        return value.isoformat(timespec="seconds")
+    return str(value)
+
+
+def _xlsx_csv_entries_with_warnings(
     filename: str,
     content: bytes,
-) -> list[tuple[str, bytes]]:
+) -> tuple[list[tuple[str, bytes]], list[dict[str, Any]]]:
     try:
         from openpyxl import load_workbook
 
@@ -1021,25 +1261,80 @@ def _xlsx_csv_entries(
             f"Excel 工作簿无法解析：{type(error).__name__}: {error}"
         ) from error
     entries: list[tuple[str, bytes]] = []
+    warnings: list[dict[str, Any]] = []
     for sheet in workbook.worksheets:
-        rows = [
-            ["" if value is None else str(value) for value in row]
-            for row in sheet.iter_rows(values_only=True)
-        ]
-        header_index = next(
-            (
-                index
-                for index, row in enumerate(rows[:12])
-                if {"date", "start", "end", "area", "coords"} & set(_column_map(row))
-            ),
-            None,
-        )
-        if header_index is None:
+        if sheet.sheet_state != "visible":
+            warnings.append(
+                {
+                    "code": "sheet_hidden",
+                    "message": f"{filename}#{sheet.title} 为隐藏工作表，已跳过。",
+                }
+            )
             continue
+        rows_iter = (
+            [_excel_cell_text(value) for value in row]
+            for row in sheet.iter_rows(values_only=True)
+        )
+        preview: list[list[str]] = []
+        for row in rows_iter:
+            preview.append(row)
+            if len(preview) >= 30:
+                break
+        selected_header = _best_header(preview)
+        if selected_header is None:
+            warnings.append(
+                {
+                    "code": "sheet_header_missing",
+                    "message": f"{filename}#{sheet.title} 未找到可识别的射击公告表头。",
+                }
+            )
+            continue
+        header_index, header_row, columns = selected_header
+        carried_columns = {
+            columns[key]
+            for key in (
+                "announce",
+                "announce_no",
+                "unit",
+                "date",
+                "start_date",
+                "end_date",
+                "area",
+                "central",
+                "height",
+            )
+            if key in columns
+        }
+        carried_values: dict[int, str] = {}
         buffer = io.StringIO()
         writer = csv.writer(buffer)
-        for row in rows[header_index:]:
+        writer.writerow(header_row)
+        exported_rows = 0
+        for row in chain(preview[header_index + 1 :], rows_iter):
+            if not any(_clean(value) for value in row):
+                continue
+            row = list(row)
+            for column_index in carried_columns:
+                if column_index >= len(row):
+                    continue
+                value = _clean(row[column_index])
+                if value:
+                    carried_values[column_index] = value
+                elif column_index in carried_values:
+                    row[column_index] = carried_values[column_index]
             writer.writerow([_clean(value) for value in row])
+            exported_rows += 1
+            if exported_rows >= MAX_TABULAR_ROWS:
+                warnings.append(
+                    {
+                        "code": "sheet_row_limit",
+                        "message": (
+                            f"{filename}#{sheet.title} 超过 "
+                            f"{MAX_TABULAR_ROWS} 行，后续未处理。"
+                        ),
+                    }
+                )
+                break
         entries.append(
             (
                 f"{filename}#{sheet.title}.csv",
@@ -1048,16 +1343,28 @@ def _xlsx_csv_entries(
         )
     if not entries:
         raise ValueError("Excel 中未找到可识别的射击公告表头")
-    return entries
+    return entries, warnings
+
+
+def _xlsx_csv_entries(
+    filename: str,
+    content: bytes,
+) -> list[tuple[str, bytes]]:
+    return _xlsx_csv_entries_with_warnings(filename, content)[0]
 
 
 def parse_shooting_bulletin_xlsx(
     filename: str,
     content: bytes,
 ) -> DeterministicParseResult:
+    entries, conversion_warnings = _xlsx_csv_entries_with_warnings(
+        filename,
+        content,
+    )
     return parse_shooting_bulletin_entries(
-        _xlsx_csv_entries(filename, content),
+        entries,
         source_label=filename,
+        initial_warnings=conversion_warnings,
     )
 
 
@@ -1072,14 +1379,21 @@ def parse_shooting_bulletin_zip(
         ignored_names=EXCLUDED_SHOOTING_FILES,
     )
     entries: list[tuple[str, bytes]] = []
+    conversion_warnings: list[dict[str, Any]] = []
     for member in archive.members:
         if member.file_type == "excel":
-            entries.extend(_xlsx_csv_entries(member.filename, member.content))
+            sheet_entries, sheet_warnings = _xlsx_csv_entries_with_warnings(
+                member.filename,
+                member.content,
+            )
+            entries.extend(sheet_entries)
+            conversion_warnings.extend(sheet_warnings)
         else:
             entries.append((member.path, member.content))
     result = parse_shooting_bulletin_entries(
         entries,
         source_label=filename,
+        initial_warnings=conversion_warnings,
     )
     warnings = list(result.warnings)
     if archive.ignored_files:
@@ -1108,6 +1422,198 @@ def parse_shooting_bulletin_zip(
     )
 
 
+def _canonical_hull(value: Any) -> str:
+    match = HULL_NUMBER_PATTERN.search(_clean(value).upper())
+    if match is None:
+        return ""
+    hull_match = re.fullmatch(
+        r"([A-Z]{1,3})[\s._-]*(\d{3,5})",
+        match.group(1),
+    )
+    if hull_match is None:
+        return ""
+    return f"{hull_match.group(1)}-{hull_match.group(2)}"
+
+
+def _format_image_time(
+    year: int,
+    month: int,
+    day: int,
+    hour: int | None = None,
+    minute: int | None = None,
+    second: int | None = None,
+    *,
+    timezone_name: str = DEFAULT_TIMEZONE,
+) -> tuple[str, str]:
+    try:
+        parsed = datetime(
+            year,
+            month,
+            day,
+            hour or 0,
+            minute or 0,
+            second or 0,
+            tzinfo=_timezone(timezone_name),
+        )
+    except ValueError:
+        return "", ""
+    precision = "day" if hour is None or minute is None else (
+        "second" if second is not None else "minute"
+    )
+    return parsed.isoformat(timespec="seconds"), precision
+
+
+_IMAGE_DATE_PATTERN = re.compile(
+    r"(?<!\d)((?:19|20)\d{2})[\s年./_-]+"
+    r"(\d{1,2})[\s月./_-]+"
+    r"(\d{1,2})(?:日)?"
+)
+_IMAGE_TIME_PATTERN = re.compile(
+    r"(?<!\d)([01]?\d|2[0-3])\s*[:：]\s*([0-5]\d)"
+    r"(?:\s*[:：]\s*([0-5]\d))?(?!\d)"
+)
+_IMAGE_COMPACT_DATETIME_PATTERN = re.compile(
+    r"(?<!\d)((?:19|20)\d{2})(\d{2})(\d{2})"
+    r"(?:[T\s_/-]*(\d{2})(\d{2})(\d{2})?)?(?!\d)"
+)
+
+
+def _image_time_from_text(value: str) -> tuple[str, str]:
+    text = _clean(value)
+    if not text:
+        return "", ""
+    date_match = _IMAGE_DATE_PATTERN.search(text)
+    time_match = _IMAGE_TIME_PATTERN.search(text)
+    if date_match is None:
+        compact = _IMAGE_COMPACT_DATETIME_PATTERN.search(text)
+        if compact is None:
+            return "", ""
+        year, month, day, hour, minute, second = compact.groups()
+        return _format_image_time(
+            int(year),
+            int(month),
+            int(day),
+            int(hour) if hour is not None else None,
+            int(minute) if minute is not None else None,
+            int(second) if second is not None else None,
+        )
+    year, month, day = (int(item) for item in date_match.groups())
+    if time_match is None:
+        return _format_image_time(year, month, day)
+    hour, minute, second = time_match.groups()
+    return _format_image_time(
+        year,
+        month,
+        day,
+        int(hour),
+        int(minute),
+        int(second) if second is not None else None,
+    )
+
+
+def _image_exif_time(content: bytes) -> tuple[str, str]:
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(content)) as image:
+            exif = image.getexif()
+            for tag in (36867, 36868, 306):
+                raw_value = exif.get(tag)
+                if not raw_value:
+                    continue
+                parsed = datetime.strptime(
+                    str(raw_value).strip(),
+                    "%Y:%m:%d %H:%M:%S",
+                )
+                return _format_image_time(
+                    parsed.year,
+                    parsed.month,
+                    parsed.day,
+                    parsed.hour,
+                    parsed.minute,
+                    parsed.second,
+                )
+    except Exception:
+        return "", ""
+    return "", ""
+
+
+def _rectangle_edge_distance(
+    rectangle: list[float],
+    point_x: float,
+    point_y: float,
+) -> float:
+    left, top, box_width, box_height = rectangle
+    right = left + box_width
+    bottom = top + box_height
+    delta_x = max(left - point_x, 0.0, point_x - right)
+    delta_y = max(top - point_y, 0.0, point_y - bottom)
+    return math.hypot(delta_x, delta_y)
+
+
+def _rectangle_projection_score(
+    rectangle: list[float],
+    point_x: float,
+    point_y: float,
+) -> float:
+    left, top, box_width, box_height = rectangle
+    right = left + box_width
+    bottom = top + box_height
+    horizontal_margin = max(20.0, box_width * 0.35)
+    vertical_margin = max(18.0, box_height * 1.8)
+    horizontal = left - horizontal_margin <= point_x <= right + horizontal_margin
+    vertical = top - vertical_margin <= point_y <= bottom + vertical_margin
+    if horizontal and vertical:
+        return 1.0
+    if horizontal or vertical:
+        return 0.5
+    return 0.0
+
+
+def _rectangle_candidate_score(
+    rectangle: list[float],
+    line: dict[str, Any],
+    hull: str,
+) -> dict[str, float]:
+    point_x = float(line["x"])
+    point_y = float(line["y"])
+    left, top, box_width, box_height = rectangle
+    center_x = left + box_width / 2
+    center_y = top + box_height / 2
+    edge_distance = _rectangle_edge_distance(rectangle, point_x, point_y)
+    center_distance = math.hypot(point_x - center_x, point_y - center_y)
+    edge_score = math.exp(
+        -edge_distance / max(30.0, max(box_width, box_height) * 2.8)
+    )
+    center_score = math.exp(
+        -center_distance / max(80.0, math.hypot(box_width, box_height) * 1.8)
+    )
+    projection_score = _rectangle_projection_score(rectangle, point_x, point_y)
+    digits = hull.partition("-")[2]
+    completeness = 1.0 if len(digits) == 4 else (
+        0.82 if len(digits) in {3, 5} else 0.55
+    )
+    try:
+        ocr_confidence = max(0.0, min(1.0, float(line.get("score") or 0.6)))
+    except (TypeError, ValueError):
+        ocr_confidence = 0.6
+    score = (
+        0.28 * edge_score
+        + 0.22 * center_score
+        + 0.24 * projection_score
+        + 0.16 * completeness
+        + 0.10 * ocr_confidence
+    )
+    return {
+        "score": round(score, 6),
+        "edge_distance": round(edge_distance, 3),
+        "center_distance": round(center_distance, 3),
+        "projection": projection_score,
+        "completeness": completeness,
+        "ocr_confidence": round(ocr_confidence, 6),
+    }
+
+
 def extract_image_records_from_ocr(
     *,
     filename: str,
@@ -1116,9 +1622,13 @@ def extract_image_records_from_ocr(
     observed_at: str,
     ocr_lines: list[dict[str, Any]],
     rectangles: list[list[float]],
+    observed_at_precision: str = "",
+    observed_at_source: str = "",
+    review_rectangle_indexes: Iterable[int] | None = None,
+    extra_warnings: Iterable[dict[str, Any]] = (),
+    extra_metadata: dict[str, Any] | None = None,
 ) -> DeterministicParseResult:
-    warnings: list[dict[str, Any]] = []
-    hull_pattern = HULL_NUMBER_PATTERN
+    warnings: list[dict[str, Any]] = [dict(item) for item in extra_warnings]
     class_patterns = (
         ("驱逐", "驱逐舰"),
         ("巡防", "巡防舰"),
@@ -1152,11 +1662,51 @@ def extract_image_records_from_ocr(
         "南部修船区",
         "西侧泊位",
     )
-    location_lines = [
+    port_name_pattern = re.compile(
+        r"([\u4e00-\u9fff]{2,10}(?:军港|港区|港口|港|基地))"
+    )
+    detected_port_names: list[str] = []
+    for item in ocr_lines:
+        detected_port_names.extend(port_name_pattern.findall(item["text"]))
+    detected_port_names = list(dict.fromkeys(detected_port_names))
+    global_port_name = (
+        max(
+            detected_port_names,
+            key=lambda name: sum(
+                name in item["text"] for item in ocr_lines
+            ),
+        )
+        if detected_port_names
+        else ""
+    )
+    normalized_ocr_lines: list[dict[str, Any]] = []
+    for item in ocr_lines:
+        text = _clean(item.get("text"))
+        if not text:
+            continue
+        try:
+            line = {
+                **item,
+                "text": text,
+                "x": float(item["x"]),
+                "y": float(item["y"]),
+                "width": max(1.0, float(item.get("width") or 20)),
+                "height": max(1.0, float(item.get("height") or 10)),
+                "score": float(item.get("score") or 0.6),
+                "source": str(item.get("source") or "tesseract"),
+            }
+        except (KeyError, TypeError, ValueError):
+            continue
+        normalized_ocr_lines.append(line)
+    ocr_lines = normalized_ocr_lines
+
+    location_lines = [item for item in ocr_lines if global_port_name and global_port_name in item["text"]]
+    location_lines.extend(
         item
         for item in ocr_lines
         if any(marker in str(item.get("text") or "") for marker in location_markers)
-    ]
+        and item not in location_lines
+    )
     class_lines = [
         item
         for item in ocr_lines
@@ -1172,14 +1722,13 @@ def extract_image_records_from_ocr(
     records: list[DeterministicRecord] = []
     cursor = 0
     seen_hulls: set[str] = set()
-    unused_rectangles = list(enumerate(rectangles))
     had_rectangles = bool(rectangles)
     hull_lines: list[tuple[dict[str, Any], str]] = []
     for item in ocr_lines:
-        match = hull_pattern.search(_clean(item.get("text")).upper())
-        if match:
-            hull_lines.append((item, match.group(1).upper()))
-    truncated_lines: set[tuple[str, int, int]] = set()
+        hull = _canonical_hull(item.get("text"))
+        if hull:
+            hull_lines.append((item, hull))
+    truncated_lines: set[int] = set()
     for item, hull in hull_lines:
         prefix, _, digits = hull.partition("-")
         if not digits:
@@ -1196,67 +1745,174 @@ def extract_image_records_from_ocr(
                 )
                 <= 180
             ):
-                truncated_lines.add(
-                    (
-                        hull,
-                        round(float(item["x"]) / 12),
-                        round(float(item["y"]) / 12),
-                    )
-                )
+                truncated_lines.add(id(item))
                 break
-    filtered_ocr_lines: list[dict[str, Any]] = []
-    for item in ocr_lines:
-        match = hull_pattern.search(_clean(item.get("text")).upper())
-        key = (
-            match.group(1).upper() if match else "",
-            round(float(item["x"]) / 12),
-            round(float(item["y"]) / 12),
-        )
-        if key not in truncated_lines:
-            filtered_ocr_lines.append(item)
-    ocr_lines = filtered_ocr_lines
-    for line in sorted(
-        ocr_lines,
-        key=lambda item: (
-            round(float(item["y"]) / 12),
-            round(float(item["x"]) / 12),
-            -len(str(item.get("text") or "")),
+    hull_candidates: list[dict[str, Any]] = []
+    seen_candidate_keys: set[tuple[str, int, int]] = set()
+    for line, hull in sorted(
+        hull_lines,
+        key=lambda entry: (
+            -float(entry[0].get("score") or 0),
+            -len(entry[1]),
+            round(float(entry[0]["y"]) / 10),
+            round(float(entry[0]["x"]) / 10),
         ),
     ):
-        text = _clean(line.get("text"))
-        match = hull_pattern.search(text)
-        if not match:
+        if id(line) in truncated_lines:
             continue
-        hull = match.group(1).upper()
+        if hull in seen_hulls:
+            continue
+        candidate_key = (
+            hull,
+            round(float(line["x"]) / 60),
+            round(float(line["y"]) / 60),
+        )
+        if candidate_key in seen_candidate_keys:
+            continue
+        duplicate = any(
+            item["hull"] == hull
+            and math.hypot(
+                float(item["line"]["x"]) - float(line["x"]),
+                float(item["line"]["y"]) - float(line["y"]),
+            )
+            <= 45
+            for item in hull_candidates
+        )
+        if duplicate:
+            continue
+        seen_candidate_keys.add(candidate_key)
+        hull_candidates.append({"line": line, "hull": hull})
+
+    assignments: list[tuple[int, int, dict[str, float]]] = []
+    ambiguous_rectangles: dict[int, list[dict[str, Any]]] = {}
+    if had_rectangles:
+        scored_pairs: list[
+            tuple[float, int, int, dict[str, float]]
+        ] = []
+        for rectangle_index, rectangle in enumerate(rectangles):
+            for candidate_index, candidate in enumerate(hull_candidates):
+                evidence = _rectangle_candidate_score(
+                    rectangle,
+                    candidate["line"],
+                    candidate["hull"],
+                )
+                if evidence["score"] >= 0.42:
+                    scored_pairs.append(
+                        (evidence["score"], rectangle_index, candidate_index, evidence)
+                    )
+        scored_pairs.sort(reverse=True)
+        used_rectangles: set[int] = set()
+        used_candidates: set[int] = set()
+        for score, rectangle_index, candidate_index, evidence in scored_pairs:
+            if (
+                rectangle_index in used_rectangles
+                or candidate_index in used_candidates
+            ):
+                continue
+            same_rectangle = [
+                item
+                for item in scored_pairs
+                if item[1] == rectangle_index and item[0] >= 0.48
+            ]
+            if len(same_rectangle) > 1 and (
+                same_rectangle[0][0] - same_rectangle[1][0] < 0.055
+            ):
+                ambiguous_rectangles[rectangle_index] = [
+                    {
+                        "hull": hull_candidates[item[2]]["hull"],
+                        "score": round(item[0], 6),
+                        "source": hull_candidates[item[2]]["line"].get("source"),
+                    }
+                    for item in same_rectangle[:4]
+                ]
+                used_rectangles.add(rectangle_index)
+                continue
+            assignments.append((rectangle_index, candidate_index, evidence))
+            used_rectangles.add(rectangle_index)
+            used_candidates.add(candidate_index)
+
+    reliable_targets: list[dict[str, Any]] = []
+    for rectangle_index, candidate_index, evidence in assignments:
+        candidate = hull_candidates[candidate_index]
+        reliable_targets.append(
+            {
+                "line": candidate["line"],
+                "hull": candidate["hull"],
+                "rectangle": rectangles[rectangle_index],
+                "rectangle_index": rectangle_index,
+                "association": evidence,
+            }
+        )
+    if not had_rectangles:
+        for candidate in hull_candidates:
+            line = candidate["line"]
+            reliable_targets.append(
+                {
+                    "line": line,
+                    "hull": candidate["hull"],
+                    "rectangle": [
+                        float(line["x"]),
+                        float(line["y"]),
+                        float(line["width"]),
+                        float(line["height"]),
+                    ],
+                    "rectangle_index": None,
+                    "association": {
+                        "score": 0.6,
+                        "edge_distance": 0.0,
+                        "center_distance": 0.0,
+                        "projection": 1.0,
+                        "completeness": 1.0,
+                        "ocr_confidence": float(line.get("score") or 0.6),
+                    },
+                }
+            )
+
+    unrecognized_targets: list[dict[str, Any]] = []
+    assigned_rectangles = {
+        int(target["rectangle_index"])
+        for target in reliable_targets
+        if target["rectangle_index"] is not None
+    }
+    reviewed_rectangles = (
+        None
+        if review_rectangle_indexes is None
+        else {int(item) for item in review_rectangle_indexes}
+    )
+    for rectangle_index, rectangle in enumerate(rectangles):
+        if (
+            reviewed_rectangles is not None
+            and rectangle_index not in reviewed_rectangles
+        ):
+            continue
+        if rectangle_index in assigned_rectangles:
+            continue
+        ambiguous_candidates = ambiguous_rectangles.get(rectangle_index, [])
+        unrecognized_targets.append(
+            {
+                "bbox_px": [round(float(item), 1) for item in rectangle],
+                "reason": (
+                    "舰号候选冲突，无法可靠确定"
+                    if ambiguous_candidates
+                    else "未找到可靠舰号"
+                ),
+                "candidates": ambiguous_candidates,
+            }
+        )
+
+    for target in reliable_targets:
+        line = target["line"]
+        hull = target["hull"]
         if hull in seen_hulls:
             continue
         seen_hulls.add(hull)
         x = float(line["x"])
         y = float(line["y"])
-        if unused_rectangles:
-            rectangle_position, (_, (box_x, box_y, box_w, box_h)) = min(
-                enumerate(unused_rectangles),
-                key=lambda entry: math.hypot(
-                    entry[1][1][0] + entry[1][1][2] / 2 - x,
-                    entry[1][1][1] + entry[1][1][3] / 2 - y,
-                ),
-            )
-            distance_to_box = math.hypot(
-                box_x + box_w / 2 - x,
-                box_y + box_h / 2 - y,
-            )
-            if distance_to_box > 120:
-                continue
-            unused_rectangles.pop(rectangle_position)
-        elif had_rectangles:
+        box_x, box_y, box_w, box_h = (
+            float(item) for item in target["rectangle"]
+        )
+        if had_rectangles and target["rectangle_index"] not in assigned_rectangles:
             continue
-        else:
-            box_x, box_y, box_w, box_h = (
-                x,
-                y,
-                float(line.get("width") or 20),
-                float(line.get("height") or 10),
-            )
         local_lines = [
             item
             for item in ocr_lines
@@ -1342,22 +1998,27 @@ def extract_image_records_from_ocr(
                     ),
                     "",
                 )
-        location = location or "图像标注区域"
-        if activity == "状态待确认":
+        location = location or global_port_name
+        if activity == "状态待确认" and location:
             activity = (
                 "维修"
                 if "修船" in location
                 else "航行"
                 if "航道" in location
                 else "待命驻泊"
-                if location != "图像标注区域"
-                else "状态待确认"
             )
-        sentence = f"{observed_at} {hull} 位于{location}，执行{activity}。"
-        shifts = [
-            ("ship", hull, "Equipment", sentence.find(hull)),
-            ("location", location, "Location", sentence.find(location)),
-        ]
+        sentence = (
+            f"{hull} 位于{location}，执行{activity}。"
+            if location
+            else f"{hull} 执行{activity}。"
+        )
+        if observed_at:
+            sentence = f"{observed_at} {sentence}"
+        shifts = [("ship", hull, "Equipment", sentence.find(hull))]
+        if location:
+            shifts.append(
+                ("location", location, "Location", sentence.find(location))
+            )
         mentions = tuple(
             MentionSpec(
                 key=key,
@@ -1381,18 +2042,23 @@ def extract_image_records_from_ocr(
             )
             for key, surface, entity_type, offset in shifts
         )
-        predicate = (
-            "驻泊"
-            if activity in {"靠泊", "靠泊补给", "待命驻泊", "锚泊待命", "编队待命"}
-            else "位于"
-        )
-        relation = RelationSpec(
-            subject_key="ship",
-            predicate_raw=predicate,
-            object_key="location",
-            offset=min(item.offset for item in mentions if item.offset >= 0),
-            time_expression=observed_at,
-        )
+        relations: tuple[RelationSpec, ...] = ()
+        if location:
+            predicate = (
+                "驻泊"
+                if activity
+                in {"靠泊", "靠泊补给", "待命驻泊", "锚泊待命", "编队待命"}
+                else "位于"
+            )
+            relations = (
+                RelationSpec(
+                    subject_key="ship",
+                    predicate_raw=predicate,
+                    object_key="location",
+                    offset=min(item.offset for item in mentions if item.offset >= 0),
+                    time_expression=observed_at,
+                ),
+            )
         record = DeterministicRecord(
             record_id=f"image-{len(records) + 1}",
             sentence=sentence,
@@ -1400,10 +2066,10 @@ def extract_image_records_from_ocr(
             event_type="舰船行动",
             title=f"{hull} {activity}",
             time_expression=observed_at,
-            location_key="location",
+            location_key="location" if location else None,
             participant_keys=("ship",),
             mentions=mentions,
-            relations=(relation,),
+            relations=relations,
             attributes={
                 "ship_class": ship_class,
                 "activity": activity,
@@ -1416,6 +2082,69 @@ def extract_image_records_from_ocr(
                 "image_width": width,
                 "image_height": height,
                 "ocr_text": context,
+                "ocr_source": str(line.get("source") or "tesseract"),
+                "ocr_confidence": round(float(line.get("score") or 0.6), 6),
+                "association_score": target["association"]["score"],
+                "association_evidence": target["association"],
+                "time_precision": observed_at_precision or (
+                    "day"
+                    if observed_at and len(observed_at) == 10
+                    else "minute"
+                    if observed_at
+                    else ""
+                ),
+                "time_assumptions": [] if observed_at else ["observed_at_missing"],
+                "field_evidence": {
+                    "ship": {
+                        "raw_value": _clean(line.get("text")),
+                        "normalized_value": hull,
+                        "source": "rapidocr"
+                        if line.get("source") == "rapidocr"
+                        else "tesseract",
+                        "confidence": float(line.get("score") or 0.6),
+                        "warnings": [],
+                    },
+                    "ship_class": {
+                        "raw_value": context,
+                        "normalized_value": ship_class,
+                        "source": "ocr_context",
+                        "confidence": 0.75 if ship_class != "未分类舰船" else 0.3,
+                        "warnings": []
+                        if ship_class != "未分类舰船"
+                        else ["ship_class_unknown"],
+                    },
+                    "activity": {
+                        "raw_value": context,
+                        "normalized_value": activity,
+                        "source": "ocr_context",
+                        "confidence": 0.75
+                        if activity != "状态待确认"
+                        else 0.3,
+                        "warnings": []
+                        if activity != "状态待确认"
+                        else ["activity_unconfirmed"],
+                    },
+                    "location": {
+                        "raw_value": context,
+                        "normalized_value": location,
+                        "source": "ocr_context",
+                        "confidence": 0.75
+                        if location
+                        else 0.3,
+                        "warnings": []
+                        if location
+                        else ["location_unresolved"],
+                    },
+                    "observed_at": {
+                        "raw_value": observed_at,
+                        "normalized_value": observed_at,
+                        "source": observed_at_source or "input",
+                        "confidence": 0.95 if observed_at else 0.0,
+                        "warnings": []
+                        if observed_at
+                        else ["image_observed_at_missing"],
+                    },
+                },
                 "source_file": filename,
             },
         )
@@ -1428,6 +2157,22 @@ def extract_image_records_from_ocr(
             {
                 "code": "image_annotations_not_found",
                 "message": "未检测到可关联的舰船舷号和标注框。",
+            }
+        )
+    ambiguous_unresolved_targets = sum(
+        1 for target in unrecognized_targets if target.get("candidates")
+    )
+    if (
+        not records
+        and ambiguous_unresolved_targets > 0
+    ):
+        warnings.append(
+            {
+                "code": "image_targets_unresolved",
+                "message": (
+                    f"检测到 {ambiguous_unresolved_targets} 个目标框存在舰号冲突，"
+                    "无法唯一确认，已保留为待复核目标。"
+                ),
             }
         )
     text = "\n\n".join(record.sentence for record in records)
@@ -1447,14 +2192,29 @@ def extract_image_records_from_ocr(
         blocks=blocks,
         metadata={
             "parser": DETERMINISTIC_PARSER_VERSION,
+            **(extra_metadata or {}),
             "adapter": "image_annotation",
             "source_file": filename,
             "image_width": width,
             "image_height": height,
             "rectangle_count": len(rectangles),
             "ocr_line_count": len(ocr_lines),
+            "ocr_source_counts": {
+                source: sum(
+                    1 for item in ocr_lines if item.get("source") == source
+                )
+                for source in sorted(
+                    {str(item.get("source") or "tesseract") for item in ocr_lines}
+                )
+            },
+            "hull_candidate_count": len(hull_candidates),
             "event_count": len(records),
+            "recognized_target_count": len(records),
+            "unrecognized_target_count": len(unrecognized_targets),
+            "ambiguous_unresolved_target_count": ambiguous_unresolved_targets,
+            "unrecognized_targets": unrecognized_targets,
             "observed_at": observed_at,
+            "observed_at_precision": observed_at_precision,
         },
         warnings=warnings,
         media_type=f"image/{Path(filename).suffix.lower().lstrip('.')}",
@@ -1504,6 +2264,8 @@ def _merge_ocr_lines_by_row(
                 "y": sum(float(item["y"]) for item in ordered_row) / len(ordered_row),
                 "width": max(1.0, right - left),
                 "height": max(float(item.get("height") or 10) for item in ordered_row),
+                "score": max(float(item.get("score") or 0.6) for item in ordered_row),
+                "source": "ocr_row_merge",
             }
         )
     return merged
@@ -1514,19 +2276,17 @@ def _hull_candidates_from_ocr(
 ) -> list[str]:
     normalized = _clean(text).upper()
     candidates = [
-        match.group(1).upper() for match in HULL_NUMBER_PATTERN.finditer(normalized)
+        candidate
+        for match in HULL_NUMBER_PATTERN.finditer(normalized)
+        if (candidate := _canonical_hull(match.group(1)))
     ]
-    for match in re.finditer(r"(?<![A-Z0-9])([A-Z])(\d{3,4})(?![0-9])", normalized):
-        prefix, digits = match.groups()
-        if prefix in {"D", "F", "P", "M", "L", "S", "A"}:
-            candidates.append(f"{prefix}-{digits}")
     for match in re.finditer(r"\b[5$]\s*-\s*(\d{4})\b", normalized):
         candidates.append(f"S-{match.group(1)}")
     return sorted(
         {
             candidate
             for candidate in candidates
-            if HULL_NUMBER_PATTERN.fullmatch(candidate)
+            if re.fullmatch(r"[A-Z]{1,3}-\d{3,5}", candidate)
         },
         key=lambda value: (-len(value), value),
     )
@@ -1539,19 +2299,35 @@ def parse_annotated_image(
     try:
         import cv2
         import numpy as np
-        import pytesseract
         from PIL import Image
-        from pytesseract import Output
     except Exception as error:
         raise ValueError(
             f"图片标注解析依赖不可用：{type(error).__name__}: {error}"
         ) from error
+    try:
+        import pytesseract
+        from pytesseract import Output
+    except Exception:  # noqa: BLE001
+        pytesseract = None
+        Output = None
 
     image = cv2.imdecode(np.frombuffer(content, np.uint8), cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError("图片无法解码")
     height, width = image.shape[:2]
     languages = "chi_sim+eng"
+    extra_warnings: list[dict[str, Any]] = []
+    tesseract_available = pytesseract is not None
+    if pytesseract is None:
+        extra_warnings.append(
+            {
+                "code": "tesseract_unavailable",
+                "message": (
+                    "Tesseract Python 绑定不可用，已仅使用 RapidOCR 继续解析。"
+                ),
+            }
+        )
+    ocr_view_count = 0
 
     def read_ocr_lines(
         target,
@@ -1559,7 +2335,11 @@ def parse_annotated_image(
         offset_x: float = 0,
         offset_y: float = 0,
         scale: float = 1,
+        source: str = "tesseract",
     ) -> list[dict[str, Any]]:
+        nonlocal tesseract_available
+        if pytesseract is None or not tesseract_available:
+            return []
         try:
             data = pytesseract.image_to_data(
                 target,
@@ -1567,15 +2347,33 @@ def parse_annotated_image(
                 output_type=Output.DICT,
                 config="--psm 11",
             )
-        except Exception:  # noqa: BLE001
-            data = pytesseract.image_to_data(
-                Image.open(io.BytesIO(content)).convert("RGB")
-                if scale == 1
-                else Image.fromarray(cv2.cvtColor(target, cv2.COLOR_BGR2RGB)),
-                lang="eng",
-                output_type=Output.DICT,
-                config="--psm 11",
-            )
+        except Exception as error:  # noqa: BLE001
+            try:
+                data = pytesseract.image_to_data(
+                    Image.open(io.BytesIO(content)).convert("RGB")
+                    if scale == 1
+                    else Image.fromarray(cv2.cvtColor(target, cv2.COLOR_BGR2RGB)),
+                    lang="eng",
+                    output_type=Output.DICT,
+                    config="--psm 11",
+                )
+            except Exception:  # noqa: BLE001
+                tesseract_available = False
+                if not any(
+                    item.get("code") == "tesseract_unavailable"
+                    for item in extra_warnings
+                ):
+                    extra_warnings.append(
+                        {
+                            "code": "tesseract_unavailable",
+                            "message": (
+                                "Tesseract 不可用或缺少语言包，"
+                                "图片基础 OCR 已继续使用 RapidOCR："
+                                f"{type(error).__name__}"
+                            ),
+                        }
+                    )
+                return []
         lines: list[dict[str, Any]] = []
         for index, raw_text in enumerate(data.get("text") or []):
             text = _clean(raw_text)
@@ -1585,6 +2383,10 @@ def parse_annotated_image(
             top = int(data["top"][index])
             box_width = int(data["width"][index])
             box_height = int(data["height"][index])
+            try:
+                score = max(0.0, min(1.0, float(data["conf"][index]) / 100))
+            except (KeyError, TypeError, ValueError, IndexError):
+                score = 0.6
             lines.append(
                 {
                     "text": text,
@@ -1592,12 +2394,16 @@ def parse_annotated_image(
                     "y": offset_y + (top + box_height / 2) / scale,
                     "width": box_width / scale,
                     "height": box_height / scale,
+                    "score": score,
+                    "source": source,
                 }
             )
         return lines
 
     def read_hull_label_lines() -> list[dict[str, Any]]:
         """OCR dark label plaques separately so small hull numbers stay intact."""
+        if pytesseract is None or not tesseract_available:
+            return []
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         dark = cv2.inRange(gray, 0, 58)
         dark = cv2.morphologyEx(
@@ -1661,12 +2467,53 @@ def parse_annotated_image(
                     "y": y + box_h / 2,
                     "width": float(box_w),
                     "height": float(box_h),
+                    "score": 0.72,
+                    "source": "tesseract_label",
                 }
             )
         return labels
 
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+    blurred = cv2.GaussianBlur(clahe, (3, 3), 0)
+    adaptive = cv2.adaptiveThreshold(
+        blurred,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY,
+        31,
+        11,
+    )
+    inverted = cv2.bitwise_not(adaptive)
+    encoded, compressed_buffer = cv2.imencode(
+        ".jpg",
+        image,
+        [int(cv2.IMWRITE_JPEG_QUALITY), 82],
+    )
+    compressed_image = (
+        cv2.imdecode(compressed_buffer, cv2.IMREAD_COLOR)
+        if encoded
+        else image
+    )
+    ocr_variants = [
+        ("original", image),
+        ("jpeg_82", compressed_image),
+        ("grayscale_clahe", cv2.cvtColor(clahe, cv2.COLOR_GRAY2BGR)),
+        ("adaptive_threshold", cv2.cvtColor(adaptive, cv2.COLOR_GRAY2BGR)),
+        ("inverted_threshold", cv2.cvtColor(inverted, cv2.COLOR_GRAY2BGR)),
+    ]
+
     ocr_lines = read_ocr_lines(image)
+    ocr_view_count += 1
     ocr_lines.extend(read_hull_label_lines())
+    for _, variant in ocr_variants[2:]:
+        ocr_lines.extend(
+            read_ocr_lines(
+                variant,
+                source="tesseract_preprocessed",
+            )
+        )
+        ocr_view_count += 1
     # Small painted hull labels are frequently missed by whole-image OCR.
     # Retry enlarged overlapping tiles and merge the detected text lines.
     for offset_y in range(0, height, 700):
@@ -1688,19 +2535,49 @@ def parse_annotated_image(
                     offset_x=offset_x,
                     offset_y=offset_y,
                     scale=2,
+                    source="tesseract_tile",
                 )
             )
+            ocr_view_count += 1
+    try:
+        for _, variant in ocr_variants:
+            ocr_lines.extend(rapidocr_lines(variant))
+            ocr_view_count += 1
+    except Exception as error:  # noqa: BLE001
+        extra_warnings.append(
+            {
+                "code": "rapidocr_unavailable",
+                "message": (
+                    "RapidOCR 不可用或识别失败，已保留 Tesseract 结果继续解析："
+                    f"{type(error).__name__}: {error}"
+                ),
+            }
+        )
+    ocr_lines.sort(
+        key=lambda item: (
+            -float(item.get("score") or 0),
+            -len(_clean(item.get("text"))),
+        )
+    )
     deduplicated_lines: list[dict[str, Any]] = []
     seen_lines: set[tuple[str, int, int]] = set()
     for item in ocr_lines:
-        key = (_clean(item["text"]), round(item["x"] / 24), round(item["y"] / 24))
+        key = (
+            _clean(item["text"]).casefold(),
+            round(float(item["x"]) / 18),
+            round(float(item["y"]) / 18),
+        )
         if key in seen_lines:
             continue
         seen_lines.add(key)
         deduplicated_lines.append(item)
     ocr_lines = deduplicated_lines
     for item in _merge_ocr_lines_by_row(deduplicated_lines):
-        key = (_clean(item["text"]), round(item["x"] / 24), round(item["y"] / 24))
+        key = (
+            _clean(item["text"]).casefold(),
+            round(float(item["x"]) / 18),
+            round(float(item["y"]) / 18),
+        )
         if key in seen_lines:
             continue
         seen_lines.add(key)
@@ -1710,7 +2587,11 @@ def parse_annotated_image(
         re.IGNORECASE,
     )
     refined_lines: list[dict[str, Any]] = []
-    for item in list(ocr_lines):
+    for item in (
+        list(ocr_lines)
+        if pytesseract is not None and tesseract_available
+        else []
+    ):
         text = _clean(item.get("text"))
         if not partial_hull_pattern.search(text):
             continue
@@ -1765,64 +2646,178 @@ def parse_annotated_image(
                     "y": center_y,
                     "width": float(item.get("width") or 20),
                     "height": float(item.get("height") or 10),
+                    "score": max(0.7, float(item.get("score") or 0.6)),
+                    "source": "tesseract_refined",
                 }
             )
     for item in refined_lines:
-        key = (_clean(item["text"]), round(item["x"] / 24), round(item["y"] / 24))
+        key = (
+            _clean(item["text"]).casefold(),
+            round(float(item["x"]) / 18),
+            round(float(item["y"]) / 18),
+        )
         if key in seen_lines:
             continue
         seen_lines.add(key)
         ocr_lines.append(item)
     all_ocr_text = " ".join(item["text"] for item in ocr_lines)
-    observed_match = re.search(
-        r"((?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2})\s+(\d{1,2}:\d{2})",
-        all_ocr_text,
-    )
-    if observed_match:
-        observed_at = (
-            observed_match.group(1).replace("/", "-").replace(".", "-")
-            + "T"
-            + observed_match.group(2)
-            + ":00+08:00"
-        )
-    else:
-        observed_at = (
-            datetime.now(_timezone(DEFAULT_TIMEZONE))
-            .replace(
-                second=0,
-                microsecond=0,
-            )
-            .isoformat()
+    observed_at, observed_at_precision = _image_time_from_text(all_ocr_text)
+    observed_at_source = "image_ocr" if observed_at else ""
+    if not observed_at:
+        observed_at, observed_at_precision = _image_exif_time(content)
+        observed_at_source = "image_metadata" if observed_at else ""
+    if not observed_at:
+        observed_at, observed_at_precision = _image_time_from_text(filename)
+        observed_at_source = "filename" if observed_at else ""
+    if not observed_at:
+        extra_warnings.append(
+            {
+                "code": "image_observed_at_missing",
+                "message": (
+                    "图片文字、元数据和文件名均未提供明确日期时间；"
+                    "观测时间保持为空，未使用系统当前时间。"
+                ),
+            }
         )
 
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    saturated = cv2.inRange(hsv, (0, 70, 55), (179, 255, 255))
+    saturated = cv2.inRange(hsv, (0, 55, 35), (179, 255, 255))
     saturated = cv2.morphologyEx(
         saturated,
         cv2.MORPH_CLOSE,
         np.ones((5, 5), np.uint8),
     )
-    contours, _ = cv2.findContours(
-        saturated,
-        cv2.RETR_EXTERNAL,
-        cv2.CHAIN_APPROX_SIMPLE,
+    edge_source = cv2.Canny(blurred, 45, 140)
+    sobel_x = cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3)
+    sobel_y = cv2.Sobel(blurred, cv2.CV_32F, 0, 1, ksize=3)
+    sobel = cv2.normalize(
+        cv2.magnitude(sobel_x, sobel_y),
+        None,
+        0,
+        255,
+        cv2.NORM_MINMAX,
+    ).astype(np.uint8)
+    sobel_edges = cv2.threshold(sobel, 70, 255, cv2.THRESH_BINARY)[1]
+    all_edges = cv2.bitwise_or(edge_source, sobel_edges)
+    binary_structure = cv2.threshold(
+        blurred,
+        0,
+        255,
+        cv2.THRESH_BINARY + cv2.THRESH_OTSU,
+    )[1]
+    horizontal = cv2.morphologyEx(
+        binary_structure,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (25, 1)),
+    )
+    vertical = cv2.morphologyEx(
+        binary_structure,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (1, 13)),
+    )
+    structural_edges = cv2.dilate(
+        cv2.bitwise_or(horizontal, vertical),
+        np.ones((3, 3), np.uint8),
+        iterations=1,
+    )
+    closed_edges = cv2.morphologyEx(
+        cv2.bitwise_or(all_edges, structural_edges),
+        cv2.MORPH_CLOSE,
+        np.ones((5, 5), np.uint8),
     )
     rectangles: list[list[float]] = []
+    rectangle_sources: list[set[str]] = []
+
+    def add_rectangle(
+        x: int,
+        y: int,
+        box_w: int,
+        box_h: int,
+        source: str,
+    ) -> None:
+        if box_w < 6 or box_h < 3 or box_w * box_h < 40:
+            return
+        if box_w > width * 0.98 or box_h > height * 0.65:
+            return
+        ratio = max(box_w, box_h) / max(1, min(box_w, box_h))
+        if not 1.2 <= ratio <= 35:
+            return
+        candidate = [float(x), float(y), float(box_w), float(box_h)]
+        left, top, candidate_width, candidate_height = candidate
+        right = left + candidate_width
+        bottom = top + candidate_height
+        for existing_index, existing in enumerate(rectangles):
+            existing_left, existing_top, existing_width, existing_height = existing
+            existing_right = existing_left + existing_width
+            existing_bottom = existing_top + existing_height
+            intersection_width = max(
+                0.0,
+                min(right, existing_right) - max(left, existing_left),
+            )
+            intersection_height = max(
+                0.0,
+                min(bottom, existing_bottom) - max(top, existing_top),
+            )
+            intersection = intersection_width * intersection_height
+            union = (
+                candidate_width * candidate_height
+                + existing_width * existing_height
+                - intersection
+            )
+            if union > 0 and intersection / union >= 0.55:
+                rectangle_sources[existing_index].add(source)
+                return
+        rectangles.append(candidate)
+        rectangle_sources.append({source})
+
+    for source_name, source_mask in (
+        ("color", saturated),
+        ("gradient", all_edges),
+        ("structure", structural_edges),
+        ("closed", closed_edges),
+    ):
+        contours, _ = cv2.findContours(
+            source_mask,
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE,
+        )
+        for contour in contours:
+            add_rectangle(*cv2.boundingRect(contour), source=source_name)
+            if len(rectangles) >= 500:
+                break
+        if len(rectangles) >= 500:
+            break
+    contours, _ = cv2.findContours(
+        closed_edges,
+        cv2.RETR_LIST,
+        cv2.CHAIN_APPROX_SIMPLE,
+    )
     for contour in contours:
         x, y, box_w, box_h = cv2.boundingRect(contour)
-        if box_w < 6 or box_h < 3 or box_w * box_h < 40:
+        fill_ratio = cv2.contourArea(contour) / max(1, box_w * box_h)
+        if fill_ratio < 0.18:
             continue
-        ratio = max(box_w, box_h) / max(1, min(box_w, box_h))
-        if not 1.4 <= ratio <= 30:
-            continue
-        rectangles.append([float(x), float(y), float(box_w), float(box_h)])
+        add_rectangle(x, y, box_w, box_h, source="closed_contour")
+        if len(rectangles) >= 500:
+            break
     return extract_image_records_from_ocr(
         filename=filename,
         width=width,
         height=height,
         observed_at=observed_at,
+        observed_at_precision=observed_at_precision,
+        observed_at_source=observed_at_source,
         ocr_lines=ocr_lines,
         rectangles=rectangles,
+        review_rectangle_indexes=[
+            index
+            for index, sources in enumerate(rectangle_sources)
+            if sources
+            & {"structure", "closed", "closed_contour"}
+            and rectangles[index][2] * rectangles[index][3] >= 400
+        ],
+        extra_warnings=extra_warnings,
+        extra_metadata={"ocr_view_count": ocr_view_count},
     )
 
 
@@ -1902,9 +2897,17 @@ def parse_homogeneous_report_zip(
     )
     if archive.data_type_group == "tabular_group":
         entries: list[tuple[str, bytes]] = []
+        conversion_warnings: list[dict[str, Any]] = []
         for member in archive.members:
             if member.file_type == "excel":
-                entries.extend(_xlsx_csv_entries(member.filename, member.content))
+                sheet_entries, sheet_warnings = (
+                    _xlsx_csv_entries_with_warnings(
+                        member.filename,
+                        member.content,
+                    )
+                )
+                entries.extend(sheet_entries)
+                conversion_warnings.extend(sheet_warnings)
             else:
                 entries.append((member.path, member.content))
         if not entries:
@@ -1912,6 +2915,7 @@ def parse_homogeneous_report_zip(
         result = parse_shooting_bulletin_entries(
             entries,
             source_label=filename,
+            initial_warnings=conversion_warnings,
         )
         warnings = list(result.warnings)
         if archive.ignored_files:
@@ -1944,6 +2948,7 @@ def parse_homogeneous_report_zip(
 
         parts: list[str] = []
         blocks: list[TextBlock] = []
+        block_sources: list[dict[str, Any]] = []
         warnings: list[dict[str, Any]] = []
         page_offset = 0
         paragraph_offset = 0
@@ -1967,6 +2972,15 @@ def parse_homogeneous_report_zip(
                 )
                 for block in parsed.blocks
             )
+            block_sources.extend(
+                {
+                    "file": member.path,
+                    "start": block.start + text_offset,
+                    "end": block.end + text_offset,
+                    "kind": block.kind,
+                }
+                for block in parsed.blocks
+            )
             warnings.extend(
                 {
                     **warning,
@@ -1984,6 +2998,7 @@ def parse_homogeneous_report_zip(
                 "adapter": "document_archive",
                 "source_file_count": len(archive.members),
                 "document_files": [member.path for member in archive.members],
+                "block_sources": block_sources,
                 "archive_ignored_files": archive.ignored_files,
                 "archive_uncompressed_size": archive.uncompressed_size,
             },
@@ -2037,6 +3052,8 @@ def build_deterministic_bundle(
                 candidate_types=(spec.entity_type,),
                 attributes={
                     "normalized": re.sub(r"\s+", "", spec.surface),
+                    "deterministic": True,
+                    "deterministic_source": "structured_or_annotation",
                     **spec.attributes,
                 },
                 evidence=evidence,

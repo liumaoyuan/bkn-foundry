@@ -103,6 +103,31 @@ PDF_OCR_LANGUAGE = os.getenv(
     "PDF_OCR_LANGUAGE",
     "chi_sim+chi_tra+eng",
 ).strip()
+PDF_OCR_MIN_TEXT_CHARS = max(
+    0,
+    int(os.getenv("PDF_OCR_MIN_TEXT_CHARS", "40")),
+)
+RAPID_OCR_ENABLED = os.getenv("RAPID_OCR_ENABLED", "true").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
+RAPID_OCR_TEXT_SCORE = min(
+    1.0,
+    max(0.0, float(os.getenv("RAPID_OCR_TEXT_SCORE", "0.5"))),
+)
+RAPID_OCR_INTRA_OP_THREADS = max(
+    1,
+    int(os.getenv("RAPID_OCR_INTRA_OP_THREADS", "2")),
+)
+RAPID_OCR_INTER_OP_THREADS = max(
+    1,
+    int(os.getenv("RAPID_OCR_INTER_OP_THREADS", "1")),
+)
+RAPID_OCR_MAX_SIDE_LEN = max(
+    640,
+    int(os.getenv("RAPID_OCR_MAX_SIDE_LEN", "2000")),
+)
 MAX_DOCUMENT_FAILED_PAGES = int(os.getenv("MAX_DOCUMENT_FAILED_PAGES", "20"))
 MAX_TABULAR_ROWS = int(os.getenv("MAX_TABULAR_ROWS", "500000"))
 INGESTION_INSERT_BATCH_SIZE = max(
