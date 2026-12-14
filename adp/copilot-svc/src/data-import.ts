@@ -3,6 +3,15 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
 import { extractRecords } from "./extract.js";
+import {
+  mergeRelationValidityMappings,
+  normalizeRelationValidity,
+  type RelationValidityInput,
+} from "./relation-validity.js";
+import {
+  listStoredRelationValidity,
+  saveStoredRelationValidity,
+} from "./relation-validity-store.js";
 
 /**
  * 数据导入（知识网络「导入数据」功能）：
@@ -1592,6 +1601,8 @@ export type SheetLink = {
   leftLabel: string;
   rightDatasetId: string;
   rightLabel: string;
+  leftColumn: string;
+  rightColumn: string;
   column: string;
   matchRate: number;
 };
@@ -1604,7 +1615,130 @@ export type MergeSheetsResult = {
   report: ImportReport;
 };
 
-/** 探测多个数据集之间可连接的列（按值重叠率）。 */
+type SheetLinkCandidate = {
+  leftColumn: string;
+  rightColumn: string;
+  matchRate: number;
+  sameName: boolean;
+};
+
+function normalizedLinkValue(value: unknown): string {
+  if (typeof value !== "string" && typeof value !== "number") return "";
+  let normalized = String(value)
+    .normalize("NFKC")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_\-—–·.,，。/\\()（）[\]{}]+/g, "");
+  while (normalized.startsWith("海军")) normalized = normalized.slice(2);
+  if (normalized.endsWith("军港")) normalized = normalized.slice(0, -2);
+  if (normalized.endsWith("基地")) normalized = normalized.slice(0, -2);
+  if (normalized.endsWith("港口")) normalized = normalized.slice(0, -2);
+  return normalized;
+}
+
+function linkColumnFamily(column: string): string {
+  if (/id|编号|代码|序号/i.test(column)) return "identity";
+  if (/当前单位|单位|组织|隶属|上级|舰队|指挥部/.test(column)) {
+    return "organization";
+  }
+  if (/驻泊|军港|基地|港口|所在地/.test(column)) return "location";
+  if (/姓名|军官|人员/.test(column)) return "person";
+  return "";
+}
+
+function linkColumnPriority(column: string): number {
+  const family = linkColumnFamily(column);
+  if (family === "identity") return 4;
+  if (family === "organization") return 3;
+  if (family === "location") return 2;
+  if (family === "person") return 1;
+  return 0;
+}
+
+function columnValues(
+  rows: Array<Record<string, unknown>>,
+  column: string,
+): string[] {
+  return Array.from(
+    new Set(
+      rows
+        .map((row) => normalizedLinkValue(row[column]))
+        .filter((value) => value.length > 0),
+    ),
+  );
+}
+
+function columnMatchRate(leftValues: string[], rightValues: string[]): number {
+  if (leftValues.length === 0 || rightValues.length === 0) return 0;
+  const rightSet = new Set(rightValues);
+  let matched = 0;
+  for (const left of leftValues) {
+    if (
+      rightSet.has(left) ||
+      (left.length >= 2 &&
+        rightValues.some(
+          (right) =>
+            right.length >= 2 &&
+            Math.max(left.length, right.length) <=
+              Math.min(left.length, right.length) * 2 + 2 &&
+            (right.includes(left) || left.includes(right)),
+        ))
+    ) {
+      matched += 1;
+    }
+  }
+  return Math.min(1, matched / Math.min(leftValues.length, rightValues.length));
+}
+
+function bestSheetLinkCandidate(
+  leftRows: Array<Record<string, unknown>>,
+  rightRows: Array<Record<string, unknown>>,
+): SheetLinkCandidate | null {
+  const leftColumns = new Set<string>();
+  leftRows.forEach((row) =>
+    Object.keys(row).forEach((key) => {
+      if (!key.startsWith("__")) leftColumns.add(key);
+    }),
+  );
+  const rightColumns = new Set<string>();
+  rightRows.forEach((row) =>
+    Object.keys(row).forEach((key) => {
+      if (!key.startsWith("__")) rightColumns.add(key);
+    }),
+  );
+
+  let best: SheetLinkCandidate | null = null;
+  for (const leftColumn of leftColumns) {
+    const leftFamily = linkColumnFamily(leftColumn);
+    const leftValues = columnValues(leftRows, leftColumn);
+    for (const rightColumn of rightColumns) {
+      const sameName = leftColumn === rightColumn;
+      const rightFamily = linkColumnFamily(rightColumn);
+      if (!sameName && (!leftFamily || leftFamily !== rightFamily)) continue;
+      const matchRate = columnMatchRate(leftValues, columnValues(rightRows, rightColumn));
+      const threshold = sameName ? 0.4 : 0.6;
+      if (matchRate < threshold) continue;
+      const candidate = { leftColumn, rightColumn, matchRate, sameName };
+      if (
+        !best ||
+        (candidate.sameName && !best.sameName) ||
+        (candidate.sameName === best.sameName && candidate.matchRate > best.matchRate) ||
+        (candidate.sameName === best.sameName &&
+          candidate.matchRate === best.matchRate &&
+          linkColumnPriority(candidate.leftColumn) > linkColumnPriority(best.leftColumn)) ||
+        (candidate.sameName === best.sameName &&
+          candidate.matchRate === best.matchRate &&
+          linkColumnPriority(candidate.leftColumn) === linkColumnPriority(best.leftColumn) &&
+          candidate.leftColumn.localeCompare(best.leftColumn, "zh-CN") < 0)
+      ) {
+        best = candidate;
+      }
+    }
+  }
+  return best;
+}
+
+/** 探测多个数据集之间可连接的列（同名列优先，兼容不同列名的语义匹配）。 */
 export function detectSheetLinks(
   items: Array<{ datasetId: string; label: string; rows: Array<Record<string, unknown>> }>,
 ): SheetLink[] {
@@ -1613,44 +1747,18 @@ export function detectSheetLinks(
     for (let rightIndex = leftIndex + 1; rightIndex < items.length; rightIndex += 1) {
       const left = items[leftIndex];
       const right = items[rightIndex];
-      const leftColumns = new Set<string>();
-      left.rows.forEach((row) => Object.keys(row).forEach((key) => leftColumns.add(key)));
-      const rightColumns = new Set<string>();
-      right.rows.forEach((row) => Object.keys(row).forEach((key) => rightColumns.add(key)));
-      let best: { column: string; matchRate: number } | null = null;
-      for (const column of leftColumns) {
-        if (!rightColumns.has(column)) continue;
-        const leftValues = new Set<string>();
-        left.rows.forEach((row) => {
-          const value = row[column];
-          if (value !== undefined && value !== null && String(value) !== "") {
-            leftValues.add(String(value));
-          }
-        });
-        const rightValues = new Set<string>();
-        right.rows.forEach((row) => {
-          const value = row[column];
-          if (value !== undefined && value !== null && String(value) !== "") {
-            rightValues.add(String(value));
-          }
-        });
-        if (leftValues.size === 0 || rightValues.size === 0) continue;
-        let overlap = 0;
-        leftValues.forEach((value) => {
-          if (rightValues.has(value)) overlap += 1;
-        });
-        const matchRate = overlap / Math.min(leftValues.size, rightValues.size);
-        if (!best || matchRate > best.matchRate) {
-          best = { column, matchRate };
-        }
-      }
-      if (best && best.matchRate >= 0.4) {
+      const best = bestSheetLinkCandidate(left.rows, right.rows);
+      if (best) {
         links.push({
           leftDatasetId: left.datasetId,
           leftLabel: left.label,
           rightDatasetId: right.datasetId,
           rightLabel: right.label,
-          column: best.column,
+          leftColumn: best.leftColumn,
+          rightColumn: best.rightColumn,
+          column: best.sameName
+            ? best.leftColumn
+            : `${best.leftColumn} → ${best.rightColumn}`,
           matchRate: Number(best.matchRate.toFixed(3)),
         });
       }
@@ -1852,6 +1960,8 @@ export type RelationMappingInfo = {
   targetObjectTypeId: string;
   sourceProperty: string;
   targetProperty: string;
+  validFromProperty: string;
+  validToProperty: string;
 };
 
 function toRelationMappingInfo(
@@ -1866,6 +1976,8 @@ function toRelationMappingInfo(
     targetObjectTypeId: String(item.target_object_type_id ?? ""),
     sourceProperty: String(rule?.source_property?.name ?? ""),
     targetProperty: String(rule?.target_property?.name ?? ""),
+    validFromProperty: "",
+    validToProperty: "",
   };
 }
 
@@ -1873,10 +1985,16 @@ export async function listRelationMappings(
   token: string,
   networkId: string,
 ): Promise<RelationMappingInfo[]> {
-  const relationTypes = await listRelationTypes(token, networkId);
-  return relationTypes
-    .filter((item) => item.id)
-    .map((item) => toRelationMappingInfo(item));
+  const [relationTypes, validityMappings] = await Promise.all([
+    listRelationTypes(token, networkId),
+    listStoredRelationValidity(networkId),
+  ]);
+  return mergeRelationValidityMappings(
+    relationTypes
+      .filter((item) => item.id)
+      .map((item) => toRelationMappingInfo(item)),
+    validityMappings,
+  );
 }
 
 export async function updateRelationMapping(
@@ -1885,6 +2003,7 @@ export async function updateRelationMapping(
   relationTypeId: string,
   sourceProperty: string,
   targetProperty: string,
+  validity: RelationValidityInput = {},
 ): Promise<RelationMappingInfo> {
   const detailUrl = `${GATEWAY_BASE}/api/bkn-backend/v1/knowledge-networks/${encodeURIComponent(
     networkId,
@@ -1920,15 +2039,20 @@ export async function updateRelationMapping(
       `更新关系映射失败（HTTP ${res.status}）：${text.slice(0, 200)}`,
     );
   }
-  return toRelationMappingInfo({
-    ...entry,
-    mapping_rules: [
-      {
-        source_property: { name: sourceProperty },
-        target_property: { name: targetProperty },
-      },
-    ],
-  });
+  const normalized = normalizeRelationValidity(validity);
+  await saveStoredRelationValidity(networkId, relationTypeId, normalized);
+  return {
+    ...toRelationMappingInfo({
+      ...entry,
+      mapping_rules: [
+        {
+          source_property: { name: sourceProperty },
+          target_property: { name: targetProperty },
+        },
+      ],
+    }),
+    ...normalized,
+  };
 }
 
 type CreatedRelationProperty = {
@@ -1989,7 +2113,11 @@ export async function ensureRelationMapping(
   relationTypeId: string,
   sourceProperty: string,
   targetProperty: string,
-  options: { autoCreate?: boolean } = {},
+  options: {
+    autoCreate?: boolean;
+    validFromProperty?: string;
+    validToProperty?: string;
+  } = {},
 ): Promise<{
   mapping: RelationMappingInfo;
   createdProperties: CreatedRelationProperty[];
@@ -2036,6 +2164,10 @@ export async function ensureRelationMapping(
     relationTypeId,
     sourceProperty,
     targetProperty,
+    {
+      validFromProperty: options.validFromProperty,
+      validToProperty: options.validToProperty,
+    },
   );
   return { mapping, createdProperties };
 }

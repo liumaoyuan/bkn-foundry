@@ -106,6 +106,7 @@ import {
   deleteInstanceRelation,
   instanceRelationsEnabled,
   listInstanceRelations,
+  restoreInstanceRelation,
   updateInstanceRelation,
 } from "../instance-relations.js";
 import {
@@ -882,16 +883,62 @@ export async function copilotRoutes(app: FastifyInstance) {
   app.put("/data/instance-relations/:id", async (request, reply) => {
     const { id } = request.params as { id: string };
     const { networkId } = request.query as { networkId?: string };
-    const body = (request.body ?? {}) as { properties?: Record<string, unknown> };
+    const body = (request.body ?? {}) as {
+      relationTypeId?: string;
+      sourceTypeId?: string;
+      sourceInstanceId?: string;
+      targetTypeId?: string;
+      targetInstanceId?: string;
+      properties?: Record<string, unknown>;
+      validFrom?: string | null;
+      validTo?: string | null;
+    };
     if (!networkId) {
       return reply.code(400).send({ ok: false, error: "缺少 networkId" });
     }
-    const updated = await updateInstanceRelation(
-      networkId,
-      id,
-      body.properties ?? {},
-    );
-    return { ok: updated };
+    try {
+      const updated = await updateInstanceRelation(networkId, id, {
+        ...(body.relationTypeId ? { relationTypeId: String(body.relationTypeId) } : {}),
+        ...(body.sourceTypeId ? { sourceTypeId: String(body.sourceTypeId) } : {}),
+        ...(body.sourceInstanceId
+          ? { sourceInstanceId: String(body.sourceInstanceId) }
+          : {}),
+        ...(body.targetTypeId ? { targetTypeId: String(body.targetTypeId) } : {}),
+        ...(body.targetInstanceId
+          ? { targetInstanceId: String(body.targetInstanceId) }
+          : {}),
+        ...(body.properties !== undefined ? { properties: body.properties } : {}),
+        ...(body.validFrom !== undefined
+          ? { validFrom: body.validFrom ? String(body.validFrom) : null }
+          : {}),
+        ...(body.validTo !== undefined
+          ? { validTo: body.validTo ? String(body.validTo) : null }
+          : {}),
+      });
+      return { ok: Boolean(updated), item: updated };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post("/data/instance-relations/:id/restore", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const { networkId } = request.query as { networkId?: string };
+    if (!networkId) {
+      return reply.code(400).send({ ok: false, error: "缺少 networkId" });
+    }
+    try {
+      const restored = await restoreInstanceRelation(networkId, id);
+      return { ok: Boolean(restored), item: restored };
+    } catch (error) {
+      return reply.code(400).send({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   });
 
   app.delete("/data/instance-relations/:id", async (request, reply) => {
@@ -1003,6 +1050,8 @@ export async function copilotRoutes(app: FastifyInstance) {
       sourceProperty?: string;
       targetProperty?: string;
       autoCreate?: boolean;
+      validFromProperty?: string;
+      validToProperty?: string;
     };
     const networkId = String(body.networkId ?? "").trim();
     const relationTypeId = String(body.relationTypeId ?? "").trim();
@@ -1024,6 +1073,8 @@ export async function copilotRoutes(app: FastifyInstance) {
         targetProperty,
         {
           autoCreate: body.autoCreate !== false,
+          validFromProperty: body.validFromProperty,
+          validToProperty: body.validToProperty,
         },
       );
       return {
