@@ -213,7 +213,9 @@ def list_agent_sessions(
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
     statement = select(AgentSession).where(
-        AgentSession.owner_id == current_owner(request)
+        AgentSession.owner_id == current_owner(request),
+        AgentSession.graph_id
+        == (str(getattr(request.state, "data_graph_id", "") or "default")),
     )
     if agent_key.strip():
         if agent_key not in SUPPORTED_AGENT_KEYS:
