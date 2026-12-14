@@ -1897,7 +1897,7 @@ def parse_homogeneous_report_zip(
     archive = expand_homogeneous_zip(
         filename,
         content,
-        allowed_groups={"tabular_group", "media_group"},
+        allowed_groups={"tabular_group", "media_group", "document_group"},
         ignored_names=EXCLUDED_SHOOTING_FILES,
     )
     if archive.data_type_group == "tabular_group":
@@ -1937,6 +1937,59 @@ def parse_homogeneous_report_zip(
             warnings=warnings,
             media_type="application/zip",
             page_count=result.page_count,
+        )
+
+    if archive.data_type_group == "document_group":
+        from .document import parse_report_file
+
+        parts: list[str] = []
+        blocks: list[TextBlock] = []
+        warnings: list[dict[str, Any]] = []
+        page_offset = 0
+        paragraph_offset = 0
+        for member in archive.members:
+            parsed = parse_report_file(member.path, member.content)
+            if parts:
+                parts.append("\n\n")
+            text_offset = sum(len(part) for part in parts)
+            parts.append(parsed.text)
+            member_paragraphs = max(
+                (block.paragraph for block in parsed.blocks),
+                default=0,
+            )
+            blocks.extend(
+                TextBlock(
+                    start=block.start + text_offset,
+                    end=block.end + text_offset,
+                    page=block.page + page_offset,
+                    paragraph=block.paragraph + paragraph_offset,
+                    kind=block.kind,
+                )
+                for block in parsed.blocks
+            )
+            warnings.extend(
+                {
+                    **warning,
+                    "file": str(warning.get("file") or member.path),
+                }
+                for warning in parsed.warnings
+            )
+            page_offset += max(1, parsed.page_count)
+            paragraph_offset += member_paragraphs + 1
+        return DeterministicParseResult(
+            records=[],
+            text="".join(parts),
+            blocks=blocks,
+            metadata={
+                "adapter": "document_archive",
+                "source_file_count": len(archive.members),
+                "document_files": [member.path for member in archive.members],
+                "archive_ignored_files": archive.ignored_files,
+                "archive_uncompressed_size": archive.uncompressed_size,
+            },
+            warnings=warnings,
+            media_type="application/zip",
+            page_count=page_offset,
         )
 
     if any(member.file_type != "image" for member in archive.members):

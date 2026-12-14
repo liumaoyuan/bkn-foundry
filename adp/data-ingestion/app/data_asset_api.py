@@ -204,7 +204,11 @@ async def create_report_extraction_batch(
                 archive = expand_homogeneous_zip(
                     filename,
                     content,
-                    allowed_groups={"tabular_group", "media_group"},
+                    allowed_groups={
+                        "tabular_group",
+                        "media_group",
+                        "document_group",
+                    },
                 )
                 if archive.data_type_group == "media_group" and any(
                     member.file_type != "image" for member in archive.members

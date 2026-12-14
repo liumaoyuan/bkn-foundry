@@ -195,6 +195,28 @@ def test_homogeneous_image_zip_is_parsed_as_one_report() -> None:
     ]
 
 
+def test_homogeneous_document_zip_is_merged_in_archive_order() -> None:
+    archive = _zip_bytes(
+        {
+            "reports/report-a.txt": "第一份报文：测试舰甲驶往甲海域。".encode("utf-8"),
+            "reports/report-b.md": "第二份报文：测试舰乙驻泊乙码头。".encode("utf-8"),
+        }
+    )
+
+    parsed = parse_report_file("reports.zip", archive)
+
+    assert parsed.metadata["adapter"] == "document_archive"
+    assert parsed.metadata["source_file_count"] == 2
+    assert parsed.metadata["document_files"] == [
+        "reports/report-a.txt",
+        "reports/report-b.md",
+    ]
+    assert "第一份报文" in parsed.text
+    assert "第二份报文" in parsed.text
+    assert [block.page for block in parsed.blocks] == [1, 2]
+    assert parsed.page_count == 2
+
+
 def test_mixed_type_zip_is_rejected_before_parsing() -> None:
     archive = _zip_bytes(
         {
