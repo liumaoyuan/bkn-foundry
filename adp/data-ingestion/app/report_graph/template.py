@@ -195,4 +195,4 @@ REPORT_GRAPH_PIPELINE_TEMPLATE = {
 }
 
 
-PIPELINE_VERSION = "report-graph-pipeline-v9"
+PIPELINE_VERSION = "report-graph-pipeline-v10"

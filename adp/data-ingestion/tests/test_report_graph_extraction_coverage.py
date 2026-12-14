@@ -352,6 +352,7 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
             ),
             ("云雀二号", "海锋一号"),
         )
+        self.assertEqual(bundle.events, [])
 
     def test_named_vessel_without_numeric_hull_suffix_is_equipment(self) -> None:
         bundle = self.extract(

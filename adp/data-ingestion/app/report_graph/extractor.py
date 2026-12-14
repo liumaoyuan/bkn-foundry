@@ -978,6 +978,22 @@ def _relation_modality_text(
     return sentence[: min(cut_points)] if cut_points else sentence
 
 
+def _is_instructional_sentence(sentence: str) -> bool:
+    return any(
+        marker in (sentence or "")
+        for marker in (
+            "应归一",
+            "应识别为",
+            "应保留",
+            "不得发布",
+            "不得解释",
+            "不能创建",
+            "不得规范化",
+            "不表示实际",
+        )
+    )
+
+
 def _mention_matches_type(
     mention: ExtractionMention,
     allowed: tuple[str, ...],
@@ -1015,7 +1031,7 @@ def _choose_relation_pair(
 
 
 class RuleBasedExtractor:
-    version = "rules-report-extractor-v6"
+    version = "rules-report-extractor-v7"
 
     def __init__(self, terms: list[LexiconTerm]) -> None:
         self.terms = terms
@@ -1460,6 +1476,8 @@ class RuleBasedExtractor:
             relation_sentences,
             strict=False,
         ):
+            if _is_instructional_sentence(sentence):
+                continue
             if (sentence_start, sentence_end) in event_sentences:
                 continue
             time_text = _find_time_text(sentence)
@@ -1532,7 +1550,9 @@ class RuleBasedExtractor:
         for sentence_match in re.finditer(r"[^。！？!?；;\n]+", text):
             sentence_start, sentence_end = sentence_match.span()
             sentence = sentence_match.group(0)
-            if _is_document_metadata_sentence(sentence):
+            if _is_document_metadata_sentence(
+                sentence
+            ) or _is_instructional_sentence(sentence):
                 continue
             if sentence.lstrip().startswith("|") or sentence.count("|") >= 3:
                 continue

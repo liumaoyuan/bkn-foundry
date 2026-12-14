@@ -692,7 +692,7 @@ def _run_report_graph_pipeline(
             security_scope=str(context.get("security_scope") or "default"),
             timezone=str(context.get("timezone") or "Asia/Shanghai"),
             extraction_mode="rules",
-            model_version="rules-report-extractor-v6",
+            model_version="rules-report-extractor-v7",
             rule_profile_id=rule_selection.rule_profile_id,
             rule_source=rule_selection.source,
             rule_version=rule_selection.version,
