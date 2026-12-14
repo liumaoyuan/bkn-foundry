@@ -8,6 +8,7 @@ import io
 import shutil
 import unittest
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -81,6 +82,91 @@ TAIWAN_05 = """报文编号：TWN-AUD-05
 
 
 class ReportGraphExtractionCoverageTest(unittest.TestCase):
+    def test_markdown_headings_lists_and_tables_keep_block_boundaries(self) -> None:
+        parsed = parse_report_file(
+            "notice.md",
+            (
+                "# 航情通报\n\n"
+                "- 第一项\n"
+                "- 第二项\n\n"
+                "|舰号|状态|\n"
+                "|---|---|\n"
+                "|A-3101|靠泊|\n"
+            ).encode(),
+        )
+
+        kinds = [block.kind for block in parsed.blocks]
+        self.assertIn("heading", kinds)
+        self.assertIn("list", kinds)
+        self.assertIn("table", kinds)
+        self.assertEqual(parsed.metadata["heading_count"], 1)
+        self.assertEqual(parsed.metadata["list_item_count"], 2)
+        self.assertEqual(parsed.metadata["table_block_count"], 1)
+
+    def test_docx_reads_header_footer_and_nested_textbox(self) -> None:
+        from docx import Document
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+
+        document = Document()
+        document.sections[0].header.paragraphs[0].text = "页眉：机密"
+        document.sections[0].footer.paragraphs[0].text = "页脚：第 1 页"
+        document.add_paragraph("正文：A-3101 靠泊。")
+        paragraph = document.add_paragraph()
+        paragraph._p.append(
+            parse_xml(
+                f'<w:r {nsdecls("w")}>'
+                "<w:txbxContent><w:p><w:r><w:t>文本框：B-2201</w:t>"
+                "</w:r></w:p></w:txbxContent></w:r>"
+            )
+        )
+        buffer = io.BytesIO()
+        document.save(buffer)
+
+        parsed = parse_report_file("notice.docx", buffer.getvalue())
+
+        self.assertIn("页眉：机密", parsed.text)
+        self.assertIn("页脚：第 1 页", parsed.text)
+        self.assertIn("文本框：B-2201", parsed.text)
+        self.assertGreaterEqual(parsed.metadata["source_regions"]["header"], 1)
+        self.assertGreaterEqual(parsed.metadata["source_regions"]["footer"], 1)
+        self.assertGreaterEqual(parsed.metadata["source_regions"]["body"], 2)
+
+    def test_pdf_with_short_native_text_still_requests_ocr(self) -> None:
+        reader = SimpleNamespace(
+            is_encrypted=False,
+            pages=[SimpleNamespace(extract_text=lambda: "短标题")],
+        )
+        with (
+            patch("pypdf.PdfReader", return_value=reader),
+            patch(
+                "app.report_graph.document._pdf_tables",
+                return_value=([], [], []),
+            ),
+            patch(
+                "app.report_graph.document.ocr_pdf_pages",
+                return_value=PdfOcrResult(
+                    text_by_page={1: "扫描正文：A-3101 靠泊"},
+                    metadata={
+                        "engine": "rapidocr",
+                        "engines": ["rapidocr"],
+                        "recognized_pages": [1],
+                        "processed_pages": [1],
+                    },
+                ),
+            ) as ocr,
+        ):
+            parsed = parse_report_file("mixed-text.pdf", b"%PDF")
+
+        self.assertEqual(ocr.call_args.args[1], [1])
+        self.assertIn("短标题", parsed.text)
+        self.assertIn("扫描正文", parsed.text)
+        self.assertEqual(parsed.metadata["pages_with_text"], 1)
+        self.assertEqual(
+            parsed.metadata["page_diagnostics"][0]["ocr_status"],
+            "recognized",
+        )
+
     def extract(self, text: str):
         chunk = ReportChunkData(
             chunk_index=0,
@@ -498,6 +584,8 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
             patch("app.report_graph.document.PDF_OCR_DPI", 600),
             patch("app.report_graph.document.PDF_OCR_LANGUAGE", "chi_sim+eng"),
             patch("app.report_graph.document.MAX_DOCUMENT_OCR_PAGES", 10),
+            patch("app.report_graph.document.PDF_OCR_MIN_TEXT_CHARS", 80),
+            patch("app.report_graph.document.RAPID_OCR_TEXT_SCORE", 0.72),
         ):
             second_key = report_parser_cache_key(
                 filename="a.pdf",
