@@ -37,6 +37,7 @@ MAX_DETERMINISTIC_EVENTS = max(
     1,
     min(100_000, int(os.getenv("REPORT_GRAPH_MAX_DETERMINISTIC_EVENTS", "50000"))),
 )
+MAX_IMAGE_RECTANGLES = 2000
 HULL_NUMBER_PATTERN = re.compile(
     r"(?<![A-Z0-9])("
     r"[A-Z]{1,3}[\s._-]+\d{3,5}|"
@@ -298,6 +299,31 @@ def _header_score(columns: dict[str, int]) -> int:
 def _best_header(
     rows: list[list[str]],
 ) -> tuple[int, list[str], dict[str, int]] | None:
+    def temporal_columns_are_supported(
+        header_index: int,
+        columns: dict[str, int],
+    ) -> bool:
+        temporal_keys = [
+            key
+            for key in ("date", "start_date", "end_date", "start", "end")
+            if key in columns
+        ]
+        temporal_indexes = {columns[key] for key in temporal_keys}
+        if len(temporal_indexes) == 1 and len(temporal_keys) > 1:
+            return False
+        if len(temporal_indexes) >= 2:
+            return True
+        if header_index + 1 >= len(rows):
+            return True
+        for data_row in rows[header_index + 1 :]:
+            for column_index in temporal_indexes:
+                if column_index >= len(data_row):
+                    continue
+                value = _clean(data_row[column_index])
+                if _extract_dates(value) or _parse_clock(value)[0] is not None:
+                    return True
+        return False
+
     best: tuple[int, list[str], dict[str, int]] | None = None
     best_score = 0
     for index, row in enumerate(rows[:30]):
@@ -328,7 +354,7 @@ def _best_header(
                 "date" in columns
                 or "start_date" in columns
                 or "start" in columns
-            ):
+            ) and temporal_columns_are_supported(index, columns):
                 best = (index, header_row, columns)
                 best_score = score
     return best
@@ -460,10 +486,13 @@ def _time_range(
                 warnings.append(
                     {
                         "code": "end_before_start",
-                        "message": f"结束时间早于开始时间：{date_text}",
+                        "message": (
+                            "结束时间早于开始时间，已保留开始时间并拒绝异常结束时间："
+                            f"{date_text}"
+                        ),
                     }
                 )
-                end = start
+                end = None
             return start, end, warnings
 
     if not date_text and (start_date_text or end_date_text):
@@ -517,12 +546,13 @@ def _time_range(
                 {
                     "code": "non_positive_duration",
                     "message": (
-                        "开始时间和结束时间没有形成正时长："
+                        "开始时间和结束时间没有形成正时长，"
+                        "已保留开始时间并拒绝异常结束时间："
                         f"{_format_datetime(start)} 至 {_format_datetime(end)}"
                     ),
                 }
             )
-            end = start
+            end = None
         return start, end, warnings
 
     dates = _extract_dates(date_text)
@@ -579,12 +609,13 @@ def _time_range(
             {
                 "code": "non_positive_duration",
                 "message": (
-                    f"开始时间和结束时间没有形成正时长："
+                    f"开始时间和结束时间没有形成正时长，"
+                    "已保留开始时间并拒绝异常结束时间："
                     f"{_format_datetime(start)} 至 {_format_datetime(end)}"
                 ),
             }
         )
-        end = start
+        end = None
     return start, end, warnings
 
 
@@ -802,6 +833,7 @@ def parse_shooting_bulletin_entries(
     timezone_name: str = DEFAULT_TIMEZONE,
     source_label: str = "",
     initial_warnings: Iterable[dict[str, Any]] = (),
+    initial_diagnostics: Iterable[dict[str, Any]] = (),
 ) -> DeterministicParseResult:
     warnings: list[dict[str, Any]] = [dict(item) for item in initial_warnings]
     source_entries = list(entries)
@@ -816,7 +848,12 @@ def parse_shooting_bulletin_entries(
 
     candidate_records: list[dict[str, Any]] = []
     row_count = 0
-    input_diagnostics: list[dict[str, Any]] = []
+    input_diagnostics = [dict(item) for item in initial_diagnostics]
+    diagnostics_by_file = {
+        str(item.get("file") or ""): item
+        for item in input_diagnostics
+        if item.get("file")
+    }
     for path, content in by_hash.values():
         text, encoding = _decode_tabular_text(content)
         if encoding == "utf-8-replace":
@@ -845,15 +882,25 @@ def parse_shooting_bulletin_entries(
             )
             continue
         header_index, header_row, columns = selected_header
-        diagnostic = {
-            "file": path,
-            "encoding": encoding,
-            "delimiter": delimiter,
-            "header_row": header_index + 1,
-            "processed_rows": 0,
-            "truncated": False,
-        }
-        input_diagnostics.append(diagnostic)
+        diagnostic = diagnostics_by_file.get(path)
+        if diagnostic is None:
+            diagnostic = {"file": path, "sheet_type": "data"}
+            input_diagnostics.append(diagnostic)
+            diagnostics_by_file[path] = diagnostic
+        diagnostic.update(
+            {
+                "encoding": encoding,
+                "delimiter": delimiter,
+                "header_row": header_index + 1,
+                "header_fields": sorted(columns),
+                "recognized_column_count": len(set(columns.values())),
+                "processed_rows": 0,
+                "empty_rows": 0,
+                "rows_without_temporal_value": 0,
+                "carried_forward_values": 0,
+                "truncated": False,
+            }
+        )
         if not {"date", "start", "end"} & set(columns):
             warnings.append(
                 {
@@ -881,6 +928,7 @@ def parse_shooting_bulletin_entries(
         carried_values: dict[int, str] = {}
         for row_number, row in enumerate(data_rows, start=header_index + 2):
             if not any(_clean(cell) for cell in row):
+                diagnostic["empty_rows"] += 1
                 continue
             row = list(row)
             for column_index in carried_columns:
@@ -891,6 +939,7 @@ def parse_shooting_bulletin_entries(
                     carried_values[column_index] = value
                 elif column_index in carried_values:
                     row[column_index] = carried_values[column_index]
+                    diagnostic["carried_forward_values"] += 1
             row_count += 1
             diagnostic["processed_rows"] += 1
             if row_count > MAX_TABULAR_ROWS:
@@ -910,6 +959,20 @@ def parse_shooting_bulletin_entries(
                 columns,
                 timezone_name,
             )
+            temporal_interval_invalid = any(
+                item.get("code") in {"end_before_start", "non_positive_duration"}
+                for item in row_warnings
+            )
+            start_clock, _ = _parse_clock(_get(row, columns, "start"))
+            end_clock, _ = _parse_clock(_get(row, columns, "end"))
+            temporal_precision = (
+                "minute"
+                if start_clock
+                and end_clock
+                and end_clock > start_clock
+                and not temporal_interval_invalid
+                else "day"
+            )
             warnings.extend(
                 {
                     **item,
@@ -919,6 +982,7 @@ def parse_shooting_bulletin_entries(
                 for item in row_warnings
             )
             if start is None:
+                diagnostic["rows_without_temporal_value"] += 1
                 continue
             unit = _get(row, columns, "unit") or "海军司令部"
             announce = _get(row, columns, "announce") or "靶区实弹射击"
@@ -967,20 +1031,23 @@ def parse_shooting_bulletin_entries(
             if re.search(r"(?:~|～|至|到)", _get(row, columns, "date")) is None:
                 dates = _extract_dates(_get(row, columns, "date"))
                 if len(dates) > 1:
-                    start_clock, _ = _parse_clock(_get(row, columns, "start"))
-                    end_clock, _ = _parse_clock(_get(row, columns, "end"))
                     for selected in dates:
                         expanded_start = datetime.combine(
                             selected,
                             start_clock or time.min,
                             tzinfo=_timezone(timezone_name),
                         )
-                        expanded_end = datetime.combine(
-                            selected,
-                            end_clock or time(23, 59, 59),
-                            tzinfo=_timezone(timezone_name),
-                        )
-                        expanded_end = max(expanded_start, expanded_end)
+                        expanded_end = None
+                        if not (
+                            start_clock is not None
+                            and end_clock is not None
+                            and end_clock <= start_clock
+                        ):
+                            expanded_end = datetime.combine(
+                                selected,
+                                end_clock or time(23, 59, 59),
+                                tzinfo=_timezone(timezone_name),
+                            )
                         candidate_records.append(
                             {
                                 "file": path,
@@ -998,11 +1065,7 @@ def parse_shooting_bulletin_entries(
                                 "start": expanded_start,
                                 "end": expanded_end,
                                 "raw_time": raw_time,
-                                "time_precision": (
-                                    "minute"
-                                    if start_clock and end_clock
-                                    else "day"
-                                ),
+                                "time_precision": temporal_precision,
                                 "time_assumptions": [
                                     item["code"] for item in row_warnings
                                 ],
@@ -1026,12 +1089,7 @@ def parse_shooting_bulletin_entries(
                     "start": start,
                     "end": end,
                     "raw_time": raw_time,
-                    "time_precision": (
-                        "minute"
-                        if _parse_clock(_get(row, columns, "start"))[0]
-                        and _parse_clock(_get(row, columns, "end"))[0]
-                        else "day"
-                    ),
+                    "time_precision": temporal_precision,
                     "time_assumptions": [
                         item["code"] for item in row_warnings
                     ],
@@ -1244,10 +1302,14 @@ def _excel_cell_text(value: Any) -> str:
     return str(value)
 
 
-def _xlsx_csv_entries_with_warnings(
+def _xlsx_csv_entries_with_diagnostics(
     filename: str,
     content: bytes,
-) -> tuple[list[tuple[str, bytes]], list[dict[str, Any]]]:
+) -> tuple[
+    list[tuple[str, bytes]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
     try:
         from openpyxl import load_workbook
 
@@ -1262,6 +1324,7 @@ def _xlsx_csv_entries_with_warnings(
         ) from error
     entries: list[tuple[str, bytes]] = []
     warnings: list[dict[str, Any]] = []
+    diagnostics: list[dict[str, Any]] = []
     for sheet in workbook.worksheets:
         if sheet.sheet_state != "visible":
             warnings.append(
@@ -1282,12 +1345,39 @@ def _xlsx_csv_entries_with_warnings(
                 break
         selected_header = _best_header(preview)
         if selected_header is None:
-            warnings.append(
+            nonempty_rows = [
+                row for row in preview if any(_clean(value) for value in row)
+            ]
+            reference_like = bool(nonempty_rows) and len(nonempty_rows) <= 40 and (
+                sum(
+                    1
+                    for row in nonempty_rows
+                    if sum(1 for value in row if _clean(value)) <= 3
+                )
+                >= max(1, math.ceil(len(nonempty_rows) * 0.7))
+            )
+            diagnostics.append(
                 {
-                    "code": "sheet_header_missing",
-                    "message": f"{filename}#{sheet.title} 未找到可识别的射击公告表头。",
+                    "file": f"{filename}#{sheet.title}",
+                    "sheet": sheet.title,
+                    "sheet_type": "reference" if reference_like else "invalid",
+                    "processed_rows": 0,
+                    "skip_reason": (
+                        "no_supported_temporal_table"
+                        if reference_like
+                        else "header_not_recognized"
+                    ),
                 }
             )
+            if not reference_like:
+                warnings.append(
+                    {
+                        "code": "sheet_header_missing",
+                        "message": (
+                            f"{filename}#{sheet.title} 未找到可识别的射击公告表头。"
+                        ),
+                    }
+                )
             continue
         header_index, header_row, columns = selected_header
         carried_columns = {
@@ -1310,6 +1400,7 @@ def _xlsx_csv_entries_with_warnings(
         writer = csv.writer(buffer)
         writer.writerow(header_row)
         exported_rows = 0
+        carried_forward_values = 0
         for row in chain(preview[header_index + 1 :], rows_iter):
             if not any(_clean(value) for value in row):
                 continue
@@ -1322,6 +1413,7 @@ def _xlsx_csv_entries_with_warnings(
                     carried_values[column_index] = value
                 elif column_index in carried_values:
                     row[column_index] = carried_values[column_index]
+                    carried_forward_values += 1
             writer.writerow([_clean(value) for value in row])
             exported_rows += 1
             if exported_rows >= MAX_TABULAR_ROWS:
@@ -1341,8 +1433,28 @@ def _xlsx_csv_entries_with_warnings(
                 buffer.getvalue().encode("utf-8-sig"),
             )
         )
+        diagnostics.append(
+            {
+                "file": f"{filename}#{sheet.title}.csv",
+                "sheet": sheet.title,
+                "sheet_type": "data",
+                "header_row": header_index + 1,
+                "header_fields": sorted(columns),
+                "recognized_column_count": len(set(columns.values())),
+                "exported_rows": exported_rows,
+                "carried_forward_values": carried_forward_values,
+            }
+        )
     if not entries:
         raise ValueError("Excel 中未找到可识别的射击公告表头")
+    return entries, warnings, diagnostics
+
+
+def _xlsx_csv_entries_with_warnings(
+    filename: str,
+    content: bytes,
+) -> tuple[list[tuple[str, bytes]], list[dict[str, Any]]]:
+    entries, warnings, _ = _xlsx_csv_entries_with_diagnostics(filename, content)
     return entries, warnings
 
 
@@ -1357,14 +1469,17 @@ def parse_shooting_bulletin_xlsx(
     filename: str,
     content: bytes,
 ) -> DeterministicParseResult:
-    entries, conversion_warnings = _xlsx_csv_entries_with_warnings(
-        filename,
-        content,
+    entries, conversion_warnings, conversion_diagnostics = (
+        _xlsx_csv_entries_with_diagnostics(
+            filename,
+            content,
+        )
     )
     return parse_shooting_bulletin_entries(
         entries,
         source_label=filename,
         initial_warnings=conversion_warnings,
+        initial_diagnostics=conversion_diagnostics,
     )
 
 
@@ -1380,20 +1495,25 @@ def parse_shooting_bulletin_zip(
     )
     entries: list[tuple[str, bytes]] = []
     conversion_warnings: list[dict[str, Any]] = []
+    conversion_diagnostics: list[dict[str, Any]] = []
     for member in archive.members:
         if member.file_type == "excel":
-            sheet_entries, sheet_warnings = _xlsx_csv_entries_with_warnings(
-                member.filename,
-                member.content,
+            sheet_entries, sheet_warnings, sheet_diagnostics = (
+                _xlsx_csv_entries_with_diagnostics(
+                    member.filename,
+                    member.content,
+                )
             )
             entries.extend(sheet_entries)
             conversion_warnings.extend(sheet_warnings)
+            conversion_diagnostics.extend(sheet_diagnostics)
         else:
             entries.append((member.path, member.content))
     result = parse_shooting_bulletin_entries(
         entries,
         source_label=filename,
         initial_warnings=conversion_warnings,
+        initial_diagnostics=conversion_diagnostics,
     )
     warnings = list(result.warnings)
     if archive.ignored_files:
@@ -1582,13 +1702,19 @@ def _rectangle_candidate_score(
     center_y = top + box_height / 2
     edge_distance = _rectangle_edge_distance(rectangle, point_x, point_y)
     center_distance = math.hypot(point_x - center_x, point_y - center_y)
+    diagonal = math.hypot(box_width, box_height)
+    normalized_edge_distance = edge_distance / max(30.0, diagonal)
     edge_score = math.exp(
-        -edge_distance / max(30.0, max(box_width, box_height) * 2.8)
+        -edge_distance / max(30.0, max(box_width, box_height) * 1.4)
     )
     center_score = math.exp(
-        -center_distance / max(80.0, math.hypot(box_width, box_height) * 1.8)
+        -center_distance / max(80.0, diagonal * 1.1)
     )
     projection_score = _rectangle_projection_score(rectangle, point_x, point_y)
+    geometry_eligible = (
+        normalized_edge_distance <= 1.25
+        and edge_distance <= max(180.0, diagonal * 1.35)
+    ) or center_distance <= max(180.0, diagonal)
     digits = hull.partition("-")[2]
     completeness = 1.0 if len(digits) == 4 else (
         0.82 if len(digits) in {3, 5} else 0.55
@@ -1608,9 +1734,11 @@ def _rectangle_candidate_score(
         "score": round(score, 6),
         "edge_distance": round(edge_distance, 3),
         "center_distance": round(center_distance, 3),
+        "normalized_edge_distance": round(normalized_edge_distance, 6),
         "projection": projection_score,
         "completeness": completeness,
         "ocr_confidence": round(ocr_confidence, 6),
+        "geometry_eligible": 1.0 if geometry_eligible else 0.0,
     }
 
 
@@ -1748,7 +1876,7 @@ def extract_image_records_from_ocr(
                 truncated_lines.add(id(item))
                 break
     hull_candidates: list[dict[str, Any]] = []
-    seen_candidate_keys: set[tuple[str, int, int]] = set()
+    candidate_hulls: set[str] = set()
     for line, hull in sorted(
         hull_lines,
         key=lambda entry: (
@@ -1760,31 +1888,18 @@ def extract_image_records_from_ocr(
     ):
         if id(line) in truncated_lines:
             continue
-        if hull in seen_hulls:
+        # Re-reading overlapping OCR views can surface the same hull at
+        # slightly different coordinates. Keep the highest-scoring instance so
+        # one label cannot compete with itself or be assigned to two boxes.
+        if hull in candidate_hulls:
             continue
-        candidate_key = (
-            hull,
-            round(float(line["x"]) / 60),
-            round(float(line["y"]) / 60),
-        )
-        if candidate_key in seen_candidate_keys:
-            continue
-        duplicate = any(
-            item["hull"] == hull
-            and math.hypot(
-                float(item["line"]["x"]) - float(line["x"]),
-                float(item["line"]["y"]) - float(line["y"]),
-            )
-            <= 45
-            for item in hull_candidates
-        )
-        if duplicate:
-            continue
-        seen_candidate_keys.add(candidate_key)
+        candidate_hulls.add(hull)
         hull_candidates.append({"line": line, "hull": hull})
 
     assignments: list[tuple[int, int, dict[str, float]]] = []
     ambiguous_rectangles: dict[int, list[dict[str, Any]]] = {}
+    association_candidate_count = 0
+    association_candidate_rectangles: set[int] = set()
     if had_rectangles:
         scored_pairs: list[
             tuple[float, int, int, dict[str, float]]
@@ -1796,10 +1911,15 @@ def extract_image_records_from_ocr(
                     candidate["line"],
                     candidate["hull"],
                 )
-                if evidence["score"] >= 0.42:
+                if (
+                    evidence["score"] >= 0.34
+                    and evidence["geometry_eligible"] > 0
+                ):
                     scored_pairs.append(
                         (evidence["score"], rectangle_index, candidate_index, evidence)
                     )
+                    association_candidate_count += 1
+                    association_candidate_rectangles.add(rectangle_index)
         scored_pairs.sort(reverse=True)
         used_rectangles: set[int] = set()
         used_candidates: set[int] = set()
@@ -1812,11 +1932,15 @@ def extract_image_records_from_ocr(
             same_rectangle = [
                 item
                 for item in scored_pairs
-                if item[1] == rectangle_index and item[0] >= 0.48
+                if item[1] == rectangle_index and item[0] >= 0.34
             ]
-            if len(same_rectangle) > 1 and (
-                same_rectangle[0][0] - same_rectangle[1][0] < 0.055
-            ):
+            candidate_margin = (
+                same_rectangle[0][0] - same_rectangle[1][0]
+                if len(same_rectangle) > 1
+                else 1.0
+            )
+            required_margin = 0.075 if score < 0.62 else 0.05
+            if score >= 0.42 and candidate_margin < required_margin:
                 ambiguous_rectangles[rectangle_index] = [
                     {
                         "hull": hull_candidates[item[2]]["hull"],
@@ -1827,9 +1951,30 @@ def extract_image_records_from_ocr(
                 ]
                 used_rectangles.add(rectangle_index)
                 continue
-            assignments.append((rectangle_index, candidate_index, evidence))
+            if score >= 0.42:
+                assignments.append(
+                    (
+                        rectangle_index,
+                        candidate_index,
+                        {
+                            **evidence,
+                            "candidate_margin": round(candidate_margin, 6),
+                            "runner_up": (
+                                {
+                                    "hull": hull_candidates[
+                                        same_rectangle[1][2]
+                                    ]["hull"],
+                                    "score": round(same_rectangle[1][0], 6),
+                                }
+                                if len(same_rectangle) > 1
+                                else None
+                            ),
+                        },
+                    )
+                )
             used_rectangles.add(rectangle_index)
-            used_candidates.add(candidate_index)
+            if score >= 0.42:
+                used_candidates.add(candidate_index)
 
     reliable_targets: list[dict[str, Any]] = []
     for rectangle_index, candidate_index, evidence in assignments:
@@ -1879,6 +2024,8 @@ def extract_image_records_from_ocr(
         if review_rectangle_indexes is None
         else {int(item) for item in review_rectangle_indexes}
     )
+    geometric_noise_rectangle_count = 0
+    text_only_rectangle_count = 0
     for rectangle_index, rectangle in enumerate(rectangles):
         if (
             reviewed_rectangles is not None
@@ -1887,6 +2034,35 @@ def extract_image_records_from_ocr(
             continue
         if rectangle_index in assigned_rectangles:
             continue
+        if reviewed_rectangles is not None and not ambiguous_rectangles.get(
+            rectangle_index
+        ):
+            left, top, box_width, box_height = rectangle
+            right = left + box_width
+            bottom = top + box_height
+            contains_non_hull_text = any(
+                not _canonical_hull(item.get("text"))
+                and left <= float(item["x"]) <= right
+                and top <= float(item["y"]) <= bottom
+                and float(item["width"]) <= max(20.0, box_width * 1.15)
+                and float(item["height"]) <= max(12.0, box_height * 1.8)
+                for item in ocr_lines
+            )
+            if contains_non_hull_text:
+                text_only_rectangle_count += 1
+                continue
+        if reviewed_rectangles is not None and hull_candidates:
+            best_review_score = max(
+                _rectangle_candidate_score(
+                    rectangle,
+                    candidate["line"],
+                    candidate["hull"],
+                )["score"]
+                for candidate in hull_candidates
+            )
+            if best_review_score < 0.24:
+                geometric_noise_rectangle_count += 1
+                continue
         ambiguous_candidates = ambiguous_rectangles.get(rectangle_index, [])
         unrecognized_targets.append(
             {
@@ -1897,6 +2073,15 @@ def extract_image_records_from_ocr(
                     else "未找到可靠舰号"
                 ),
                 "candidates": ambiguous_candidates,
+                "candidate_margin": (
+                    round(
+                        ambiguous_candidates[0]["score"]
+                        - ambiguous_candidates[1]["score"],
+                        6,
+                    )
+                    if len(ambiguous_candidates) > 1
+                    else None
+                ),
             }
         )
 
@@ -2208,6 +2393,28 @@ def extract_image_records_from_ocr(
                 )
             },
             "hull_candidate_count": len(hull_candidates),
+            "hull_candidates": [
+                {
+                    "hull": candidate["hull"],
+                    "x": round(float(candidate["line"]["x"]), 1),
+                    "y": round(float(candidate["line"]["y"]), 1),
+                    "score": round(
+                        float(candidate["line"].get("score") or 0.0),
+                        6,
+                    ),
+                    "source": str(candidate["line"].get("source") or ""),
+                }
+                for candidate in hull_candidates[:100]
+            ],
+            "association_candidate_count": association_candidate_count,
+            "association_candidate_rectangle_count": len(
+                association_candidate_rectangles
+            ),
+            "review_rectangle_count": len(reviewed_rectangles or ())
+            if reviewed_rectangles is not None
+            else len(rectangles),
+            "geometric_noise_rectangle_count": geometric_noise_rectangle_count,
+            "text_only_rectangle_count": text_only_rectangle_count,
             "event_count": len(records),
             "recognized_target_count": len(records),
             "unrecognized_target_count": len(unrecognized_targets),
@@ -2543,6 +2750,47 @@ def parse_annotated_image(
         for _, variant in ocr_variants:
             ocr_lines.extend(rapidocr_lines(variant))
             ocr_view_count += 1
+        # Oversized whole-image OCR can shrink small painted labels below the
+        # recognizer's useful text scale. Re-read overlapping tiles and map the
+        # detected coordinates back to the original image.
+        grid_columns = max(1, min(3, math.ceil(width / 900)))
+        grid_rows = max(1, min(3, math.ceil(height / 900)))
+        for row_index in range(grid_rows):
+            top = max(0, round(row_index * height / grid_rows) - 60)
+            bottom = min(
+                height,
+                round((row_index + 1) * height / grid_rows) + 60,
+            )
+            for column_index in range(grid_columns):
+                left = max(0, round(column_index * width / grid_columns) - 60)
+                right = min(
+                    width,
+                    round((column_index + 1) * width / grid_columns) + 60,
+                )
+                crop = image[top:bottom, left:right]
+                scale = min(
+                    2.0,
+                    max(1.0, 1800.0 / max(1, crop.shape[0], crop.shape[1])),
+                )
+                enlarged = cv2.resize(
+                    crop,
+                    None,
+                    fx=scale,
+                    fy=scale,
+                    interpolation=cv2.INTER_CUBIC,
+                )
+                for item in rapidocr_lines(enlarged):
+                    ocr_lines.append(
+                        {
+                            **item,
+                            "x": left + float(item["x"]) / scale,
+                            "y": top + float(item["y"]) / scale,
+                            "width": max(1.0, float(item["width"]) / scale),
+                            "height": max(1.0, float(item["height"]) / scale),
+                            "source": "rapidocr_tile",
+                        }
+                    )
+                ocr_view_count += 1
     except Exception as error:  # noqa: BLE001
         extra_warnings.append(
             {
@@ -2783,9 +3031,9 @@ def parse_annotated_image(
         )
         for contour in contours:
             add_rectangle(*cv2.boundingRect(contour), source=source_name)
-            if len(rectangles) >= 500:
+            if len(rectangles) >= MAX_IMAGE_RECTANGLES:
                 break
-        if len(rectangles) >= 500:
+        if len(rectangles) >= MAX_IMAGE_RECTANGLES:
             break
     contours, _ = cv2.findContours(
         closed_edges,
@@ -2798,7 +3046,7 @@ def parse_annotated_image(
         if fill_ratio < 0.18:
             continue
         add_rectangle(x, y, box_w, box_h, source="closed_contour")
-        if len(rectangles) >= 500:
+        if len(rectangles) >= MAX_IMAGE_RECTANGLES:
             break
     return extract_image_records_from_ocr(
         filename=filename,
@@ -2812,8 +3060,10 @@ def parse_annotated_image(
         review_rectangle_indexes=[
             index
             for index, sources in enumerate(rectangle_sources)
-            if sources
+            if len(sources) >= 3
+            and sources
             & {"structure", "closed", "closed_contour"}
+            and sources & {"color", "gradient"}
             and rectangles[index][2] * rectangles[index][3] >= 400
         ],
         extra_warnings=extra_warnings,
@@ -2898,16 +3148,18 @@ def parse_homogeneous_report_zip(
     if archive.data_type_group == "tabular_group":
         entries: list[tuple[str, bytes]] = []
         conversion_warnings: list[dict[str, Any]] = []
+        conversion_diagnostics: list[dict[str, Any]] = []
         for member in archive.members:
             if member.file_type == "excel":
-                sheet_entries, sheet_warnings = (
-                    _xlsx_csv_entries_with_warnings(
+                sheet_entries, sheet_warnings, sheet_diagnostics = (
+                    _xlsx_csv_entries_with_diagnostics(
                         member.filename,
                         member.content,
                     )
                 )
                 entries.extend(sheet_entries)
                 conversion_warnings.extend(sheet_warnings)
+                conversion_diagnostics.extend(sheet_diagnostics)
             else:
                 entries.append((member.path, member.content))
         if not entries:
@@ -2916,6 +3168,7 @@ def parse_homogeneous_report_zip(
             entries,
             source_label=filename,
             initial_warnings=conversion_warnings,
+            initial_diagnostics=conversion_diagnostics,
         )
         warnings = list(result.warnings)
         if archive.ignored_files:

@@ -217,6 +217,54 @@ def test_excel_typed_time_and_forward_filled_merged_values_are_preserved() -> No
     assert records[1].time_expression.startswith("2026-12-01T13:00:00")
 
 
+def test_excel_reference_sheet_is_skipped_without_temporal_warning() -> None:
+    workbook = Workbook()
+    data_sheet = workbook.active
+    data_sheet.title = "射击公告"
+    data_sheet.append(["公告编号", "日期", "开始时间", "结束时间"])
+    data_sheet.append(["R-51", "2026-12-01", "08:00", "09:00"])
+
+    reference_sheet = workbook.create_sheet("说明")
+    reference_sheet.append(["资料来源", "https://example.test"])
+    reference_sheet.append(["备注", "数据由官网按月汇总"])
+    reference_sheet.append(
+        ["开始/结束日期时间", "由原始字段解析；无法解析者留空"]
+    )
+
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+
+    parsed = parse_report_file("mixed-sheets.xlsx", buffer.getvalue())
+
+    assert parsed.metadata["event_count"] == 1
+    diagnostics = {
+        item["file"]: item for item in parsed.metadata["input_diagnostics"]
+    }
+    reference = diagnostics["mixed-sheets.xlsx#说明"]
+    assert reference["sheet_type"] == "reference"
+    assert reference["skip_reason"] == "no_supported_temporal_table"
+    assert not any(
+        item["code"] == "invalid_date"
+        and item.get("file", "").endswith("#说明.csv")
+        for item in parsed.warnings
+    )
+
+
+def test_invalid_temporal_interval_keeps_start_and_rejects_fabricated_end() -> None:
+    content = (
+        "Date,Start,End\n"
+        "2026-12-08,230000,090000\n"
+    ).encode("utf-8-sig")
+
+    parsed = parse_report_file("reversed-time.csv", content)
+
+    record = parsed.deterministic_records[0]
+    assert record.time_expression.startswith("2026-12-08T23:00:00")
+    assert "~" not in record.time_expression
+    assert record.attributes["time_precision"] == "day"
+    assert "non_positive_duration" in record.attributes["time_assumptions"]
+
+
 def test_homogeneous_image_zip_is_parsed_as_one_report() -> None:
     archive = _zip_bytes(
         {
@@ -432,6 +480,10 @@ def test_image_ocr_rejects_truncated_hulls_and_reuses_no_box() -> None:
         for item in result.metadata["unrecognized_targets"][0]["candidates"]
     }
     assert {"F-1101", "P-607"}.issubset(candidate_hulls)
+    assert (
+        result.metadata["unrecognized_targets"][0]["candidate_margin"]
+        is not None
+    )
     assert "image_targets_unresolved" in {
         warning["code"] for warning in result.warnings
     }
@@ -466,6 +518,67 @@ def test_unresolved_geometry_noise_does_not_warn_when_ships_were_extracted() -> 
     assert "image_targets_unresolved" not in {
         warning["code"] for warning in result.warnings
     }
+
+
+def test_image_distant_label_is_not_assigned_to_unrelated_box() -> None:
+    result = extract_image_records_from_ocr(
+        filename="far-label.png",
+        width=1200,
+        height=800,
+        observed_at="2026-06-01T10:00:00+08:00",
+        ocr_lines=[
+            {
+                "text": "A-3101",
+                "x": 40,
+                "y": 40,
+                "width": 60,
+                "height": 18,
+                "score": 0.99,
+            }
+        ],
+        rectangles=[[900, 700, 100, 30]],
+    )
+
+    assert result.records == []
+    assert "image_annotations_not_found" in {
+        warning["code"] for warning in result.warnings
+    }
+
+
+def test_image_review_ignores_boxes_that_only_contain_ui_text() -> None:
+    result = extract_image_records_from_ocr(
+        filename="port-panel.png",
+        width=1200,
+        height=800,
+        observed_at="2026-06-01T10:00:00+08:00",
+        ocr_lines=[
+            {
+                "text": "A-3101",
+                "x": 105,
+                "y": 90,
+                "width": 60,
+                "height": 18,
+                "score": 0.99,
+            },
+            {
+                "text": "港口概况",
+                "x": 550,
+                "y": 509,
+                "width": 70,
+                "height": 18,
+                "score": 0.98,
+            },
+        ],
+        rectangles=[
+            [80, 80, 50, 20],
+            [500, 500, 100, 18],
+        ],
+        review_rectangle_indexes=[0, 1],
+    )
+
+    assert len(result.records) == 1
+    assert result.metadata["unrecognized_target_count"] == 0
+    assert result.metadata["text_only_rectangle_count"] == 1
 
 
 def test_rapidocr_polygon_is_normalized_to_common_line_shape() -> None:
