@@ -2132,13 +2132,19 @@ def extract_image_records_from_ocr(
                 "message": "未检测到可关联的舰船舷号和标注框。",
             }
         )
-    if unrecognized_targets:
+    ambiguous_unresolved_targets = sum(
+        1 for target in unrecognized_targets if target.get("candidates")
+    )
+    if (
+        not records
+        and ambiguous_unresolved_targets > 0
+    ):
         warnings.append(
             {
                 "code": "image_targets_unresolved",
                 "message": (
-                    f"检测到 {len(unrecognized_targets)} 个目标框"
-                    "未找到唯一可靠舰号，已保留为待复核目标。"
+                    f"检测到 {ambiguous_unresolved_targets} 个目标框存在舰号冲突，"
+                    "无法唯一确认，已保留为待复核目标。"
                 ),
             }
         )
@@ -2178,6 +2184,7 @@ def extract_image_records_from_ocr(
             "event_count": len(records),
             "recognized_target_count": len(records),
             "unrecognized_target_count": len(unrecognized_targets),
+            "ambiguous_unresolved_target_count": ambiguous_unresolved_targets,
             "unrecognized_targets": unrecognized_targets,
             "observed_at": observed_at,
             "observed_at_precision": observed_at_precision,

@@ -432,6 +432,40 @@ def test_image_ocr_rejects_truncated_hulls_and_reuses_no_box() -> None:
         for item in result.metadata["unrecognized_targets"][0]["candidates"]
     }
     assert {"F-1101", "P-607"}.issubset(candidate_hulls)
+    assert "image_targets_unresolved" in {
+        warning["code"] for warning in result.warnings
+    }
+
+
+def test_unresolved_geometry_noise_does_not_warn_when_ships_were_extracted() -> None:
+    result = extract_image_records_from_ocr(
+        filename="port.png",
+        width=1200,
+        height=800,
+        observed_at="2026-06-01T10:00:00+08:00",
+        ocr_lines=[
+            {
+                "text": "A-3101",
+                "x": 105,
+                "y": 90,
+                "width": 60,
+                "height": 18,
+                "score": 0.9,
+                "source": "rapidocr",
+            }
+        ],
+        rectangles=[
+            [80, 80, 50, 20],
+            [500, 500, 100, 15],
+        ],
+    )
+
+    assert len(result.records) == 1
+    assert result.metadata["unrecognized_target_count"] == 1
+    assert result.metadata["ambiguous_unresolved_target_count"] == 0
+    assert "image_targets_unresolved" not in {
+        warning["code"] for warning in result.warnings
+    }
 
 
 def test_rapidocr_polygon_is_normalized_to_common_line_shape() -> None:

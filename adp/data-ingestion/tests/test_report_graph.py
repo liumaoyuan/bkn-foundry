@@ -247,6 +247,42 @@ class ReportGraphTest(unittest.TestCase):
         self.assertIn(result.run.status, {"success", "success_with_warnings"})
         self.assertTrue(result.report.current_version_id)
 
+    def test_no_data_image_finishes_with_warning_instead_of_failed(self) -> None:
+        parsed = ParsedDocument(
+            text="",
+            media_type="image/jpeg",
+            page_count=1,
+            blocks=[],
+            metadata={"parser": "image-annotation"},
+            warnings=[
+                {
+                    "code": "image_annotations_not_found",
+                    "message": "未检测到可关联的舰船舷号和标注框。",
+                }
+            ],
+        )
+
+        with patch(
+            "app.report_graph.service.DOCUMENT_CACHE.get_or_create",
+            return_value=parsed,
+        ):
+            result = self.ingest(
+                filename="cloud-covered.jpg",
+                content=b"\xff\xd8\xff\xd9",
+            )
+
+        self.assertEqual(
+            result.run.status,
+            "success_with_warnings",
+            result.run.error_message,
+        )
+        self.assertEqual(result.run.counts["chunks"], 0)
+        self.assertEqual(result.run.counts["events"], 0)
+        self.assertEqual(
+            result.run.stage_status["segment"]["no_data"],
+            True,
+        )
+
     def test_deterministic_shooting_bulletin_builds_entities_relations_and_event(
         self,
     ) -> None:

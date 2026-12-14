@@ -40,7 +40,7 @@ from .document import (
     report_parser_cache_key,
     segment_document,
 )
-from .deterministic import build_deterministic_bundle
+from .deterministic import IMAGE_SUFFIXES, build_deterministic_bundle
 from .evaluation import ensure_quality_gate
 from .extractor import (
     ExtractionBundle,
@@ -1345,7 +1345,15 @@ def process_extraction_run(
             lambda: segment_document(parsed),
         )
         assert isinstance(chunks, list)
-        chunk_issues = validate_chunks(chunks)
+        no_data_image = (
+            not chunks
+            and Path(filename).suffix.lower() in IMAGE_SUFFIXES
+            and any(
+                item.get("code") == "image_annotations_not_found"
+                for item in parsed.warnings
+            )
+        )
+        chunk_issues = [] if no_data_image else validate_chunks(chunks)
         if chunk_issues:
             raise ValueError(
                 "报文分段校验失败：" + "；".join(item.message for item in chunk_issues)
@@ -1364,6 +1372,16 @@ def process_extraction_run(
                 }
             ]
             if chunk_truncated
+            else [
+                {
+                    "code": "image_no_extractable_data",
+                    "message": (
+                        "图片中没有可关联的舰船标注文字，已保留为无数据结果。"
+                    ),
+                    "severity": "info",
+                }
+            ]
+            if no_data_image
             else []
         )
         _set_stage(
@@ -1374,6 +1392,7 @@ def process_extraction_run(
             overlap_chars=180,
             max_chunks=MAX_REPORT_CHUNKS,
             truncated=chunk_truncated,
+            no_data=no_data_image,
             warnings=segment_warnings,
         )
         _raise_if_cancelled(db, run)
@@ -2663,7 +2682,14 @@ def _persist_extraction(
         "review_items": review_count,
         "candidates": candidate_count,
     }
-    if counts["entity_mentions"] <= 0 and counts["events"] <= 0:
+    verified_no_data = bool(
+        ((run.stage_status or {}).get("segment") or {}).get("no_data")
+    )
+    if (
+        counts["entity_mentions"] <= 0
+        and counts["events"] <= 0
+        and not verified_no_data
+    ):
         raise ValueError("抽取未识别到任何实体或事件，已终止本次运行。")
     if counts["events"] <= 0 and counts["relations"] <= 0:
         extraction_warnings.append(
