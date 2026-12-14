@@ -200,6 +200,7 @@ class DataAssetApiTest(unittest.TestCase):
             by_type["report_extraction"]["counts"]["entities"],
             4,
         )
+        self.assertEqual(by_type["report_extraction"]["execution_mode"], "agent")
 
         filtered = self.client().get(
             "/api/data-assets/tasks",
@@ -209,6 +210,35 @@ class DataAssetApiTest(unittest.TestCase):
         self.assertEqual(filtered.json()["total"], 1)
         self.assertEqual(filtered.json()["items"][0]["task_type"], "report_extraction")
         self.assertEqual(filtered.json()["items"][0]["owner_subject"], "analyst")
+
+    def test_failed_agent_task_exposes_individual_retry(self) -> None:
+        report = self.db.get(Report, "report-main")
+        assert report is not None
+        self.db.add(
+            ExtractionRun(
+                id="agent-failed-extraction",
+                space_id=SPACE_ID,
+                report_id=report.id,
+                report_version_id=report.current_version_id,
+                dedupe_key="agent-failed-dedupe",
+                status="failed",
+                current_stage="model_extract",
+                model_version="qwen3.8-27b",
+                error_message="model unavailable",
+            )
+        )
+        self.db.commit()
+
+        response = self.client().get(
+            "/api/data-assets/tasks",
+            params={"task_type": "report_extraction", "status": "failed"},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        item = response.json()["items"][0]
+        self.assertEqual(item["id"], "agent-failed-extraction")
+        self.assertEqual(item["execution_mode"], "agent")
+        self.assertTrue(item["can_requeue"])
 
     def test_unified_task_list_hides_reports_blocked_by_acl(self) -> None:
         hidden_report = Report(

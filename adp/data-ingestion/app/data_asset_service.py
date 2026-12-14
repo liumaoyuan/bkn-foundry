@@ -81,6 +81,7 @@ class UnifiedTaskOut(BaseModel):
     can_cancel: bool = False
     can_resume: bool = False
     can_requeue: bool = False
+    execution_mode: str = ""
 
 
 class DataTaskQueueOut(BaseModel):
@@ -582,10 +583,11 @@ def list_unified_tasks(
                 progress=_extraction_progress(run) if run else 0,
                 can_cancel=row.status in {"queued", "running"},
                 can_resume=False,
-                can_requeue=bool(
-                    run
-                    and row.status in {"failed", "cancelled"}
-                    and run.model_version.startswith("rules-")
+                can_requeue=bool(run and row.status in {"failed", "cancelled"}),
+                execution_mode=(
+                    "no_agent"
+                    if run and run.model_version.startswith("rules-")
+                    else "agent"
                 ),
             )
         )

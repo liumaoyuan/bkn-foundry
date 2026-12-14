@@ -62,6 +62,7 @@ from app.report_graph.models import (
     EntityMention,
     EntityResolutionCandidate,
     EntityResolutionDecision,
+    EvaluationRun,
     Evidence,
     EventAlignment,
     ExtractionRun,
@@ -3087,6 +3088,33 @@ class ReportGraphTest(unittest.TestCase):
         self.assertIn("entity_alignment_precision", run.metrics)
         self.assertIn("event_alignment_accuracy", run.metrics)
         self.assertIn("publish_error_rate", run.metrics)
+
+    def test_evaluation_endpoint_automatically_runs_rule_baseline(self) -> None:
+        self.db.query(EvaluationRun).delete()
+        self.db.commit()
+
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=False,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        response = TestClient(app).get("/api/report-graph/evaluation")
+
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["dataset_version"], "report-graph-gold-v2")
+        self.assertEqual(len(body["runs"]), 1)
+        self.assertTrue(body["runs"][0]["gate_passed"])
+        self.assertIn("entity_precision", body["runs"][0]["metrics"])
 
     def test_quality_evaluation_returns_actionable_error_for_unavailable_model(
         self,
