@@ -142,6 +142,15 @@ def _is_generic_entity_surface(
     normalized = re.sub(r"\s+", " ", surface or "").strip()
     if not normalized:
         return True
+    if normalized in {
+        "日期区",
+        "港口",
+        "阵地",
+        "雷达阵地",
+        "测试港",
+        "测试港区",
+    }:
+        return True
     if normalized in GENERIC_ENTITY_SURFACES:
         return True
     if re.fullmatch(
@@ -151,6 +160,49 @@ def _is_generic_entity_surface(
     ):
         return True
     if any(marker in normalized for marker in GENERIC_ENTITY_MARKERS):
+        return True
+    if normalized.startswith(
+        (
+            "完成",
+            "确认",
+            "为",
+            "在",
+            "随后",
+            "加入",
+            "仍属",
+            "将",
+            "由",
+            "并",
+            "负责对",
+        )
+    ):
+        return True
+    if re.search(
+        r"(?:东经|西经|北纬|南纬)\s*\d+(?:\.\d+)?\s*度"
+        r"(?:\s*\d+(?:\.\d+)?\s*分)?",
+        normalized,
+    ):
+        return True
+    if (
+        len(normalized) >= 12
+        and re.search(r"(?:19|20)\d{2}\s*[年./-]", normalized)
+        and re.search(r"(?:仍属|并|将|由|为|截至|以前)", normalized)
+    ):
+        return True
+    if (
+        len(normalized) >= 16
+        and sum(
+            normalized.count(mark)
+            for mark in ("，", ",", "；", ";", "。", "并", "将", "由", "为")
+        )
+        >= 2
+    ):
+        return True
+    if len(normalized) >= 12 and re.search(
+        r"(?:将|由|为|在|并|随后|仍属).+"
+        r"(?:舰|艇|阵地|基地|港|仓库|码头|中心|组|队)$",
+        normalized,
+    ):
         return True
     return bool(
         set(candidate_types).intersection({"Location", "Facility", "Equipment"})
@@ -179,6 +231,18 @@ def _canonicalize_bundle(
             )
         )
         surface = mention.surface.strip()
+        inferred_type, inferred_types = _infer_entity_type(surface)
+        if inferred_type in EXTRACTION_ENTITY_TYPES:
+            canonical_type = inferred_type
+            mention = replace(
+                mention,
+                candidate_type=inferred_type,
+                candidate_types=tuple(
+                    dict.fromkeys(
+                        [inferred_type, *inferred_types, *mention.candidate_types]
+                    )
+                ),
+            )
         if (
             not canonical_type
             or not surface
@@ -386,6 +450,17 @@ def _repeated_evidence_spans(text: str) -> list[tuple[int, int]]:
 
 
 def _infer_entity_type(surface: str) -> tuple[str, tuple[str, ...]]:
+    if re.fullmatch(
+        r"[A-Za-z0-9\u4e00-\u9fff-]*(?:型|级)?无人(?:艇|机)"
+        r"(?:保障组|保障队)?",
+        surface,
+    ):
+        return "Equipment", ("Equipment",)
+    if surface.endswith("观察站") and not any(
+        marker in surface
+        for marker in ("雷达", "气象", "水文", "岸基", "前沿", "阵地")
+    ):
+        return "Organization", ("Organization", "Facility")
     patterns = (
         (
             "Person",
@@ -484,6 +559,11 @@ def _entity_patterns(
             None,
         ),
         (
+            r"(?:[\u4e00-\u9fff]{2,12}号)",
+            "Equipment",
+            None,
+        ),
+        (
             r"(?:无人机|战机|飞机|目标群|目标|装备|平台)[：:\s]*(?P<code>[A-Z]{1,8}[-－][A-Z0-9]{1,8})",
             "Equipment",
             "code",
@@ -513,6 +593,12 @@ def _entity_patterns(
 
 
 _ENTITY_LEADING_ACTIONS = (
+    "随后加入",
+    "完成",
+    "确认",
+    "随后",
+    "加入",
+    "仍属",
     "前往",
     "驶往",
     "驶向",
@@ -553,6 +639,9 @@ _ENTITY_LEADING_ACTIONS = (
     "和",
     "及",
     "并",
+    "将",
+    "为",
+    "在",
     "艇",
     "但",
     "为显式日期",
@@ -572,7 +661,6 @@ _ENTITY_ACTION_TYPES = {
     "但": {"Location", "Facility"},
     "据": {"Location"},
     "经": {"Location"},
-    "负责对": {"Location"},
     "为显式日期": {"Location"},
 }
 
@@ -589,6 +677,10 @@ _ENTITY_STOPWORDS = {
     "无人机",
     "伴航无人机",
     "为显式日期区",
+    "港口",
+    "阵地",
+    "雷达阵地",
+    "日期区",
 }
 
 
@@ -879,7 +971,7 @@ def _choose_relation_pair(
 
 
 class RuleBasedExtractor:
-    version = "rules-report-extractor-v3"
+    version = "rules-report-extractor-v4"
 
     def __init__(self, terms: list[LexiconTerm]) -> None:
         self.terms = terms
@@ -949,6 +1041,10 @@ class RuleBasedExtractor:
         for index, (start, end, entity_type, confidence, types) in enumerate(selected):
             surface = text[start:end]
             normalized = re.sub(r"\s+", "", surface)
+            inferred_type, inferred_types = _infer_entity_type(surface)
+            if inferred_type in CANONICAL_ENTITY_TYPES:
+                entity_type = inferred_type
+                types = tuple(dict.fromkeys([*inferred_types, *types]))
             alternatives = span_terms.get((start, end), [])
             conflicting_meanings = {item[0] for item in alternatives}
             conflicting_types = tuple(
@@ -1325,7 +1421,7 @@ class RuleBasedExtractor:
                 ExtractionEvent(
                     event_id=f"e{len(events) + 1}",
                     event_type=relation.predicate_raw,
-                    title=sentence[:180],
+                    title=_clean_event_title(sentence),
                     time_expression=time_text,
                     location_mention_id=location.mention_id if location else None,
                     participant_mention_ids=(subject.mention_id, obj.mention_id),
@@ -1353,6 +1449,8 @@ class RuleBasedExtractor:
         for sentence_match in re.finditer(r"[^。！？!?；;\n]+", text):
             sentence_start, sentence_end = sentence_match.span()
             sentence = sentence_match.group(0)
+            if sentence.lstrip().startswith("|") or sentence.count("|") >= 3:
+                continue
             if is_repeated_evidence(sentence_start, sentence_end):
                 continue
             if (sentence_start, sentence_end) in event_sentences:
@@ -1380,15 +1478,16 @@ class RuleBasedExtractor:
                 0.86,
                 max(item[2].confidence for item in participants),
             )
+            event_type = (
+                "演训"
+                if any(token in sentence for token in ("演训", "演习", "演练"))
+                else "事件"
+            )
             events.append(
                 ExtractionEvent(
                     event_id=f"e{len(events) + 1}",
-                    event_type=(
-                        "演训"
-                        if any(token in sentence for token in ("演训", "演习", "演练"))
-                        else "事件"
-                    ),
-                    title=sentence[:180],
+                    event_type=event_type,
+                    title=_clean_event_title(sentence),
                     time_expression=_find_time_text(sentence),
                     location_mention_id=location.mention_id if location else None,
                     participant_mention_ids=tuple(
@@ -1521,6 +1620,31 @@ def _find_time_text(sentence: str) -> str:
         if match:
             return match.group(0).strip()
     return ""
+
+
+def _clean_event_title(sentence: str) -> str:
+    title = re.sub(
+        r"[（(][^）)]*(?:MMSI|IMO|舷号|呼号)[^）)]*[）)]",
+        "",
+        sentence,
+        flags=re.IGNORECASE,
+    )
+    title = re.sub(
+        r"(?:东经|西经|北纬|南纬)\s*\d+(?:\.\d+)?\s*度"
+        r"(?:\s*\d+(?:\.\d+)?\s*分)?(?:附近)?",
+        "",
+        title,
+    )
+    title = re.sub(
+        r"(?:航向|航速|速度|SOG|COG)?\s*\d+(?:\.\d+)?\s*"
+        r"(?:节|度|海里|海裡|公里/小时|km/h|m/s)",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    )
+    title = re.sub(r"[，,；;]\s*[，,；;]+", "，", title)
+    title = re.sub(r"\s+", " ", title).strip(" ，,；;")
+    return (title or sentence.strip())[:120]
 
 
 def _is_generic_model_mention(item: dict[str, Any]) -> bool:

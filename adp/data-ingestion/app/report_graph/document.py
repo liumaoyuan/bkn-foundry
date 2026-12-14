@@ -643,6 +643,16 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
                     paragraph=paragraph,
                     kind="ocr",
                 )
+            if text_by_page := ocr_result.text_by_page:
+                warnings.append(
+                    {
+                        "code": "pdf_ocr_review_required",
+                        "message": (
+                            f"PDF 有 {len(text_by_page)} 页使用 OCR，"
+                            "识别文字可能存在误差，相关实体、关系和事件必须人工复核。"
+                        ),
+                    }
+                )
             if not ocr_metadata.get("recognized_pages") and not ocr_warnings:
                 ocr_warnings.append("PDF OCR 未识别出可用文本。")
             for diagnostic in page_diagnostics:

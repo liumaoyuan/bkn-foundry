@@ -242,6 +242,30 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
             "175",
         )
 
+    def test_event_titles_are_structured_instead_of_copying_long_sentences(
+        self,
+    ) -> None:
+        bundle = self.extract(
+            "2026年12月4日06:40，海锋一号在台湾南部海域执行巡逻任务，"
+            "航向120度、航速16节，并向蓝鲸联合演训指挥部报告。"
+        )
+
+        self.assertTrue(bundle.events)
+        for event in bundle.events:
+            self.assertLessEqual(len(event.title), 120)
+            self.assertNotIn("120度", event.title)
+            self.assertNotIn("16节", event.title)
+
+    def test_named_vessel_without_numeric_hull_suffix_is_equipment(self) -> None:
+        bundle = self.extract(
+            "2027年2月28日，北辰联合海上指挥部指挥白鹭号离开北辰训练港。"
+        )
+        mentions = [(item.surface, item.candidate_type) for item in bundle.mentions]
+
+        self.assertIn(("白鹭号", "Equipment"), mentions)
+        self.assertIn(("北辰联合海上指挥部", "Organization"), mentions)
+        self.assertIn(("北辰训练港", "Facility"), mentions)
+
     def test_large_table_metadata_keeps_bounded_previews(self) -> None:
         tables = [
             {
@@ -533,6 +557,10 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
         self.assertEqual(parsed.metadata["pages_with_text"], 1)
         self.assertTrue(parsed.metadata["ocr_used"])
         self.assertFalse(parsed.metadata["ocr_required"])
+        self.assertIn(
+            "pdf_ocr_review_required",
+            {item["code"] for item in parsed.warnings},
+        )
         self.assertNotIn(
             "pdf_ocr",
             {item["code"] for item in parsed.warnings},
