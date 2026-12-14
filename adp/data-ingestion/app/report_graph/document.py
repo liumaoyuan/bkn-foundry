@@ -28,7 +28,7 @@ from ..document_extraction import _pdf_tables, table_to_markdown
 from ..file_inspector import decode_text
 from ..pdf_ocr import ocr_pdf_pages
 
-REPORT_PARSER_VERSION = "report-parser-v12"
+REPORT_PARSER_VERSION = "report-parser-v13"
 SUPPORTED_SUFFIXES = {
     ".txt",
     ".md",

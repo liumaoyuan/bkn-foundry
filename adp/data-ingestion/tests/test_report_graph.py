@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta
+from email.header import Header
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -239,6 +240,12 @@ class ReportGraphTest(unittest.TestCase):
             )
             self.assertEqual(len(chunk.text_hash), 64)
             self.assertFalse(chunk.metadata.get("document_truncated", False))
+
+    def test_rfc2047_upload_filename_is_parsed_as_supported_text(self) -> None:
+        result = self.ingest(filename=Header("情报通报.txt", "utf-8").encode())
+
+        self.assertIn(result.run.status, {"success", "success_with_warnings"})
+        self.assertTrue(result.report.current_version_id)
 
     def test_deterministic_shooting_bulletin_builds_entities_relations_and_event(
         self,

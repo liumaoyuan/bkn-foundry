@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from email.header import decode_header
 from pathlib import Path
 from typing import Annotated, Any
 from uuid import uuid4
@@ -37,6 +36,7 @@ from .report_graph.schemas import CancelRunRequest
 from .report_graph.security import viewer_from_request, visible_report_ids
 from .report_graph.rules import resolve_no_agent_rule_profile
 from .homogeneous_zip import expand_homogeneous_zip
+from .upload_names import safe_upload_filename
 
 
 REPORT_SUFFIXES = {
@@ -70,21 +70,6 @@ async def _read_upload(file: UploadFile) -> bytes:
             raise HTTPException(status_code=413, detail="文件超过上传大小限制")
         chunks.append(chunk)
     return b"".join(chunks)
-
-
-def _upload_filename(value: str, fallback: str) -> str:
-    """Decode RFC 2047 multipart filenames used by some clients."""
-
-    decoded: list[str] = []
-    try:
-        for part, charset in decode_header(value):
-            if isinstance(part, bytes):
-                decoded.append(part.decode(charset or "utf-8", errors="replace"))
-            else:
-                decoded.append(part)
-    except Exception:  # noqa: BLE001
-        decoded = [value]
-    return Path("".join(decoded) or fallback).name
 
 
 @router.get("", response_model=DataAssetPageOut)
@@ -179,7 +164,7 @@ async def create_report_extraction_batch(
     viewer = viewer_from_request(request)
     items: list[dict[str, Any]] = []
     for index, upload in enumerate(files, start=1):
-        filename = _upload_filename(
+        filename = safe_upload_filename(
             upload.filename or f"report-{index}.txt",
             f"report-{index}.txt",
         )

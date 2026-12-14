@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from ..models import utc_now
 from ..config import REPORT_GRAPH_EXTRACTION_WORKERS_TOTAL
 from ..storage import storage
+from ..upload_names import safe_upload_filename
 from .alignment import (
     EntityReranker,
     align_entity,
@@ -1288,7 +1289,10 @@ def process_extraction_run(
     try:
         _apply_report_version_metadata(report, version)
         content = storage.read_bytes(version.source_uri)
-        filename = version.original_name or Path(version.source_uri).name
+        filename = safe_upload_filename(
+            version.original_name or Path(version.source_uri).name,
+            "report",
+        )
         parsed = DOCUMENT_CACHE.get_or_create(
             report_parser_cache_key(
                 filename=filename,

@@ -161,6 +161,7 @@ from .service import (
 )
 from .template import PIPELINE_VERSION, REPORT_GRAPH_PIPELINE_TEMPLATE
 from ..task_executors import run_report_task, run_upload_parse, submit_report_extraction
+from ..upload_names import safe_upload_filename
 
 
 router = APIRouter(prefix="/api/report-graph", tags=["report-graph"])
@@ -509,7 +510,7 @@ async def upload_rule(
     name: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    filename = Path(file.filename or "rules.md").name
+    filename = safe_upload_filename(file.filename or "", "rules.md")
     suffix = Path(filename).suffix.lower()
     structured_upload = suffix in {".json", ".yaml", ".yml"}
     if suffix not in {".txt", ".md", ".docx", ".pdf", ".json", ".yaml", ".yml"}:
@@ -636,7 +637,7 @@ async def ingest_report(
     wait: Annotated[bool, Form()] = False,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    filename = Path(file.filename or "unnamed").name
+    filename = safe_upload_filename(file.filename or "", "unnamed")
     content = await _read_upload(file)
     viewer = viewer_from_request(request)
     target_graph_id = graph_id.strip() or current_graph_id(request)

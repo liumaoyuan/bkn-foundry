@@ -7,7 +7,6 @@ import threading
 import weakref
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any
 from urllib.parse import quote
@@ -57,6 +56,7 @@ from .downstream_contract import (
 )
 from .file_inspector import inspect_file
 from .tabular_plan import SheetParsePlan
+from .upload_names import safe_upload_filename
 from .dataset_service import (
     create_dataset_record,
     dataset_name_conflict,
@@ -1902,7 +1902,7 @@ async def inspect_upload(
     file: Annotated[UploadFile, File()],
     sheet_plans: Annotated[str, Form()] = "",
 ) -> dict[str, Any]:
-    filename = Path(file.filename or "unnamed").name
+    filename = safe_upload_filename(file.filename or "", "unnamed")
     content = await read_upload_bytes(file)
     try:
         parsed_plans = json.loads(sheet_plans) if sheet_plans.strip() else None
@@ -1935,7 +1935,7 @@ async def create_run(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     viewer = viewer_from_request(request)
-    filename = Path(file.filename or "unnamed").name
+    filename = safe_upload_filename(file.filename or "", "unnamed")
     content = await read_upload_bytes(file)
     source = db.get(DataSource, source_id) if source_id else None
     try:
@@ -2047,7 +2047,7 @@ async def create_excel_sheet_runs(
     member_key: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    filename = Path(file.filename or "unnamed").name
+    filename = safe_upload_filename(file.filename or "", "unnamed")
     content = await read_upload_bytes(file)
     base_dataset = db.get(Dataset, dataset_id)
     if base_dataset is None:
