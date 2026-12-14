@@ -1543,8 +1543,15 @@ def parse_shooting_bulletin_zip(
 
 
 def _canonical_hull(value: Any) -> str:
-    match = HULL_NUMBER_PATTERN.search(_clean(value).upper())
+    text = _clean(value).upper()
+    # Whole-page OCR can concatenate a dense interface row into one long noisy
+    # string. A hull number embedded in that noise is not a reliable label.
+    if not text or len(text) > 64:
+        return ""
+    match = HULL_NUMBER_PATTERN.search(text)
     if match is None:
+        return ""
+    if re.match(r"[-/.]\d{1,2}[-/.]\d{1,2}", text[match.end() :]):
         return ""
     hull_match = re.fullmatch(
         r"([A-Z]{1,3})[\s._-]*(\d{3,5})",
@@ -1877,10 +1884,41 @@ def extract_image_records_from_ocr(
                 break
     hull_candidates: list[dict[str, Any]] = []
     candidate_hulls: set[str] = set()
+
+    def source_priority(line: dict[str, Any]) -> int:
+        source = str(line.get("source") or "tesseract")
+        if source == "rapidocr_tile":
+            return 4
+        if source in {"rapidocr", "tesseract_label"}:
+            return 3
+        if source in {"tesseract", "tesseract_preprocessed", "tesseract_tile"}:
+            return 2
+        return 1
+
+    def label_quality(
+        entry: tuple[dict[str, Any], str],
+    ) -> tuple[int, float, float]:
+        line, hull = entry
+        prefix, _, digits = hull.partition("-")
+        completeness = (
+            1.0
+            if len(prefix) == 1 and len(digits) == 4
+            else 0.82
+            if len(digits) in {3, 5}
+            else 0.55
+        )
+        return (
+            source_priority(line),
+            completeness,
+            float(line.get("score") or 0.0),
+        )
+
     for line, hull in sorted(
         hull_lines,
         key=lambda entry: (
-            -float(entry[0].get("score") or 0),
+            -label_quality(entry)[0],
+            -label_quality(entry)[1],
+            -label_quality(entry)[2],
             -len(entry[1]),
             round(float(entry[0]["y"]) / 10),
             round(float(entry[0]["x"]) / 10),
@@ -1893,6 +1931,20 @@ def extract_image_records_from_ocr(
         # one label cannot compete with itself or be assigned to two boxes.
         if hull in candidate_hulls:
             continue
+        current_priority, current_completeness, _ = label_quality((line, hull))
+        duplicate_from_better_source = any(
+            math.hypot(
+                float(existing["line"]["x"]) - float(line["x"]),
+                float(existing["line"]["y"]) - float(line["y"]),
+            )
+            <= 30
+            and source_priority(existing["line"]) > current_priority
+            and label_quality((existing["line"], existing["hull"]))[1]
+            >= current_completeness
+            for existing in hull_candidates
+        )
+        if duplicate_from_better_source:
+            continue
         candidate_hulls.add(hull)
         hull_candidates.append({"line": line, "hull": hull})
 
@@ -1900,6 +1952,7 @@ def extract_image_records_from_ocr(
     ambiguous_rectangles: dict[int, list[dict[str, Any]]] = {}
     association_candidate_count = 0
     association_candidate_rectangles: set[int] = set()
+    spatially_supported_candidate_indexes: set[int] = set()
     if had_rectangles:
         scored_pairs: list[
             tuple[float, int, int, dict[str, float]]
@@ -1920,6 +1973,7 @@ def extract_image_records_from_ocr(
                     )
                     association_candidate_count += 1
                     association_candidate_rectangles.add(rectangle_index)
+                    spatially_supported_candidate_indexes.add(candidate_index)
         scored_pairs.sort(reverse=True)
         used_rectangles: set[int] = set()
         used_candidates: set[int] = set()
@@ -2361,6 +2415,30 @@ def extract_image_records_from_ocr(
             }
         )
     text = "\n\n".join(record.sentence for record in records)
+    assigned_candidate_indexes = {
+        candidate_index for _, candidate_index, _ in assignments
+    }
+    visible_hull_candidates = [
+        candidate
+        for index, candidate in enumerate(hull_candidates)
+        if not had_rectangles
+        or (
+            index in spatially_supported_candidate_indexes
+            and (
+                index in assigned_candidate_indexes
+                or not any(
+                    math.hypot(
+                        float(candidate["line"]["x"])
+                        - float(hull_candidates[assigned_index]["line"]["x"]),
+                        float(candidate["line"]["y"])
+                        - float(hull_candidates[assigned_index]["line"]["y"]),
+                    )
+                    <= 30
+                    for assigned_index in assigned_candidate_indexes
+                )
+            )
+        )
+    ]
     blocks = [
         TextBlock(
             start=record.char_start,
@@ -2392,10 +2470,11 @@ def extract_image_records_from_ocr(
                     {str(item.get("source") or "tesseract") for item in ocr_lines}
                 )
             },
-            "hull_candidate_count": len(hull_candidates),
+            "hull_candidate_count": len(visible_hull_candidates),
             "hull_candidates": [
                 {
                     "hull": candidate["hull"],
+                    "raw_text": _clean(candidate["line"].get("text"))[:120],
                     "x": round(float(candidate["line"]["x"]), 1),
                     "y": round(float(candidate["line"]["y"]), 1),
                     "score": round(
@@ -2404,7 +2483,7 @@ def extract_image_records_from_ocr(
                     ),
                     "source": str(candidate["line"].get("source") or ""),
                 }
-                for candidate in hull_candidates[:100]
+                for candidate in visible_hull_candidates[:100]
             ],
             "association_candidate_count": association_candidate_count,
             "association_candidate_rectangle_count": len(
@@ -2448,11 +2527,22 @@ def _merge_ocr_lines_by_row(
             item_height,
             *(float(value.get("height") or 10) for value in current),
         )
-        previous_x = max(float(value["x"]) for value in current)
-        current_x = float(item["x"])
+        previous_right = max(
+            float(value["x"]) + max(1.0, float(value.get("width") or 1.0)) / 2
+            for value in current
+        )
+        current_left = (
+            float(item["x"]) - max(1.0, float(item.get("width") or 1.0)) / 2
+        )
+        horizontal_gap = current_left - previous_right
+        merged_text = "".join(
+            str(value.get("text") or "") for value in (*current, item)
+        )
         if abs(float(item["y"]) - current_y) <= max(
             10.0, current_height * 0.8
-        ) and current_x - previous_x <= max(48.0, current_height * 3.5):
+        ) and horizontal_gap <= max(
+            18.0, current_height * 1.8
+        ) and len(merged_text) <= 48 and len(current) < 6:
             current.append(item)
         else:
             rows.append([item])
@@ -2482,10 +2572,13 @@ def _hull_candidates_from_ocr(
     text: str,
 ) -> list[str]:
     normalized = _clean(text).upper()
+    if not normalized or len(normalized) > 64:
+        return []
     candidates = [
         candidate
         for match in HULL_NUMBER_PATTERN.finditer(normalized)
-        if (candidate := _canonical_hull(match.group(1)))
+        if not re.match(r"[-/.]\d{1,2}[-/.]\d{1,2}", normalized[match.end() :])
+        and (candidate := _canonical_hull(match.group(1)))
     ]
     for match in re.finditer(r"\b[5$]\s*-\s*(\d{4})\b", normalized):
         candidates.append(f"S-{match.group(1)}")

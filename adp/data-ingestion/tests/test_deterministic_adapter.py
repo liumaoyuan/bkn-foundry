@@ -581,6 +581,104 @@ def test_image_review_ignores_boxes_that_only_contain_ui_text() -> None:
     assert result.metadata["text_only_rectangle_count"] == 1
 
 
+def test_image_ignores_hull_like_fragment_inside_long_noisy_ocr_row() -> None:
+    result = extract_image_records_from_ocr(
+        filename="ocr-noise.png",
+        width=1400,
+        height=1000,
+        observed_at="2026-06-01T10:00:00+08:00",
+        ocr_lines=[
+            {
+                "text": "港勤级辅助船 " + "乱码" * 30 + " I-111",
+                "x": 706,
+                "y": 677,
+                "width": 900,
+                "height": 40,
+                "score": 0.99,
+                "source": "tesseract",
+            },
+            {
+                "text": "ame2025-12-012025-12-01 03:07",
+                "x": 706,
+                "y": 677,
+                "width": 180,
+                "height": 20,
+                "score": 0.99,
+                "source": "ocr_row_merge",
+            },
+        ],
+        rectangles=[[697, 653, 18, 47]],
+    )
+
+    assert result.records == []
+    assert result.metadata["hull_candidate_count"] == 0
+
+
+def test_image_spatial_dedup_keeps_best_canonical_hull_reading() -> None:
+    result = extract_image_records_from_ocr(
+        filename="ocr-alternatives.png",
+        width=1200,
+        height=800,
+        observed_at="2026-06-01T10:00:00+08:00",
+        ocr_lines=[
+            {
+                "text": "AA-31044",
+                "x": 105,
+                "y": 90,
+                "width": 70,
+                "height": 18,
+                "score": 0.9999,
+                "source": "tesseract_refined",
+            },
+            {
+                "text": "A-3101",
+                "x": 105,
+                "y": 90,
+                "width": 60,
+                "height": 18,
+                "score": 0.9998,
+                "source": "rapidocr_tile",
+            },
+            {
+                "text": "S-531",
+                "x": 105,
+                "y": 90,
+                "width": 55,
+                "height": 18,
+                "score": 0.9997,
+                "source": "tesseract_refined",
+            },
+        ],
+        rectangles=[[80, 80, 50, 20]],
+    )
+
+    assert [item.mentions[0].surface for item in result.records] == ["A-3101"]
+    assert result.metadata["hull_candidate_count"] == 1
+
+
+def test_ocr_row_merge_does_not_join_distant_ui_fragments() -> None:
+    merged = _merge_ocr_lines_by_row(
+        [
+            {
+                "text": "A-3101",
+                "x": 130,
+                "y": 30,
+                "width": 60,
+                "height": 18,
+            },
+            {
+                "text": "靠泊补给",
+                "x": 420,
+                "y": 30,
+                "width": 80,
+                "height": 18,
+            },
+        ]
+    )
+
+    assert merged == []
+
+
 def test_rapidocr_polygon_is_normalized_to_common_line_shape() -> None:
     lines = rapidocr_output_to_lines(
         boxes=[
