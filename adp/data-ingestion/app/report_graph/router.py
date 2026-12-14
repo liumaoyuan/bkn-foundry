@@ -2730,6 +2730,11 @@ def evaluation_status(
             .limit(20)
         ).all()
     )
+    if not runs:
+        try:
+            runs = [run_evaluation(db, space_id=space_id)]
+        except Exception:
+            db.rollback()
     return {
         "dataset_version": DEFAULT_DATASET_VERSION,
         "runs": [
