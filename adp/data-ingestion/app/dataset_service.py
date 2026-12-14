@@ -523,6 +523,8 @@ def prepare_excel_sheet_runs(
     source_id: str | None,
     space_id: str,
     source_object: str = "",
+    resource_key: str = "",
+    member_key: str = "",
     sheet_names: list[str] | None = None,
     source_context: dict[str, Any] | None = None,
     inspection: dict[str, Any] | None = None,
@@ -662,6 +664,12 @@ def prepare_excel_sheet_runs(
                 source_id=source_id,
                 space_id=space_id,
                 source_object=source_object or f"{filename} / {sheet_name}",
+                resource_key=resource_key,
+                member_key=(
+                    f"{member_key}/{sheet_name}"
+                    if member_key
+                    else f"sheet:{sheet_name}"
+                ),
                 source_context=context,
                 inspection_override=inspection,
                 source_path_override=shared_source_path,

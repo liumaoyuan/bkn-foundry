@@ -447,16 +447,7 @@ def _extract_pdf(
                         "character_count": len(ocr_text),
                     }
                 )
-            if ocr_metadata.get("recognized_pages"):
-                warnings.append(
-                    "PDF 无文本层页面已通过 OCR 识别："
-                    + "、".join(
-                        str(page)
-                        for page in ocr_metadata["recognized_pages"]
-                    )
-                    + "。"
-                )
-            elif not ocr_result.warnings:
+            if not ocr_metadata.get("recognized_pages") and not ocr_result.warnings:
                 warnings.append("PDF OCR 未识别出可用文本。")
         except Exception as error:
             logger.exception("PDF OCR fallback failed")

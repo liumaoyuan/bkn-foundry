@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +19,7 @@ from sqlalchemy.pool import StaticPool
 from starlette.testclient import TestClient
 
 from app.agent_attachments import (
+    _safe_filename,
     cleanup_agent_attachments,
     store_agent_attachment,
     store_agent_attachments,
@@ -42,6 +44,15 @@ from app.models import AgentApproval, AgentMessage, AgentSession, Base, Dataset
 
 
 class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
+    def test_rfc2047_chinese_filename_is_decoded(self) -> None:
+        filename = "台湾海军数据入库测试.docx"
+        encoded = (
+            "=?utf-8?B?"
+            + base64.b64encode(filename.encode("utf-8")).decode("ascii")
+            + "?="
+        )
+        self.assertEqual(_safe_filename(encoded), filename)
+
     async def test_uploaded_attachment_is_stored_inside_an_allowed_root(self) -> None:
         with TemporaryDirectory() as temporary:
             upload = UploadFile(
@@ -133,7 +144,7 @@ class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
                 [
                     {
                         "filename": "spoofed.pdf",
-                        "file_type": "image",
+                        "file_type": "video",
                     }
                 ],
             )
@@ -146,12 +157,22 @@ class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
         )
         validate_agent_attachments(
             session,
-            [
+            supported := [
                 {"filename": "report.txt", "file_type": "txt"},
                 {"filename": "report.md", "file_type": "txt"},
                 {"filename": "report.pdf", "file_type": "pdf"},
                 {"filename": "report.docx", "file_type": "document"},
+                {"filename": "bulletin.csv", "file_type": "csv"},
+                {"filename": "bulletin.xlsx", "file_type": "excel"},
+                {"filename": "bulletins.zip", "file_type": "unknown"},
+                {"filename": "annotated.png", "file_type": "image"},
             ],
+        )
+        self.assertTrue(
+            all(
+                item["recommended_pipeline"] == "report_graph_standard"
+                for item in supported
+            )
         )
 
     async def test_stream_cleanup_preserves_persisted_attachment_only(

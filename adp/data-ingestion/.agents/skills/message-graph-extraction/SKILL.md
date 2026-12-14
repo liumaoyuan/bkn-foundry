@@ -4,7 +4,7 @@
 
 ---
 name: message-graph-extraction
-description: Import TXT, MD, DOCX, and PDF reports, including OCR for scanned PDF pages, into the report knowledge graph; verify evidence, review extracted facts, and inspect graph synchronization.
+description: Import reports, shooting-bulletin CSV/Excel/ZIP files, and annotated images, including OCR for scanned PDF pages and image annotations, into the report knowledge graph; verify evidence, review extracted facts, and inspect graph synchronization.
 ---
 
 # 报文知识与事件图谱抽取
@@ -44,7 +44,8 @@ description: Import TXT, MD, DOCX, and PDF reports, including OCR for scanned PD
 
 ## 标准流程
 
-1. 若用户尚未给出文件，要求用户上传 TXT、MD、DOCX 或 PDF 报文。
+1. 若用户尚未给出文件，要求用户上传普通报文、射击公告 CSV/Excel/ZIP
+   或带标注图片。
 2. 导入任何文件前，先调用 `get_report_graph_storage_target`，向用户明确展示：
    数据空间、物理数据库和目标图谱库名称。不要向用户展示或索要内部 `graph_id`。
    关系事实与证据写入该数据空间的

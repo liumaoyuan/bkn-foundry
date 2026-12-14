@@ -82,7 +82,13 @@ class AgentScopeTest(unittest.TestCase):
                 agent_key="marine-data-ingestion-agent",
                 title=f"{owner}-other",
             )
-            db.add_all([ingestion, report, other_owner])
+            other_graph = AgentSession(
+                owner_id=owner,
+                agent_key="marine-data-ingestion-agent",
+                graph_id="other-graph",
+                title=f"{owner}-other-graph",
+            )
+            db.add_all([ingestion, report, other_owner, other_graph])
             db.commit()
             request = Request(
                 {
@@ -96,6 +102,7 @@ class AgentScopeTest(unittest.TestCase):
                 subject=owner,
                 access_token="token",
             )
+            request.state.data_graph_id = "default"
             sessions = list_agent_sessions(
                 request,
                 agent_key="marine-data-ingestion-agent",

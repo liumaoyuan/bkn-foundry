@@ -192,6 +192,35 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
         self.assertEqual(captured["data"]["wait"], "true")
         self.assertEqual(captured["timeout"], 900)
 
+    def test_report_ingest_accepts_deterministic_import_formats(self) -> None:
+        captured: list[str] = []
+
+        def request(_method, _path, **_kwargs):
+            captured.append("called")
+            return {"status": "queued"}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sources = {
+                "report.csv": b"id,name\n1,a\n",
+                "report.xlsx": b"placeholder",
+                "reports.zip": b"placeholder",
+                "annotated.png": b"placeholder",
+            }
+            with patch.object(mcp_server, "_request", side_effect=request):
+                for name, content in sources.items():
+                    source = root / name
+                    source.write_bytes(content)
+                    with patch.object(
+                        mcp_server,
+                        "_allowed_path",
+                        return_value=source,
+                    ):
+                        result = mcp_server.ingest_report_file(str(source))
+                    self.assertEqual(result["status"], "queued")
+
+        self.assertEqual(captured, ["called"] * len(sources))
+
     def test_report_graph_tools_are_documented_and_isolated(self) -> None:
         report_tools = {
             "get_report_graph_storage_target",

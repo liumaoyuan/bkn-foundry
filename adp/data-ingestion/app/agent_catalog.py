@@ -411,7 +411,10 @@ REPORT_GRAPH_MCP_TOOLS = [
     {
         "name": "ingest_report_file",
         "display_name": "导入报文并抽取",
-        "description": "把允许目录中的 TXT、MD、DOCX 或 PDF 报文提交到报文图谱管线。",
+        "description": (
+            "把允许目录中的普通报文、射击公告 CSV/Excel/ZIP "
+            "或带标注图片提交到报文图谱管线。"
+        ),
         "read_only": False,
         "requires_approval": True,
     },

@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 import hashlib
 import logging
 import mimetypes
 from pathlib import Path
 import threading
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import (
     APIRouter,
@@ -22,7 +23,7 @@ from fastapi import (
     UploadFile,
     Response,
 )
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
 from ..config import MAX_UPLOAD_BYTES
@@ -81,6 +82,7 @@ from .repository import (
     entity_detail,
     event_detail,
     evidence_detail,
+    fact_revisions,
     get_report,
     graph_overview,
     list_assertions,
@@ -102,6 +104,7 @@ from .repository import (
     report_detail,
     report_events_page,
     report_mentions_page,
+    replace_event_identity,
     resolve_hard_case,
     set_report_acl,
     split_entity,
@@ -112,9 +115,11 @@ from .repository import (
 )
 from .schemas import (
     ENTITY_TYPES,
+    CancelRunRequest,
     EntityAlignmentDecisionRequest,
     EntityMergeRequest,
     EntitySplitRequest,
+    EventReplacementRequest,
     EventAlignmentDecisionRequest,
     EvaluationRunRequest,
     LexiconEntryInput,
@@ -129,6 +134,7 @@ from .schemas import (
 )
 from .security import (
     audit,
+    can_review_report,
     can_view_audit,
     can_export_report,
     viewer_from_request,
@@ -139,6 +145,13 @@ from .rules import (
     resolve_rule_profile,
     rule_catalog,
     rule_profile_payload,
+)
+from .structured_rules import (
+    STRUCTURED_RULE_FORMAT,
+    compile_structured_rule,
+    parse_structured_rule_document,
+    structured_rule_example,
+    structured_rule_metadata,
 )
 from .service import (
     REPORT_PIPE_CODE,
@@ -154,6 +167,9 @@ router = APIRouter(prefix="/api/report-graph", tags=["report-graph"])
 logger = logging.getLogger(__name__)
 _EXTRACTION_LOCKS: dict[str, threading.Lock] = {}
 _EXTRACTION_LOCKS_GUARD = threading.Lock()
+MAX_SOURCE_TEXT_CHARS = 500_000
+MAX_SOURCE_TEXT_DEFAULT_CHARS = 200_000
+MAX_SOURCE_TEXT_CHUNKS = 200
 
 
 @contextmanager
@@ -279,16 +295,30 @@ async def _resolve_model_or_error(
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 
-def _parse_datetime(value: str, field: str) -> datetime | None:
+def _parse_datetime(
+    value: str,
+    field: str,
+    *,
+    timezone: str = "Asia/Shanghai",
+) -> datetime | None:
     if not value.strip():
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as error:
         raise HTTPException(
             status_code=400,
             detail=f"{field} 必须是 ISO 8601 时间",
         ) from error
+    if parsed.tzinfo is None:
+        try:
+            parsed = parsed.replace(tzinfo=ZoneInfo(timezone))
+        except ZoneInfoNotFoundError as error:
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的时区：{timezone}",
+            ) from error
+    return parsed.astimezone(UTC)
 
 
 async def _read_upload(file: UploadFile) -> bytes:
@@ -340,6 +370,31 @@ def _sync_projection_now(
         limit=limit,
         worker_id="report-graph:auto-sync",
     )
+
+
+def _review_sync_payload(
+    db: Session,
+    *,
+    request: Request,
+) -> dict[str, Any]:
+    try:
+        result = _sync_projection_now(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            access_token=_request_access_token(request),
+        )
+        return dict(result.__dict__)
+    except Exception as error:
+        logger.exception("review saved but graph projection sync failed")
+        return {
+            "processed": 0,
+            "succeeded": 0,
+            "skipped": 0,
+            "failed": 0,
+            "dead_lettered": 0,
+            "error": f"{type(error).__name__}: {error}",
+        }
 
 
 def _run_background(
@@ -455,26 +510,48 @@ async def upload_rule(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     filename = Path(file.filename or "rules.md").name
-    if Path(filename).suffix.lower() not in {".txt", ".md", ".docx", ".pdf"}:
+    suffix = Path(filename).suffix.lower()
+    structured_upload = suffix in {".json", ".yaml", ".yml"}
+    if suffix not in {".txt", ".md", ".docx", ".pdf", ".json", ".yaml", ".yml"}:
         raise HTTPException(
             status_code=400,
-            detail="抽取规则只接受 TXT、MD、DOCX 或 PDF",
+            detail="抽取规则只接受 TXT、MD、DOCX、PDF、JSON、YAML 或 YML",
         )
     content = await _read_upload(file)
     try:
-        parsed = await run_upload_parse(parse_report_file, filename, content)
-        profile = create_rule_profile(
-            db,
-            space_id=current_space_id(request),
-            name=name,
-            file_name=filename,
-            media_type=(
+        if structured_upload:
+            document, normalized_content = parse_structured_rule_document(
+                content,
+                file_name=filename,
+            )
+            pack = compile_structured_rule(normalized_content, file_name=filename)
+            stored_content = normalized_content
+            stored_name = name.strip() or document.name
+            media_type = "application/json"
+            metadata = structured_rule_metadata(pack)
+        else:
+            parsed = await run_upload_parse(parse_report_file, filename, content)
+            stored_content = parsed.text
+            stored_name = name
+            media_type = (
                 parsed.media_type
                 or mimetypes.guess_type(filename)[0]
                 or "application/octet-stream"
-            ),
-            content=parsed.text,
+            )
+            metadata = {
+                "rule_format": "natural_language",
+                "no_agent_compatible": False,
+                "application_mode": "model_prompt",
+            }
+        profile = create_rule_profile(
+            db,
+            space_id=current_space_id(request),
+            name=stored_name,
+            file_name=filename,
+            media_type=media_type,
+            content=stored_content,
             created_by=viewer_from_request(request).subject,
+            metadata_json=metadata,
         )
         audit(
             db,
@@ -494,6 +571,13 @@ async def upload_rule(
     except Exception as error:
         db.rollback()
         raise _lookup_error(error) from error
+
+
+@router.get("/rules/template")
+def structured_rule_template(
+    rule_format: Annotated[str, Query(pattern="^(yaml|json)$")] = "yaml",
+) -> dict[str, str]:
+    return structured_rule_example(rule_format)
 
 
 @router.delete("/rules/{profile_id}", status_code=204)
@@ -531,6 +615,8 @@ async def ingest_report(
     file: Annotated[UploadFile, File()],
     title: Annotated[str, Form()] = "",
     graph_id: Annotated[str, Form()] = "",
+    document_key: Annotated[str, Form()] = "",
+    target_report_id: Annotated[str, Form()] = "",
     report_type: Annotated[str, Form()] = "report",
     issuer: Annotated[str, Form()] = "",
     receiver: Annotated[str, Form()] = "",
@@ -544,7 +630,7 @@ async def ingest_report(
     model_name: Annotated[str, Form()] = "",
     rule_profile_id: Annotated[str, Form()] = "",
     model_version: Annotated[str, Form()] = "rules-report-extractor-v3",
-    prompt_version: Annotated[str, Form()] = "report-graph-prompt-v1",
+    prompt_version: Annotated[str, Form()] = "report-graph-prompt-v5",
     lexicon_version: Annotated[str, Form()] = "report-graph-lexicon-v1",
     ontology_version: Annotated[str, Form()] = "report-graph-ontology-v1",
     wait: Annotated[bool, Form()] = False,
@@ -572,19 +658,48 @@ async def ingest_report(
     except Exception as error:
         raise _lookup_error(error) from error
     explicit_user_rule = rule_selection.source == "user"
-    if extraction_mode == "rules" and explicit_user_rule:
+    if (
+        extraction_mode == "rules"
+        and explicit_user_rule
+        and rule_selection.rule_format != STRUCTURED_RULE_FORMAT
+    ):
         raise HTTPException(
             status_code=400,
-            detail="“仅内置规则”模式不能同时指定用户规则；请改用 auto 或 model。",
+            detail=(
+                "“仅内置规则”模式不能执行自然语言 Markdown 用户规则；"
+                "请改用 Agent 抽取或结构化 JSON/YAML 规则。"
+            ),
+        )
+    if (
+        extraction_mode in {"auto", "model"}
+        and explicit_user_rule
+        and rule_selection.rule_format == STRUCTURED_RULE_FORMAT
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "结构化用户规则只用于确定性 rules 抽取；"
+                "Agent 模型抽取请选择自然语言 Markdown 规则。"
+            ),
         )
     options = ReportIngestOptions(
         title=title,
         graph_id=target_graph_id,
+        document_key=document_key,
+        target_report_id=target_report_id,
         report_type=report_type,
         issuer=issuer,
         receiver=receiver,
-        issued_at=_parse_datetime(issued_at, "issued_at"),
-        received_at=_parse_datetime(received_at, "received_at"),
+        issued_at=_parse_datetime(
+            issued_at,
+            "issued_at",
+            timezone=timezone,
+        ),
+        received_at=_parse_datetime(
+            received_at,
+            "received_at",
+            timezone=timezone,
+        ),
         classification=classification,
         security_scope=security_scope,
         timezone=timezone,
@@ -680,6 +795,7 @@ async def ingest_report(
             },
         }
     if wait:
+
         def execute_wait():
             with _report_extraction_guard(
                 db,
@@ -870,6 +986,7 @@ async def retry_run(
             rules=rule_selection.content,
         )
     try:
+
         def execute_retry():
             with _report_extraction_guard(
                 db,
@@ -898,6 +1015,11 @@ async def retry_run(
             "status": result.run.status,
             "counts": result.counts,
             "error": result.run.error_message,
+            "execution_mode": "full_restart",
+            "checkpoint_resume": False,
+            "message": (
+                "重试会从接收报文开始重新执行完整抽取流程，不支持从中断分块断点续跑。"
+            ),
             "model": (
                 {
                     "model_id": selection.model_id,
@@ -911,6 +1033,73 @@ async def retry_run(
         }
     except Exception as error:
         raise _lookup_error(error) from error
+
+
+@router.post("/runs/{run_id}/cancel")
+def cancel_run(
+    run_id: str,
+    request: Request,
+    payload: CancelRunRequest | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    run = db.get(ExtractionRun, run_id)
+    if run is None or run.space_id != current_space_id(request):
+        raise HTTPException(status_code=404, detail="抽取运行不存在")
+    report = db.get(Report, run.report_id)
+    viewer = viewer_from_request(request)
+    if report is None:
+        raise HTTPException(status_code=404, detail="报文不存在")
+    if not can_review_report(db, report, viewer):
+        raise HTTPException(status_code=403, detail="无权取消该抽取")
+    if run.status in {
+        "success",
+        "success_with_warnings",
+        "failed",
+        "cancelled",
+        "ocr_required",
+    }:
+        raise HTTPException(status_code=409, detail="抽取运行已经结束")
+    now = utc_now()
+    reason = (payload.reason if payload is not None else "").strip()
+    stage_status = dict(run.stage_status or {})
+    stage_status["cancellation"] = {
+        "requested": True,
+        "requested_at": now.isoformat(),
+        "requested_by": viewer.subject,
+        "reason": reason,
+        "cooperative": True,
+        "checkpoint_resume": False,
+    }
+    run.stage_status = stage_status
+    if run.status == "queued":
+        run.status = "cancelled"
+        run.finished_at = now
+        report.parse_status = "cancelled"
+        report.parse_error = "抽取已按请求取消，可重新排队完整执行"
+    else:
+        run.status = "cancelling"
+    audit(
+        db,
+        space_id=current_space_id(request),
+        viewer=viewer,
+        action="report.extraction.cancel",
+        target_type="extraction_run",
+        target_id=run.id,
+        detail={
+            "reason": reason,
+            "cooperative": True,
+            "checkpoint_resume": False,
+        },
+    )
+    db.commit()
+    return {
+        "run_id": run.id,
+        "status": run.status,
+        "cancellation": stage_status["cancellation"],
+        "execution_mode": "cooperative_cancel",
+        "checkpoint_resume": False,
+        "requeue_semantics": "full_restart",
+    }
 
 
 @router.get("/reports/{report_id}")
@@ -1001,6 +1190,30 @@ def report_assertions(
         raise _lookup_error(error) from error
 
 
+@router.get("/reports/{report_id}/source-statements")
+def report_source_statements(
+    report_id: str,
+    request: Request,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    status: str = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _report_in_current_graph(request, db, report_id)
+    try:
+        return report_assertions_page(
+            db,
+            space_id=current_space_id(request),
+            report_id=report_id,
+            viewer=viewer_from_request(request),
+            page=page,
+            page_size=page_size,
+            status=status,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
 @router.get("/reports/{report_id}/events")
 def report_events(
     report_id: str,
@@ -1045,6 +1258,8 @@ def remove_report(
             report_id=report_id,
             viewer=viewer_from_request(request),
         )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except Exception as error:
         raise _lookup_error(error) from error
 
@@ -1087,8 +1302,17 @@ def remove_report(
 def report_timeline(
     report_id: str,
     request: Request,
+    at: datetime | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
+    as_of_system_time: datetime | None = None,
+    include_history: bool = False,
+    include_superseded: bool = False,
+    mode: Literal["snapshot", "interval", "evolution"] = "interval",
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=1000)] = 200,
+    limit: Annotated[int | None, Query(ge=1, le=1000)] = None,
+    cursor: str = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     _report_in_current_graph(request, db, report_id)
@@ -1098,8 +1322,17 @@ def report_timeline(
             space_id=current_space_id(request),
             viewer=viewer_from_request(request),
             report_id=report_id,
+            at=at,
             start_at=start_at,
             end_at=end_at,
+            as_of_system_time=as_of_system_time,
+            include_history=include_history,
+            include_superseded=include_superseded,
+            mode=mode,
+            page=page,
+            page_size=page_size,
+            limit=limit,
+            cursor=cursor,
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -1146,6 +1379,13 @@ def report_source(
 def report_source_text(
     report_id: str,
     request: Request,
+    chunk_start: Annotated[int | None, Query(ge=0)] = None,
+    chunk_limit: Annotated[int | None, Query(ge=1, le=200)] = None,
+    char_offset: Annotated[int, Query(ge=0)] = 0,
+    max_chars: Annotated[
+        int,
+        Query(ge=1, le=MAX_SOURCE_TEXT_CHARS),
+    ] = MAX_SOURCE_TEXT_DEFAULT_CHARS,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     _report_in_current_graph(request, db, report_id)
@@ -1157,6 +1397,20 @@ def report_source_text(
             viewer=viewer_from_request(request),
         )
         version = db.get(ReportVersion, report.current_version_id)
+        total_chunks = int(
+            db.scalar(
+                select(func.count(ReportChunk.id)).where(
+                    ReportChunk.report_id == report.id,
+                    ReportChunk.report_version_id == report.current_version_id,
+                )
+            )
+            or 0
+        )
+        resolved_start = max(0, chunk_start or 0)
+        if chunk_start is None and chunk_limit is None:
+            resolved_limit = min(MAX_SOURCE_TEXT_CHUNKS, total_chunks)
+        else:
+            resolved_limit = max(1, chunk_limit or 50)
         chunks = list(
             db.scalars(
                 select(ReportChunk)
@@ -1165,25 +1419,54 @@ def report_source_text(
                     ReportChunk.report_version_id == report.current_version_id,
                 )
                 .order_by(ReportChunk.chunk_index.asc())
+                .offset(resolved_start)
+                .limit(resolved_limit)
             ).all()
         )
+        if chunks and char_offset > len(chunks[0].text):
+            raise ValueError("char_offset 超出起始分块长度")
         text_parts: list[str] = []
-        emitted_chars = 0
-        for chunk in chunks:
-            skip = max(0, emitted_chars - int(chunk.char_start))
+        emitted_chars = int(chunks[0].char_start) if chunks else 0
+        text_length = 0
+        char_limit_hit = False
+        next_chunk_start = resolved_start
+        next_char_offset = 0
+        for ordinal, chunk in enumerate(chunks):
+            skip = (
+                char_offset
+                if ordinal == 0
+                else max(0, emitted_chars - int(chunk.char_start))
+            )
             content = chunk.text[skip:]
             if not content:
+                emitted_chars = max(emitted_chars, int(chunk.char_end))
+                next_chunk_start = resolved_start + ordinal + 1
+                next_char_offset = 0
                 continue
+            separator_length = 2 if text_parts else 0
+            remaining = max_chars - text_length - separator_length
+            if remaining <= 0:
+                char_limit_hit = True
+                next_chunk_start = resolved_start + ordinal
+                next_char_offset = skip
+                break
+            take = min(len(content), remaining)
+            if take < len(content):
+                char_limit_hit = True
             if text_parts:
                 text_parts.append("\n\n")
-            text_parts.append(content)
-            emitted_chars = max(emitted_chars, int(chunk.char_end))
+            text_parts.append(content[:take])
+            text_length += separator_length + take
+            emitted_chars = int(chunk.char_start) + skip + take
+            next_chunk_start = resolved_start + ordinal + 1
+            next_char_offset = 0
+            if take < len(content):
+                next_chunk_start = resolved_start + ordinal
+                next_char_offset = skip + take
+                break
+        has_more = next_chunk_start < total_chunks or char_limit_hit
         parse_metadata = version.parse_metadata if version else {}
-        ocr = (
-            parse_metadata.get("ocr")
-            if isinstance(parse_metadata, dict)
-            else {}
-        )
+        ocr = parse_metadata.get("ocr") if isinstance(parse_metadata, dict) else {}
         return {
             "report_id": report.id,
             "title": report.title,
@@ -1191,10 +1474,20 @@ def report_source_text(
             "media_type": report.media_type,
             "original_name": version.original_name if version else "",
             "text": "".join(text_parts),
+            "consumed_chars": len("".join(text_parts)),
+            "total_chunks": total_chunks,
+            "chunk_start": resolved_start,
+            "chunk_limit": resolved_limit,
+            "returned_chunks": len(chunks),
+            "char_offset": char_offset,
+            "next_chunk_start": (next_chunk_start if has_more else None),
+            "next_char_offset": (next_char_offset if has_more else None),
+            "max_chars": max_chars,
+            "truncated": has_more,
+            "char_truncated": char_limit_hit,
             "page_count": report.page_count,
             "ocr_used": bool(
-                isinstance(parse_metadata, dict)
-                and parse_metadata.get("ocr_used")
+                isinstance(parse_metadata, dict) and parse_metadata.get("ocr_used")
             ),
             "ocr": ocr if isinstance(ocr, dict) else {},
         }
@@ -1266,8 +1559,17 @@ def put_report_acl(
 @router.get("/timeline")
 def global_timeline(
     request: Request,
+    at: datetime | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
+    as_of_system_time: datetime | None = None,
+    include_history: bool = False,
+    include_superseded: bool = False,
+    mode: Literal["snapshot", "interval", "evolution"] = "interval",
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=1000)] = 200,
+    limit: Annotated[int | None, Query(ge=1, le=1000)] = None,
+    cursor: str = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1276,8 +1578,17 @@ def global_timeline(
             space_id=current_space_id(request),
             viewer=viewer_from_request(request),
             graph_id=current_graph_id(request),
+            at=at,
             start_at=start_at,
             end_at=end_at,
+            as_of_system_time=as_of_system_time,
+            include_history=include_history,
+            include_superseded=include_superseded,
+            mode=mode,
+            page=page,
+            page_size=page_size,
+            limit=limit,
+            cursor=cursor,
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -1395,8 +1706,12 @@ def entity_subgraph(
     ] = "summary",
     relation_types: Annotated[str, Query()] = "",
     graph_id: str = "",
+    at: datetime | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
+    as_of_system_time: datetime | None = None,
+    include_history: bool = False,
+    include_superseded: bool = False,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1416,8 +1731,12 @@ def entity_subgraph(
                 item.strip() for item in relation_types.split(",") if item.strip()
             ],
             graph_id=graph_id or current_graph_id(request),
+            at=at,
             start_at=start_at,
             end_at=end_at,
+            as_of_system_time=as_of_system_time,
+            include_history=include_history,
+            include_superseded=include_superseded,
             graph_adapter=_adapter(
                 db,
                 current_space_id(request),
@@ -1443,8 +1762,12 @@ def graph_overview_route(
     ] = "summary",
     relation_types: Annotated[str, Query()] = "",
     graph_id: str = "",
+    at: datetime | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
+    as_of_system_time: datetime | None = None,
+    include_history: bool = False,
+    include_superseded: bool = False,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1462,8 +1785,12 @@ def graph_overview_route(
             relation_types=[
                 item.strip() for item in relation_types.split(",") if item.strip()
             ],
+            at=at,
             start_at=start_at,
             end_at=end_at,
+            as_of_system_time=as_of_system_time,
+            include_history=include_history,
+            include_superseded=include_superseded,
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -1516,8 +1843,13 @@ def assertions(
     status: str = "",
     q: str = "",
     graph_id: str = "",
+    cursor: str = "",
+    at: datetime | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
+    as_of_system_time: datetime | None = None,
+    include_history: bool = False,
+    include_superseded: bool = False,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1533,8 +1865,13 @@ def assertions(
             status=status,
             q=q,
             graph_id=graph_id or current_graph_id(request),
+            cursor=cursor,
+            at=at,
             start_at=start_at,
             end_at=end_at,
+            as_of_system_time=as_of_system_time,
+            include_history=include_history,
+            include_superseded=include_superseded,
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -1558,6 +1895,33 @@ def assertion(
         raise _lookup_error(error) from error
 
 
+@router.get("/assertions/{assertion_id}/revisions")
+def assertion_revisions(
+    assertion_id: str,
+    request: Request,
+    include_snapshots: bool = True,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 50,
+    cursor: str = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return fact_revisions(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            target_type="assertion",
+            target_id=assertion_id,
+            graph_id=current_graph_id(request),
+            include_snapshots=include_snapshots,
+            page=page,
+            page_size=page_size,
+            cursor=cursor,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
 @router.get("/events")
 def events(
     request: Request,
@@ -1565,9 +1929,15 @@ def events(
     page_size: Annotated[int, Query(ge=1, le=200)] = 20,
     q: str = "",
     status: str = "",
+    event_type: str = "",
     graph_id: str = "",
+    cursor: str = "",
+    at: datetime | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
+    as_of_system_time: datetime | None = None,
+    include_history: bool = False,
+    include_superseded: bool = False,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1579,9 +1949,15 @@ def events(
             page_size=page_size,
             q=q,
             status=status,
+            event_type=event_type,
             graph_id=graph_id or current_graph_id(request),
+            cursor=cursor,
+            at=at,
             start_at=start_at,
             end_at=end_at,
+            as_of_system_time=as_of_system_time,
+            include_history=include_history,
+            include_superseded=include_superseded,
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -1601,6 +1977,60 @@ def event(
             event_id=event_id,
             graph_id=current_graph_id(request),
         )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.get("/events/{event_id}/revisions")
+def event_revisions(
+    event_id: str,
+    request: Request,
+    include_snapshots: bool = True,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 50,
+    cursor: str = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return fact_revisions(
+            db,
+            space_id=current_space_id(request),
+            viewer=viewer_from_request(request),
+            target_type="event",
+            target_id=event_id,
+            graph_id=current_graph_id(request),
+            include_snapshots=include_snapshots,
+            page=page,
+            page_size=page_size,
+            cursor=cursor,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.post("/events/{event_id}/replace")
+def replace_event(
+    event_id: str,
+    payload: EventReplacementRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        result = replace_event_identity(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            viewer=viewer_from_request(request),
+            event_id=event_id,
+            payload=payload,
+        )
+        sync_result = _sync_projection_now(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            access_token=_request_access_token(request),
+        )
+        return {**result, "sync": sync_result.__dict__}
     except Exception as error:
         raise _lookup_error(error) from error
 
@@ -1682,15 +2112,10 @@ def review(
             viewer=viewer_from_request(request),
             payload=payload,
         )
-        sync_result = _sync_projection_now(
-            db,
-            space_id=current_space_id(request),
-            graph_id=current_graph_id(request),
-            access_token=_request_access_token(request),
-        )
         return {
             **result,
-            "sync": sync_result.__dict__,
+            "saved": True,
+            "sync": _review_sync_payload(db, request=request),
         }
     except Exception as error:
         raise _lookup_error(error) from error
@@ -1724,12 +2149,11 @@ def batch_review(
                             source_entity_id=item.target_id,
                             candidate_entity_id=item.candidate_id,
                             decision=(
-                                "reject"
-                                if payload.decision == "reject"
-                                else "approve"
+                                "reject" if payload.decision == "reject" else "approve"
                             ),
                             reason=payload.reason,
                         ),
+                        reject_hard_conflict=payload.decision != "reject",
                     )
                 elif item.target_type == "event_alignment":
                     result = decide_event_alignment(
@@ -1740,9 +2164,7 @@ def batch_review(
                         payload=EventAlignmentDecisionRequest(
                             alignment_id=item.target_id,
                             decision=(
-                                "reject"
-                                if payload.decision == "reject"
-                                else "approve"
+                                "reject" if payload.decision == "reject" else "approve"
                             ),
                             reason=payload.reason,
                         ),
@@ -1771,18 +2193,13 @@ def batch_review(
                         "error": str(error),
                     }
                 )
-        sync_result = _sync_projection_now(
-            db,
-            space_id=current_space_id(request),
-            graph_id=current_graph_id(request),
-            access_token=_request_access_token(request),
-        )
         return {
             "processed": len(results),
             "failed": len(errors),
             "errors": errors,
             "results": results,
-            "sync": sync_result.__dict__,
+            "saved": True,
+            "sync": _review_sync_payload(db, request=request),
         }
     except Exception as error:
         raise _lookup_error(error) from error
@@ -2291,9 +2708,7 @@ def rollback_projection(
             "resource_id": version.resource_id,
             "status": version.status,
             "activated_at": (
-                version.activated_at.isoformat()
-                if version.activated_at
-                else None
+                version.activated_at.isoformat() if version.activated_at else None
             ),
         }
     except Exception as error:
@@ -2354,6 +2769,7 @@ async def run_quality_evaluation(
             model_name=selection.model_name,
         )
         evaluation_model_version = selection.model_id
+
     def evaluate():
         return run_evaluation(
             db,
@@ -2367,7 +2783,13 @@ async def run_quality_evaluation(
             ontology_version=payload.ontology_version,
         )
 
-    run = await run_report_task(evaluate)
+    try:
+        run = await run_report_task(evaluate)
+    except RuntimeError as error:
+        raise HTTPException(
+            status_code=400,
+            detail=f"质量评测执行失败：{error}",
+        ) from error
     return {
         "id": run.id,
         "status": run.status,

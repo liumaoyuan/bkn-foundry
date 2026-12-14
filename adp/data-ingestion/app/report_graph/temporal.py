@@ -22,6 +22,8 @@ class TemporalResult:
     processed_at: datetime | None
     valid_from: datetime | None
     valid_to: datetime | None
+    validity_state: str
+    time_precision: str
     granularity: str
     anchor: str
     expression_type: str
@@ -107,7 +109,38 @@ def _result(
 ) -> TemporalResult:
     processed_at = datetime.now(UTC)
     reported_at = _utc(anchor)
-    occurred_at = _utc(end)
+    occurred_at = _utc(start or end)
+    resolved_valid_from = _utc(valid_from or start)
+    resolved_valid_to = _utc(valid_to or end)
+    explicit_closed_range = (
+        expression_type == "absolute_range"
+        and resolved_valid_to is not None
+    )
+    explicit_point = (
+        granularity in {"minute", "second"}
+        and resolved_valid_to is not None
+    )
+    if granularity == "unknown":
+        validity_state = "unknown"
+        time_precision = "unknown"
+    elif granularity in {"minute", "second"}:
+        validity_state = "closed" if explicit_point else "unknown"
+        time_precision = "exact"
+    elif explicit_closed_range:
+        validity_state = "closed"
+        time_precision = "range"
+    elif granularity == "range":
+        validity_state = "unknown"
+        time_precision = "range"
+    elif granularity in {"day", "day_part"}:
+        validity_state = "unknown"
+        time_precision = "approximate"
+    elif granularity == "fuzzy_range":
+        validity_state = "unknown"
+        time_precision = "approximate"
+    else:
+        validity_state = "unknown"
+        time_precision = "approximate"
     return TemporalResult(
         raw_text=raw_text,
         normalized_start=_utc(start),
@@ -118,8 +151,10 @@ def _result(
         observed_at=_utc(observed_at) if observed_at else reported_at,
         reported_at=reported_at,
         processed_at=processed_at,
-        valid_from=_utc(valid_from or start),
-        valid_to=_utc(valid_to or end),
+        valid_from=resolved_valid_from,
+        valid_to=resolved_valid_to,
+        validity_state=validity_state,
+        time_precision=time_precision,
         granularity=granularity,
         anchor="report.issued_at",
         expression_type=expression_type,

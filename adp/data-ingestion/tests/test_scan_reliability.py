@@ -57,25 +57,21 @@ class ScanReliabilityTest(unittest.TestCase):
         self.db.rollback()
         job_ids = list(
             self.db.scalars(
-                select(AutoScanJob.id).where(
-                    AutoScanJob.name.like(f"%{self.suffix}%")
-                )
+                select(AutoScanJob.id).where(AutoScanJob.name.like(f"%{self.suffix}%"))
             )
         )
         if job_ids:
             self.db.query(AutoScanEvent).filter(
                 AutoScanEvent.scan_run_id.in_(
-                    select(AutoScanRun.id).where(
-                        AutoScanRun.job_id.in_(job_ids)
-                    )
+                    select(AutoScanRun.id).where(AutoScanRun.job_id.in_(job_ids))
                 )
             ).delete(synchronize_session=False)
-            self.db.query(AutoScanRun).filter(
-                AutoScanRun.job_id.in_(job_ids)
-            ).delete(synchronize_session=False)
-            self.db.query(AutoScanJob).filter(
-                AutoScanJob.id.in_(job_ids)
-            ).delete(synchronize_session=False)
+            self.db.query(AutoScanRun).filter(AutoScanRun.job_id.in_(job_ids)).delete(
+                synchronize_session=False
+            )
+            self.db.query(AutoScanJob).filter(AutoScanJob.id.in_(job_ids)).delete(
+                synchronize_session=False
+            )
         self.db.query(DataSource).filter(
             DataSource.name.like(f"%{self.suffix}%")
         ).delete(synchronize_session=False)
@@ -93,9 +89,7 @@ class ScanReliabilityTest(unittest.TestCase):
         self.db.commit()
         for run_id in self.runs:
             for stored_path in self.db.execute(
-                select(DatasetRecord.asset_path).where(
-                    DatasetRecord.run_id == run_id
-                )
+                select(DatasetRecord.asset_path).where(DatasetRecord.run_id == run_id)
             ).scalars():
                 if stored_path:
                     storage.delete(stored_path)
@@ -239,10 +233,13 @@ class ScanReliabilityTest(unittest.TestCase):
             dataset.physical_table,
             limit=10,
         )
-        self.assertEqual({record["source_object"] for record in records}, {
-            str((self.root / "a.csv").resolve()),
-            str((self.root / "b.csv").resolve()),
-        })
+        self.assertEqual(
+            {record["source_object"] for record in records},
+            {
+                str((self.root / "a.csv").resolve()),
+                str((self.root / "b.csv").resolve()),
+            },
+        )
         persisted = self.db.get(AutoScanRun, scan_run.id)
         self.assertEqual(persisted.added_count, 2)
         self.assertEqual(
@@ -260,9 +257,7 @@ class ScanReliabilityTest(unittest.TestCase):
         first = scheduler._begin_scan_run(self.db, job, str(self.root))
         assert first is not None
         with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(self.root)]):
-            scheduler._scan_local(
-                self.db, job, source, "default", scan_run=first
-            )
+            scheduler._scan_local(self.db, job, source, "default", scan_run=first)
         scheduler._finish_scan_run(self.db, first)
 
         renamed = self.root / "b.csv"
@@ -270,9 +265,7 @@ class ScanReliabilityTest(unittest.TestCase):
         second = scheduler._begin_scan_run(self.db, job, str(self.root))
         assert second is not None
         with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(self.root)]):
-            scheduler._scan_local(
-                self.db, job, source, "default", scan_run=second
-            )
+            scheduler._scan_local(self.db, job, source, "default", scan_run=second)
         scheduler._finish_scan_run(self.db, second)
         self.db.expire_all()
         event_types = set(
@@ -288,9 +281,7 @@ class ScanReliabilityTest(unittest.TestCase):
         third = scheduler._begin_scan_run(self.db, job, str(self.root))
         assert third is not None
         with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(self.root)]):
-            scheduler._scan_local(
-                self.db, job, source, "default", scan_run=third
-            )
+            scheduler._scan_local(self.db, job, source, "default", scan_run=third)
         self.db.expire_all()
         self.assertGreater(
             count_dedicated_records(
@@ -304,13 +295,9 @@ class ScanReliabilityTest(unittest.TestCase):
         assert fourth is not None
         with (
             patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(self.root)]),
-            patch(
-                "app.auto_scan.mark_source_object_mounts_stale"
-            ) as mark_mounts_stale,
+            patch("app.auto_scan.mark_source_object_mounts_stale") as mark_mounts_stale,
         ):
-            scheduler._scan_local(
-                self.db, job, source, "default", scan_run=fourth
-            )
+            scheduler._scan_local(self.db, job, source, "default", scan_run=fourth)
         mark_mounts_stale.assert_called_once()
         self.db.expire_all()
         self.assertEqual(
@@ -375,14 +362,9 @@ class ScanReliabilityTest(unittest.TestCase):
         AutoScanScheduler._finish_scan_run(self.db, scan_run)
         self.db.expire_all()
 
-        table_dataset_ids = list(
-            (job.scan_state or {}).get("table_dataset_ids") or []
-        )
+        table_dataset_ids = list((job.scan_state or {}).get("table_dataset_ids") or [])
         self.assertEqual(len(table_dataset_ids), 2)
-        derived = [
-            self.db.get(Dataset, dataset_id)
-            for dataset_id in table_dataset_ids
-        ]
+        derived = [self.db.get(Dataset, dataset_id) for dataset_id in table_dataset_ids]
         self.datasets.extend(item for item in derived if item is not None)
         self.assertEqual(
             sorted(item.record_count for item in derived if item),
@@ -393,16 +375,16 @@ class ScanReliabilityTest(unittest.TestCase):
             ["customers", "orders"],
         )
         events = self.db.scalars(
-            select(AutoScanEvent).where(
-                AutoScanEvent.scan_run_id == scan_run.id
-            )
+            select(AutoScanEvent).where(AutoScanEvent.scan_run_id == scan_run.id)
         ).all()
         self.assertEqual(
             sorted(event.item_name for event in events if event.change_type == "added"),
             ["customers", "orders"],
         )
 
-    def test_database_connection_failure_never_runs_deletion_reconciliation(self) -> None:
+    def test_database_connection_failure_never_runs_deletion_reconciliation(
+        self,
+    ) -> None:
         dataset = self._dataset("database-failure")
         source = DataSource(
             name=f"database-failure-source-{self.suffix}",
@@ -563,10 +545,7 @@ class ScanReliabilityTest(unittest.TestCase):
         with patch("app.auto_scan.database_url", return_value=source_url):
             scheduler._scan_database(self.db, job, source, "default")
         derived_ids = list((job.scan_state or {}).get("table_dataset_ids") or [])
-        derived = [
-            self.db.get(Dataset, dataset_id)
-            for dataset_id in derived_ids
-        ]
+        derived = [self.db.get(Dataset, dataset_id) for dataset_id in derived_ids]
         self.datasets.extend(item for item in derived if item is not None)
         orders_dataset = next(
             item for item in derived if item and "orders" in item.name
@@ -593,14 +572,11 @@ class ScanReliabilityTest(unittest.TestCase):
         scheduler._finish_scan_run(self.db, second)
         self.db.expire_all()
         second_events = self.db.scalars(
-            select(AutoScanEvent).where(
-                AutoScanEvent.scan_run_id == second.id
-            )
+            select(AutoScanEvent).where(AutoScanEvent.scan_run_id == second.id)
         ).all()
         self.assertTrue(
             any(
-                event.change_type == "schema_changed"
-                and event.item_name == "customers"
+                event.change_type == "schema_changed" and event.item_name == "customers"
                 for event in second_events
             )
         )
@@ -670,8 +646,7 @@ class ScanReliabilityTest(unittest.TestCase):
         connection = sqlite3.connect(source_path)
         try:
             connection.execute(
-                "INSERT INTO customers VALUES "
-                "(2, 'second', '2026-01-02T00:00:00')"
+                "INSERT INTO customers VALUES (2, 'second', '2026-01-02T00:00:00')"
             )
             connection.commit()
         finally:

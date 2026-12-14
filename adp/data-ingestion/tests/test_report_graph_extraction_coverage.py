@@ -447,9 +447,9 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
         self.assertEqual(parsed.metadata["pages_with_text"], 1)
         self.assertTrue(parsed.metadata["ocr_used"])
         self.assertFalse(parsed.metadata["ocr_required"])
-        self.assertIn(
-            "OCR",
-            " ".join(item["message"] for item in parsed.warnings),
+        self.assertNotIn(
+            "pdf_ocr",
+            {item["code"] for item in parsed.warnings},
         )
 
     def test_pdf_body_honors_page_limit_and_ocr_cache_identity(self) -> None:

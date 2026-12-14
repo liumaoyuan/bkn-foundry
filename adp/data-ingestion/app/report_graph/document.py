@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -19,9 +20,29 @@ from ..document_extraction import _pdf_tables, table_to_markdown
 from ..file_inspector import decode_text
 from ..pdf_ocr import ocr_pdf_pages
 
-REPORT_PARSER_VERSION = "report-parser-v3"
-SUPPORTED_SUFFIXES = {".txt", ".md", ".docx", ".pdf"}
+REPORT_PARSER_VERSION = "report-parser-v11"
+SUPPORTED_SUFFIXES = {
+    ".txt",
+    ".md",
+    ".docx",
+    ".pdf",
+    ".csv",
+    ".xlsx",
+    ".xlsm",
+    ".zip",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".bmp",
+    ".tif",
+    ".tiff",
+}
 MAX_PARAGRAPH_TITLE_CHARS = 120
+MAX_REPORT_CHUNKS = max(
+    1,
+    min(10_000, int(os.getenv("REPORT_GRAPH_MAX_CHUNKS", "2000"))),
+)
 
 
 class ReportParseError(ValueError):
@@ -90,6 +111,7 @@ class ParsedDocument:
     blocks: list[TextBlock]
     metadata: dict[str, Any] = field(default_factory=dict)
     warnings: list[dict[str, Any]] = field(default_factory=list)
+    deterministic_records: list[Any] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -341,9 +363,7 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
                     ocr_text
                 )
                 if normalization_changes:
-                    normalizations = list(
-                        ocr_metadata.get("normalizations") or []
-                    )
+                    normalizations = list(ocr_metadata.get("normalizations") or [])
                     normalizations.extend(normalization_changes)
                     ocr_metadata["normalizations"] = normalizations
                 pages_with_text += 1
@@ -356,24 +376,12 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
                     paragraph=paragraph,
                     kind="ocr",
                 )
-            if ocr_metadata.get("recognized_pages"):
-                ocr_warnings.append(
-                    "PDF 无文本层页面已通过 OCR 识别："
-                    + "、".join(
-                        str(page)
-                        for page in ocr_metadata["recognized_pages"]
-                    )
-                    + "。"
-                )
-            elif not ocr_warnings:
+            if not ocr_metadata.get("recognized_pages") and not ocr_warnings:
                 ocr_warnings.append("PDF OCR 未识别出可用文本。")
         # OCR failures are reported as warnings and do not hide table/text data.
         except Exception as error:  # noqa: BLE001
             ocr_warnings = [
-                (
-                    "PDF 无文本层页面 OCR 失败："
-                    f"{type(error).__name__}: {error}"
-                )
+                (f"PDF 无文本层页面 OCR 失败：{type(error).__name__}: {error}")
             ]
         warnings.extend({"code": "pdf_ocr", "message": item} for item in ocr_warnings)
     text = "".join(parts)
@@ -438,8 +446,59 @@ def parse_report_file(filename: str, content: bytes) -> ParsedDocument:
     if suffix not in SUPPORTED_SUFFIXES:
         raise ReportParseError(
             "UNSUPPORTED_REPORT_TYPE",
-            "报文首期仅支持 TXT、MD、DOCX、PDF。",
+            "仅支持 TXT、MD、DOCX、PDF、CSV、Excel、ZIP 和带标注图片。",
         )
+    if suffix in {
+        ".csv",
+        ".xlsx",
+        ".xlsm",
+        ".zip",
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+        ".bmp",
+        ".tif",
+        ".tiff",
+    }:
+        try:
+            from .deterministic import (
+                IMAGE_SUFFIXES,
+                parse_annotated_image,
+                parse_homogeneous_report_zip,
+                parse_shooting_bulletin_csv,
+                parse_shooting_bulletin_xlsx,
+            )
+
+            if suffix == ".csv":
+                deterministic = parse_shooting_bulletin_csv(filename, content)
+            elif suffix in {".xlsx", ".xlsm"}:
+                deterministic = parse_shooting_bulletin_xlsx(filename, content)
+            elif suffix == ".zip":
+                deterministic = parse_homogeneous_report_zip(filename, content)
+            elif suffix in IMAGE_SUFFIXES:
+                deterministic = parse_annotated_image(filename, content)
+            else:
+                raise ReportParseError(
+                    "UNSUPPORTED_REPORT_TYPE",
+                    "不支持的确定性输入类型。",
+                )
+            return ParsedDocument(
+                text=deterministic.text,
+                media_type=deterministic.media_type,
+                page_count=deterministic.page_count,
+                blocks=deterministic.blocks,
+                metadata=deterministic.metadata,
+                warnings=deterministic.warnings,
+                deterministic_records=deterministic.records,
+            )
+        except ReportParseError:
+            raise
+        except Exception as error:
+            raise ReportParseError(
+                "DETERMINISTIC_PARSE_FAILED",
+                f"确定性解析失败：{type(error).__name__}: {error}",
+            ) from error
     if suffix == ".pdf" or content.startswith(b"%PDF"):
         parsed = _parse_pdf(content)
     elif suffix == ".docx":
@@ -496,6 +555,7 @@ def segment_document(
     *,
     max_chars: int = 1800,
     overlap_chars: int = 180,
+    max_chunks: int = MAX_REPORT_CHUNKS,
 ) -> list[ReportChunkData]:
     if max_chars < 200:
         raise ValueError("max_chars must be at least 200")
@@ -505,10 +565,11 @@ def segment_document(
         return []
 
     chunks: list[ReportChunkData] = []
+    max_chunks = max(1, min(10_000, max_chunks))
     blocks = parsed.blocks
     index = 0
     cursor = blocks[0].start if blocks else 0
-    while cursor < len(text):
+    while cursor < len(text) and index < max_chunks:
         hard_end = min(len(text), cursor + max_chars)
         if hard_end < len(text):
             best = max(
@@ -559,6 +620,10 @@ def segment_document(
             )
             index += 1
         if hard_end >= len(text):
+            cursor = hard_end
             break
         cursor = max(cursor + 1, hard_end - overlap_chars)
+    if cursor < len(text) and chunks:
+        chunks[-1].metadata["document_truncated"] = True
+        chunks[-1].metadata["max_chunks"] = max_chunks
     return chunks

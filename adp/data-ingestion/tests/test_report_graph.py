@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -22,11 +24,16 @@ from sqlalchemy.orm import sessionmaker
 from starlette.testclient import TestClient
 
 from app.database import get_db
+from app.data_asset_batch_service import create_no_agent_report_run
 from app.models import Base
 from app.models import utc_now
 from app.report_graph import models as _report_graph_models  # noqa: F401
 from app.report_graph.alignment import align_entity, align_event
-from app.report_graph.document import ParsedDocument, parse_report_file, segment_document
+from app.report_graph.document import (
+    ParsedDocument,
+    parse_report_file,
+    segment_document,
+)
 from app.report_graph.evaluation import run_evaluation
 from app.report_graph.extractor import (
     ExtractionBundle,
@@ -56,6 +63,7 @@ from app.report_graph.models import (
     EntityResolutionCandidate,
     EntityResolutionDecision,
     Evidence,
+    EventAlignment,
     ExtractionRun,
     GraphDeadLetter,
     GraphOutbox,
@@ -64,6 +72,7 @@ from app.report_graph.models import (
     HardCase,
     RelationMention,
     Report,
+    ReportAcl,
     ReportChunk,
     ReportEvent,
     ReportVersion,
@@ -72,18 +81,32 @@ from app.report_graph.models import (
 from app.report_graph.repository import (
     decide_review,
     decide_entity_alignment,
+    decide_event_alignment,
+    delete_report,
+    event_detail,
     graph_overview,
     list_assertions,
     list_entity_alignments,
     list_entities,
+    list_event_alignments,
     list_events,
+    list_reports,
     purge_orphan_graph_records,
+    report_detail,
+    report_events_page,
     subgraph,
     timeline,
 )
-from app.report_graph.router import _adapter, _report_extraction_guard, router
+from app.report_graph.revisions import record_fact_revision
+from app.report_graph.router import (
+    _adapter,
+    _parse_datetime,
+    _report_extraction_guard,
+    router,
+)
 from app.report_graph.schemas import (
     EntityAlignmentDecisionRequest,
+    EventAlignmentDecisionRequest,
     ReportIngestOptions,
     ReviewRequest,
 )
@@ -97,6 +120,7 @@ from app.report_graph.service import (
 from app.report_graph.service import (
     _find_legacy_published_assertion,
     _refresh_fact_conflict_counts,
+    repair_informational_report_statuses,
 )
 from app.report_graph.temporal import parse_temporal_expression
 from app.storage import storage
@@ -161,6 +185,8 @@ class ReportGraphTest(unittest.TestCase):
         content: bytes = SAMPLE_TEXT,
         title: str = "东海方向情况通报",
         graph_id: str = "default",
+        filename: str = "report.txt",
+        document_key: str = "",
     ):
         def save_bytes(_kind, _run_id, _filename, content):
             uri = f"memory://{len(self.storage_values) + 1}"
@@ -178,11 +204,12 @@ class ReportGraphTest(unittest.TestCase):
             created = create_report_run(
                 self.db,
                 space_id=SPACE_ID,
-                filename="report.txt",
+                filename=filename,
                 content=content,
                 options=ReportIngestOptions(
                     title=title,
                     graph_id=graph_id,
+                    document_key=document_key,
                     report_type="intelligence",
                     issuer="东海舰队",
                     issued_at=ANCHOR,
@@ -210,6 +237,201 @@ class ReportGraphTest(unittest.TestCase):
                 parsed.text[chunk.char_start : chunk.char_end],
             )
             self.assertEqual(len(chunk.text_hash), 64)
+            self.assertFalse(chunk.metadata.get("document_truncated", False))
+
+    def test_deterministic_shooting_bulletin_builds_entities_relations_and_event(
+        self,
+    ) -> None:
+        content = (
+            "Announce,AnnounceNo,Unit,Date,Start,End,Coords,Height,Url\n"
+            "实弹射击,R-18,海军司令部,2026-12-05,000000,090000,"
+            '"[[119.2,22.8],[119.3,22.8],[119.3,22.7],[119.2,22.7],'
+            '[119.2,22.8]]",25000呎,https://example.test/notice\n'
+        ).encode("utf-8-sig")
+
+        result = self.ingest(
+            content=content,
+            title="射击公告",
+            filename="shooting.csv",
+        )
+
+        self.assertIn(result.run.status, {"success", "success_with_warnings"})
+        self.assertGreaterEqual(result.counts.get("events", 0), 1)
+        self.assertGreaterEqual(result.counts.get("relations", 0), 2)
+        names = {
+            item.canonical_name
+            for item in self.db.scalars(
+                select(Entity).where(Entity.space_id == SPACE_ID)
+            ).all()
+        }
+        self.assertTrue(
+            {"海军司令部", "R-18限制区", "实弹射击"} <= names,
+            f"status={result.run.status} counts={result.counts} names={sorted(names)} "
+            f"warnings={result.run.warnings}",
+        )
+        event = self.db.scalar(
+            select(ReportEvent).where(ReportEvent.title.contains("R-18"))
+        )
+        assert event is not None
+        self.assertEqual(event.event_type, "实弹射击")
+        self.assertIsNotNone(event.location_entity_id)
+        self.assertTrue(event.participant_entity_ids)
+        assertions = self.db.scalars(
+            select(Assertion).where(Assertion.space_id == SPACE_ID)
+        ).all()
+        self.assertEqual(len(assertions), 2)
+        self.assertTrue(all(item.event_id == event.id for item in assertions))
+
+    def test_event_without_valid_entity_still_persists_for_review(self) -> None:
+        content = "2026年12月5日，在某责任区进行联合演练。".encode("utf-8")
+
+        result = self.ingest(
+            content=content,
+            title="泛化地点事件",
+            filename="generic-event.txt",
+        )
+
+        self.assertIn(result.run.status, {"success", "success_with_warnings"})
+        event = self.db.scalar(
+            select(ReportEvent).where(
+                ReportEvent.title.contains("联合演练"),
+                ReportEvent.deleted_at.is_(None),
+            )
+        )
+        assert event is not None
+        self.assertEqual(event.status, "review")
+        self.assertEqual(event.review_status, "pending")
+        self.assertFalse(event.participant_entity_ids)
+        self.assertIsNone(event.location_entity_id)
+
+    def test_naive_report_time_uses_declared_timezone(self) -> None:
+        parsed = _parse_datetime(
+            "2026-10-20T18:10:00",
+            "issued_at",
+            timezone="Asia/Shanghai",
+        )
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.isoformat(), "2026-10-20T10:10:00+00:00")
+
+    def test_repairs_a_chunk_limit_warning_when_chunk_count_is_below_limit(
+        self,
+    ) -> None:
+        report = Report(
+            id="spurious-chunk-report",
+            space_id=SPACE_ID,
+            graph_id="default",
+            current_version_id="spurious-chunk-version",
+            title="短报文",
+            parse_status="warning",
+            owner_subject=VIEWER.subject,
+        )
+        self.db.add(report)
+        version = ReportVersion(
+            id="spurious-chunk-version",
+            report_id=report.id,
+            version_number=1,
+            original_name="short.txt",
+            file_fingerprint="spurious-chunk-fingerprint",
+        )
+        self.db.add(version)
+        run = ExtractionRun(
+            id="spurious-chunk-run",
+            space_id=SPACE_ID,
+            report_id=report.id,
+            report_version_id=version.id,
+            dedupe_key="spurious-chunk-dedupe",
+            status="success_with_warnings",
+            stage_status={
+                "segment": {
+                    "status": "success",
+                    "chunk_count": 1,
+                    "max_chunks": 2000,
+                    "truncated": True,
+                    "warnings": [{"code": "chunk_limit", "message": "误报"}],
+                }
+            },
+            warnings=[
+                {"code": "facts_require_review", "message": "待审核"},
+                {"code": "chunk_limit", "message": "误报"},
+            ],
+        )
+        self.db.add(run)
+        self.db.flush()
+        self.db.add(
+            ReportChunk(
+                id="spurious-chunk",
+                space_id=SPACE_ID,
+                report_id=report.id,
+                report_version_id=version.id,
+                extraction_run_id=run.id,
+                chunk_index=0,
+                char_start=0,
+                char_end=1613,
+                text="短报文",
+                text_hash=sha256(b"short").hexdigest(),
+                chunk_metadata={
+                    "document_truncated": True,
+                    "max_chunks": 2000,
+                },
+            )
+        )
+        self.db.commit()
+
+        self.assertGreaterEqual(repair_informational_report_statuses(self.db), 1)
+        self.db.refresh(run)
+        self.assertEqual(run.status, "success")
+        self.assertNotIn("chunk_limit", {item["code"] for item in run.warnings})
+        self.assertFalse(run.stage_status["segment"]["truncated"])
+        self.assertEqual(run.stage_status["segment"]["warnings"], [])
+
+    def test_repairs_historical_successful_ocr_notice(self) -> None:
+        report = Report(
+            id="ocr-success-report",
+            space_id=SPACE_ID,
+            graph_id="default",
+            current_version_id="ocr-success-version",
+            title="扫描报文",
+            parse_status="warning",
+            owner_subject=VIEWER.subject,
+        )
+        self.db.add(report)
+        version = ReportVersion(
+            id="ocr-success-version",
+            report_id=report.id,
+            version_number=1,
+            original_name="scan.pdf",
+            file_fingerprint="ocr-success-fingerprint",
+            parse_warnings=[
+                {
+                    "code": "pdf_ocr",
+                    "message": "PDF 无文本层页面已通过 OCR 识别：1。",
+                }
+            ],
+        )
+        self.db.add(version)
+        notice = {
+            "code": "pdf_ocr",
+            "message": "PDF 无文本层页面已通过 OCR 识别：1。",
+        }
+        run = ExtractionRun(
+            id="ocr-success-run",
+            space_id=SPACE_ID,
+            report_id=report.id,
+            report_version_id=version.id,
+            dedupe_key="ocr-success-dedupe",
+            status="success_with_warnings",
+            stage_status={"validate": {"status": "success", "warnings": [notice]}},
+            warnings=[notice],
+        )
+        self.db.add(run)
+        self.db.commit()
+
+        self.assertGreaterEqual(repair_informational_report_statuses(self.db), 1)
+        self.db.refresh(run)
+        self.assertEqual(run.status, "success")
+        self.assertEqual(run.warnings, [])
+        self.assertEqual(run.stage_status["validate"]["warnings"], [])
+        self.assertEqual(version.parse_warnings, [])
 
     def test_scanned_pdf_without_ocr_text_reports_ocr_required(self) -> None:
         values: dict[str, bytes] = {}
@@ -341,6 +563,63 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(repaired["events"][0]["relation_ids"], ["r1"])
         self.assertEqual(repaired["events"][0]["participant_mention_ids"], ["m1"])
 
+    def test_model_payload_repair_reanchors_mismatched_quote_to_surface(self) -> None:
+        text = "2025-12-16 A-3101 位于苏澳南侧仓库码头，执行近岸警戒。"
+        payload = {
+            "mentions": [
+                {
+                    "mention_id": "m1",
+                    "surface": "A-3101",
+                    "candidate_type": "Equipment",
+                    "candidate_types": ["Equipment"],
+                    "attributes": {},
+                    "evidence": {
+                        "quote": "苏澳南侧仓库码头",
+                        "char_start": text.index("苏澳"),
+                        "char_end": text.index("苏澳") + len("苏澳南侧仓库码头"),
+                    },
+                    "confidence": 0.9,
+                }
+            ],
+            "relations": [],
+            "events": [],
+        }
+
+        repaired = _repair_model_payload(payload, text)
+
+        self.assertEqual([item["mention_id"] for item in repaired["mentions"]], ["m1"])
+        evidence = repaired["mentions"][0]["evidence"]
+        self.assertIn("A-3101", evidence["quote"])
+        self.assertEqual(
+            text[evidence["char_start"] : evidence["char_end"]],
+            evidence["quote"],
+        )
+
+    def test_model_payload_repair_drops_unlocatable_surface(self) -> None:
+        payload = {
+            "mentions": [
+                {
+                    "mention_id": "m1",
+                    "surface": "不存在的舰名",
+                    "candidate_type": "Equipment",
+                    "candidate_types": ["Equipment"],
+                    "attributes": {},
+                    "evidence": {
+                        "quote": "A-3101",
+                        "char_start": 0,
+                        "char_end": 6,
+                    },
+                    "confidence": 0.9,
+                }
+            ],
+            "relations": [],
+            "events": [],
+        }
+
+        repaired = _repair_model_payload(payload, "A-3101 位于码头。")
+
+        self.assertEqual(repaired["mentions"], [])
+
     def test_non_canonical_entities_are_filtered_before_persistence(self) -> None:
         evidence = ExtractionEvidence(
             quote="海锋一号",
@@ -428,7 +707,7 @@ class ReportGraphTest(unittest.TestCase):
                     credibility=0.9,
                     certainty=0.9,
                 )
-            ]
+            ],
         )
 
         filtered, dropped = _canonicalize_bundle(bundle)
@@ -489,6 +768,103 @@ class ReportGraphTest(unittest.TestCase):
 
         self.assertEqual(len(bundle.events), 1)
         self.assertTrue(bundle.events[0].evidence.quote)
+
+    def test_generic_model_mentions_are_filtered_before_validation(self) -> None:
+        text = (
+            "台湾海军通常围绕海域掌握开展工作，用于检查系统。"
+            "台湾海军在责任区活动，协同单位参与。"
+        )
+
+        def mention(
+            mention_id: str,
+            surface: str,
+            candidate_type: str,
+        ) -> dict:
+            start = text.index(surface)
+            return {
+                "mention_id": mention_id,
+                "surface": surface,
+                "candidate_type": candidate_type,
+                "candidate_types": [candidate_type],
+                "attributes": {},
+                "evidence": {
+                    "quote": surface,
+                    "char_start": start,
+                    "char_end": start + len(surface),
+                },
+                "confidence": 0.78,
+            }
+
+        repaired = _repair_model_payload(
+            {
+                "mentions": [
+                    mention("m1", "台湾海军", "Organization"),
+                    mention("m2", "台湾海军通常围绕海域", "Location"),
+                    mention("m3", "用于检查系统", "Equipment"),
+                    mention("m4", "责任区", "Location"),
+                    mention("m5", "协同单位", "Organization"),
+                ],
+                "relations": [],
+                "events": [],
+            },
+            text,
+        )
+
+        self.assertEqual(
+            [item["mention_id"] for item in repaired["mentions"]],
+            ["m1"],
+        )
+
+    def test_generic_rule_fallback_mentions_are_filtered(self) -> None:
+        text = (
+            "台湾海军通常围绕海域掌握开展工作，用于检查系统。"
+            "台湾海军在责任区活动，协同单位参与。"
+            "测试海域甲和测试港区丙属于测试海域和测试港区。"
+        )
+
+        def mention(
+            mention_id: str,
+            surface: str,
+            candidate_type: str,
+        ) -> ExtractionMention:
+            start = text.index(surface)
+            return ExtractionMention(
+                mention_id=mention_id,
+                surface=surface,
+                candidate_type=candidate_type,
+                candidate_types=(candidate_type,),
+                attributes={},
+                evidence=ExtractionEvidence(
+                    quote=surface,
+                    char_start=start,
+                    char_end=start + len(surface),
+                    page_number=1,
+                    paragraph_number=1,
+                ),
+                confidence=0.78,
+            )
+
+        canonical, dropped = _canonicalize_bundle(
+            ExtractionBundle(
+                mentions=[
+                    mention("m1", "台湾海军", "Organization"),
+                    mention("m2", "台湾海军通常围绕海域", "Location"),
+                    mention("m3", "用于检查系统", "Equipment"),
+                    mention("m4", "责任区", "Location"),
+                    mention("m5", "协同单位", "Organization"),
+                    mention("m6", "测试海域甲", "Location"),
+                    mention("m7", "测试港区丙", "Facility"),
+                    mention("m8", "测试海域", "Location"),
+                    mention("m9", "测试港区", "Facility"),
+                ]
+            )
+        )
+
+        self.assertEqual(
+            [item.mention_id for item in canonical.mentions],
+            ["m1", "m6", "m7"],
+        )
+        self.assertEqual(dropped, 6)
 
     def test_extraction_guard_serializes_same_graph_runs(self) -> None:
         result = self.ingest()
@@ -674,6 +1050,7 @@ class ReportGraphTest(unittest.TestCase):
         second = self.ingest(
             content=SAMPLE_TEXT + "另有补给舰向东南方向移动。".encode("utf-8"),
             title="东海方向续报",
+            filename="independent-report.txt",
         )
         app = FastAPI()
 
@@ -850,11 +1227,7 @@ class ReportGraphTest(unittest.TestCase):
         returned_ids = {item["id"] for item in response.json()["entries"]}
         self.assertEqual(
             returned_ids,
-            {
-                item.id
-                for item in first_entities
-                if item.review_status == "approved"
-            },
+            {item.id for item in first_entities if item.review_status == "approved"},
         )
 
     def test_graph_overview_returns_all_facts_in_the_selected_library(self) -> None:
@@ -986,11 +1359,7 @@ class ReportGraphTest(unittest.TestCase):
         self.assertTrue(first_page["has_next"])
         self.assertEqual(len(pages), first_page["total_pages"])
         self.assertFalse(pages[-1]["has_next"])
-        seed_node_ids = [
-            node_id
-            for page in pages
-            for node_id in page["seed_node_ids"]
-        ]
+        seed_node_ids = [node_id for page in pages for node_id in page["seed_node_ids"]]
         self.assertEqual(len(seed_node_ids), len(set(seed_node_ids)))
         self.assertEqual(
             len(seed_node_ids),
@@ -1001,9 +1370,7 @@ class ReportGraphTest(unittest.TestCase):
             self.assertEqual(len(node_ids), len(page["nodes"]))
             for edge in page["edges"]:
                 self.assertIn(edge["source"], node_ids)
-                self.assertTrue(
-                    not edge["target"] or edge["target"] in node_ids
-                )
+                self.assertTrue(not edge["target"] or edge["target"] in node_ids)
 
     def test_evidence_graph_pages_expand_context_around_semantic_seeds(self) -> None:
         self.ingest()
@@ -1019,9 +1386,7 @@ class ReportGraphTest(unittest.TestCase):
             include_unreviewed=True,
         )
         semantic_ids = {
-            node["id"]
-            for node in full["nodes"]
-            if node["kind"] in {"entity", "event"}
+            node["id"] for node in full["nodes"] if node["kind"] in {"entity", "event"}
         }
         first_page = graph_overview(
             self.db,
@@ -1051,11 +1416,7 @@ class ReportGraphTest(unittest.TestCase):
 
         self.assertEqual(first_page["total_nodes"], len(semantic_ids))
         self.assertEqual(
-            {
-                node_id
-                for page in pages
-                for node_id in page["seed_node_ids"]
-            },
+            {node_id for page in pages for node_id in page["seed_node_ids"]},
             semantic_ids,
         )
         for page in pages:
@@ -1069,9 +1430,7 @@ class ReportGraphTest(unittest.TestCase):
             )
             for edge in page["edges"]:
                 self.assertIn(edge["source"], node_ids)
-                self.assertTrue(
-                    not edge["target"] or edge["target"] in node_ids
-                )
+                self.assertTrue(not edge["target"] or edge["target"] in node_ids)
 
     def test_graph_overview_omits_non_canonical_and_generic_entities(self) -> None:
         self.ingest()
@@ -1237,18 +1596,14 @@ class ReportGraphTest(unittest.TestCase):
             len(three_hop_graph.json()["nodes"]),
             len(canonical_graph.json()["nodes"]),
         )
-        entity_detail = client.get(
-            f"/api/report-graph/entities/{entity.id}"
-        ).json()
+        entity_detail = client.get(f"/api/report-graph/entities/{entity.id}").json()
         self.assertTrue(
             all(isinstance(alias, str) for alias in entity_detail["aliases"])
         )
         self.assertIn("alias_records", entity_detail)
         self.assertIn("attribute_evidence", entity_detail)
         self.assertTrue(entity_detail["mentions"])
-        self.assertTrue(
-            all(item["report_title"] for item in entity_detail["mentions"])
-        )
+        self.assertTrue(all(item["report_title"] for item in entity_detail["mentions"]))
         self.assertTrue(
             all(
                 item["extraction_run_id"] == result.run.id
@@ -1435,9 +1790,7 @@ class ReportGraphTest(unittest.TestCase):
         )
 
         self.assertGreater(result["total"], 0)
-        self.assertTrue(
-            all(item["start"] is not None for item in result["entries"])
-        )
+        self.assertTrue(all(item["start"] is not None for item in result["entries"]))
         self.assertTrue(
             all(
                 item["status"] in {"published", "approved"}
@@ -1445,7 +1798,9 @@ class ReportGraphTest(unittest.TestCase):
             )
         )
 
-    def test_event_reextraction_enriches_legacy_approved_event(self) -> None:
+    def test_event_reextraction_requires_review_before_enriching_legacy_event(
+        self,
+    ) -> None:
         legacy = ReportEvent(
             space_id=SPACE_ID,
             graph_id="default",
@@ -1475,10 +1830,55 @@ class ReportGraphTest(unittest.TestCase):
             confidence=0.8,
         )
 
+        self.assertFalse(result.merged)
+        self.assertIsNotNone(result.alignment)
+        self.assertEqual(result.alignment.target_event_id, legacy.id)
+        self.assertEqual(result.alignment.review_status, "pending")
+        self.assertEqual(result.event.review_status, "pending")
+        self.assertIn("自动阈值 0.950", result.rationale)
+        self.assertIsNone(legacy.time_start)
+
+    def test_event_alignment_auto_merge_requires_all_safe_conditions(self) -> None:
+        self.ingest()
+        evidence = self.db.scalar(select(Evidence).limit(1))
+        self.assertIsNotNone(evidence)
+        location_id = self.db.scalar(select(Entity.id).limit(1))
+        self.assertIsNotNone(location_id)
+        target = ReportEvent(
+            space_id=SPACE_ID,
+            graph_id="default",
+            event_type="exercise",
+            title="联合演训",
+            time_start=ANCHOR,
+            time_end=ANCHOR + timedelta(hours=1),
+            location_entity_id=location_id,
+            participant_entity_ids=["event-safe-entity"],
+            status="active",
+            review_status="approved",
+            confidence=0.99,
+        )
+        self.db.add(target)
+        self.db.commit()
+
+        result = align_event(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="default",
+            event_type="exercise",
+            title="联合演训",
+            time_start=ANCHOR,
+            time_end=ANCHOR + timedelta(hours=1),
+            location_entity_id=location_id,
+            participant_entity_ids=["event-safe-entity"],
+            evidence_id=evidence.id,
+            confidence=0.99,
+        )
+
         self.assertTrue(result.merged)
-        self.assertEqual(result.event.id, legacy.id)
-        self.assertEqual(result.event.review_status, "approved")
-        self.assertEqual(result.event.time_start, ANCHOR)
+        self.assertEqual(result.event.id, target.id)
+        self.assertIsNotNone(result.alignment)
+        self.assertEqual(result.alignment.review_status, "approved")
+        self.assertIn("自动阈值 0.950", result.rationale)
 
     def test_reextraction_finds_legacy_published_fact_without_assertion_key(
         self,
@@ -2046,6 +2446,561 @@ class ReportGraphTest(unittest.TestCase):
             "published",
         )
 
+    def test_review_remains_saved_when_projection_sync_fails(self) -> None:
+        self.ingest()
+        assertion = self.db.scalar(
+            select(Assertion).where(Assertion.status == "review").limit(1)
+        ) or self.db.scalar(select(Assertion).limit(1))
+        self.assertIsNotNone(assertion)
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=False,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        with patch(
+            "app.report_graph.router._sync_projection_now",
+            side_effect=RuntimeError("projection unavailable"),
+        ):
+            response = TestClient(app).post(
+                "/api/report-graph/reviews",
+                json={
+                    "target_type": "assertion",
+                    "target_id": assertion.id,
+                    "decision": "publish",
+                    "reason": "同步失败仍应保存审核",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertTrue(body["saved"])
+        self.assertIn("projection unavailable", body["sync"]["error"])
+        self.db.expire_all()
+        self.assertEqual(
+            self.db.get(Assertion, assertion.id).status,
+            "published",
+        )
+
+    def test_batch_review_accepts_event_without_relations(self) -> None:
+        created = self.ingest()
+        assertion = self.db.scalar(
+            select(Assertion).where(
+                Assertion.report_version_id == created.run.report_version_id
+            )
+        )
+        self.assertIsNotNone(assertion)
+        participant = self.db.get(Entity, assertion.subject_entity_id)
+        self.assertIsNotNone(participant)
+        event = ReportEvent(
+            space_id=SPACE_ID,
+            graph_id="default",
+            event_type="行动事件",
+            title="批量审核独立事件",
+            participant_entity_ids=[participant.id],
+            status="candidate",
+            review_status="pending",
+            confidence=0.8,
+        )
+        self.db.add(event)
+        self.db.commit()
+
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=False,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        with patch(
+            "app.report_graph.router._sync_projection_now",
+            return_value=SimpleNamespace(
+                processed=1,
+                succeeded=1,
+                skipped=0,
+                failed=0,
+                dead_lettered=0,
+            ),
+        ):
+            response = TestClient(app).post(
+                "/api/report-graph/reviews/batch",
+                json={
+                    "items": [
+                        {
+                            "target_type": "event",
+                            "target_id": event.id,
+                        }
+                    ],
+                    "decision": "approve",
+                    "reason": "独立事件批量确认",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["processed"], 1)
+        self.assertEqual(response.json()["failed"], 0)
+        self.db.refresh(event)
+        self.assertEqual(event.review_status, "approved")
+        approved_version = event.version
+        repeated = decide_review(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            payload=ReviewRequest(
+                target_type="event",
+                target_id=event.id,
+                decision="approve",
+                reason="重复提交应幂等",
+            ),
+        )
+        self.assertTrue(repeated["idempotent"])
+        self.db.refresh(event)
+        self.assertEqual(event.version, approved_version)
+
+    def test_deleting_report_keeps_independent_event_from_another_report(self) -> None:
+        first = self.ingest(
+            title="第一份报文",
+        )
+        second = self.ingest(
+            content=SAMPLE_TEXT + "第二份报文补充。".encode("utf-8"),
+            title="第二份报文",
+            filename="independent-event-report.txt",
+        )
+        first_assertion = self.db.scalar(
+            select(Assertion).where(
+                Assertion.report_version_id == first.run.report_version_id
+            )
+        )
+        second_assertion = self.db.scalar(
+            select(Assertion).where(
+                Assertion.report_version_id == second.run.report_version_id
+            )
+        )
+        assert first_assertion is not None
+        assert second_assertion is not None
+        first_event = ReportEvent(
+            space_id=SPACE_ID,
+            graph_id="default",
+            event_type="独立事件",
+            title="只属于第一份报文的事件",
+            participant_entity_ids=[first_assertion.subject_entity_id],
+            status="candidate",
+            review_status="pending",
+        )
+        second_event = ReportEvent(
+            space_id=SPACE_ID,
+            graph_id="default",
+            event_type="独立事件",
+            title="只属于第二份报文的事件",
+            participant_entity_ids=[second_assertion.subject_entity_id],
+            status="candidate",
+            review_status="pending",
+        )
+        self.db.add_all([first_event, second_event])
+        self.db.flush()
+        record_fact_revision(
+            self.db,
+            target=first_event,
+            change_type="initial",
+            report_version_id=first.run.report_version_id,
+            initial=True,
+        )
+        record_fact_revision(
+            self.db,
+            target=second_event,
+            change_type="initial",
+            report_version_id=second.run.report_version_id,
+            initial=True,
+        )
+        self.db.commit()
+
+        delete_report(
+            self.db,
+            space_id=SPACE_ID,
+            report_id=first.report.id,
+            viewer=VIEWER,
+        )
+        self.db.expire_all()
+
+        self.assertIsNone(self.db.get(ReportEvent, first_event.id))
+        retained = self.db.get(ReportEvent, second_event.id)
+        self.assertIsNotNone(retained)
+        self.assertEqual(retained.title, "只属于第二份报文的事件")
+
+    def test_running_report_cannot_be_deleted(self) -> None:
+        created = self.ingest()
+        created.run.status = "running"
+        self.db.commit()
+
+        with self.assertRaisesRegex(ValueError, "运行中的报文不能删除"):
+            delete_report(
+                self.db,
+                space_id=SPACE_ID,
+                report_id=created.report.id,
+                viewer=VIEWER,
+            )
+
+        self.db.expire_all()
+        self.assertIsNotNone(self.db.get(Report, created.report.id))
+
+    def test_hidden_report_independent_event_is_not_listed_or_readable(self) -> None:
+        visible_report = Report(
+            id="visible-report",
+            space_id=SPACE_ID,
+            graph_id="default",
+            current_version_id="visible-version",
+            title="可见报文",
+            parse_status="success",
+            owner_subject="report-owner",
+        )
+        hidden_report = Report(
+            id="hidden-report",
+            space_id=SPACE_ID,
+            graph_id="default",
+            current_version_id="hidden-version",
+            title="隐藏报文",
+            parse_status="success",
+            owner_subject="report-owner",
+        )
+        self.db.add_all([visible_report, hidden_report])
+        self.db.flush()
+        visible_version = ReportVersion(
+            id="visible-version",
+            report_id=visible_report.id,
+            version_number=1,
+            original_name="visible.txt",
+            file_fingerprint="visible-fingerprint",
+        )
+        hidden_version = ReportVersion(
+            id="hidden-version",
+            report_id=hidden_report.id,
+            version_number=1,
+            original_name="hidden.txt",
+            file_fingerprint="hidden-fingerprint",
+        )
+        self.db.add_all([visible_version, hidden_version])
+        self.db.flush()
+        visible_report.current_version_id = visible_version.id
+        hidden_report.current_version_id = hidden_version.id
+        visible_event = ReportEvent(
+            id="visible-event",
+            space_id=SPACE_ID,
+            graph_id="default",
+            event_type="独立事件",
+            title="可见独立事件",
+            status="candidate",
+            review_status="pending",
+        )
+        hidden_event = ReportEvent(
+            id="hidden-event",
+            space_id=SPACE_ID,
+            graph_id="default",
+            event_type="独立事件",
+            title="隐藏独立事件",
+            status="candidate",
+            review_status="pending",
+        )
+        self.db.add_all([visible_event, hidden_event])
+        self.db.flush()
+        record_fact_revision(
+            self.db,
+            target=visible_event,
+            change_type="initial",
+            report_version_id=visible_version.id,
+            initial=True,
+        )
+        record_fact_revision(
+            self.db,
+            target=hidden_event,
+            change_type="initial",
+            report_version_id=hidden_version.id,
+            initial=True,
+        )
+        self.db.add_all(
+            [
+                ReportAcl(
+                    space_id=SPACE_ID,
+                    report_id=visible_report.id,
+                    subject=VIEWER.subject,
+                    can_view=True,
+                    can_review=False,
+                    can_export=False,
+                ),
+                ReportAcl(
+                    space_id=SPACE_ID,
+                    report_id=hidden_report.id,
+                    subject=VIEWER.subject,
+                    can_view=False,
+                    can_review=False,
+                    can_export=False,
+                ),
+            ]
+        )
+        self.db.commit()
+
+        listed = list_events(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            page=1,
+            page_size=100,
+            status="pending",
+        )
+        listed_ids = {item["id"] for item in listed["entries"]}
+        self.assertIn(visible_event.id, listed_ids)
+        self.assertNotIn(hidden_event.id, listed_ids)
+        with self.assertRaises(LookupError):
+            event_detail(
+                self.db,
+                space_id=SPACE_ID,
+                viewer=VIEWER,
+                event_id=hidden_event.id,
+            )
+
+    def test_event_alignment_cannot_expose_or_merge_hidden_target_event(self) -> None:
+        visible_report = Report(
+            id="alignment-visible-report",
+            space_id=SPACE_ID,
+            graph_id="default",
+            current_version_id="alignment-visible-version",
+            title="可见对齐来源",
+            parse_status="success",
+            owner_subject="report-owner",
+        )
+        hidden_report = Report(
+            id="alignment-hidden-report",
+            space_id=SPACE_ID,
+            graph_id="default",
+            current_version_id="alignment-hidden-version",
+            title="隐藏对齐目标",
+            parse_status="success",
+            owner_subject="report-owner",
+        )
+        self.db.add_all([visible_report, hidden_report])
+        self.db.flush()
+        visible_version = ReportVersion(
+            id="alignment-visible-version",
+            report_id=visible_report.id,
+            version_number=1,
+            original_name="alignment-visible.txt",
+            file_fingerprint="alignment-visible-fingerprint",
+        )
+        hidden_version = ReportVersion(
+            id="alignment-hidden-version",
+            report_id=hidden_report.id,
+            version_number=1,
+            original_name="alignment-hidden.txt",
+            file_fingerprint="alignment-hidden-fingerprint",
+        )
+        self.db.add_all([visible_version, hidden_version])
+        self.db.flush()
+        source_event = ReportEvent(
+            id="alignment-source-event",
+            space_id=SPACE_ID,
+            graph_id="default",
+            event_type="行动事件",
+            title="可见来源事件",
+            status="candidate",
+            review_status="pending",
+        )
+        target_event = ReportEvent(
+            id="alignment-target-event",
+            space_id=SPACE_ID,
+            graph_id="default",
+            event_type="行动事件",
+            title="隐藏目标事件",
+            status="candidate",
+            review_status="pending",
+        )
+        alignment = EventAlignment(
+            id="hidden-target-alignment",
+            space_id=SPACE_ID,
+            graph_id="default",
+            source_event_id=source_event.id,
+            target_event_id=target_event.id,
+            same_event=True,
+            method="rules",
+            score=0.95,
+            review_status="pending",
+        )
+        self.db.add_all([source_event, target_event, alignment])
+        self.db.flush()
+        record_fact_revision(
+            self.db,
+            target=source_event,
+            change_type="initial",
+            report_version_id=visible_version.id,
+            initial=True,
+        )
+        record_fact_revision(
+            self.db,
+            target=target_event,
+            change_type="initial",
+            report_version_id=hidden_version.id,
+            initial=True,
+        )
+        self.db.add_all(
+            [
+                ReportAcl(
+                    space_id=SPACE_ID,
+                    report_id=visible_report.id,
+                    subject=VIEWER.subject,
+                    can_view=True,
+                    can_review=True,
+                    can_export=False,
+                ),
+                ReportAcl(
+                    space_id=SPACE_ID,
+                    report_id=hidden_report.id,
+                    subject=VIEWER.subject,
+                    can_view=False,
+                    can_review=False,
+                    can_export=False,
+                ),
+            ]
+        )
+        self.db.commit()
+
+        listed = list_event_alignments(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            page=1,
+            page_size=20,
+        )
+        self.assertEqual(listed["entries"], [])
+        with self.assertRaises(PermissionError):
+            decide_event_alignment(
+                self.db,
+                space_id=SPACE_ID,
+                graph_id="default",
+                viewer=VIEWER,
+                payload=EventAlignmentDecisionRequest(
+                    alignment_id=alignment.id,
+                    decision="approve",
+                    reason="不应越权",
+                ),
+            )
+
+    def test_report_detail_and_event_page_include_independent_event(self) -> None:
+        report = Report(
+            id="independent-detail-report",
+            space_id=SPACE_ID,
+            graph_id="default",
+            current_version_id="independent-detail-version",
+            title="独立事件报文",
+            parse_status="success",
+            owner_subject=VIEWER.subject,
+        )
+        self.db.add(report)
+        self.db.flush()
+        version = ReportVersion(
+            id="independent-detail-version",
+            report_id=report.id,
+            version_number=1,
+            original_name="independent-detail.txt",
+            file_fingerprint="independent-detail-fingerprint",
+        )
+        self.db.add(version)
+        self.db.flush()
+        run = ExtractionRun(
+            id="independent-detail-run",
+            space_id=SPACE_ID,
+            report_id=report.id,
+            report_version_id=version.id,
+            dedupe_key="independent-detail-dedupe",
+            status="success_with_warnings",
+            warnings=[{"code": "facts_require_review", "message": "待审核 1 项"}],
+        )
+        self.db.add(run)
+        self.db.flush()
+        event = ReportEvent(
+            id="independent-detail-event",
+            space_id=SPACE_ID,
+            graph_id="default",
+            event_type="独立事件",
+            title="只通过事件来源登记的事件",
+            time_start=ANCHOR,
+            status="active",
+            review_status="approved",
+        )
+        self.db.add(event)
+        self.db.flush()
+        record_fact_revision(
+            self.db,
+            target=event,
+            change_type="initial",
+            report_version_id=version.id,
+            initial=True,
+        )
+        self.db.commit()
+
+        detail = report_detail(
+            self.db,
+            space_id=SPACE_ID,
+            report_id=report.id,
+            viewer=VIEWER,
+        )
+        page = report_events_page(
+            self.db,
+            space_id=SPACE_ID,
+            report_id=report.id,
+            viewer=VIEWER,
+            page=1,
+            page_size=20,
+        )
+        timeline_result = timeline(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            report_id=report.id,
+            graph_id="default",
+            page=1,
+            page_size=20,
+        )
+        reports = list_reports(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            page=1,
+            page_size=20,
+            graph_id="default",
+        )
+        report_summary = next(
+            item for item in reports["entries"] if item["id"] == report.id
+        )
+
+        self.assertEqual([item["id"] for item in detail["events"]], [event.id])
+        self.assertEqual(page["total"], 1)
+        self.assertEqual([item["id"] for item in page["entries"]], [event.id])
+        self.assertIn(
+            event.id,
+            {item["id"] for item in timeline_result["entries"]},
+        )
+        self.assertEqual(report_summary["event_count"], 1)
+        self.assertEqual(report_summary["time_count"], 1)
+        self.assertEqual(detail["latest_run"]["id"], run.id)
+        self.assertEqual(
+            detail["latest_run"]["warnings"][0]["code"], "facts_require_review"
+        )
+        self.assertEqual(detail["graph_sync_status"], "not_started")
+
     def test_graph_collections_scope_reports_and_share_storage(self) -> None:
         default_result = self.ingest()
         app = FastAPI()
@@ -2132,6 +3087,53 @@ class ReportGraphTest(unittest.TestCase):
         self.assertIn("entity_alignment_precision", run.metrics)
         self.assertIn("event_alignment_accuracy", run.metrics)
         self.assertIn("publish_error_rate", run.metrics)
+
+    def test_quality_evaluation_returns_actionable_error_for_unavailable_model(
+        self,
+    ) -> None:
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=True,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+
+        with (
+            patch(
+                "app.report_graph.router._resolve_model_or_error",
+                new=AsyncMock(
+                    return_value=SimpleNamespace(
+                        model_id="missing-model",
+                        model_name="missing-model",
+                    )
+                ),
+            ),
+            patch(
+                "app.report_graph.router.run_evaluation",
+                side_effect=RuntimeError("模型抽取 HTTP 404: model not found"),
+            ),
+        ):
+            response = TestClient(app).post(
+                "/api/report-graph/evaluation/run",
+                json={
+                    "dataset_version": "report-graph-gold-v2",
+                    "thresholds": {},
+                    "extraction_mode": "model",
+                    "model_id": "",
+                    "model_name": "",
+                },
+            )
+
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("模型抽取 HTTP 404", response.json()["detail"])
 
     def test_router_and_sql_migration_cover_all_new_tables(self) -> None:
         paths = {item.path for item in router.routes if hasattr(item, "path")}
@@ -2224,6 +3226,391 @@ class ReportGraphTest(unittest.TestCase):
             )
         self.assertTrue(reused.reused)
         self.assertEqual(reused.run.id, first.run.id)
+
+    def test_same_filename_changed_content_creates_next_document_version(
+        self,
+    ) -> None:
+        first = self.ingest(document_key="document-version-key")
+        changed_text = (
+            "2026年12月3日凌晨，东海舰队下辖第3驱逐舰支队，驻泊在宁波基地。"
+            "张三于2026年12月3日调往北部战区。"
+        ).encode("utf-8")
+
+        changed = self.ingest(
+            content=changed_text,
+            document_key="document-version-key",
+        )
+
+        versions = list(
+            self.db.scalars(
+                select(ReportVersion)
+                .where(ReportVersion.report_id == first.report.id)
+                .order_by(ReportVersion.version_number.asc())
+            ).all()
+        )
+        self.assertEqual(changed.report.id, first.report.id)
+        self.assertEqual([item.version_number for item in versions], [1, 2])
+        self.assertEqual(changed.report.current_version_id, versions[1].id)
+        self.assertEqual(versions[0].status, "superseded")
+        self.assertEqual(versions[1].status, "active")
+        detail = report_detail(
+            self.db,
+            space_id=SPACE_ID,
+            report_id=first.report.id,
+            viewer=VIEWER,
+        )
+        self.assertEqual(len(detail["versions"]), 2)
+        self.assertEqual(detail["version_changes"]["to_version_number"], 2)
+        self.assertTrue(detail["version_changes"]["added"])
+        self.assertTrue(detail["version_changes"]["removed"])
+
+    def test_same_filename_without_stable_identity_creates_independent_reports(
+        self,
+    ) -> None:
+        first = self.ingest()
+        second = self.ingest(content=(SAMPLE_TEXT + "另一份独立文件。".encode("utf-8")))
+        self.assertNotEqual(first.report.id, second.report.id)
+        self.assertNotEqual(
+            first.report.document_key,
+            second.report.document_key,
+        )
+        self.assertEqual(
+            self.db.scalar(
+                select(func.count(ReportVersion.id)).where(
+                    ReportVersion.report_id == first.report.id
+                )
+            ),
+            1,
+        )
+        self.assertEqual(
+            self.db.scalar(
+                select(func.count(ReportVersion.id)).where(
+                    ReportVersion.report_id == second.report.id
+                )
+            ),
+            1,
+        )
+
+    def test_explicit_document_key_links_renamed_changed_document(self) -> None:
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://{len(self.storage_values) + 1}"
+            self.storage_values[uri] = content
+            return uri
+
+        base_options = {
+            "title": "远海行动通报",
+            "issued_at": ANCHOR,
+            "classification": "secret",
+            "security_scope": "east",
+            "document_key": "operation-alpha-message",
+        }
+        with patch.object(storage, "save_bytes", side_effect=save_bytes):
+            first = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="report-v1.txt",
+                content=SAMPLE_TEXT,
+                options=ReportIngestOptions(**base_options),
+                viewer=VIEWER,
+            )
+            second = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="renamed-report-v2.txt",
+                content=(SAMPLE_TEXT + "补充：新增海上补给关系。".encode("utf-8")),
+                options=ReportIngestOptions(**base_options),
+                viewer=VIEWER,
+            )
+
+        versions = list(
+            self.db.scalars(
+                select(ReportVersion)
+                .where(ReportVersion.report_id == first.report.id)
+                .order_by(ReportVersion.version_number.asc())
+            ).all()
+        )
+        self.assertEqual(second.report.id, first.report.id)
+        self.assertEqual([item.version_number for item in versions], [1, 2])
+        self.assertEqual(versions[1].original_name, "renamed-report-v2.txt")
+
+    def test_no_agent_same_filename_revision_shares_report_versions(self) -> None:
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://{len(self.storage_values) + 1}"
+            self.storage_values[uri] = content
+            return uri
+
+        with patch.object(storage, "save_bytes", side_effect=save_bytes):
+            first = asyncio.run(
+                create_no_agent_report_run(
+                    self.db,
+                    space_id=SPACE_ID,
+                    graph_id="default",
+                    filename="no-agent-report.txt",
+                    content=SAMPLE_TEXT,
+                    viewer=VIEWER,
+                    batch_id="batch-1",
+                    batch_index=1,
+                    batch_size=1,
+                )
+            )
+            second = asyncio.run(
+                create_no_agent_report_run(
+                    self.db,
+                    space_id=SPACE_ID,
+                    graph_id="default",
+                    filename="no-agent-report.txt",
+                    content=(SAMPLE_TEXT + "第二版新增核对结果。".encode("utf-8")),
+                    viewer=VIEWER,
+                    batch_id="batch-2",
+                    batch_index=1,
+                    batch_size=1,
+                    target_report_id=first.report.id,
+                )
+            )
+        self.assertEqual(second.report.id, first.report.id)
+        self.assertEqual(
+            self.db.scalar(
+                select(func.count(ReportVersion.id)).where(
+                    ReportVersion.report_id == first.report.id
+                )
+            ),
+            2,
+        )
+
+    def test_failed_new_document_version_keeps_previous_current_version(
+        self,
+    ) -> None:
+        first = self.ingest(document_key="failed-version-document")
+        first_version_id = first.report.current_version_id
+        changed_text = (
+            "2026年12月3日凌晨，东海舰队下辖第3驱逐舰支队，驻泊在宁波基地。"
+            "张三于2026年12月3日调往北部战区。"
+        ).encode("utf-8")
+
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://{len(self.storage_values) + 1}"
+            self.storage_values[uri] = content
+            return uri
+
+        with patch.object(storage, "save_bytes", side_effect=save_bytes):
+            pending = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="report.txt",
+                content=changed_text,
+                options=ReportIngestOptions(
+                    title="失败的新版本",
+                    issued_at=ANCHOR,
+                    received_at=ANCHOR,
+                    classification="secret",
+                    security_scope="east",
+                    document_key="failed-version-document",
+                ),
+                viewer=VIEWER,
+            )
+        self.assertEqual(pending.report.current_version_id, first_version_id)
+        with (
+            patch.object(
+                storage,
+                "read_bytes",
+                side_effect=lambda uri: self.storage_values[uri],
+            ),
+            patch(
+                "app.report_graph.service.parse_report_file",
+                side_effect=RuntimeError("模拟新版本解析失败"),
+            ),
+        ):
+            failed = process_extraction_run(
+                self.db,
+                run_id=pending.run.id,
+                space_id=SPACE_ID,
+            )
+        self.assertEqual(failed.run.status, "failed")
+        self.assertEqual(failed.report.current_version_id, first_version_id)
+        self.assertEqual(
+            self.db.get(ReportVersion, pending.run.report_version_id).status,
+            "failed",
+        )
+
+    def test_rule_change_adds_extraction_run_without_document_version(
+        self,
+    ) -> None:
+        first = self.ingest()
+        first_version_id = self.db.scalar(
+            select(ReportVersion.id).where(ReportVersion.report_id == first.report.id)
+        )
+
+        with (
+            patch.object(storage, "save_bytes") as save_bytes,
+            patch.object(storage, "read_bytes") as read_bytes,
+        ):
+            second = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="report.txt",
+                content=SAMPLE_TEXT,
+                options=ReportIngestOptions(
+                    title="另一规则抽取",
+                    issued_at=ANCHOR,
+                    received_at=ANCHOR,
+                    classification="secret",
+                    security_scope="east",
+                    extraction_mode="rules",
+                    rule_source="user",
+                    rule_version="user-rule-v2",
+                    rule_checksum="a" * 64,
+                ),
+                viewer=VIEWER,
+            )
+            save_bytes.assert_not_called()
+            read_bytes.assert_not_called()
+
+        self.assertEqual(second.report.id, first.report.id)
+        self.assertEqual(second.run.report_version_id, first_version_id)
+        self.assertEqual(
+            self.db.scalar(
+                select(func.count(ReportVersion.id)).where(
+                    ReportVersion.report_id == first.report.id
+                )
+            ),
+            1,
+        )
+        self.assertEqual(
+            self.db.scalar(
+                select(func.count(ExtractionRun.id)).where(
+                    ExtractionRun.report_id == first.report.id
+                )
+            ),
+            2,
+        )
+
+    def test_newer_pending_version_prevents_older_activation(self) -> None:
+        first = self.ingest(document_key="concurrent-version-document")
+        first_version_id = first.report.current_version_id
+
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://{len(self.storage_values) + 1}"
+            self.storage_values[uri] = content
+            return uri
+
+        options = ReportIngestOptions(
+            title="并发版本",
+            issued_at=ANCHOR,
+            received_at=ANCHOR,
+            classification="secret",
+            security_scope="east",
+            document_key="concurrent-version-document",
+        )
+        with patch.object(storage, "save_bytes", side_effect=save_bytes):
+            second = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="report.txt",
+                content=(SAMPLE_TEXT + "第二版。".encode("utf-8")),
+                options=options,
+                viewer=VIEWER,
+            )
+            third = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="report.txt",
+                content=(SAMPLE_TEXT + "第三版。".encode("utf-8")),
+                options=options,
+                viewer=VIEWER,
+            )
+        with patch.object(
+            storage,
+            "read_bytes",
+            side_effect=lambda uri: self.storage_values[uri],
+        ):
+            processed_second = process_extraction_run(
+                self.db,
+                run_id=second.run.id,
+                space_id=SPACE_ID,
+            )
+        self.assertEqual(
+            processed_second.report.current_version_id,
+            first_version_id,
+        )
+        self.assertEqual(
+            self.db.get(ReportVersion, second.run.report_version_id).status,
+            "ready",
+        )
+        with patch.object(
+            storage,
+            "read_bytes",
+            side_effect=lambda uri: self.storage_values[uri],
+        ):
+            processed_third = process_extraction_run(
+                self.db,
+                run_id=third.run.id,
+                space_id=SPACE_ID,
+            )
+        self.assertEqual(
+            processed_third.report.current_version_id,
+            third.run.report_version_id,
+        )
+        self.assertEqual(
+            self.db.get(ReportVersion, first_version_id).status,
+            "superseded",
+        )
+        self.assertEqual(
+            self.db.get(ReportVersion, second.run.report_version_id).status,
+            "superseded",
+        )
+
+    def test_new_document_version_retires_removed_relations(self) -> None:
+        first = self.ingest(document_key="removed-relation-document")
+        first_version_id = first.report.current_version_id
+        first_assertions = list(
+            self.db.scalars(
+                select(Assertion).where(Assertion.report_version_id == first_version_id)
+            ).all()
+        )
+        self.assertTrue(first_assertions)
+        changed_text = (
+            "2026年12月3日凌晨，东海舰队下辖第3驱逐舰支队，驻泊在宁波基地。"
+        ).encode("utf-8")
+
+        changed = self.ingest(
+            content=changed_text,
+            document_key="removed-relation-document",
+        )
+
+        changed_version_id = changed.report.current_version_id
+        self.assertNotEqual(changed_version_id, first_version_id)
+        retired = list(
+            self.db.scalars(
+                select(Assertion).where(
+                    Assertion.id.in_([item.id for item in first_assertions])
+                )
+            ).all()
+        )
+        self.assertTrue(
+            any(
+                item.status == "withdrawn" and item.superseded_at is not None
+                for item in retired
+            )
+        )
+        self.assertTrue(
+            self.db.scalar(
+                select(func.count(GraphOutbox.id)).where(
+                    GraphOutbox.aggregate_type == "assertion",
+                    GraphOutbox.operation == "delete",
+                    GraphOutbox.aggregate_id.in_([item.id for item in retired]),
+                )
+            )
+        )
+        detail = report_detail(
+            self.db,
+            space_id=SPACE_ID,
+            report_id=first.report.id,
+            viewer=VIEWER,
+        )
+        self.assertTrue(detail["version_changes"]["removed"])
+        self.assertFalse(
+            any("调往东海舰队" in item["title"] for item in detail["events"])
+        )
 
     def test_same_input_reuses_active_extraction_without_duplicate_insert(self) -> None:
         def save_bytes(_kind, _run_id, _filename, content):
@@ -2369,7 +3756,10 @@ class ReportGraphTest(unittest.TestCase):
             "relations": [],
             "events": [],
         }
-        runner = lambda _text, _schema: payload
+
+        def runner(_text, _schema):
+            return payload
+
         with (
             patch.object(storage, "save_bytes", side_effect=save_bytes),
             patch.object(
@@ -2499,8 +3889,7 @@ class ReportGraphTest(unittest.TestCase):
                 .select_from(EntityResolutionCandidate)
                 .where(
                     EntityResolutionCandidate.source_entity_id == first.entity.id,
-                    EntityResolutionCandidate.candidate_entity_id
-                    == first.entity.id,
+                    EntityResolutionCandidate.candidate_entity_id == first.entity.id,
                 )
             ),
             0,
@@ -2584,10 +3973,7 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(page["total"], 1)
         self.assertEqual(page["entries"][0]["source_entity"]["id"], source.id)
         self.assertEqual(
-            [
-                item["candidate_entity_id"]
-                for item in page["entries"][0]["candidates"]
-            ],
+            [item["candidate_entity_id"] for item in page["entries"][0]["candidates"]],
             [targets[0].id],
         )
         self.assertEqual(
@@ -2608,9 +3994,7 @@ class ReportGraphTest(unittest.TestCase):
             status="review",
             exclude_aligned=True,
         )
-        approval_ids = {
-            item["id"] for item in approval_page["entries"]
-        }
+        approval_ids = {item["id"] for item in approval_page["entries"]}
         self.assertNotIn(source.id, approval_ids)
 
     def test_entity_alignment_reject_keeps_source_separate(self) -> None:
@@ -2633,6 +4017,41 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(source.status, "active")
         self.assertEqual(source.review_status, "approved")
         self.assertFalse(source.redirect_to_id)
+
+    def test_entity_alignment_batch_cannot_bypass_hard_conflict(self) -> None:
+        source, targets, _, _ = self._entity_alignment_fixture(target_count=1)
+        candidate = self.db.scalar(
+            select(EntityResolutionCandidate).where(
+                EntityResolutionCandidate.source_entity_id == source.id,
+                EntityResolutionCandidate.candidate_entity_id == targets[0].id,
+            )
+        )
+        self.assertIsNotNone(candidate)
+        candidate.evidence_json = {
+            "policy": {
+                "candidate_blockers": ["装备/设施实例编号明确不同，禁止自动合并"]
+            }
+        }
+        self.db.commit()
+
+        with self.assertRaisesRegex(ValueError, "不能批量确认"):
+            decide_entity_alignment(
+                self.db,
+                space_id=SPACE_ID,
+                graph_id="default",
+                viewer=VIEWER,
+                payload=EntityAlignmentDecisionRequest(
+                    source_entity_id=source.id,
+                    candidate_entity_id=targets[0].id,
+                    decision="approve",
+                    reason="批量确认",
+                ),
+                reject_hard_conflict=True,
+            )
+
+        self.db.refresh(source)
+        self.assertEqual(source.status, "review")
+        self.assertEqual(source.review_status, "pending")
 
     def test_entity_alignment_cannot_be_resolved_twice(self) -> None:
         source, targets, _, _ = self._entity_alignment_fixture()
@@ -2831,6 +4250,8 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(sync.json()["active_projection_version"], version_a)
         self.assertEqual(sync.json()["failed"], 1)
         self.assertEqual(sync.json()["dead_letter_count"], 1)
+        self.assertEqual(len(sync.json()["failure_details"]), 1)
+        self.assertEqual(sync.json()["failure_details"][0]["count"], 1)
 
         dead_letters = client.get(
             "/api/report-graph/sync/dead-letters",
@@ -2961,8 +4382,7 @@ class ReportGraphTest(unittest.TestCase):
         self.assertNotIn(event.id, node_ids)
         self.assertFalse(
             any(
-                edge["id"] == assertion.id
-                or edge.get("event_id") == event.id
+                edge["id"] == assertion.id or edge.get("event_id") == event.id
                 for edge in overview["edges"]
             )
         )
@@ -2970,7 +4390,9 @@ class ReportGraphTest(unittest.TestCase):
     def test_evidence_graph_defaults_to_summary_and_expands_on_demand(self) -> None:
         created = self.ingest()
         assertion = self.db.scalar(
-            select(Assertion).where(Assertion.report_version_id == created.run.report_version_id)
+            select(Assertion).where(
+                Assertion.report_version_id == created.run.report_version_id
+            )
         )
         self.assertIsNotNone(assertion)
         root = self.db.get(Entity, assertion.subject_entity_id)
@@ -3111,7 +4533,9 @@ class ReportGraphTest(unittest.TestCase):
             page=1,
             page_size=500,
         )
-        self.assertIn(assertion.event_id, {item["id"] for item in neighborhood["nodes"]})
+        self.assertIn(
+            assertion.event_id, {item["id"] for item in neighborhood["nodes"]}
+        )
         self.assertIn(assertion.event_id, {item["id"] for item in overview["nodes"]})
         self.assertTrue(
             any(
@@ -3131,7 +4555,9 @@ class ReportGraphTest(unittest.TestCase):
     def test_events_without_assertions_are_connected_through_participants(self) -> None:
         created = self.ingest()
         assertion = self.db.scalar(
-            select(Assertion).where(Assertion.report_version_id == created.run.report_version_id)
+            select(Assertion).where(
+                Assertion.report_version_id == created.run.report_version_id
+            )
         )
         self.assertIsNotNone(assertion)
         root = self.db.get(Entity, assertion.subject_entity_id)
@@ -3177,10 +4603,53 @@ class ReportGraphTest(unittest.TestCase):
             )
         )
 
+    def test_event_without_assertions_can_be_reviewed_through_participant(self) -> None:
+        created = self.ingest()
+        assertion = self.db.scalar(
+            select(Assertion).where(
+                Assertion.report_version_id == created.run.report_version_id
+            )
+        )
+        self.assertIsNotNone(assertion)
+        participant = self.db.get(Entity, assertion.subject_entity_id)
+        self.assertIsNotNone(participant)
+        event = ReportEvent(
+            space_id=SPACE_ID,
+            graph_id="default",
+            event_type="行动事件",
+            title="无关系事实的独立事件",
+            participant_entity_ids=[participant.id],
+            status="candidate",
+            review_status="pending",
+            confidence=0.8,
+        )
+        self.db.add(event)
+        self.db.commit()
+
+        result = decide_review(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="default",
+            viewer=VIEWER,
+            payload=ReviewRequest(
+                target_type="event",
+                target_id=event.id,
+                decision="approve",
+                reason="独立事件证据充分",
+            ),
+        )
+
+        self.assertEqual(result["new_status"], "approved")
+        self.db.refresh(event)
+        self.assertEqual(event.review_status, "approved")
+        self.assertEqual(event.status, "active")
+
     def test_subgraph_pages_keep_complete_edges_and_stable_seeds(self) -> None:
         created = self.ingest()
         assertion = self.db.scalar(
-            select(Assertion).where(Assertion.report_version_id == created.run.report_version_id)
+            select(Assertion).where(
+                Assertion.report_version_id == created.run.report_version_id
+            )
         )
         self.assertIsNotNone(assertion)
         root = self.db.get(Entity, assertion.subject_entity_id)
@@ -3216,7 +4685,9 @@ class ReportGraphTest(unittest.TestCase):
     def test_entity_neighborhood_is_a_subset_of_graph_overview(self) -> None:
         created = self.ingest()
         assertion = self.db.scalar(
-            select(Assertion).where(Assertion.report_version_id == created.run.report_version_id)
+            select(Assertion).where(
+                Assertion.report_version_id == created.run.report_version_id
+            )
         )
         self.assertIsNotNone(assertion)
         root = self.db.get(Entity, assertion.subject_entity_id)
@@ -3241,7 +4712,9 @@ class ReportGraphTest(unittest.TestCase):
         overview_ids = {item["id"] for item in overview["nodes"]}
         neighborhood_ids = {item["id"] for item in neighborhood["nodes"]}
         neighborhood_only = [
-            item for item in neighborhood["nodes"] if item["id"] in neighborhood_ids - overview_ids
+            item
+            for item in neighborhood["nodes"]
+            if item["id"] in neighborhood_ids - overview_ids
         ]
         event_debug = [
             {
@@ -3294,24 +4767,15 @@ class ReportGraphTest(unittest.TestCase):
         }
         self.assertNotIn(
             entity.id,
-            {
-                item["id"]
-                for item in list_entities(self.db, **common)["entries"]
-            },
+            {item["id"] for item in list_entities(self.db, **common)["entries"]},
         )
         self.assertNotIn(
             assertion.id,
-            {
-                item["id"]
-                for item in list_assertions(self.db, **common)["entries"]
-            },
+            {item["id"] for item in list_assertions(self.db, **common)["entries"]},
         )
         self.assertNotIn(
             event.id,
-            {
-                item["id"]
-                for item in list_events(self.db, **common)["entries"]
-            },
+            {item["id"] for item in list_events(self.db, **common)["entries"]},
         )
         self.assertIn(
             entity.id,
@@ -3515,7 +4979,9 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(first.graph_id, "graph-a")
         self.assertEqual(second.graph_id, "graph-b")
 
-    def test_projection_version_rollback_restores_previous_physical_resource(self) -> None:
+    def test_projection_version_rollback_restores_previous_physical_resource(
+        self,
+    ) -> None:
         self.ingest()
         first = rebuild_projection(
             self.db,

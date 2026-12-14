@@ -12,10 +12,12 @@ from .document import ReportChunkData
 from .lexicon import (
     TYPE_CONSTRAINTS,
     LexiconTerm,
+    normalize_term,
     predicate_surfaces,
     surface_forms,
 )
 from .schemas import CANONICAL_ENTITY_TYPES, ExtractionEnvelope
+from .structured_rules import CompiledPattern, StructuredRulePack
 
 
 @dataclass(frozen=True)
@@ -93,7 +95,27 @@ GENERIC_ENTITY_SURFACES = {
     "目标群",
     "地区A",
     "地区B",
+    "责任区",
+    "责任区域",
+    "协同单位",
+    "协同单位类别",
+    "活动区",
+    "测试区",
+    "训练区",
+    "文档说明",
+    "测试文档信息",
+    "数据字典",
+    "入库校验项",
+    "使用说明",
+    "用于检查系统",
 }
+GENERIC_ENTITY_MARKERS = (
+    "通常围绕",
+    "用于检查",
+    "更适合按照",
+    "字段说明",
+    "以下记录用于",
+)
 EXTRACTION_ENTITY_TYPES = (*CANONICAL_ENTITY_TYPES, "Event")
 NON_ENTITY_SURFACE_PATTERNS = (
     re.compile(r"(?:MMSI|IMO|呼号)\s*[:：]?\s*[A-Z0-9-]+", re.IGNORECASE),
@@ -113,12 +135,36 @@ NON_ENTITY_SURFACE_PATTERNS = (
 )
 
 
+def _is_generic_entity_surface(
+    surface: str,
+    candidate_types: set[str] | tuple[str, ...] | list[str],
+) -> bool:
+    normalized = re.sub(r"\s+", " ", surface or "").strip()
+    if not normalized:
+        return True
+    if normalized in GENERIC_ENTITY_SURFACES:
+        return True
+    if re.fullmatch(
+        r"(?:在)?(?:某|该|本|相关|所属)?"
+        r"(?:责任区|责任区域|协同单位|活动区|测试区|训练区)",
+        normalized,
+    ):
+        return True
+    if any(marker in normalized for marker in GENERIC_ENTITY_MARKERS):
+        return True
+    return bool(
+        set(candidate_types).intersection({"Location", "Facility", "Equipment"})
+        and re.search(r"(?:通常|用于|关注|按照|适合|检查|包括)", normalized)
+    )
+
+
 def _canonicalize_bundle(
     bundle: ExtractionBundle,
 ) -> tuple[ExtractionBundle, int]:
     mentions: list[ExtractionMention] = []
     attributes_to_attach: list[ExtractionMention] = []
     dropped = 0
+    source_mentions = list(bundle.mentions)
     for mention in bundle.mentions:
         canonical_type = (
             mention.candidate_type
@@ -137,12 +183,26 @@ def _canonicalize_bundle(
             not canonical_type
             or not surface
             or len(surface) > 80
-            or surface in GENERIC_ENTITY_SURFACES
+            or _is_generic_entity_surface(surface, mention.candidate_types)
             or any(
-                pattern.fullmatch(surface)
-                for pattern in NON_ENTITY_SURFACE_PATTERNS
+                pattern.fullmatch(surface) for pattern in NON_ENTITY_SURFACE_PATTERNS
             )
         ):
+            dropped += 1
+            attributes_to_attach.append(mention)
+            continue
+        dominated_by_specific = (
+            mention.confidence <= 0.8
+            and len(surface) <= 8
+            and any(
+                other is not mention
+                and other.candidate_type == canonical_type
+                and other.surface.strip().startswith(surface)
+                and len(other.surface.strip()) > len(surface)
+                for other in source_mentions
+            )
+        )
+        if dominated_by_specific:
             dropped += 1
             attributes_to_attach.append(mention)
             continue
@@ -154,9 +214,7 @@ def _canonicalize_bundle(
                 mention,
                 candidate_type=canonical_type,
                 candidate_types=tuple(
-                    dict.fromkeys(
-                        [canonical_type, *mention.candidate_types]
-                    )
+                    dict.fromkeys([canonical_type, *mention.candidate_types])
                 ),
             )
         )
@@ -188,9 +246,7 @@ def _canonicalize_bundle(
             continue
         surface = attribute_mention.surface.strip()
         attribute_key = _non_entity_attribute_key(surface)
-        extracted_attributes = dict(
-            owner.attributes.get("extracted_attributes") or {}
-        )
+        extracted_attributes = dict(owner.attributes.get("extracted_attributes") or {})
         evidence_values = list(extracted_attributes.get(attribute_key) or [])
         evidence_values.append(
             {
@@ -233,14 +289,10 @@ def _canonicalize_bundle(
                 else None
             ),
             participant_mention_ids=tuple(
-                value
-                for value in item.participant_mention_ids
-                if value in mention_ids
+                value for value in item.participant_mention_ids if value in mention_ids
             ),
             relation_ids=tuple(
-                value
-                for value in item.relation_ids
-                if value in relation_ids
+                value for value in item.relation_ids if value in relation_ids
             ),
         )
         for item in bundle.events
@@ -270,10 +322,7 @@ def _non_entity_attribute_key(surface: str) -> str:
         return "heading"
     if surface in GENERIC_ENTITY_SURFACES:
         return "location_reference"
-    if any(
-        pattern.fullmatch(surface)
-        for pattern in NON_ENTITY_SURFACE_PATTERNS[1:6]
-    ):
+    if any(pattern.fullmatch(surface) for pattern in NON_ENTITY_SURFACE_PATTERNS[1:6]):
         return "time_reference"
     return "context_note"
 
@@ -1051,8 +1100,7 @@ class RuleBasedExtractor:
                 object_side = [
                     item
                     for item in candidates
-                    if item[0] >= departure_index + 1
-                    and item[1] <= predicate_start
+                    if item[0] >= departure_index + 1 and item[1] <= predicate_start
                 ]
                 subject_side.sort(key=lambda item: item[1], reverse=True)
                 object_side.sort(key=lambda item: item[0])
@@ -1475,6 +1523,18 @@ def _find_time_text(sentence: str) -> str:
     return ""
 
 
+def _is_generic_model_mention(item: dict[str, Any]) -> bool:
+    candidate_types = {
+        str(value)
+        for value in item.get("candidate_types") or [item.get("candidate_type")]
+        if str(value)
+    }
+    return _is_generic_entity_surface(
+        str(item.get("surface") or ""),
+        candidate_types,
+    )
+
+
 def _repair_model_payload(
     payload: dict[str, Any],
     text: str,
@@ -1493,16 +1553,17 @@ def _repair_model_payload(
             expected_start = int(evidence.get("char_start") or 0)
         except (TypeError, ValueError):
             expected_start = 0
+        anchor = anchor.strip()
         if quote:
             occurrences = [
                 match.start() for match in re.finditer(re.escape(quote), text)
             ]
             if occurrences:
                 start = min(occurrences, key=lambda value: abs(value - expected_start))
-                evidence["char_start"] = start
-                evidence["char_end"] = start + len(quote)
-                return True
-        anchor = anchor.strip()
+                if not anchor or anchor in text[start : start + len(quote)]:
+                    evidence["char_start"] = start
+                    evidence["char_end"] = start + len(quote)
+                    return True
         if not anchor:
             return False
         occurrences = [match.start() for match in re.finditer(re.escape(anchor), text)]
@@ -1531,6 +1592,7 @@ def _repair_model_payload(
         if (
             not mention_id
             or mention_id in mention_ids
+            or _is_generic_model_mention(item)
             or not repair_evidence(item, str(item.get("surface") or ""))
         ):
             continue
@@ -1894,6 +1956,379 @@ def _scope_bundle_ids(
             for item in bundle.events
         ],
         warnings=list(bundle.warnings),
+    )
+
+
+def _pattern_matches(
+    text: str,
+    pattern: CompiledPattern,
+    *,
+    ignore_case: bool = False,
+) -> list[re.Match[str]]:
+    flags = pattern.regex.flags | (re.IGNORECASE if ignore_case else 0)
+    if flags == pattern.regex.flags:
+        return list(pattern.regex.finditer(text))
+    return list(re.compile(pattern.regex.pattern, flags).finditer(text))
+
+
+def _custom_evidence_span(
+    text: str,
+    start: int,
+    end: int,
+) -> tuple[int, int]:
+    return _sentence_span(text, start, max(start + 1, end))
+
+
+def _custom_mention_id(
+    *,
+    rule_id: str,
+    entity_type: str,
+    surface: str,
+    start: int,
+    end: int,
+) -> str:
+    digest = sha256(
+        f"{rule_id}:{entity_type}:{surface}:{start}:{end}".encode("utf-8")
+    ).hexdigest()[:14]
+    return f"custom-m-{digest}"
+
+
+def _custom_relation_id(
+    *,
+    rule_id: str,
+    subject_id: str,
+    object_id: str,
+    start: int,
+    end: int,
+) -> str:
+    digest = sha256(
+        f"{rule_id}:{subject_id}:{object_id}:{start}:{end}".encode("utf-8")
+    ).hexdigest()[:14]
+    return f"custom-r-{digest}"
+
+
+def _custom_event_id(
+    *,
+    rule_id: str,
+    event_type: str,
+    start: int,
+    end: int,
+) -> str:
+    digest = sha256(
+        f"{rule_id}:{event_type}:{start}:{end}".encode("utf-8")
+    ).hexdigest()[:14]
+    return f"custom-e-{digest}"
+
+
+def apply_structured_rule_pack(
+    base_bundle: ExtractionBundle,
+    chunk: ReportChunkData,
+    pack: StructuredRulePack,
+) -> ExtractionBundle:
+    """Apply a validated deterministic user rule pack to one parsed chunk."""
+
+    text = chunk.text
+    mentions = [] if pack.application_mode == "replace" else list(base_bundle.mentions)
+    relations = (
+        [] if pack.application_mode == "replace" else list(base_bundle.relations)
+    )
+    events = [] if pack.application_mode == "replace" else list(base_bundle.events)
+    warnings = list(base_bundle.warnings)
+    seen_mentions = {
+        (
+            item.surface,
+            item.candidate_type,
+            item.evidence.char_start,
+            item.evidence.char_end,
+        )
+        for item in mentions
+    }
+
+    def excluded(start: int, end: int, patterns: tuple[CompiledPattern, ...]) -> bool:
+        quote_start, quote_end = _custom_evidence_span(text, start, end)
+        quote = text[quote_start:quote_end]
+        candidates = (*pack.exclusion_patterns, *patterns)
+        return any(pattern.regex.search(quote) is not None for pattern in candidates)
+
+    for rule in pack.entity_rules:
+        term_matches: list[tuple[int, int, str]] = []
+        for term in rule.terms:
+            flags = 0 if rule.case_sensitive else re.IGNORECASE
+            for match in re.finditer(re.escape(term), text, flags=flags):
+                term_matches.append((match.start(), match.end(), match.group(0)))
+        for pattern in rule.patterns:
+            for match in _pattern_matches(
+                text,
+                pattern,
+                ignore_case=not rule.case_sensitive,
+            ):
+                group_name = "value" if "value" in match.re.groupindex else None
+                start, end = (
+                    match.span(group_name) if group_name is not None else match.span()
+                )
+                term_matches.append((start, end, text[start:end]))
+        for start, end, surface in sorted(set(term_matches)):
+            cleaned = surface.strip()
+            if not cleaned or excluded(start, end, rule.exclusions):
+                continue
+            signature = (
+                cleaned,
+                rule.entity_type,
+                *_custom_evidence_span(text, start, end),
+            )
+            if signature in seen_mentions:
+                continue
+            canonical = rule.canonical.replace("{value}", cleaned)
+            mentions.append(
+                ExtractionMention(
+                    mention_id=_custom_mention_id(
+                        rule_id=rule.id,
+                        entity_type=rule.entity_type,
+                        surface=cleaned,
+                        start=start,
+                        end=end,
+                    ),
+                    surface=cleaned,
+                    candidate_type=rule.entity_type,
+                    candidate_types=(rule.entity_type,),
+                    attributes={
+                        "canonical": canonical,
+                        "normalized": normalize_term(canonical),
+                        "rule_id": rule.id,
+                        "rule_source": "user_structured",
+                    },
+                    evidence=_evidence_for(chunk, text, start, end),
+                    confidence=rule.confidence,
+                )
+            )
+            seen_mentions.add(signature)
+
+    mention_pool = list(mentions)
+
+    def resolve_mentioned_span(
+        *,
+        start: int,
+        end: int,
+        allowed_types: tuple[str, ...],
+        rule_id: str,
+        confidence: float,
+    ) -> ExtractionMention | None:
+        surface = text[start:end].strip()
+        if not surface:
+            return None
+        evidence_start, evidence_end = _custom_evidence_span(text, start, end)
+        candidates = [
+            item
+            for item in mention_pool
+            if (not allowed_types or item.candidate_type in allowed_types)
+            and item.evidence.char_start <= evidence_start
+            and item.evidence.char_end >= evidence_end
+            and (
+                item.surface == surface
+                or item.surface in surface
+                or surface in item.surface
+            )
+        ]
+        if candidates:
+            return max(candidates, key=lambda item: len(item.surface))
+        fallback_type = next(
+            (item for item in allowed_types if item in CANONICAL_ENTITY_TYPES),
+            "",
+        )
+        if not fallback_type:
+            return None
+        mention = ExtractionMention(
+            mention_id=_custom_mention_id(
+                rule_id=rule_id,
+                entity_type=fallback_type,
+                surface=surface,
+                start=start,
+                end=end,
+            ),
+            surface=surface,
+            candidate_type=fallback_type,
+            candidate_types=(fallback_type,),
+            attributes={
+                "canonical": surface,
+                "normalized": normalize_term(surface),
+                "rule_id": rule_id,
+                "rule_source": "user_structured",
+            },
+            evidence=_evidence_for(chunk, text, start, end),
+            confidence=confidence,
+        )
+        mention_pool.append(mention)
+        return mention
+
+    seen_relations = {
+        (
+            item.subject_mention_id,
+            item.predicate_raw,
+            item.object_mention_id,
+            item.evidence.char_start,
+            item.evidence.char_end,
+        )
+        for item in relations
+    }
+    for rule in pack.relation_rules:
+        for pattern in rule.patterns:
+            for match in _pattern_matches(text, pattern):
+                if excluded(*match.span(), ()):
+                    continue
+                try:
+                    subject_start, subject_end = match.span("subject")
+                    object_start, object_end = match.span("object")
+                except IndexError:
+                    continue
+                subject = resolve_mentioned_span(
+                    start=subject_start,
+                    end=subject_end,
+                    allowed_types=rule.subject_types,
+                    rule_id=rule.id,
+                    confidence=rule.confidence,
+                )
+                obj = resolve_mentioned_span(
+                    start=object_start,
+                    end=object_end,
+                    allowed_types=rule.object_types,
+                    rule_id=rule.id,
+                    confidence=rule.confidence,
+                )
+                if (
+                    subject is None
+                    or obj is None
+                    or subject.mention_id == obj.mention_id
+                ):
+                    continue
+                evidence = _evidence_for(chunk, text, *match.span())
+                signature = (
+                    subject.mention_id,
+                    rule.predicate,
+                    obj.mention_id,
+                    evidence.char_start,
+                    evidence.char_end,
+                )
+                if signature in seen_relations:
+                    continue
+                relations.append(
+                    ExtractionRelation(
+                        relation_id=_custom_relation_id(
+                            rule_id=rule.id,
+                            subject_id=subject.mention_id,
+                            object_id=obj.mention_id,
+                            start=match.start(),
+                            end=match.end(),
+                        ),
+                        subject_mention_id=subject.mention_id,
+                        predicate_raw=rule.predicate,
+                        object_mention_id=obj.mention_id,
+                        time_expression=_find_time_text(evidence.quote),
+                        modality=rule.modality,
+                        source_stance=rule.source_stance,
+                        speaker_mention_id=None,
+                        roles={},
+                        evidence=evidence,
+                        confidence=rule.confidence,
+                        credibility=rule.confidence,
+                        certainty=rule.confidence,
+                    )
+                )
+                seen_relations.add(signature)
+
+    seen_events = {
+        (
+            item.event_type,
+            item.evidence.char_start,
+            item.evidence.char_end,
+        )
+        for item in events
+    }
+    for rule in pack.event_rules:
+        trigger_matches: list[tuple[int, int]] = []
+        for trigger in rule.triggers:
+            for match in re.finditer(re.escape(trigger), text, flags=re.IGNORECASE):
+                trigger_matches.append(match.span())
+        for pattern in rule.patterns:
+            for match in _pattern_matches(text, pattern):
+                trigger_matches.append(match.span())
+        for start, end in sorted(set(trigger_matches)):
+            evidence = _evidence_for(chunk, text, start, end)
+            if excluded(start, end, ()):
+                continue
+            signature = (
+                rule.event_type,
+                evidence.char_start,
+                evidence.char_end,
+            )
+            if signature in seen_events:
+                continue
+            participants = [
+                item
+                for item in mention_pool
+                if item.evidence.char_start <= evidence.char_start
+                and item.evidence.char_end >= evidence.char_end
+                and (
+                    not rule.participant_types
+                    or item.candidate_type in rule.participant_types
+                )
+            ]
+            location = next(
+                (
+                    item
+                    for item in mention_pool
+                    if item.evidence.char_start <= evidence.char_start
+                    and item.evidence.char_end >= evidence.char_end
+                    and item.candidate_type in rule.location_types
+                ),
+                None,
+            )
+            relation_ids = tuple(
+                item.relation_id
+                for item in relations
+                if item.evidence.char_start >= evidence.char_start
+                and item.evidence.char_end <= evidence.char_end
+            )
+            events.append(
+                ExtractionEvent(
+                    event_id=_custom_event_id(
+                        rule_id=rule.id,
+                        event_type=rule.event_type,
+                        start=start,
+                        end=end,
+                    ),
+                    event_type=rule.event_type,
+                    title=rule.event_type,
+                    time_expression=_find_time_text(evidence.quote),
+                    location_mention_id=(
+                        location.mention_id if location is not None else None
+                    ),
+                    participant_mention_ids=tuple(
+                        dict.fromkeys(item.mention_id for item in participants)
+                    ),
+                    relation_ids=relation_ids,
+                    attributes={
+                        "rule_id": rule.id,
+                        "rule_source": "user_structured",
+                        "trigger": text[start:end],
+                    },
+                    evidence=evidence,
+                    confidence=rule.confidence,
+                )
+            )
+            seen_events.add(signature)
+
+    if pack.application_mode == "replace":
+        warnings.append(
+            {
+                "code": "user_structured_rules_replaced_builtin",
+                "message": "本次无 Agent 抽取使用用户结构化规则，未执行平台内置业务抽取规则。",
+            }
+        )
+    return ExtractionBundle(
+        mentions=mention_pool,
+        relations=relations,
+        events=events,
+        warnings=warnings,
     )
 
 

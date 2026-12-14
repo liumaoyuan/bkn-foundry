@@ -263,10 +263,9 @@ class ReportGraphGovernanceTest(unittest.TestCase):
 
     def test_report_counts_and_pending_detail_match_relational_rows(self) -> None:
         created, result = self._ingest(
-            (
-                "2026年12月1日，台湾海军“成功舰”从高雄港出发，"
-                "向西南海域航行。"
-            ).encode("utf-8"),
+            ("2026年12月1日，台湾海军“成功舰”从高雄港出发，向西南海域航行。").encode(
+                "utf-8"
+            ),
             filename="counts.txt",
         )
         self.assertIn(
@@ -765,6 +764,108 @@ class ReportGraphGovernanceTest(unittest.TestCase):
         self.assertEqual(low.entity.review_status, "pending")
         self.assertLess(low.confidence, 0.72)
 
+    def test_entity_exact_match_with_identity_conflict_goes_to_review(self) -> None:
+        existing = Entity(
+            space_id=SPACE_ID,
+            graph_id="default",
+            entity_type="Equipment",
+            canonical_name="海锋一号",
+            canonical_key=canonical_entity_key("Equipment", "海锋一号"),
+            attributes_json={
+                "hull_number": "101",
+                "operator_unit": "第一支队",
+            },
+            status="active",
+            review_status="approved",
+            confidence=1.0,
+        )
+        self.db.add(existing)
+        self.db.commit()
+
+        result = align_entity(
+            self.db,
+            space_id=SPACE_ID,
+            surface="海锋一号",
+            entity_type="Equipment",
+            extraction_confidence=0.99,
+            attributes={
+                "hull_number": "102",
+                "operator_unit": "第二支队",
+            },
+        )
+
+        self.assertEqual(result.decision, "review")
+        self.assertEqual(result.entity.status, "review")
+        candidate = self.db.scalar(
+            select(EntityResolutionCandidate).where(
+                EntityResolutionCandidate.source_entity_id == result.entity.id,
+                EntityResolutionCandidate.candidate_entity_id == existing.id,
+            )
+        )
+        self.assertIsNotNone(candidate)
+        policy = (candidate.evidence_json or {}).get("policy") or {}
+        blockers = policy.get("candidate_blockers") or []
+        self.assertIn("装备/设施实例编号明确不同，禁止自动合并", blockers)
+        self.assertIn("所属部队/军种明确不同，禁止自动合并", blockers)
+
+    def test_entity_high_score_requires_candidate_margin(self) -> None:
+        self.db.add_all(
+            [
+                Entity(
+                    space_id=SPACE_ID,
+                    graph_id="default",
+                    entity_type="Equipment",
+                    canonical_name="海锋一号A",
+                    canonical_key=canonical_entity_key(
+                        "Equipment",
+                        "海锋一号A",
+                    ),
+                    attributes_json={},
+                    status="active",
+                    review_status="approved",
+                    confidence=1.0,
+                ),
+                Entity(
+                    space_id=SPACE_ID,
+                    graph_id="default",
+                    entity_type="Equipment",
+                    canonical_name="海锋一号B",
+                    canonical_key=canonical_entity_key(
+                        "Equipment",
+                        "海锋一号B",
+                    ),
+                    attributes_json={},
+                    status="active",
+                    review_status="approved",
+                    confidence=1.0,
+                ),
+            ]
+        )
+        self.db.commit()
+
+        def reranker(_surface, _entity_type, candidates):
+            return {"scores": {item["entity_id"]: 1.0 for item in candidates}}
+
+        result = align_entity(
+            self.db,
+            space_id=SPACE_ID,
+            surface="海锋一号X",
+            entity_type="Equipment",
+            extraction_confidence=0.99,
+            reranker=reranker,
+        )
+
+        self.assertEqual(result.decision, "review")
+        candidate = self.db.scalar(
+            select(EntityResolutionCandidate)
+            .where(EntityResolutionCandidate.source_entity_id == result.entity.id)
+            .order_by(EntityResolutionCandidate.rank.asc())
+            .limit(1)
+        )
+        self.assertIsNotNone(candidate)
+        policy = (candidate.evidence_json or {}).get("policy") or {}
+        self.assertLess(policy["candidate_margin"], 0.08)
+
     def test_model_reranker_scores_are_persisted(self) -> None:
         self._ingest()
         candidate_selection = {}
@@ -1031,8 +1132,7 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             filename="taiwan-01.txt",
             file=io.BytesIO(
                 (
-                    "2026年12月1日，台湾海军“成功舰”从高雄港出发，"
-                    "向西南海域航行。"
+                    "2026年12月1日，台湾海军“成功舰”从高雄港出发，向西南海域航行。"
                 ).encode("utf-8")
             ),
         )
@@ -1057,6 +1157,8 @@ class ReportGraphGovernanceTest(unittest.TestCase):
                     dataset.id,
                     "report_graph_standard",
                     None,
+                    "",
+                    "",
                     "",
                     self.db,
                 )
@@ -1179,8 +1281,7 @@ class ReportGraphGovernanceTest(unittest.TestCase):
         )
         second, _ = self._ingest(
             (
-                "2026年12月4日，日本海上自卫队“出云号”驱逐舰"
-                "从佐世保港出发，驶往东海。"
+                "2026年12月4日，日本海上自卫队“出云号”驱逐舰从佐世保港出发，驶往东海。"
             ).encode("utf-8"),
             filename="hidden-target.txt",
         )
@@ -1248,9 +1349,7 @@ class ReportGraphGovernanceTest(unittest.TestCase):
         self.assertIsNotNone(target_event)
         self.assertEqual(source_event.status, "review")
         second_version = self.db.scalar(
-            select(ReportVersion).where(
-                ReportVersion.original_name == "event-b.txt"
-            )
+            select(ReportVersion).where(ReportVersion.original_name == "event-b.txt")
         )
         self.assertIsNotNone(second_version)
         second_event_ids = {
@@ -1276,7 +1375,9 @@ class ReportGraphGovernanceTest(unittest.TestCase):
         )
         self.assertEqual(merged["moved_assertions"], 1)
         self.db.expire_all()
-        self.assertEqual(self.db.get(EventAlignment, alignment.id).review_status, "approved")
+        self.assertEqual(
+            self.db.get(EventAlignment, alignment.id).review_status, "approved"
+        )
         moved_event_ids = {
             item.event_id
             for item in self.db.scalars(
