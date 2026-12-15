@@ -136,12 +136,20 @@ GRAPH_TEMPORAL_MAX_WINDOW_DAYS = max(
 )
 
 
-def _graph_entity_is_visible(entity: Entity, *, include_unreviewed: bool) -> bool:
+def _graph_entity_is_visible(
+    entity: Entity,
+    *,
+    include_unreviewed: bool,
+    include_event_entities: bool = False,
+) -> bool:
     allowed_statuses = {"active", "candidate"} if include_unreviewed else {"active"}
+    allowed_types = (
+        (*GRAPH_ENTITY_TYPES, "Event") if include_event_entities else GRAPH_ENTITY_TYPES
+    )
     return bool(
         entity.deleted_at is None
         and entity.status in allowed_statuses
-        and entity.entity_type in GRAPH_ENTITY_TYPES
+        and entity.entity_type in allowed_types
         and entity.canonical_name not in GENERIC_GRAPH_ENTITY_LABELS
         and (include_unreviewed or entity.review_status == "approved")
     )
@@ -5436,6 +5444,7 @@ def subgraph(
             if not _graph_entity_is_visible(
                 boundary,
                 include_unreviewed=include_unreviewed,
+                include_event_entities=True,
             ):
                 continue
             if boundary.id not in entity_by_id:
@@ -5567,7 +5576,7 @@ def subgraph(
     for item in entity_by_id.values():
         node_data[item.id] = {
             "id": item.id,
-            "kind": "entity",
+            "kind": "event" if item.entity_type == "Event" else "entity",
             "label": item.canonical_name,
             "entity_type": item.entity_type,
             "status": item.status,
@@ -6189,7 +6198,8 @@ def graph_overview(
 ) -> dict[str, Any]:
     _validate_temporal_window(at, start_at, end_at)
     resolved_page = max(1, page)
-    resolved_page_size = max(1, min(500, page_size or max_nodes))
+    resolved_max_nodes = max(1, min(500, max_nodes))
+    resolved_page_size = max(1, min(resolved_max_nodes, page_size or resolved_max_nodes))
     report_ids = _graph_report_ids(
         db,
         space_id=space_id,
@@ -6228,6 +6238,7 @@ def graph_overview(
             "total_pages": 0,
             "has_previous": False,
             "has_next": False,
+            "max_nodes": resolved_max_nodes,
             "seed_node_ids": [],
             "context_node_ids": [],
             "seed_node_count": 0,
@@ -6377,6 +6388,7 @@ def graph_overview(
             if _graph_entity_is_visible(
                 item,
                 include_unreviewed=include_unreviewed,
+                include_event_entities=True,
             ):
                 entity_by_id[item.id] = item
     entities = list(entity_by_id.values())
@@ -6384,7 +6396,7 @@ def graph_overview(
     nodes_by_id: dict[str, dict[str, Any]] = {
         entity.id: {
             "id": entity.id,
-            "kind": "entity",
+            "kind": "event" if entity.entity_type == "Event" else "entity",
             "label": entity.canonical_name,
             "entity_type": entity.entity_type,
             "status": entity.status,
@@ -7105,7 +7117,15 @@ def graph_overview(
                 if node_kinds.get(linked_id) not in {"entity", "event"}:
                     next_frontier.add(linked_id)
         frontier = next_frontier
-    nodes = [node for node in ordered_nodes if node["id"] in rendered_ids]
+    seed_nodes = [node for node in ordered_nodes if node["id"] in seed_ids]
+    context_nodes = [
+        node
+        for node in ordered_nodes
+        if node["id"] in rendered_ids and node["id"] not in seed_ids
+    ]
+    # Keep every directly related context node. Pagination limits seed nodes;
+    # trimming context here would remove real relations from a page.
+    nodes = [*seed_nodes, *context_nodes]
     allowed_ids = rendered_ids
     edges = [
         edge
@@ -7113,8 +7133,6 @@ def graph_overview(
         if edge["source"] in allowed_ids
         and (not edge["target"] or edge["target"] in allowed_ids)
     ]
-    resolved_max_nodes = max(1, min(500, max_nodes))
-    nodes = nodes[:resolved_max_nodes]
     final_node_ids = {node["id"] for node in nodes}
     edges = [
         edge

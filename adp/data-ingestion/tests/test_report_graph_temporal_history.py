@@ -847,6 +847,191 @@ class ReportGraphTemporalHistoryTest(unittest.TestCase):
             any(item.startswith("event-irrelevant-") for item in event_node_ids)
         )
 
+    def test_graph_overview_pagination_keeps_every_seed_node(self) -> None:
+        run = self.db.scalar(select(ExtractionRun).limit(1))
+        self.assertIsNotNone(run)
+        created_entity_ids: set[str] = set()
+        for index in range(3):
+            entity = Entity(
+                space_id=SPACE_ID,
+                graph_id=GRAPH_ID,
+                entity_type="Equipment",
+                canonical_name=f"军舰{index}",
+                canonical_key=f"equipment-page-{index}",
+                status="active",
+                review_status="approved",
+                confidence=1.0,
+            )
+            self.db.add(entity)
+            self.db.flush()
+            created_entity_ids.add(entity.id)
+            self.db.add(
+                Assertion(
+                    space_id=SPACE_ID,
+                    graph_id=GRAPH_ID,
+                    subject_entity_id=entity.id,
+                    predicate_id=self.predicate.id,
+                    object_entity_id=self.object.id,
+                    extraction_run_id=run.id,
+                    report_version_id=self.version.id,
+                    valid_from=T0,
+                    valid_to=T1,
+                    occurred_at=T0,
+                    validity_state="closed",
+                    time_precision="range",
+                    time_granularity="range",
+                    status="published",
+                    confidence=1.0,
+                    assertion_key=f"page-seed-{index}",
+                    fact_key=f"page-seed-{index}",
+                )
+            )
+        self.db.commit()
+
+        first = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id=GRAPH_ID,
+            max_nodes=2,
+            page=1,
+            page_size=100,
+        )
+        second = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id=GRAPH_ID,
+            max_nodes=2,
+            page=2,
+            page_size=100,
+        )
+
+        self.assertEqual(first["page_size"], 2)
+        self.assertEqual(first["total_nodes"], 4)
+        self.assertEqual(first["total_pages"], 2)
+        self.assertTrue(first["has_next"])
+        self.assertFalse(second["has_next"])
+        self.assertEqual(
+            set(first["seed_node_ids"]) & set(second["seed_node_ids"]),
+            set(),
+        )
+        self.assertEqual(
+            set(first["seed_node_ids"]) | set(second["seed_node_ids"]),
+            {self.object.id, *created_entity_ids},
+        )
+        self.assertTrue(
+            set(first["seed_node_ids"]).issubset(
+                {node["id"] for node in first["nodes"]}
+            )
+        )
+        self.assertTrue(
+            set(second["seed_node_ids"]).issubset(
+                {node["id"] for node in second["nodes"]}
+            )
+        )
+        self.assertGreater(first["rendered_node_count"], first["max_nodes"])
+        for page in (first, second):
+            node_ids = {node["id"] for node in page["nodes"]}
+            self.assertGreaterEqual(
+                len(page["edges"]),
+                len(page["seed_node_ids"]),
+            )
+            for edge in page["edges"]:
+                self.assertIn(edge["source"], node_ids)
+                self.assertTrue(
+                    not edge["target"] or edge["target"] in node_ids
+                )
+
+    def test_graph_views_keep_event_entities_used_as_relation_endpoints(self) -> None:
+        run = self.db.scalar(select(ExtractionRun).limit(1))
+        self.assertIsNotNone(run)
+        event_entity = Entity(
+            space_id=SPACE_ID,
+            graph_id=GRAPH_ID,
+            entity_type="Event",
+            canonical_name="实弹射击",
+            canonical_key="event-endpoint",
+            status="active",
+            review_status="approved",
+            confidence=0.99,
+        )
+        self.db.add(event_entity)
+        self.db.flush()
+        for index, (subject_id, object_id) in enumerate(
+            (
+                (self.subject.id, event_entity.id),
+                (event_entity.id, self.object.id),
+            )
+        ):
+            self.db.add(
+                Assertion(
+                    space_id=SPACE_ID,
+                    graph_id=GRAPH_ID,
+                    subject_entity_id=subject_id,
+                    predicate_id=self.predicate.id,
+                    object_entity_id=object_id,
+                    extraction_run_id=run.id,
+                    report_version_id=self.version.id,
+                    valid_from=T0,
+                    valid_to=T1,
+                    occurred_at=T0,
+                    validity_state="closed",
+                    time_precision="range",
+                    time_granularity="range",
+                    status="published",
+                    confidence=1.0,
+                    assertion_key=f"event-endpoint-{index}",
+                    fact_key=f"event-endpoint-{index}",
+                )
+            )
+        self.db.commit()
+
+        overview = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id=GRAPH_ID,
+            max_nodes=20,
+            include_events=False,
+        )
+        overview_nodes = {node["id"]: node for node in overview["nodes"]}
+        self.assertEqual(overview_nodes[event_entity.id]["kind"], "event")
+        self.assertTrue(
+            {self.subject.id, event_entity.id, self.object.id}.issubset(
+                overview_nodes
+            )
+        )
+        self.assertTrue(
+            any(
+                edge["source"] == self.subject.id
+                and edge["target"] == event_entity.id
+                for edge in overview["edges"]
+            )
+        )
+        self.assertTrue(
+            any(
+                edge["source"] == event_entity.id
+                and edge["target"] == self.object.id
+                for edge in overview["edges"]
+            )
+        )
+
+        neighborhood = subgraph(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            entity_id=self.subject.id,
+            graph_id=GRAPH_ID,
+            hops=2,
+            max_nodes=20,
+        )
+        self.assertIn(
+            event_entity.id,
+            {node["id"] for node in neighborhood["nodes"]},
+        )
+        self.assertGreaterEqual(len(neighborhood["edges"]), 2)
+
     def test_startup_upgrade_adds_temporal_columns_and_revision_table(self) -> None:
         engine = create_engine(
             "sqlite+pysqlite:///:memory:",
