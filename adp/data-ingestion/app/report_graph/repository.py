@@ -6185,6 +6185,7 @@ def graph_overview(
     as_of_system_time: datetime | None = None,
     include_history: bool = False,
     include_superseded: bool = False,
+    include_events: bool = True,
 ) -> dict[str, Any]:
     _validate_temporal_window(at, start_at, end_at)
     resolved_page = max(1, page)
@@ -6391,25 +6392,25 @@ def graph_overview(
         }
         for entity in entities
     }
-    event_ids = {
-        str(
-            assertion_snapshots.get(assertion.id, ({}, None))[0].get("event_id")
-            or assertion.event_id
+    event_ids: set[str] = set()
+    for assertion in assertions:
+        snapshot = (
+            assertion_snapshots.get(assertion.id, ({}, None))[0]
+            if as_of_system_time is not None
+            else {}
+        )
+        event_id = str(snapshot.get("event_id") or assertion.event_id or "")
+        object_id = str(
+            snapshot.get("object_entity_id")
+            or assertion.object_entity_id
             or ""
         )
-        for assertion in assertions
         if (
-            assertion_snapshots.get(assertion.id, ({}, None))[0].get("event_id")
-            or assertion.event_id
-        )
-        and (
-            str(
-                assertion_snapshots.get(assertion.id, ({}, None))[0].get("event_id")
-                or assertion.event_id
-            )
-            not in nodes_by_id
-        )
-    }
+            event_id
+            and event_id not in nodes_by_id
+            and (include_events or not object_id)
+        ):
+            event_ids.add(event_id)
     event_snapshots = (
         _revision_snapshots_for_ids(
             db,
@@ -6502,7 +6503,7 @@ def graph_overview(
                 .limit(GRAPH_OVERVIEW_EVENT_LIMIT + 1)
             ).all()
         )
-        if as_of_system_time is None
+        if as_of_system_time is None and include_events
         else []
     )
     context_event_limit_hit = len(context_events) > GRAPH_OVERVIEW_EVENT_LIMIT
@@ -6700,7 +6701,7 @@ def graph_overview(
                 "status": status,
             }
         )
-        if object_id and event_id:
+        if object_id and event_id and event_id in nodes_by_id:
             edges.append(
                 {
                     "id": f"{assertion.id}:event-context:{assertion.event_id}",
@@ -7011,7 +7012,11 @@ def graph_overview(
                     },
                 ]
             )
-            if assertion.object_entity_id and assertion.event_id:
+            if (
+                assertion.object_entity_id
+                and assertion.event_id
+                and assertion.event_id in nodes_by_id
+            ):
                 edges.append(
                     {
                         "id": f"{assertion.id}:event-context:{assertion.event_id}",

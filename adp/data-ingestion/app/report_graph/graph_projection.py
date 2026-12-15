@@ -262,6 +262,7 @@ class BKNRestGraphProjectionAdapter:
             projection_version=self.projection_version,
         )
         self._client = client
+        self._owned_client: httpx.Client | None = None
         self._schema_ready = False
         headers = {
             "Accept": "application/json",
@@ -271,35 +272,47 @@ class BKNRestGraphProjectionAdapter:
             headers["Authorization"] = f"Bearer {access_token.strip()}"
         self.headers = headers
 
+    def _http_client(self) -> httpx.Client:
+        if self._client is not None:
+            return self._client
+        if self._owned_client is None or self._owned_client.is_closed:
+            self._owned_client = httpx.Client(
+                base_url=self.gateway_url,
+                headers=self.headers,
+                timeout=httpx.Timeout(30, connect=5),
+                follow_redirects=True,
+            )
+        return self._owned_client
+
+    def close(self) -> None:
+        if self._owned_client is not None:
+            self._owned_client.close()
+            self._owned_client = None
+
     def _request(
         self,
         method: str,
         path: str,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        owns_client = self._client is None
-        client = self._client or httpx.Client(
-            base_url=self.gateway_url,
-            headers=self.headers,
-            timeout=httpx.Timeout(30, connect=5),
-            follow_redirects=True,
-        )
-        try:
-            response = client.request(method, path, **kwargs)
-            if response.status_code == 404:
-                raise FileNotFoundError(path)
-            if response.is_error:
-                raise GraphProjectionError(
-                    f"{method} {path} HTTP {response.status_code}: "
-                    f"{response.text[:500]}"
-                )
-            if not response.content:
-                return {}
-            payload = response.json()
-            return payload if isinstance(payload, dict) else {"entries": payload}
-        finally:
-            if owns_client:
-                client.close()
+        client = self._http_client()
+        response = client.request(method, path, **kwargs)
+        if response.status_code == 404:
+            raise FileNotFoundError(path)
+        if response.status_code in {401, 403}:
+            raise GraphProjectionAuthRequired(
+                f"{method} {path} HTTP {response.status_code}: "
+                f"{response.text[:500]}"
+            )
+        if response.is_error:
+            raise GraphProjectionError(
+                f"{method} {path} HTTP {response.status_code}: "
+                f"{response.text[:500]}"
+            )
+        if not response.content:
+            return {}
+        payload = response.json()
+        return payload if isinstance(payload, dict) else {"entries": payload}
 
     def _optional_get(self, path: str) -> dict[str, Any] | None:
         try:
@@ -412,14 +425,8 @@ class BKNRestGraphProjectionAdapter:
         )
 
     def _delete_document(self, document_id: str) -> None:
-        response = httpx.Client(
-            base_url=self.gateway_url,
-            headers=self.headers,
-            timeout=httpx.Timeout(20, connect=5),
-            follow_redirects=True,
-        )
         try:
-            result = response.request(
+            self._request(
                 "POST",
                 f"{self._resource_path}/data",
                 headers={"x-http-method-override": "DELETE"},
@@ -431,12 +438,8 @@ class BKNRestGraphProjectionAdapter:
                     }
                 },
             )
-            if result.status_code not in {200, 204, 404}:
-                raise GraphProjectionError(
-                    f"删除旧投影 HTTP {result.status_code}: {result.text[:300]}"
-                )
-        finally:
-            response.close()
+        except FileNotFoundError:
+            return
 
     def query_subgraph(
         self,
@@ -1023,6 +1026,10 @@ def process_outbox(
             event.locked_at = None
             db.commit()
             deferred += 1
+            # Every event uses the same gateway credential. Once it is
+            # rejected, retrying the rest of the batch would only amplify
+            # failed requests and leave rows with misleading retry errors.
+            break
         except Exception as error:
             db.rollback()
             event = db.get(GraphOutbox, event.id)

@@ -49,6 +49,7 @@ from app.report_graph.extractor import (
 )
 from app.report_graph.graph_projection import (
     BKNRestGraphProjectionAdapter,
+    GraphProjectionAuthRequired,
     InMemoryGraphProjectionAdapter,
     activate_projection_version,
     current_projection_version,
@@ -2609,6 +2610,78 @@ class ReportGraphTest(unittest.TestCase):
             )
         )
 
+    def test_gateway_401_is_deferred_after_one_attempt(self) -> None:
+        self.ingest()
+        projection_version = current_projection_version(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="default",
+        )
+
+        class AuthExpiredAdapter:
+            calls = 0
+
+            def __init__(self) -> None:
+                self.projection_version = projection_version
+
+            def upsert(self, **kwargs: Any) -> None:
+                self.calls += 1
+                raise GraphProjectionAuthRequired("oauth info is not active")
+
+        adapter = AuthExpiredAdapter()
+        with patch("app.report_graph.router._adapter", return_value=adapter):
+            result = _sync_projection_now(
+                self.db,
+                space_id=SPACE_ID,
+                graph_id="default",
+                access_token="expired-token",
+            )
+
+        self.assertEqual(adapter.calls, 1)
+        self.assertEqual(result.processed, 1)
+        self.assertEqual(result.failed, 0)
+        self.assertEqual(result.deferred, 1)
+        self.assertEqual(result.reason, "graph_projection_auth_required")
+        remaining = list(
+            self.db.scalars(
+                select(GraphOutbox).where(
+                    GraphOutbox.space_id == SPACE_ID,
+                    GraphOutbox.status == "pending",
+                )
+            ).all()
+        )
+        self.assertTrue(remaining)
+        self.assertFalse(
+            list(
+                self.db.scalars(
+                    select(GraphOutbox).where(
+                        GraphOutbox.space_id == SPACE_ID,
+                        GraphOutbox.status == "failed",
+                    )
+                ).all()
+            )
+        )
+
+    def test_projection_adapter_classifies_401_as_auth_required(self) -> None:
+        class UnauthorizedResponse:
+            status_code = 401
+            text = '{"error_code":"Public.Unauthorized"}'
+            content = b"unauthorized"
+            is_error = True
+
+        class FakeClient:
+            def request(self, *args: Any, **kwargs: Any) -> UnauthorizedResponse:
+                return UnauthorizedResponse()
+
+        adapter = BKNRestGraphProjectionAdapter(
+            space_id=SPACE_ID,
+            graph_id="default",
+            access_token="expired-token",
+            client=FakeClient(),  # type: ignore[arg-type]
+        )
+        with self.assertRaises(GraphProjectionAuthRequired):
+            adapter._ensure_schema()
+
     def test_projection_adapter_does_not_reuse_internal_token_as_oauth(self) -> None:
         adapter = BKNRestGraphProjectionAdapter(
             space_id=SPACE_ID,
@@ -5012,6 +5085,39 @@ class ReportGraphTest(unittest.TestCase):
                 for edge in overview["edges"]
             )
         )
+
+    def test_graph_overview_can_hide_redundant_context_event_nodes(self) -> None:
+        created = self.ingest()
+        assertion = self.db.scalar(
+            select(Assertion).where(
+                Assertion.report_version_id == created.run.report_version_id,
+                Assertion.object_entity_id.is_not(None),
+                Assertion.event_id.is_not(None),
+            )
+        )
+        self.assertIsNotNone(assertion)
+        assert assertion is not None
+        overview = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id="default",
+            page=1,
+            page_size=500,
+            include_unreviewed=True,
+            include_events=False,
+        )
+        node_ids = {item["id"] for item in overview["nodes"]}
+        self.assertNotIn(assertion.event_id, node_ids)
+        self.assertFalse(
+            any(
+                edge.get("kind") == "event"
+                or edge.get("target") == assertion.event_id
+                for edge in overview["edges"]
+            )
+        )
+        self.assertIn(assertion.subject_entity_id, node_ids)
+        self.assertIn(assertion.object_entity_id, node_ids)
 
     def test_events_without_assertions_are_connected_through_participants(self) -> None:
         created = self.ingest()

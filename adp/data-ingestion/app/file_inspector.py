@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import copy
 import csv
+from collections import OrderedDict
+from hashlib import sha256
 import io
+import json
 import mimetypes
 from pathlib import Path
+import threading
 from typing import Any, Callable
 
 from .document_extraction import extract_document_content
@@ -17,6 +22,26 @@ from .tabular_plan import (
 
 READ_ONLY_EXCEL_THRESHOLD_BYTES = 8 * 1024 * 1024
 INSPECTION_SAMPLE_ROWS = HEADER_SCAN_LIMIT + 20
+_INSPECTION_CACHE_LIMIT = 32
+_INSPECTION_CACHE: OrderedDict[
+    tuple[str, str, str],
+    dict[str, Any],
+] = OrderedDict()
+_INSPECTION_CACHE_LOCK = threading.Lock()
+
+
+def _inspection_cache_key(
+    filename: str,
+    content: bytes,
+    sheet_plans: dict[str, dict[str, Any]] | list[dict[str, Any]] | None,
+) -> tuple[str, str, str]:
+    plan_key = json.dumps(
+        sheet_plans or {},
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+    )
+    return (filename, sha256(content).hexdigest(), plan_key)
 
 
 def _check_tabular_row_limit(count: int) -> None:
@@ -503,6 +528,13 @@ def inspect_file(
     sheet_plans: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
+    cache_key = _inspection_cache_key(filename, content, sheet_plans)
+    with _INSPECTION_CACHE_LOCK:
+        cached = _INSPECTION_CACHE.get(cache_key)
+        if cached is not None:
+            _INSPECTION_CACHE.move_to_end(cache_key)
+            return copy.deepcopy(cached)
+
     file_type, media_type = detect_file_type(filename, content)
     if file_type == "csv":
         csv_plan = next(iter(_sheet_plans(sheet_plans).values()), None)
@@ -527,7 +559,7 @@ def inspect_file(
             "metadata": {},
             "warnings": ["暂未识别该文件类型，将保留原始文件后进入扩展处理流程。"],
         }
-    return {
+    inspected = {
         "filename": filename,
         "file_type": file_type,
         "media_type": media_type,
@@ -538,3 +570,9 @@ def inspect_file(
         ),
         **result,
     }
+    with _INSPECTION_CACHE_LOCK:
+        _INSPECTION_CACHE[cache_key] = copy.deepcopy(inspected)
+        _INSPECTION_CACHE.move_to_end(cache_key)
+        while len(_INSPECTION_CACHE) > _INSPECTION_CACHE_LIMIT:
+            _INSPECTION_CACHE.popitem(last=False)
+    return inspected

@@ -12,6 +12,7 @@ import os
 import re
 import unicodedata
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time
 from hashlib import sha256
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ..homogeneous_zip import HomogeneousZipArchive, expand_homogeneous_zip
-from ..config import MAX_TABULAR_ROWS
+from ..config import MAX_TABULAR_ROWS, REPORT_IMAGE_PARSE_WORKERS
 from .document import ReportChunkData, TextBlock
 from .extractor import (
     ExtractionBundle,
@@ -2538,10 +2539,23 @@ def _merge_ocr_lines_by_row(
         merged_text = "".join(
             str(value.get("text") or "") for value in (*current, item)
         )
+        next_items = (*current, item)
+        next_left = min(
+            float(value["x"])
+            - max(1.0, float(value.get("width") or 1.0)) / 2
+            for value in next_items
+        )
+        next_right = max(
+            float(value["x"])
+            + max(1.0, float(value.get("width") or 1.0)) / 2
+            for value in next_items
+        )
         if abs(float(item["y"]) - current_y) <= max(
             10.0, current_height * 0.8
         ) and horizontal_gap <= max(
             18.0, current_height * 1.8
+        ) and next_right - next_left <= max(
+            240.0, current_height * 16
         ) and len(merged_text) <= 48 and len(current) < 6:
             current.append(item)
         else:
@@ -2592,9 +2606,54 @@ def _hull_candidates_from_ocr(
     )
 
 
+def _consolidate_ocr_lines(
+    lines: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    ordered = sorted(
+        lines,
+        key=lambda item: (
+            -float(item.get("score") or 0),
+            -len(_clean(item.get("text"))),
+        ),
+    )
+    deduplicated: list[dict[str, Any]] = []
+    seen_lines: set[tuple[str, int, int]] = set()
+    for item in ordered:
+        text = _clean(item.get("text"))
+        if not text:
+            continue
+        try:
+            x = float(item["x"])
+            y = float(item["y"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        key = (text.casefold(), round(x / 18), round(y / 18))
+        if key in seen_lines:
+            continue
+        seen_lines.add(key)
+        deduplicated.append({**item, "text": text, "x": x, "y": y})
+    merged = list(deduplicated)
+    for item in _merge_ocr_lines_by_row(deduplicated):
+        text = _clean(item.get("text"))
+        if not text:
+            continue
+        key = (
+            text.casefold(),
+            round(float(item["x"]) / 18),
+            round(float(item["y"]) / 18),
+        )
+        if key in seen_lines:
+            continue
+        seen_lines.add(key)
+        merged.append(item)
+    return merged
+
+
 def parse_annotated_image(
     filename: str,
     content: bytes,
+    *,
+    force_fallback: bool = False,
 ) -> DeterministicParseResult:
     try:
         import cv2
@@ -2618,15 +2677,6 @@ def parse_annotated_image(
     languages = "chi_sim+eng"
     extra_warnings: list[dict[str, Any]] = []
     tesseract_available = pytesseract is not None
-    if pytesseract is None:
-        extra_warnings.append(
-            {
-                "code": "tesseract_unavailable",
-                "message": (
-                    "Tesseract Python 绑定不可用，已仅使用 RapidOCR 继续解析。"
-                ),
-            }
-        )
     ocr_view_count = 0
 
     def read_ocr_lines(
@@ -2803,51 +2853,86 @@ def parse_annotated_image(
         ("inverted_threshold", cv2.cvtColor(inverted, cv2.COLOR_GRAY2BGR)),
     ]
 
-    ocr_lines = read_ocr_lines(image)
-    ocr_view_count += 1
-    ocr_lines.extend(read_hull_label_lines())
-    for _, variant in ocr_variants[2:]:
-        ocr_lines.extend(
-            read_ocr_lines(
-                variant,
-                source="tesseract_preprocessed",
-            )
+    ocr_lines: list[dict[str, Any]] = []
+    rapidocr_failed = False
+    rapidocr_warning_added = False
+
+    def add_rapidocr_warning(error: Exception) -> None:
+        nonlocal rapidocr_warning_added
+        if rapidocr_warning_added:
+            return
+        rapidocr_warning_added = True
+        extra_warnings.append(
+            {
+                "code": "rapidocr_unavailable",
+                "message": (
+                    "RapidOCR 不可用或识别失败，已保留 Tesseract 结果继续解析："
+                    f"{type(error).__name__}: {error}"
+                ),
+            }
         )
+
+    def run_tesseract_views() -> None:
+        nonlocal ocr_view_count
+        if pytesseract is None or not tesseract_available:
+            if not any(
+                item.get("code") == "tesseract_unavailable"
+                for item in extra_warnings
+            ):
+                extra_warnings.append(
+                    {
+                        "code": "tesseract_unavailable",
+                        "message": (
+                            "Tesseract Python 绑定不可用，图片增强回退仅使用 RapidOCR。"
+                        ),
+                    }
+                )
+            return
+        ocr_lines.extend(read_ocr_lines(image))
         ocr_view_count += 1
-    # Small painted hull labels are frequently missed by whole-image OCR.
-    # Retry enlarged overlapping tiles and merge the detected text lines.
-    for offset_y in range(0, height, 700):
-        for offset_x in range(0, width, 700):
-            crop = image[
-                offset_y : min(height, offset_y + 900),
-                offset_x : min(width, offset_x + 900),
-            ]
-            enlarged = cv2.resize(
-                crop,
-                None,
-                fx=2,
-                fy=2,
-                interpolation=cv2.INTER_CUBIC,
-            )
+        ocr_lines.extend(read_hull_label_lines())
+        for _, variant in ocr_variants[2:]:
             ocr_lines.extend(
                 read_ocr_lines(
-                    enlarged,
-                    offset_x=offset_x,
-                    offset_y=offset_y,
-                    scale=2,
-                    source="tesseract_tile",
+                    variant,
+                    source="tesseract_preprocessed",
                 )
             )
             ocr_view_count += 1
-    try:
-        for _, variant in ocr_variants:
-            ocr_lines.extend(rapidocr_lines(variant))
-            ocr_view_count += 1
+        # Small painted hull labels are frequently missed by whole-image OCR.
+        # Retry enlarged overlapping tiles and merge the detected text lines.
+        for offset_y in range(0, height, 700):
+            for offset_x in range(0, width, 700):
+                crop = image[
+                    offset_y : min(height, offset_y + 900),
+                    offset_x : min(width, offset_x + 900),
+                ]
+                enlarged = cv2.resize(
+                    crop,
+                    None,
+                    fx=2,
+                    fy=2,
+                    interpolation=cv2.INTER_CUBIC,
+                )
+                ocr_lines.extend(
+                    read_ocr_lines(
+                        enlarged,
+                        offset_x=offset_x,
+                        offset_y=offset_y,
+                        scale=2,
+                        source="tesseract_tile",
+                    )
+                )
+                ocr_view_count += 1
+
+    grid_columns = max(1, min(3, math.ceil(width / 900)))
+    grid_rows = max(1, min(3, math.ceil(height / 900)))
+
+    def run_rapidocr_tiles() -> None:
+        nonlocal ocr_view_count
         # Oversized whole-image OCR can shrink small painted labels below the
         # recognizer's useful text scale. Re-read overlapping tiles and map the
         # detected coordinates back to the original image.
-        grid_columns = max(1, min(3, math.ceil(width / 900)))
-        grid_rows = max(1, min(3, math.ceil(height / 900)))
         for row_index in range(grid_rows):
             top = max(0, round(row_index * height / grid_rows) - 60)
             bottom = min(
@@ -2884,49 +2969,69 @@ def parse_annotated_image(
                         }
                     )
                 ocr_view_count += 1
+
+    # Fast primary pass: one contrast-normalized whole view plus overlapping
+    # tiles. Most annotated images stop here, avoiding a full Tesseract sweep
+    # and repeated RapidOCR variants.
+    try:
+        for _, variant in (ocr_variants[0], ocr_variants[2]):
+            ocr_lines.extend(rapidocr_lines(variant))
+            ocr_view_count += 1
+        run_rapidocr_tiles()
     except Exception as error:  # noqa: BLE001
-        extra_warnings.append(
-            {
-                "code": "rapidocr_unavailable",
-                "message": (
-                    "RapidOCR 不可用或识别失败，已保留 Tesseract 结果继续解析："
-                    f"{type(error).__name__}: {error}"
-                ),
-            }
+        rapidocr_failed = True
+        add_rapidocr_warning(error)
+
+    primary_lines = _consolidate_ocr_lines(ocr_lines)
+    primary_hull_candidates = {
+        candidate
+        for item in primary_lines
+        for candidate in _hull_candidates_from_ocr(
+            _clean(item.get("text"))
         )
-    ocr_lines.sort(
-        key=lambda item: (
-            -float(item.get("score") or 0),
-            -len(_clean(item.get("text"))),
-        )
+    }
+    strong_text_count = sum(
+        1
+        for item in primary_lines
+        if len(_clean(item.get("text"))) >= 2
+        and float(item.get("score") or 0) >= 0.78
     )
-    deduplicated_lines: list[dict[str, Any]] = []
-    seen_lines: set[tuple[str, int, int]] = set()
-    for item in ocr_lines:
-        key = (
-            _clean(item["text"]).casefold(),
-            round(float(item["x"]) / 18),
-            round(float(item["y"]) / 18),
-        )
-        if key in seen_lines:
-            continue
-        seen_lines.add(key)
-        deduplicated_lines.append(item)
-    ocr_lines = deduplicated_lines
-    for item in _merge_ocr_lines_by_row(deduplicated_lines):
-        key = (
-            _clean(item["text"]).casefold(),
-            round(float(item["x"]) / 18),
-            round(float(item["y"]) / 18),
-        )
-        if key in seen_lines:
-            continue
-        seen_lines.add(key)
-        ocr_lines.append(item)
     partial_hull_pattern = re.compile(
-        r"\b[A-Z]{1,2}\s*-\s*\d{1,6}\b",
+        r"\b[A-Z]{1,3}\s*[-_.]?\s*\d{1,4}\b",
         re.IGNORECASE,
     )
+    partial_hull_hint = any(
+        partial_hull_pattern.search(_clean(item.get("text")))
+        and not _hull_candidates_from_ocr(_clean(item.get("text")))
+        for item in primary_lines
+    )
+    # Fall back to the full OCR sweep only when the primary pass failed, found
+    # no reliable hull labels, and the image does not already contain plenty
+    # of clear text (for example a "no data" frame).
+    fallback_used = bool(
+        force_fallback
+        or rapidocr_failed
+        or partial_hull_hint
+        or (
+            len(primary_hull_candidates) < 3
+            and (
+                primary_hull_candidates
+                or strong_text_count < 4
+            )
+        )
+    )
+    if fallback_used:
+        if not rapidocr_failed:
+            try:
+                for _, variant in (ocr_variants[1], *ocr_variants[3:]):
+                    ocr_lines.extend(rapidocr_lines(variant))
+                    ocr_view_count += 1
+            except Exception as error:  # noqa: BLE001
+                rapidocr_failed = True
+                add_rapidocr_warning(error)
+        run_tesseract_views()
+
+    ocr_lines = _consolidate_ocr_lines(ocr_lines)
     refined_lines: list[dict[str, Any]] = []
     for item in (
         list(ocr_lines)
@@ -2934,6 +3039,9 @@ def parse_annotated_image(
         else []
     ):
         text = _clean(item.get("text"))
+        # Fully valid hull labels do not need expensive per-label retries.
+        if _hull_candidates_from_ocr(text):
+            continue
         if not partial_hull_pattern.search(text):
             continue
         center_x = float(item["x"])
@@ -2991,16 +3099,8 @@ def parse_annotated_image(
                     "source": "tesseract_refined",
                 }
             )
-    for item in refined_lines:
-        key = (
-            _clean(item["text"]).casefold(),
-            round(float(item["x"]) / 18),
-            round(float(item["y"]) / 18),
-        )
-        if key in seen_lines:
-            continue
-        seen_lines.add(key)
-        ocr_lines.append(item)
+    if refined_lines:
+        ocr_lines = _consolidate_ocr_lines([*ocr_lines, *refined_lines])
     all_ocr_text = " ".join(item["text"] for item in ocr_lines)
     observed_at, observed_at_precision = _image_time_from_text(all_ocr_text)
     observed_at_source = "image_ocr" if observed_at else ""
@@ -3160,7 +3260,11 @@ def parse_annotated_image(
             and rectangles[index][2] * rectangles[index][3] >= 400
         ],
         extra_warnings=extra_warnings,
-        extra_metadata={"ocr_view_count": ocr_view_count},
+        extra_metadata={
+            "ocr_view_count": ocr_view_count,
+            "ocr_fallback_used": fallback_used,
+            "ocr_primary_hull_count": len(primary_hull_candidates),
+        },
     )
 
 
@@ -3355,9 +3459,26 @@ def parse_homogeneous_report_zip(
 
     if any(member.file_type != "image" for member in archive.members):
         raise ValueError("图片 ZIP 中只能包含图片文件")
-    results = [
-        parse_annotated_image(member.path, member.content) for member in archive.members
-    ]
+    if len(archive.members) > 1 and REPORT_IMAGE_PARSE_WORKERS > 1:
+        worker_count = min(REPORT_IMAGE_PARSE_WORKERS, len(archive.members))
+        with ThreadPoolExecutor(
+            max_workers=worker_count,
+            thread_name_prefix="report-image",
+        ) as executor:
+            results = list(
+                executor.map(
+                    lambda member: parse_annotated_image(
+                        member.path,
+                        member.content,
+                    ),
+                    archive.members,
+                )
+            )
+    else:
+        results = [
+            parse_annotated_image(member.path, member.content)
+            for member in archive.members
+        ]
     return _merge_annotated_image_zip(filename, archive, results)
 
 

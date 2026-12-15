@@ -258,6 +258,19 @@ def _request_access_token(request: Request) -> str:
     return str(getattr(caller, "access_token", "") or "")
 
 
+def _process_outbox(
+    db: Session,
+    adapter: GraphProjectionAdapter,
+    **kwargs: Any,
+) -> OutboxProcessResult:
+    try:
+        return process_outbox(db, adapter, **kwargs)
+    finally:
+        close = getattr(adapter, "close", None)
+        if callable(close):
+            close()
+
+
 def current_graph_id(request: Request) -> str:
     value = str(getattr(request.state, "data_graph_id", "")).strip()
     if not value:
@@ -384,7 +397,7 @@ def _sync_projection_now(
             deferred=1 if has_deferred else 0,
             reason="graph_projection_auth_required",
         )
-    return process_outbox(
+    return _process_outbox(
         db,
         _adapter(db, space_id, graph_id, access_token),
         space_id=space_id,
@@ -1798,6 +1811,7 @@ def graph_overview_route(
     as_of_system_time: datetime | None = None,
     include_history: bool = False,
     include_superseded: bool = False,
+    include_events: bool = True,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1821,6 +1835,7 @@ def graph_overview_route(
             as_of_system_time=as_of_system_time,
             include_history=include_history,
             include_superseded=include_superseded,
+            include_events=include_events,
         )
     except Exception as error:
         raise _lookup_error(error) from error
@@ -2391,7 +2406,7 @@ def process_sync(
         .execution_options(synchronize_session=False)
     )
     db.commit()
-    result = process_outbox(
+    result = _process_outbox(
         db,
         _adapter(
             db,
@@ -2492,7 +2507,7 @@ def rebuild(
         raise _lookup_error(error) from error
     access_token = _request_access_token(request)
     if access_token.strip():
-        process_result = process_outbox(
+        process_result = _process_outbox(
             db,
             BKNRestGraphProjectionAdapter(
                 space_id=space_id,
@@ -2533,7 +2548,7 @@ def rebuild(
         )
         if staged == 0 or not access_token.strip():
             break
-        delta_result = process_outbox(
+        delta_result = _process_outbox(
             db,
             BKNRestGraphProjectionAdapter(
                 space_id=space_id,
@@ -2651,7 +2666,7 @@ def activate_projection(
             resource_id=projection.resource_id,
             access_token=_request_access_token(request),
         )
-        initial_drain = process_outbox(
+        initial_drain = _process_outbox(
             db,
             target_adapter,
             space_id=space_id,
@@ -2676,7 +2691,7 @@ def activate_projection(
             )
             if staged == 0:
                 break
-            catch_up = process_outbox(
+            catch_up = _process_outbox(
                 db,
                 target_adapter,
                 space_id=space_id,

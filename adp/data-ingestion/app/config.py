@@ -128,6 +128,10 @@ RAPID_OCR_MAX_SIDE_LEN = max(
     640,
     int(os.getenv("RAPID_OCR_MAX_SIDE_LEN", "2000")),
 )
+RAPID_OCR_MAX_CONCURRENCY = max(
+    1,
+    min(8, int(os.getenv("RAPID_OCR_MAX_CONCURRENCY", "2"))),
+)
 MAX_DOCUMENT_FAILED_PAGES = int(os.getenv("MAX_DOCUMENT_FAILED_PAGES", "20"))
 MAX_TABULAR_ROWS = int(os.getenv("MAX_TABULAR_ROWS", "500000"))
 INGESTION_INSERT_BATCH_SIZE = max(
@@ -226,6 +230,10 @@ REPORT_EXTRACTION_TASK_WORKERS = max(
 REPORT_GRAPH_EXTRACTION_WORKERS_TOTAL = max(
     1,
     min(32, int(os.getenv("REPORT_GRAPH_EXTRACTION_WORKERS_TOTAL", "4"))),
+)
+REPORT_IMAGE_PARSE_WORKERS = max(
+    1,
+    min(8, int(os.getenv("REPORT_IMAGE_PARSE_WORKERS", "2"))),
 )
 AUTO_SCAN_ENABLED = os.getenv("AUTO_SCAN_ENABLED", "true").lower() in {
     "1",

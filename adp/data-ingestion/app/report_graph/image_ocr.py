@@ -1,44 +1,43 @@
 from __future__ import annotations
 
-import threading
+from queue import Empty, LifoQueue
+from threading import BoundedSemaphore
 from typing import Any
 
 from ..config import (
     RAPID_OCR_ENABLED,
     RAPID_OCR_INTER_OP_THREADS,
     RAPID_OCR_INTRA_OP_THREADS,
+    RAPID_OCR_MAX_CONCURRENCY,
     RAPID_OCR_MAX_SIDE_LEN,
     RAPID_OCR_TEXT_SCORE,
 )
 
-_ENGINE: Any = None
-_ENGINE_LOCK = threading.Lock()
-_INFERENCE_LOCK = threading.Lock()
+_ENGINE_POOL: LifoQueue = LifoQueue(maxsize=RAPID_OCR_MAX_CONCURRENCY)
+_INFERENCE_SLOTS = BoundedSemaphore(RAPID_OCR_MAX_CONCURRENCY)
 
 
 def _rapidocr_engine() -> Any:
-    global _ENGINE
-    if _ENGINE is not None:
-        return _ENGINE
-    with _ENGINE_LOCK:
-        if _ENGINE is None:
-            from rapidocr import RapidOCR
+    try:
+        return _ENGINE_POOL.get_nowait()
+    except Empty:
+        pass
+    from rapidocr import RapidOCR
 
-            _ENGINE = RapidOCR(
-                params={
-                    "Global.log_level": "error",
-                    "Global.text_score": RAPID_OCR_TEXT_SCORE,
-                    "Global.max_side_len": RAPID_OCR_MAX_SIDE_LEN,
-                    "Global.return_word_box": False,
-                    "EngineConfig.onnxruntime.intra_op_num_threads": (
-                        RAPID_OCR_INTRA_OP_THREADS
-                    ),
-                    "EngineConfig.onnxruntime.inter_op_num_threads": (
-                        RAPID_OCR_INTER_OP_THREADS
-                    ),
-                }
-            )
-    return _ENGINE
+    return RapidOCR(
+        params={
+            "Global.log_level": "error",
+            "Global.text_score": RAPID_OCR_TEXT_SCORE,
+            "Global.max_side_len": RAPID_OCR_MAX_SIDE_LEN,
+            "Global.return_word_box": False,
+            "EngineConfig.onnxruntime.intra_op_num_threads": (
+                RAPID_OCR_INTRA_OP_THREADS
+            ),
+            "EngineConfig.onnxruntime.inter_op_num_threads": (
+                RAPID_OCR_INTER_OP_THREADS
+            ),
+        }
+    )
 
 
 def rapidocr_output_to_lines(
@@ -85,9 +84,15 @@ def rapidocr_output_to_lines(
 def rapidocr_lines(image: Any) -> list[dict[str, Any]]:
     if not RAPID_OCR_ENABLED:
         return []
-    engine = _rapidocr_engine()
-    with _INFERENCE_LOCK:
-        result = engine(image, return_word_box=False)
+    # RapidOCR instances own native inference state, so each concurrent call
+    # leases a dedicated engine. The semaphore bounds memory/CPU usage and the
+    # LIFO pool reuses initialized engines instead of reloading models.
+    with _INFERENCE_SLOTS:
+        engine = _rapidocr_engine()
+        try:
+            result = engine(image, return_word_box=False)
+        finally:
+            _ENGINE_POOL.put(engine)
     return rapidocr_output_to_lines(
         boxes=getattr(result, "boxes", None),
         texts=getattr(result, "txts", None),

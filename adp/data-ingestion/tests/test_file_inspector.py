@@ -103,3 +103,20 @@ class FileInspectorTest(unittest.TestCase):
             inspect_file("legacy.xls", b"legacy")
         with self.assertRaisesRegex(ValueError, r"\.docx"):
             inspect_file("legacy.doc", b"legacy")
+
+    def test_inspection_cache_reuses_result_and_returns_isolated_copy(self) -> None:
+        from app import file_inspector
+
+        content = b"id,name\n1,alpha\n2,beta\n"
+        with patch.object(
+            file_inspector,
+            "inspect_csv",
+            wraps=file_inspector.inspect_csv,
+        ) as inspect_csv:
+            first = inspect_file("inspection-cache-only.csv", content)
+            first["metadata"]["mutated"] = True
+            second = inspect_file("inspection-cache-only.csv", content)
+
+        self.assertEqual(inspect_csv.call_count, 1)
+        self.assertNotIn("mutated", second["metadata"])
+        self.assertEqual(len(second["rows"]), 2)

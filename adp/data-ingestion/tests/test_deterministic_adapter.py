@@ -16,6 +16,7 @@ from app.report_graph.deterministic import (
     _merge_ocr_lines_by_row,
     build_deterministic_bundle,
     extract_image_records_from_ocr,
+    parse_annotated_image,
 )
 from app.report_graph.document import parse_report_file, segment_document
 from app.report_graph.image_ocr import rapidocr_output_to_lines
@@ -1035,6 +1036,128 @@ def test_shooting_bulletin_workbook_is_normalized() -> None:
         119.3,
         22.8,
     ]
+
+
+def _test_png_bytes() -> bytes:
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (1432, 1246), "white").save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def test_annotated_image_primary_ocr_skips_full_fallback_when_hulls_found() -> None:
+    lines = [
+        {
+            "text": hull,
+            "x": 280 + index * 90,
+            "y": 220,
+            "width": 52,
+            "height": 18,
+            "score": 0.99,
+            "source": "rapidocr",
+        }
+        for index, hull in enumerate(("A-3101", "L-2001", "P-4101"))
+    ]
+    with (
+        patch(
+            "app.report_graph.deterministic.rapidocr_lines",
+            return_value=lines,
+        ),
+        patch(
+            "pytesseract.image_to_data",
+            side_effect=AssertionError("Tesseract fallback should not run"),
+        ),
+        patch(
+            "pytesseract.image_to_string",
+            side_effect=AssertionError("Tesseract refinement should not run"),
+        ),
+    ):
+        parsed = parse_annotated_image("annotated.png", _test_png_bytes())
+
+    assert parsed.metadata["ocr_fallback_used"] is False
+    assert parsed.metadata["ocr_view_count"] == 6
+    assert parsed.metadata["ocr_primary_hull_count"] == 3
+
+
+def test_annotated_image_runs_fallback_when_only_one_hull_is_seen() -> None:
+    lines = [
+        {
+            "text": "L-2001",
+            "x": 320,
+            "y": 220,
+            "width": 52,
+            "height": 18,
+            "score": 0.99,
+            "source": "rapidocr",
+        }
+    ]
+    with (
+        patch(
+            "app.report_graph.deterministic.rapidocr_lines",
+            return_value=lines,
+        ),
+        patch("pytesseract.image_to_data", return_value={"text": []}) as image_to_data,
+        patch("pytesseract.image_to_string", return_value=""),
+    ):
+        parsed = parse_annotated_image("hard.png", _test_png_bytes())
+
+    assert parsed.metadata["ocr_fallback_used"] is True
+    assert parsed.metadata["ocr_view_count"] == 19
+    assert image_to_data.called
+
+
+def test_annotated_image_no_data_text_does_not_trigger_tesseract_sweep() -> None:
+    lines = [
+        {
+            "text": text,
+            "x": 300,
+            "y": 100 + index * 30,
+            "width": 180,
+            "height": 20,
+            "score": 0.99,
+            "source": "rapidocr",
+        }
+        for index, text in enumerate(
+            (
+                "2025-12-03 03:03",
+                "左营港 原始影像",
+                "无数据",
+                "云层遮挡或有效影像不足",
+            )
+        )
+    ]
+    with (
+        patch(
+            "app.report_graph.deterministic.rapidocr_lines",
+            return_value=lines,
+        ),
+        patch(
+            "pytesseract.image_to_data",
+            side_effect=AssertionError("No-data text frame should stay fast"),
+        ),
+    ):
+        parsed = parse_annotated_image("no-data.png", _test_png_bytes())
+
+    assert parsed.metadata["ocr_fallback_used"] is False
+    assert parsed.metadata["ocr_view_count"] == 6
+    assert not parsed.records
+
+
+def test_image_ocr_row_merge_does_not_join_sprawling_sidebar_rows() -> None:
+    lines = [
+        {
+            "text": f"片段{index}",
+            "x": 18 + index * 54,
+            "y": 120,
+            "width": 36,
+            "height": 14,
+        }
+        for index in range(6)
+    ]
+    merged = _merge_ocr_lines_by_row(lines)
+    assert merged
+    assert all(item["width"] <= 240 for item in merged)
 
 
 class DeterministicAdapterUnittest(unittest.TestCase):
