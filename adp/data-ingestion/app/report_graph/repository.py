@@ -4828,6 +4828,13 @@ def timeline(
             )
         )
     assertion_statement = assertion_statement.where(
+        or_(
+            Assertion.occurred_at.is_not(None),
+            Assertion.valid_from.is_not(None),
+            Assertion.valid_to.is_not(None),
+        )
+    )
+    assertion_statement = assertion_statement.where(
         *_assertion_time_clause(
             at=at,
             start_at=start_at,
@@ -4916,6 +4923,10 @@ def timeline(
             at=at,
             start_at=start_at,
             end_at=end_at,
+        ),
+        or_(
+            ReportEvent.time_start.is_not(None),
+            ReportEvent.time_end.is_not(None),
         ),
     )
     if graph_id:

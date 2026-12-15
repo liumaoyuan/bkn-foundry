@@ -705,6 +705,62 @@ class ReportGraphTemporalHistoryTest(unittest.TestCase):
         )
         self.assertFalse(first_ids & second_ids)
 
+    def test_timeline_excludes_untimed_items_from_total_and_pages(self) -> None:
+        assertion = self._assertion(
+            key="timeline-timed",
+            valid_from=T0,
+            valid_to=T1,
+        )
+        self._assertion(
+            key="timeline-untimed",
+            valid_from=None,
+            valid_to=None,
+            validity_state="unknown",
+        )
+        self.db.add(
+            ReportEvent(
+                id="timeline-untimed-event",
+                space_id=SPACE_ID,
+                graph_id=GRAPH_ID,
+                event_type="exercise",
+                title="无时间事件",
+                time_start=None,
+                time_end=None,
+                participant_entity_ids=[self.subject.id],
+                status="active",
+                review_status="approved",
+                confidence=0.9,
+            )
+        )
+        self.db.commit()
+
+        first_page = timeline(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id=GRAPH_ID,
+            page=1,
+            page_size=1,
+            limit=1,
+        )
+        second_page = timeline(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            graph_id=GRAPH_ID,
+            page=2,
+            page_size=1,
+            limit=1,
+        )
+
+        self.assertEqual(first_page["total"], 1)
+        self.assertEqual(
+            [item["id"] for item in first_page["entries"]],
+            [assertion.id],
+        )
+        self.assertFalse(first_page["next_cursor"])
+        self.assertEqual(second_page["entries"], [])
+
     def test_subgraph_enforces_max_nodes_and_returns_revision_fields(self) -> None:
         assertion = self._assertion(
             key="graph-contract",
