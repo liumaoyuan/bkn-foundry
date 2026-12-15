@@ -12,6 +12,7 @@ from .document import ReportChunkData
 from .lexicon import (
     TYPE_CONSTRAINTS,
     LexiconTerm,
+    derived_state_spans,
     normalize_term,
     predicate_surfaces,
     surface_forms,
@@ -544,7 +545,7 @@ def _entity_patterns(
             None,
         ),
         (
-            r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,28}?)(?:基地|机场|军港|港口|码头|仓库|阵地|发射场|雷达站|训练港|锚地|观察区|补给点|观察站|港)",
+            r"(?:[\u4e00-\u9fffA-Za-z0-9\-]{2,28}?)(?:基地|机场|军港|港口|码头|仓库|阵地|发射场|雷达站|训练港|锚地|观察区|补给点|观察站|(?<![出进离抵靠])港)",
             "Facility",
             None,
         ),
@@ -929,7 +930,10 @@ def _modality(text: str) -> str:
         )
     ):
         return "denied"
-    if any(token in text for token in ("计划", "拟于", "拟将", "将于")):
+    if any(
+        token in text
+        for token in ("计划", "拟于", "拟将", "将于", "准备", "待", "即将", "预计")
+    ):
         return "planned"
     if any(token in text for token in ("可能", "或将", "疑似")):
         return "possible"
@@ -1192,8 +1196,15 @@ class RuleBasedExtractor:
         relation_sentences: list[tuple[int, int, str]] = []
         seen_relations: set[tuple[str, str, str, str, str]] = set()
         predicate_matches: list[tuple[int, int, str, str]] = []
+        blocked_spans = derived_state_spans(text)
         for alias, canonical in predicate_surfaces():
             for predicate_match in re.finditer(re.escape(alias), text):
+                if any(
+                    predicate_match.start() < blocked_end
+                    and predicate_match.end() > blocked_start
+                    for blocked_start, blocked_end in blocked_spans
+                ):
+                    continue
                 if any(
                     start <= predicate_match.start() and predicate_match.end() <= end
                     for start, end, _mention in by_span
@@ -2305,15 +2316,16 @@ def apply_structured_rule_pack(
     base_bundle: ExtractionBundle,
     chunk: ReportChunkData,
     pack: StructuredRulePack,
+    *,
+    preserve_base: bool = False,
 ) -> ExtractionBundle:
     """Apply a validated deterministic user rule pack to one parsed chunk."""
 
     text = chunk.text
-    mentions = [] if pack.application_mode == "replace" else list(base_bundle.mentions)
-    relations = (
-        [] if pack.application_mode == "replace" else list(base_bundle.relations)
-    )
-    events = [] if pack.application_mode == "replace" else list(base_bundle.events)
+    replace_base = pack.application_mode == "replace" and not preserve_base
+    mentions = [] if replace_base else list(base_bundle.mentions)
+    relations = [] if replace_base else list(base_bundle.relations)
+    events = [] if replace_base else list(base_bundle.events)
     warnings = list(base_bundle.warnings)
     seen_mentions = {
         (

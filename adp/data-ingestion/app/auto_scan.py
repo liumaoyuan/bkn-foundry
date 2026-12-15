@@ -43,6 +43,8 @@ from .database import (
     session_for_space,
 )
 from .data_source_service import resolved_source_config
+from .runtime_metrics import pressure_active
+from .task_executors import dispatch_pipeline_backlog, dispatch_report_backlog
 from .dataset_service import (
     ensure_database_table_dataset,
     prepare_excel_sheet_runs,
@@ -219,7 +221,10 @@ class AutoScanScheduler:
     async def _loop(self) -> None:
         while True:
             try:
-                await self.scan_due_jobs()
+                dispatch_pipeline_backlog()
+                dispatch_report_backlog()
+                if not pressure_active():
+                    await self.scan_due_jobs()
             except asyncio.CancelledError:
                 raise
             except Exception:

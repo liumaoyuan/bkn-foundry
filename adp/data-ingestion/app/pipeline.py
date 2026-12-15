@@ -49,6 +49,12 @@ from .record_storage import (
 from .seed import TEMPLATES
 from .storage import storage
 from .media_inspection import image_previews, video_browser_preview, video_cover_frame
+from .runtime_metrics import (
+    increment,
+    observe_ms,
+    observe_throughput,
+    timed_metric,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -266,6 +272,19 @@ def set_stage(
             stage.duration_ms = max(
                 0,
                 int((now - stage.started_at).total_seconds() * 1000),
+            )
+            observe_ms(
+                f"ingestion_stage_{stage.stage_key}_ms",
+                stage.duration_ms,
+            )
+            increment("ingestion_stage_completed")
+            logger.info(
+                "ingestion stage run_id=%s space_id=%s stage=%s status=%s duration_ms=%s",
+                stage.run_id,
+                getattr(stage, "space_id", ""),
+                stage.stage_key,
+                status,
+                stage.duration_ms,
             )
     db.commit()
 
@@ -697,6 +716,11 @@ def _run_report_graph_pipeline(
             rule_source=rule_selection.source,
             rule_version=rule_selection.version,
             rule_checksum=rule_selection.checksum,
+            rule_format=rule_selection.rule_format,
+            rule_adapter=str(rule_selection.metadata.get("adapter") or ""),
+            rule_application_mode=str(
+                rule_selection.metadata.get("application_mode") or ""
+            ),
             rule_fallback_reason=(
                 "此管线执行路径没有调用平台模型，已回退到内置规则；"
                 "用户自然语言规则未交给模型执行。"
@@ -719,12 +743,15 @@ def _run_report_graph_pipeline(
         ),
         source_uri=run.source_path,
     )
-    result = process_extraction_run(
-        db,
-        run_id=created.run.id,
-        space_id=space_id,
-        timezone=str(context.get("timezone") or "Asia/Shanghai"),
-    )
+    from .task_executors import pause_db_slots
+
+    with pause_db_slots():
+        result = process_extraction_run(
+            db,
+            run_id=created.run.id,
+            space_id=space_id,
+            timezone=str(context.get("timezone") or "Asia/Shanghai"),
+        )
     for key, stage in stages.items():
         status = result.run.stage_status.get(key, {})
         if not status:
@@ -737,6 +764,11 @@ def _run_report_graph_pipeline(
         stage.status = str(status.get("status") or "success")
         stage.started_at = stage.started_at or result.run.started_at
         stage.finished_at = result.run.finished_at
+        if stage.started_at and stage.finished_at:
+            stage.duration_ms = max(
+                0,
+                int((stage.finished_at - stage.started_at).total_seconds() * 1000),
+            )
         stage.summary = {key: value for key, value in status.items() if key != "status"}
     if not result.run.status.startswith("success"):
         raise ValueError(result.run.error_message or "报文图谱抽取失败")
@@ -771,7 +803,12 @@ def _run_report_graph_pipeline(
                 kind="source",
             )
         )
-    db.commit()
+    from .task_executors import db_write_slot
+
+    with db_write_slot():
+        db.commit()
+    observe_throughput("ingestion_files", 1)
+    observe_throughput("ingestion_rows", run.inserted_count)
 
 
 def run_pipeline(
@@ -788,6 +825,8 @@ def _run_pipeline(
     run_id: str,
     space_id: str,
 ) -> set[str] | None:
+    from .task_executors import db_write_slot, pause_db_slots
+
     db = session_for_space(space_id)
     active_stage: StageRun | None = None
     snapshot_fingerprints: set[str] | None = None
@@ -818,7 +857,8 @@ def _run_pipeline(
                 input_count=1,
                 summary={"filename": run.original_name, "phase": "reading"},
             )
-        content = storage.read_bytes(run.source_path)
+        with pause_db_slots():
+            content = storage.read_bytes(run.source_path)
         _raise_if_cancelled(db, run)
         source_context = run.source_context or {}
         selected_sheet_names = {
@@ -898,7 +938,10 @@ def _run_pipeline(
             run.status = "success"
             run.finished_at = utc_now()
             activate_dataset_version(db, run)
-            db.commit()
+            with db_write_slot():
+                db.commit()
+            observe_throughput("ingestion_files", 1)
+            observe_throughput("ingestion_rows", inserted)
             return None
 
         active_stage = stages.get("receive")
@@ -939,12 +982,13 @@ def _run_pipeline(
                 input_count=1,
                 summary={"phase": "validating"},
             )
-        inspection = inspect_file(
-            run.original_name,
-            content,
-            sheet_plans=source_context.get("sheet_plans"),
-            cancel_check=lambda: _raise_if_cancelled(db, run),
-        )
+        with pause_db_slots():
+            inspection = inspect_file(
+                run.original_name,
+                content,
+                sheet_plans=source_context.get("sheet_plans"),
+                cancel_check=lambda: _raise_if_cancelled(db, run),
+            )
         if file_type == "unknown":
             raise ValueError("暂不支持该文件类型，请先扩展解析器。")
         raw_validation_status = (
@@ -1004,13 +1048,14 @@ def _run_pipeline(
                 input_count=1,
                 summary={"phase": "extracting"},
             )
-        rows, metadata, extracted_text = extract_rows(
-            file_type,
-            content,
-            source_context=source_context,
-            include_sheet_markers=not selected_sheet_names,
-            cancel_check=lambda: _raise_if_cancelled(db, run),
-        )
+        with pause_db_slots():
+            rows, metadata, extracted_text = extract_rows(
+                file_type,
+                content,
+                source_context=source_context,
+                include_sheet_markers=not selected_sheet_names,
+                cancel_check=lambda: _raise_if_cancelled(db, run),
+            )
         if file_type in {"image", "video"}:
             inspection_metadata = (
                 inspection.get("metadata")
@@ -1081,12 +1126,13 @@ def _run_pipeline(
                 logs=extraction_logs,
             )
 
-        derivative_paths = _media_derivatives(
-            run,
-            content,
-            metadata,
-            space_id=space_id,
-        )
+        with pause_db_slots():
+            derivative_paths = _media_derivatives(
+                run,
+                content,
+                metadata,
+                space_id=space_id,
+            )
         run.extraction_status = extraction_status
         run.quality_metadata = {
             "extraction_status": extraction_status,
@@ -1108,28 +1154,29 @@ def _run_pipeline(
             )
         extracted_row_count = len(rows)
         normalized_count = 0
-        for index, row in enumerate(rows):
-            if index % 1000 == 0:
-                _raise_if_cancelled(db, run)
-            cleaned = {}
-            for key, value in row.items():
-                cleaned_key = " ".join(str(key).split())
-                cleaned_value = value
-                if isinstance(value, str):
-                    cleaned_value = " ".join(value.split())
-                    if cleaned_value == "":
-                        cleaned_value = None
-                cleaned[cleaned_key] = cleaned_value
-            if any(value is not None for value in cleaned.values()):
-                rows[normalized_count] = cleaned
-                normalized_count += 1
-        del rows[normalized_count:]
-        normalized_rows = rows
-        normalized_text = "\n".join(
-            " ".join(paragraph.split())
-            for paragraph in extracted_text.split("\n")
-            if paragraph.strip()
-        )
+        with pause_db_slots():
+            for index, row in enumerate(rows):
+                if index % 1000 == 0:
+                    _raise_if_cancelled(db, run)
+                cleaned = {}
+                for key, value in row.items():
+                    cleaned_key = " ".join(str(key).split())
+                    cleaned_value = value
+                    if isinstance(value, str):
+                        cleaned_value = " ".join(value.split())
+                        if cleaned_value == "":
+                            cleaned_value = None
+                    cleaned[cleaned_key] = cleaned_value
+                if any(value is not None for value in cleaned.values()):
+                    rows[normalized_count] = cleaned
+                    normalized_count += 1
+            del rows[normalized_count:]
+            normalized_rows = rows
+            normalized_text = "\n".join(
+                " ".join(paragraph.split())
+                for paragraph in extracted_text.split("\n")
+                if paragraph.strip()
+            )
         if active_stage:
             set_stage(
                 db,
@@ -1237,18 +1284,20 @@ def _run_pipeline(
                     "processed": 0,
                 },
             )
-        dataset = lock_dataset_for_write(db, run.dataset_id)
+        with pause_db_slots(), timed_metric("ingestion_dataset_lock_wait_ms"):
+            dataset = lock_dataset_for_write(db, run.dataset_id)
         upsert_keys = list(dataset.upsert_keys or []) if dataset is not None else []
-        dedicated_table = (
-            prepare_dataset_storage(
-                db,
-                dataset,
-                incoming_count=total_payload_count,
-                at=run.started_at or utc_now(),
+        with db_write_slot():
+            dedicated_table = (
+                prepare_dataset_storage(
+                    db,
+                    dataset,
+                    incoming_count=total_payload_count,
+                    at=run.started_at or utc_now(),
+                )
+                if dataset is not None
+                else ""
             )
-            if dataset is not None
-            else ""
-        )
         processed = 0
         for start_index, payloads in iter_payload_batches():
             _raise_if_cancelled(db, run)
@@ -1301,54 +1350,57 @@ def _run_pipeline(
                     for offset, item in enumerate(payloads)
                 ]
                 if upsert_keys:
+                    with db_write_slot():
+                        (
+                            batch_inserted,
+                            batch_updated,
+                            batch_duplicates,
+                        ) = upsert_dedicated_records(
+                            db.get_bind(),
+                            dedicated_table,
+                            dedicated_records,
+                        )
+                else:
+                    with db_write_slot():
+                        batch_inserted = insert_dedicated_records(
+                            db.get_bind(),
+                            dedicated_table,
+                            dedicated_records,
+                        )
+                    batch_duplicates = max(0, len(payloads) - batch_inserted)
+            else:
+                with db_write_slot():
                     (
                         batch_inserted,
                         batch_updated,
                         batch_duplicates,
-                    ) = upsert_dedicated_records(
-                        db.get_bind(),
-                        dedicated_table,
-                        dedicated_records,
+                    ) = persist_shared_records(
+                        db,
+                        run.dataset_id,
+                        [
+                            {
+                                "run_id": run.id,
+                                "fingerprint": item["fingerprint"],
+                                "record_key": item.get("record_key", ""),
+                                "data_type": item["data_type"],
+                                "payload": item["payload"],
+                                "asset_path": (
+                                    run.source_path
+                                    if item["data_type"] in {"document", "image", "video"}
+                                    else ""
+                                ),
+                                "source_id": run.source_id,
+                                "source_object": run.source_object or run.original_name,
+                                "source_locator": record_source_locator(
+                                    run,
+                                    dataset,
+                                    item["payload"],
+                                    start_index + offset,
+                                ),
+                            }
+                            for offset, item in enumerate(payloads)
+                        ],
                     )
-                else:
-                    batch_inserted = insert_dedicated_records(
-                        db.get_bind(),
-                        dedicated_table,
-                        dedicated_records,
-                    )
-                    batch_duplicates = max(0, len(payloads) - batch_inserted)
-            else:
-                (
-                    batch_inserted,
-                    batch_updated,
-                    batch_duplicates,
-                ) = persist_shared_records(
-                    db,
-                    run.dataset_id,
-                    [
-                        {
-                            "run_id": run.id,
-                            "fingerprint": item["fingerprint"],
-                            "record_key": item.get("record_key", ""),
-                            "data_type": item["data_type"],
-                            "payload": item["payload"],
-                            "asset_path": (
-                                run.source_path
-                                if item["data_type"] in {"document", "image", "video"}
-                                else ""
-                            ),
-                            "source_id": run.source_id,
-                            "source_object": run.source_object or run.original_name,
-                            "source_locator": record_source_locator(
-                                run,
-                                dataset,
-                                item["payload"],
-                                start_index + offset,
-                            ),
-                        }
-                        for offset, item in enumerate(payloads)
-                    ],
-                )
             inserted += batch_inserted
             updated += batch_updated
             duplicates += batch_duplicates
@@ -1360,31 +1412,33 @@ def _run_pipeline(
             run.duplicate_count = duplicates
             run.fetched_count = processed
             if active_stage:
-                set_stage(
-                    db,
-                    active_stage,
-                    status="running",
-                    input_count=total_payload_count,
-                    output_count=inserted,
-                    summary={
-                        "phase": "writing",
-                        "total": total_payload_count,
-                        "processed": processed,
-                        "percent": round(
-                            processed / max(1, total_payload_count) * 100,
-                            2,
-                        ),
-                        "batch_size": INGESTION_INSERT_BATCH_SIZE,
-                        "inserted": inserted,
-                        "updated": updated,
-                        "duplicates": duplicates,
-                    },
-                    logs=[
-                        f"已处理 {processed}/{total_payload_count} 条记录",
-                    ],
-                )
+                with db_write_slot():
+                    set_stage(
+                        db,
+                        active_stage,
+                        status="running",
+                        input_count=total_payload_count,
+                        output_count=inserted,
+                        summary={
+                            "phase": "writing",
+                            "total": total_payload_count,
+                            "processed": processed,
+                            "percent": round(
+                                processed / max(1, total_payload_count) * 100,
+                                2,
+                            ),
+                            "batch_size": INGESTION_INSERT_BATCH_SIZE,
+                            "inserted": inserted,
+                            "updated": updated,
+                            "duplicates": duplicates,
+                        },
+                        logs=[
+                            f"已处理 {processed}/{total_payload_count} 条记录",
+                        ],
+                    )
             else:
-                db.commit()
+                with db_write_slot():
+                    db.commit()
         asset_exists = db.scalar(
             select(DataAsset.id).where(
                 DataAsset.run_id == run.id,
@@ -1485,7 +1539,10 @@ def _run_pipeline(
         run.finished_at = utc_now()
         run.error_count = 0
         activate_dataset_version(db, run)
-        db.commit()
+        with db_write_slot():
+            db.commit()
+        observe_throughput("ingestion_files", 1)
+        observe_throughput("ingestion_rows", inserted)
         return snapshot_fingerprints
     except IngestionCancelled:
         db.rollback()

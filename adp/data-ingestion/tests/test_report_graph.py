@@ -1584,6 +1584,25 @@ class ReportGraphTest(unittest.TestCase):
             for edge in page["edges"]:
                 self.assertIn(edge["source"], node_ids)
                 self.assertTrue(not edge["target"] or edge["target"] in node_ids)
+        subgraph_page = subgraph(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            entity_id=anchor_id,
+            graph_id="default",
+            hops=1,
+            page=1,
+            page_size=1,
+            max_nodes=2,
+            include_unreviewed=True,
+        )
+        subgraph_node_ids = {node["id"] for node in subgraph_page["nodes"]}
+        self.assertGreater(len(subgraph_node_ids), 2)
+        for edge in subgraph_page["edges"]:
+            self.assertIn(edge["source"], subgraph_node_ids)
+            self.assertTrue(
+                not edge["target"] or edge["target"] in subgraph_node_ids
+            )
 
     def test_evidence_graph_pages_expand_context_around_semantic_seeds(self) -> None:
         self.ingest()
@@ -1834,7 +1853,7 @@ class ReportGraphTest(unittest.TestCase):
         result.run.stage_status = {
             "rule_profile": {
                 "source": "default",
-                "version": "report-graph-default-rules-v4",
+                "version": "report-graph-default-rules-v5",
                 "fallback_reason": "平台默认模型不可用，本次已回退到内置规则抽取",
             }
         }

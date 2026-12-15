@@ -125,7 +125,7 @@ class DataAssetApiTest(unittest.TestCase):
             stage_status={
                 "rule_profile": {
                     "source": "default",
-                    "version": "report-graph-default-rules-v4",
+                    "version": "report-graph-default-rules-v5",
                 }
             },
         )

@@ -17,10 +17,17 @@ from app.database import get_db
 from app.models import Base
 from app.report_graph import models as _report_graph_models  # noqa: F401
 from app.report_graph.router import router
+from app.report_graph.document import ReportChunkData
 from app.report_graph.evaluation import run_evaluation
+from app.report_graph.extractor import RuleBasedExtractor
+from app.report_graph.lexicon import LexiconTerm
 from app.report_graph.schemas import ReportIngestOptions
 from app.report_graph.security import Viewer
-from app.report_graph.service import create_report_run, process_extraction_run
+from app.report_graph.service import (
+    _assertion_status,
+    create_report_run,
+    process_extraction_run,
+)
 from app.storage import storage
 from app.report_graph.rules import (
     DEFAULT_EXTRACTION_RULES,
@@ -61,6 +68,67 @@ class ReportGraphRulesTest(unittest.TestCase):
         self.assertIn("MMSI", DEFAULT_EXTRACTION_RULES)
         self.assertIn("AIS 航迹", DEFAULT_EXTRACTION_RULES)
         self.assertIn("国家/所属力量冲突时禁止自动合并", DEFAULT_EXTRACTION_RULES)
+
+    def test_preparation_phrase_never_becomes_departure_relation(self) -> None:
+        terms = [
+            LexiconTerm("辽宁舰", "辽宁舰", "Equipment"),
+            LexiconTerm("宁波", "宁波", "Location"),
+        ]
+
+        def extract(text: str):
+            return RuleBasedExtractor(terms).extract(
+                ReportChunkData(
+                    chunk_index=0,
+                    page_start=1,
+                    page_end=1,
+                    paragraph_start=1,
+                    paragraph_end=1,
+                    char_start=0,
+                    char_end=len(text),
+                    text=text,
+                    text_hash="chunk",
+                    metadata={},
+                )
+            )
+
+        prepared = extract("辽宁舰准备出港。")
+        self.assertFalse(
+            any(
+                item.predicate_raw in {"出港", "出发"}
+                for item in prepared.relations
+            )
+        )
+        departed = extract("辽宁舰已出港，驶离宁波。")
+        self.assertTrue(
+            any(
+                item.predicate_raw in {"出港", "驶离"}
+                and item.modality == "actual"
+                for item in departed.relations
+            )
+        )
+        planned = extract("辽宁舰计划驶往宁波。")
+        planned_relation = next(
+            item for item in planned.relations if item.predicate_raw == "驶往"
+        )
+        self.assertEqual(planned_relation.modality, "planned")
+        self.assertEqual(
+            _assertion_status(
+                confidence=0.99,
+                aligned=True,
+                entities_approved=True,
+                modality="planned",
+            ),
+            "candidate",
+        )
+        self.assertEqual(
+            _assertion_status(
+                confidence=0.99,
+                aligned=True,
+                entities_approved=True,
+                modality="actual",
+            ),
+            "published",
+        )
 
     def test_informational_rule_notice_does_not_mark_run_as_warning(self) -> None:
         warnings = [

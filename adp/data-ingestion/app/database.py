@@ -108,6 +108,48 @@ def control_database_status() -> ControlDatabaseStatus:
     )
 
 
+def database_pool_snapshot() -> dict[str, Any]:
+    """Return bounded, non-blocking pool gauges for runtime diagnostics."""
+    engines: list[tuple[str, Engine]] = []
+    with _control_database_lock:
+        if engine is not None:
+            engines.append(("control", engine))
+        engines.extend(
+            (f"space:{space_id}", value)
+            for space_id, value in list(_space_engine_cache.items())
+        )
+    result: dict[str, Any] = {"pools": {}}
+    total_checked_out = 0
+    total_size = 0
+    total_overflow = 0
+    for name, current_engine in engines:
+        pool = current_engine.pool
+        checked_out = (
+            int(pool.checkedout())
+            if hasattr(pool, "checkedout")
+            else 0
+        )
+        size = int(pool.size()) if hasattr(pool, "size") else 0
+        overflow = int(pool.overflow()) if hasattr(pool, "overflow") else 0
+        total_checked_out += checked_out
+        total_size += size
+        total_overflow += overflow
+        result["pools"][name] = {
+            "checked_out": checked_out,
+            "pool_size": size,
+            "overflow": overflow,
+            "status": str(pool.status()),
+        }
+    result.update(
+        {
+            "checked_out": total_checked_out,
+            "pool_size": total_size,
+            "overflow": total_overflow,
+        }
+    )
+    return result
+
+
 def control_database_url() -> str:
     return _control_database_url
 
@@ -755,9 +797,10 @@ def _ensure_auto_scan_columns(target_engine: Engine) -> None:
 
 def _ensure_report_graph_columns(target_engine: Engine) -> None:
     """Add report-graph columns introduced after the initial schema."""
-    from .report_graph.models import FactRevision
+    from .report_graph.models import FactRevision, ReportDerivedState
 
     FactRevision.__table__.create(bind=target_engine, checkfirst=True)
+    ReportDerivedState.__table__.create(bind=target_engine, checkfirst=True)
     inspector = inspect(target_engine)
     additions = (
         (
@@ -920,6 +963,12 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
             "report_graph_event",
             "attributes_json",
             "JSON NULL",
+            "'{}'",
+        ),
+        (
+            "report_graph_derived_state",
+            "input_fact_versions",
+            "JSON NOT NULL",
             "'{}'",
         ),
         (

@@ -32,6 +32,7 @@ from .data_asset_batch_service import (
     validate_graph_id,
 )
 from .database import current_space_id, get_db, resolve_data_space
+from .report_graph.models import Report
 from .report_graph.schemas import CancelRunRequest
 from .report_graph.security import (
     require_internal_business_actor,
@@ -39,6 +40,7 @@ from .report_graph.security import (
     visible_report_ids,
 )
 from .report_graph.rules import resolve_no_agent_rule_profile
+from .task_executors import QueueCapacityError
 from .homogeneous_zip import expand_homogeneous_zip
 from .upload_names import safe_upload_filename
 
@@ -215,26 +217,49 @@ async def create_report_extraction_batch(
                 batch_index=index,
                 batch_size=len(files),
                 rule_profile_id=rule_selection.rule_profile_id,
+                rule_selection=rule_selection,
                 target_report_id=target_report_id,
             )
             if not created.reused:
                 from .report_graph.router import _run_background
 
-                submit_tracked_report_extraction(
-                    _run_background,
-                    tracking_run_id=created.run.id,
-                    space_id=space_id,
-                    run_id=created.run.id,
-                    timezone=created.run.timezone,
-                    access_token=str(
-                        getattr(
-                            getattr(request.state, "caller", None),
-                            "access_token",
-                            "",
-                        )
-                        or ""
-                    ),
-                )
+                try:
+                    submit_tracked_report_extraction(
+                        _run_background,
+                        tracking_run_id=created.run.id,
+                        task_key=f"graph:{space_id}:{graph_id}",
+                        priority=5,
+                        space_id=space_id,
+                        run_id=created.run.id,
+                        graph_id=graph_id,
+                        timezone=created.run.timezone,
+                        access_token=str(
+                            getattr(
+                                getattr(request.state, "caller", None),
+                                "access_token",
+                                "",
+                            )
+                            or ""
+                        ),
+                    )
+                except QueueCapacityError as queue_error:
+                    created.run.status = "failed"
+                    created.run.error_message = str(queue_error)
+                    created.report.parse_status = "failed"
+                    created.report.parse_error = str(queue_error)
+                    db.commit()
+                    items.append(
+                        {
+                            "index": index,
+                            "filename": filename,
+                            "status": "failed",
+                            "report_id": created.report.id,
+                            "run_id": created.run.id,
+                            "reused": False,
+                            "error": str(queue_error),
+                        }
+                    )
+                    continue
             items.append(
                 {
                     "index": index,
@@ -355,22 +380,30 @@ def _requeue_report_extraction_task(
     except PermissionError as error:
         raise HTTPException(status_code=403, detail=str(error)) from error
     from .report_graph.router import _run_background
+    report = db.get(Report, run.report_id)
+    graph_id = report.graph_id if report is not None else "default"
 
-    submit_tracked_report_extraction(
-        _run_background,
-        tracking_run_id=run.id,
-        space_id=current_space_id(request),
-        run_id=run.id,
-        timezone=run.timezone,
-        access_token=str(
-            getattr(
-                getattr(request.state, "caller", None),
-                "access_token",
-                "",
-            )
-            or ""
-        ),
-    )
+    try:
+        submit_tracked_report_extraction(
+            _run_background,
+            tracking_run_id=run.id,
+            task_key=f"graph:{current_space_id(request)}:{graph_id}",
+            priority=0,
+            space_id=current_space_id(request),
+            run_id=run.id,
+            graph_id=graph_id,
+            timezone=run.timezone,
+            access_token=str(
+                getattr(
+                    getattr(request.state, "caller", None),
+                    "access_token",
+                    "",
+                )
+                or ""
+            ),
+        )
+    except QueueCapacityError as error:
+        raise HTTPException(status_code=429, detail=str(error)) from error
     return {
         "run_id": run.id,
         "status": run.status,

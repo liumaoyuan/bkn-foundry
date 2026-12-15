@@ -783,6 +783,38 @@ CREATE TABLE IF NOT EXISTS report_graph_rule_profile (
     UNIQUE (space_id, checksum)
 );
 
+CREATE TABLE IF NOT EXISTS report_graph_derived_state (
+  id VARCHAR(32) NOT NULL,
+  space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
+  subject_entity_id VARCHAR(32) NOT NULL,
+  state_type VARCHAR(120) NOT NULL,
+  title VARCHAR(240) NOT NULL,
+  derivation_key VARCHAR(64) NOT NULL,
+  status VARCHAR(24) NOT NULL,
+  review_status VARCHAR(24) NOT NULL,
+  confidence FLOAT NOT NULL,
+  valid_from DATETIME NULL,
+  valid_to DATETIME NULL,
+  expires_at DATETIME NULL,
+  rule_profile_id VARCHAR(32) NOT NULL,
+  rule_version VARCHAR(120) NOT NULL,
+  rule_checksum VARCHAR(64) NOT NULL,
+  input_fact_ids JSON NOT NULL,
+  input_fact_versions JSON NOT NULL,
+  evidence_ids JSON NOT NULL,
+  explanation TEXT NOT NULL,
+  calculated_at DATETIME NOT NULL,
+  deleted_at DATETIME NULL,
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  PRIMARY KEY (id),
+  CONSTRAINT uq_report_graph_derived_state_key
+    UNIQUE (space_id, graph_id, derivation_key),
+  CONSTRAINT fk_report_graph_derived_state_subject
+    FOREIGN KEY (subject_entity_id) REFERENCES report_graph_entity (id)
+);
+
 CREATE TABLE IF NOT EXISTS report_graph_acl (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
@@ -919,3 +951,11 @@ CREATE INDEX IF NOT EXISTS ix_report_graph_rule_profile_space_active
   ON report_graph_rule_profile (space_id, active);
 CREATE INDEX IF NOT EXISTS ix_report_graph_relation_lexicon_lookup
   ON report_graph_relation_lexicon (space_id, surface_form, scope);
+CREATE INDEX IF NOT EXISTS ix_report_graph_derived_state_graph_status
+  ON report_graph_derived_state (space_id, graph_id, status, calculated_at);
+CREATE INDEX IF NOT EXISTS ix_report_graph_mention_report
+  ON report_graph_entity_mention (report_id, entity_id);
+CREATE INDEX IF NOT EXISTS ix_report_graph_assertion_graph_status_confidence
+  ON report_graph_assertion (space_id, graph_id, status, confidence);
+CREATE INDEX IF NOT EXISTS ix_report_graph_outbox_graph_status
+  ON report_graph_outbox (space_id, graph_id, status, next_retry_at);

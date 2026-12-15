@@ -50,13 +50,15 @@ async def create_no_agent_report_run(
     batch_index: int,
     batch_size: int,
     rule_profile_id: str = "",
+    rule_selection=None,
     target_report_id: str = "",
 ):
-    rule_selection = resolve_no_agent_rule_profile(
-        db,
-        space_id=space_id,
-        profile_id=rule_profile_id,
-    )
+    if rule_selection is None:
+        rule_selection = resolve_no_agent_rule_profile(
+            db,
+            space_id=space_id,
+            profile_id=rule_profile_id,
+        )
     options = ReportIngestOptions(
         title=Path(filename).stem,
         graph_id=graph_id,
@@ -66,6 +68,11 @@ async def create_no_agent_report_run(
         rule_source=rule_selection.source,
         rule_version=rule_selection.version,
         rule_checksum=rule_selection.checksum,
+        rule_format=rule_selection.rule_format,
+        rule_adapter=str(rule_selection.metadata.get("adapter") or ""),
+        rule_application_mode=str(
+            rule_selection.metadata.get("application_mode") or ""
+        ),
     )
     created = await run_upload_parse(
         create_report_run,
@@ -92,9 +99,16 @@ def submit_tracked_report_extraction(
     function,
     *,
     tracking_run_id: str,
+    task_key: str = "",
+    priority: int = 0,
     **kwargs: Any,
 ) -> Future[Any]:
-    future = submit_report_extraction(function, **kwargs)
+    future = submit_report_extraction(
+        function,
+        task_key=task_key,
+        priority=priority,
+        **kwargs,
+    )
     with _tracked_futures_lock:
         _tracked_futures[tracking_run_id] = future
 

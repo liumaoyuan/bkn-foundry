@@ -8,7 +8,7 @@ import zipfile
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from xml.etree import ElementTree
 
 from ..config import (
@@ -27,6 +27,9 @@ from ..config import (
 from ..document_extraction import _pdf_tables, table_to_markdown
 from ..file_inspector import decode_text
 from ..pdf_ocr import ocr_pdf_pages
+
+if TYPE_CHECKING:
+    from .adapter_rules import CompiledAdapterRule
 
 REPORT_PARSER_VERSION = "report-parser-v13"
 SUPPORTED_SUFFIXES = {
@@ -757,7 +760,12 @@ def _parse_pdf(content: bytes) -> ParsedDocument:
     )
 
 
-def parse_report_file(filename: str, content: bytes) -> ParsedDocument:
+def parse_report_file(
+    filename: str,
+    content: bytes,
+    *,
+    adapter_rule: CompiledAdapterRule | None = None,
+) -> ParsedDocument:
     if not content:
         raise ReportParseError("EMPTY_FILE", "报文文件为空。")
     suffix = Path(filename).suffix.lower()
@@ -789,13 +797,44 @@ def parse_report_file(filename: str, content: bytes) -> ParsedDocument:
             )
 
             if suffix == ".csv":
-                deterministic = parse_shooting_bulletin_csv(filename, content)
+                if adapter_rule is not None and adapter_rule.adapter != "shooting_bulletin":
+                    raise ReportParseError(
+                        "RULE_ADAPTER_MISMATCH",
+                        "所选适配器规则不适用于射击公告 CSV/Excel。",
+                    )
+                deterministic = parse_shooting_bulletin_csv(
+                    filename,
+                    content,
+                    adapter_rule=adapter_rule,
+                )
             elif suffix in {".xlsx", ".xlsm"}:
-                deterministic = parse_shooting_bulletin_xlsx(filename, content)
+                if adapter_rule is not None and adapter_rule.adapter != "shooting_bulletin":
+                    raise ReportParseError(
+                        "RULE_ADAPTER_MISMATCH",
+                        "所选适配器规则不适用于射击公告 CSV/Excel。",
+                    )
+                deterministic = parse_shooting_bulletin_xlsx(
+                    filename,
+                    content,
+                    adapter_rule=adapter_rule,
+                )
             elif suffix == ".zip":
-                deterministic = parse_homogeneous_report_zip(filename, content)
+                deterministic = parse_homogeneous_report_zip(
+                    filename,
+                    content,
+                    adapter_rule=adapter_rule,
+                )
             elif suffix in IMAGE_SUFFIXES:
-                deterministic = parse_annotated_image(filename, content)
+                if adapter_rule is not None and adapter_rule.adapter != "annotated_image":
+                    raise ReportParseError(
+                        "RULE_ADAPTER_MISMATCH",
+                        "所选适配器规则不适用于带标注图片报文。",
+                    )
+                deterministic = parse_annotated_image(
+                    filename,
+                    content,
+                    adapter_rule=adapter_rule,
+                )
             else:
                 raise ReportParseError(
                     "UNSUPPORTED_REPORT_TYPE",
@@ -817,6 +856,11 @@ def parse_report_file(filename: str, content: bytes) -> ParsedDocument:
                 "DETERMINISTIC_PARSE_FAILED",
                 f"确定性解析失败：{type(error).__name__}: {error}",
             ) from error
+    if adapter_rule is not None:
+        raise ReportParseError(
+            "RULE_ADAPTER_MISMATCH",
+            "适配器规则只适用于射击公告 CSV/Excel 或带标注图片报文。",
+        )
     if suffix == ".pdf" or content.startswith(b"%PDF"):
         parsed = _parse_pdf(content)
     elif suffix == ".docx":
@@ -833,6 +877,7 @@ def report_parser_cache_key(
     filename: str,
     file_fingerprint: str,
     parser_version: str,
+    adapter_rule_checksum: str = "",
 ) -> tuple[str, ...]:
     """Include every parser/OCR setting that changes the resulting text."""
 
@@ -852,6 +897,7 @@ def report_parser_cache_key(
         str(max(1, RAPID_OCR_INTRA_OP_THREADS)),
         str(max(1, RAPID_OCR_INTER_OP_THREADS)),
         f"{max(1.0, MAX_DOCUMENT_PROCESSING_SECONDS):.3f}",
+        adapter_rule_checksum,
     )
 
 

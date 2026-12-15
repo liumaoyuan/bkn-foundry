@@ -34,7 +34,12 @@ from sqlalchemy.exc import (
 )
 from sqlalchemy.orm import Session, selectinload
 
-from .config import APP_NAME, MAX_UPLOAD_BYTES
+from .config import (
+    APP_NAME,
+    DB_PRESSURE_MONITOR_SECONDS,
+    MAX_UPLOAD_BYTES,
+)
+from .database_pressure import sample_database_pressure
 from .database import (
     ControlDatabaseNotInitialized,
     SessionLocal,
@@ -123,7 +128,13 @@ from .schemas import (
 )
 from .seed import TEMPLATES, seed_database
 from .storage import storage
-from .task_executors import run_upload_parse, submit_pipeline_task
+from .runtime_metrics import metrics_snapshot
+from .task_executors import (
+    QueueCapacityError,
+    run_upload_parse,
+    submit_pipeline_task,
+    task_runtime_snapshot,
+)
 from .agent_catalog import AGENT_PROFILES, get_agent_manifest, get_skill_content
 from .agent_api import router as agent_router
 from .agent_batch_api import router as agent_batch_router
@@ -415,10 +426,25 @@ async def read_upload_bytes(file: UploadFile) -> bytes:
     return b"".join(chunks)
 
 
+async def _database_pressure_monitor() -> None:
+    while True:
+        db = SessionLocal()
+        try:
+            sample_database_pressure(db)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("database pressure probe failed", exc_info=True)
+        finally:
+            db.close()
+        await asyncio.sleep(DB_PRESSURE_MONITOR_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     storage.ensure_ready()
     initialized = False
+    pressure_task: asyncio.Task[None] | None = None
     try:
         init_database()
         initialized = True
@@ -436,9 +462,19 @@ async def lifespan(_app: FastAPI):
         finally:
             db.close()
         await auto_scan_scheduler.start()
+        pressure_task = asyncio.create_task(
+            _database_pressure_monitor(),
+            name="database-pressure-monitor",
+        )
     try:
         yield
     finally:
+        if pressure_task is not None:
+            pressure_task.cancel()
+            try:
+                await pressure_task
+            except asyncio.CancelledError:
+                pass
         await auto_scan_scheduler.stop()
 
 
@@ -566,6 +602,16 @@ async def health() -> dict[str, str]:
         "control_database": "ready" if status.initialized else "uninitialized",
         "time": datetime.now(UTC).isoformat(),
     }
+
+
+@app.get("/api/metrics")
+def runtime_metrics(db: Session = Depends(get_db)) -> dict[str, Any]:
+    snapshot = metrics_snapshot()
+    snapshot["tasks"] = task_runtime_snapshot()
+    database = sample_database_pressure(db)
+    snapshot["backpressure"] = metrics_snapshot()["backpressure"]
+    snapshot["database"] = database
+    return snapshot
 
 
 @app.get("/api/internal-tables")
@@ -1167,6 +1213,8 @@ def create_full_quality_check(
         check.id,
         dataset_id,
         current_space_id(request),
+        task_key=f"quality:{dataset_id}",
+        priority=10,
     )
     return serialize_quality_check(check)
 
@@ -2024,12 +2072,20 @@ async def create_run(
             status_code=error.status_code,
             detail=str(error),
         ) from error
-    background_tasks.add_task(
-        submit_pipeline_task,
-        run_pipeline,
-        run.id,
-        current_space_id(request),
-    )
+    try:
+        submit_pipeline_task(
+            run_pipeline,
+            run.id,
+            current_space_id(request),
+            task_key=f"dataset:{dataset_id}",
+            priority=0,
+        )
+    except QueueCapacityError as error:
+        run.status = "failed"
+        run.error_message = str(error)
+        run.finished_at = utc_now()
+        db.commit()
+        raise HTTPException(status_code=429, detail=str(error)) from error
     return serialize_run(run)
 
 
@@ -2127,12 +2183,19 @@ async def create_excel_sheet_runs(
 
     for plan in plans:
         if not plan.duplicate:
-            background_tasks.add_task(
-                submit_pipeline_task,
-                run_pipeline,
-                plan.run.id,
-                current_space_id(request),
-            )
+            try:
+                submit_pipeline_task(
+                    run_pipeline,
+                    plan.run.id,
+                    current_space_id(request),
+                    task_key=f"dataset:{plan.dataset.id}",
+                    priority=0,
+                )
+            except QueueCapacityError as error:
+                plan.run.status = "failed"
+                plan.run.error_message = str(error)
+                plan.run.finished_at = utc_now()
+                db.commit()
     return {
         "items": [
             {
@@ -2207,12 +2270,20 @@ def retry_run(
     )
     add_stages(db, new_run, template.steps)
     db.commit()
-    background_tasks.add_task(
-        submit_pipeline_task,
-        run_pipeline,
-        new_run.id,
-        current_space_id(request),
-    )
+    try:
+        submit_pipeline_task(
+            run_pipeline,
+            new_run.id,
+            current_space_id(request),
+            task_key=f"dataset:{previous.dataset_id}",
+            priority=20,
+        )
+    except QueueCapacityError as error:
+        new_run.status = "failed"
+        new_run.error_message = str(error)
+        new_run.finished_at = utc_now()
+        db.commit()
+        raise HTTPException(status_code=429, detail=str(error)) from error
     db.refresh(new_run)
     return serialize_run(new_run)
 

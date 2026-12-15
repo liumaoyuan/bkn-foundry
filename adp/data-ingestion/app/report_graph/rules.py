@@ -8,6 +8,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .models import ExtractionRuleProfile
+from .adapter_rules import (
+    ADAPTER_RULE_FORMAT,
+    AdapterRuleError,
+    compile_adapter_rule,
+)
+from .derivation import DERIVATION_RULE_FORMAT
 from .structured_rules import (
     STRUCTURED_RULE_FORMAT,
     StructuredRuleError,
@@ -16,7 +22,7 @@ from .structured_rules import (
 )
 
 
-DEFAULT_RULE_VERSION = "report-graph-default-rules-v4"
+DEFAULT_RULE_VERSION = "report-graph-default-rules-v5"
 MAX_RULE_CONTENT_CHARS = 120_000
 
 DEFAULT_EXTRACTION_RULES = """# 海空情报文默认抽取方案
@@ -27,6 +33,7 @@ DEFAULT_EXTRACTION_RULES = """# 海空情报文默认抽取方案
 2. 用户未指定规则时，执行本默认方案；不得自动沿用历史上传规则。
 3. 模型不可用时，回退到平台内置规则抽取；必须标记 fallback，不能声称已执行用户自然语言规则。
 4. 所有结论必须绑定原文证据、页码/段落或字符范围。
+5. mock/演示/测试数据不得反向修改生产默认规则和词典；演示中的准备态结论只能由独立推导规则生成。
 
 ## 2. 时间
 
@@ -67,6 +74,9 @@ DEFAULT_EXTRACTION_RULES = """# 海空情报文默认抽取方案
 
 - 必须区分方向，例如“A 驶往 B”与“B 接收 A”不是同一关系方向。
 - 动作关系优先覆盖：隶属、隶属国家、驻泊、位于、从…出发、驶往、驶离、经过、穿越、巡逻、侦察、跟踪、接近、拦截、支援、伴随、会合、派出、组成编队、发送/接收识别信号、部署、演习、发射、起降。
+- 只有原文明确发生、主体客体完整且有原文证据的直接动作才能抽取为关系。
+- “准备出港、出港准备、待出港、即将出港、可出航、具备出港条件”等准备态、待命态、能力态、意图态和预测态不属于关系，不得映射成“出发”或其他关系；原文只作为证据或动态推导输入保留。
+- 动态推导状态必须与抽取关系分开保存，标记 `derived/inferred`，不得伪装成关系断言。
 - “据称、可能、计划、否认”分别映射 reported/possible/planned/denied，不得当作确定事实。
 - 事件关系必须使用原文中的明确动作和时间；仅凭共现不得推断因果关系。
 
@@ -173,6 +183,7 @@ def create_rule_profile(
     content: str,
     created_by: str,
     metadata_json: dict[str, Any] | None = None,
+    active: bool = False,
 ) -> ExtractionRuleProfile:
     normalized = content.replace("\x00", "").strip()
     if not normalized:
@@ -198,7 +209,7 @@ def create_rule_profile(
         checksum=checksum,
         content=normalized,
         version=1,
-        active=False,
+        active=active,
         priority=0,
         created_by=created_by,
         metadata_json=metadata_json or {},
@@ -259,6 +270,9 @@ def resolve_no_agent_rule_profile(
     selection = resolve_rule_profile(db, space_id=space_id, profile_id=profile_id)
     if selection.source == "default":
         return selection
+    if selection.rule_format == ADAPTER_RULE_FORMAT:
+        compile_adapter_rule(selection.content)
+        return selection
     if selection.rule_format != STRUCTURED_RULE_FORMAT:
         raise ValueError(
             "无 Agent 抽取只能使用结构化 JSON/YAML 规则；"
@@ -271,6 +285,20 @@ def resolve_no_agent_rule_profile(
 def compile_rule_selection(selection: RuleSelection) -> StructuredRulePack | None:
     if selection.source == "default":
         return None
+    if selection.rule_format == DERIVATION_RULE_FORMAT:
+        raise ValueError("动态推导规则不能用于报文抽取，请在推导状态任务中使用")
+    if selection.rule_format == ADAPTER_RULE_FORMAT:
+        try:
+            compiled = compile_adapter_rule(selection.content)
+        except AdapterRuleError as error:
+            raise ValueError(f"适配器规则不可执行：{error}") from error
+        if compiled.checksum != selection.checksum:
+            raise ValueError("适配器规则校验值不一致，拒绝执行")
+        if compiled.application_mode != str(
+            selection.metadata.get("application_mode") or compiled.application_mode
+        ):
+            raise ValueError("适配器规则的执行模式与上传记录不一致")
+        return compiled.structured_pack
     if selection.rule_format != STRUCTURED_RULE_FORMAT:
         return None
     try:
@@ -297,11 +325,28 @@ def compile_rule_metadata(
     profile_id = str(rule_metadata.get("profile_id") or "").strip()
     if not profile_id:
         raise ValueError("用户规则运行记录缺少规则方案 ID")
-    selection = resolve_rule_profile(
-        db,
-        space_id=space_id,
-        profile_id=profile_id,
-    )
+    snapshot_content = str(rule_metadata.get("content") or "")
+    if snapshot_content:
+        selection = RuleSelection(
+            source="user",
+            rule_profile_id=profile_id,
+            version=str(rule_metadata.get("version") or ""),
+            checksum=str(rule_metadata.get("checksum") or ""),
+            name=str(rule_metadata.get("file_name") or profile_id),
+            content=snapshot_content,
+            priority=0,
+            rule_format=str(
+                rule_metadata.get("rule_format")
+                or STRUCTURED_RULE_FORMAT
+            ),
+            metadata=dict(rule_metadata),
+        )
+    else:
+        selection = resolve_rule_profile(
+            db,
+            space_id=space_id,
+            profile_id=profile_id,
+        )
     expected_version = str(rule_metadata.get("version") or "")
     expected_checksum = str(rule_metadata.get("checksum") or "")
     if expected_version and selection.version != expected_version:

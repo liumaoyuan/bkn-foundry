@@ -5,8 +5,10 @@ from datetime import UTC, datetime
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
+import logging
 import os
 import re
+import time
 from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Any
@@ -18,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from ..models import utc_now
 from ..config import REPORT_GRAPH_EXTRACTION_WORKERS_TOTAL
+from ..runtime_metrics import increment, observe_ms, observe_throughput
 from ..storage import storage
 from ..upload_names import safe_upload_filename
 from .alignment import (
@@ -25,8 +28,10 @@ from .alignment import (
     align_entity,
     align_event,
     align_relation,
+    clear_alignment_cache,
     ensure_alias,
 )
+from .adapter_rules import compile_adapter_rule_metadata
 from .cache import (
     CHUNK_CACHE,
     DOCUMENT_CACHE,
@@ -69,6 +74,7 @@ from .lexicon import (
     DEFAULT_LEXICON_VERSION,
     LexiconTerm,
     active_terms,
+    is_derived_state_predicate,
     resolve_predicate,
     seed_default_lexicon,
 )
@@ -83,6 +89,7 @@ from .models import (
     EntityMentionEvidence,
     Evidence,
     EvaluationRun,
+    ExtractionRuleProfile,
     ExtractionRun,
     FactRevision,
     GraphOutbox,
@@ -111,6 +118,7 @@ from .warning_policy import report_status_for_warnings
 
 
 REPORT_PIPE_CODE = "report_graph_standard"
+logger = logging.getLogger(__name__)
 EXTRACTION_WORKERS = max(
     1,
     min(16, int(os.getenv("REPORT_GRAPH_EXTRACTION_WORKERS", "4"))),
@@ -629,6 +637,26 @@ def create_report_run(
                 "当前模型与规则版本未通过质量评测门槛；auto 模式继续执行。"
             )
     fingerprint = sha256(content).hexdigest()
+    rule_snapshot: dict[str, Any] = {}
+    if options.rule_source == "user" and options.rule_profile_id:
+        rule_profile = db.get(ExtractionRuleProfile, options.rule_profile_id)
+        if rule_profile is not None and rule_profile.space_id == space_id:
+            rule_snapshot = {
+                "content": rule_profile.content,
+                "file_name": rule_profile.file_name,
+                "media_type": rule_profile.media_type,
+            }
+    rule_profile_stage = {
+        "source": options.rule_source,
+        "profile_id": options.rule_profile_id,
+        "version": options.rule_version,
+        "checksum": options.rule_checksum,
+        "rule_format": options.rule_format,
+        "adapter": options.rule_adapter,
+        "application_mode": options.rule_application_mode,
+        "fallback_reason": options.rule_fallback_reason,
+        **rule_snapshot,
+    }
     document_key = report_document_key(
         owner_subject=viewer.subject,
         graph_id=options.graph_id,
@@ -690,13 +718,7 @@ def create_report_run(
                 existing_run.status = "queued"
                 existing_run.current_stage = "queued"
                 existing_run.stage_status = {
-                    "rule_profile": {
-                        "source": options.rule_source,
-                        "profile_id": options.rule_profile_id,
-                        "version": options.rule_version,
-                        "checksum": options.rule_checksum,
-                        "fallback_reason": options.rule_fallback_reason,
-                    },
+                    "rule_profile": rule_profile_stage,
                     **(
                         {
                             "model_resolution": {
@@ -870,6 +892,9 @@ def create_report_run(
                     "profile_id": options.rule_profile_id,
                     "version": options.rule_version,
                     "checksum": options.rule_checksum,
+                    "rule_format": options.rule_format,
+                    "adapter": options.rule_adapter,
+                    "application_mode": options.rule_application_mode,
                 },
                 "report_metadata": {
                     "title": options.title.strip() or Path(filename).stem,
@@ -910,13 +935,7 @@ def create_report_run(
         status="queued",
         current_stage="queued",
         stage_status={
-            "rule_profile": {
-                "source": options.rule_source,
-                "profile_id": options.rule_profile_id,
-                "version": options.rule_version,
-                "checksum": options.rule_checksum,
-                "fallback_reason": options.rule_fallback_reason,
-            },
+            "rule_profile": rule_profile_stage,
             **(
                 {
                     "quality_gate": {
@@ -1018,11 +1037,34 @@ def _set_stage(
     status: str,
     **detail: Any,
 ) -> None:
+    now = utc_now()
     run.current_stage = stage
     stages = dict(run.stage_status or {})
     current = dict(stages.get(stage) or {})
     current.update(detail)
     current["status"] = status
+    if status == "running":
+        current["started_at"] = current.get("started_at") or now.isoformat()
+    if status in {"success", "failed", "skipped", "cancelled"}:
+        current["finished_at"] = now.isoformat()
+        started_raw = str(current.get("started_at") or "")
+        if started_raw:
+            try:
+                started = datetime.fromisoformat(started_raw)
+                duration_ms = max(0, int((now - started).total_seconds() * 1000))
+                current["duration_ms"] = duration_ms
+                observe_ms(f"report_stage_{stage}_ms", duration_ms)
+            except ValueError:
+                pass
+        increment(f"report_stage_{stage}_{status}")
+        logger.info(
+            "report_stage run_id=%s space_id=%s stage=%s status=%s duration_ms=%s",
+            run.id,
+            run.space_id,
+            stage,
+            status,
+            current.get("duration_ms", ""),
+        )
     stages[stage] = current
     run.stage_status = stages
 
@@ -1357,17 +1399,14 @@ def process_extraction_run(
     reranker: EntityReranker | None = None,
     timezone: str = "Asia/Shanghai",
 ) -> ReportRunResult:
-    from ..task_executors import db_work_slot
-
-    with db_work_slot():
-        return _process_extraction_run_impl(
-            db,
-            run_id=run_id,
-            space_id=space_id,
-            model_runner=model_runner,
-            reranker=reranker,
-            timezone=timezone,
-        )
+    return _process_extraction_run_impl(
+        db,
+        run_id=run_id,
+        space_id=space_id,
+        model_runner=model_runner,
+        reranker=reranker,
+        timezone=timezone,
+    )
 
 
 def _process_extraction_run_impl(
@@ -1400,13 +1439,27 @@ def _process_extraction_run_impl(
     run.started_at = run.started_at or utc_now()
     run.error_message = ""
     report.parse_status = "parsing"
-    _set_stage(run, "receive", "success", stored_uri=version.source_uri)
+    _set_stage(
+        run,
+        "receive",
+        "success",
+        stored_uri=version.source_uri,
+        file_size=version.file_size,
+        media_type=version.media_type,
+        original_name=version.original_name,
+    )
     _set_stage(run, "fingerprint", "success", sha256=version.file_fingerprint)
     _set_stage(run, "validate", "running")
     db.commit()
 
     try:
         _apply_report_version_metadata(report, version)
+        rule_profile_for_parse = (run.stage_status or {}).get("rule_profile") or {}
+        adapter_rule = compile_adapter_rule_metadata(
+            db,
+            space_id=space_id,
+            rule_metadata=rule_profile_for_parse,
+        )
         content = storage.read_bytes(version.source_uri)
         filename = safe_upload_filename(
             version.original_name or Path(version.source_uri).name,
@@ -1417,8 +1470,15 @@ def _process_extraction_run_impl(
                 filename=filename,
                 file_fingerprint=version.file_fingerprint,
                 parser_version=version.parser_version,
+                adapter_rule_checksum=(
+                    adapter_rule.checksum if adapter_rule is not None else ""
+                ),
             ),
-            lambda: parse_report_file(filename, content),
+            lambda: parse_report_file(
+                filename,
+                content,
+                adapter_rule=adapter_rule,
+            ),
         )
         assert isinstance(parsed, ParsedDocument)
         _set_stage(
@@ -1540,18 +1600,22 @@ def _process_extraction_run_impl(
             warnings=segment_warnings,
         )
         _raise_if_cancelled(db, run)
-        counts, warnings = _persist_extraction(
-            db,
-            space_id=space_id,
-            report=report,
-            version=version,
-            run=run,
-            parsed=parsed,
-            chunks=chunks,
-            model_runner=model_runner,
-            reranker=reranker,
-            timezone=effective_timezone,
-        )
+        from ..task_executors import db_work_slot, db_write_slot
+
+        with db_work_slot(), db_write_slot():
+            counts, warnings = _persist_extraction(
+                db,
+                space_id=space_id,
+                report=report,
+                version=version,
+                run=run,
+                parsed=parsed,
+                chunks=chunks,
+                model_runner=model_runner,
+                reranker=reranker,
+                timezone=effective_timezone,
+                adapter_rule=adapter_rule,
+            )
         report.parse_status = report_status_for_warnings(
             [
                 *parsed.warnings,
@@ -1692,6 +1756,13 @@ def _process_extraction_run_impl(
             )
         db.commit()
         return ReportRunResult(report, run, False, {})
+    finally:
+        from .locks import release_graph_write_lock
+        from .cache import invalidate_graph_query_cache
+
+        release_graph_write_lock(run_id)
+        if report is not None:
+            invalidate_graph_query_cache(space_id, report.graph_id)
 
 
 def retry_extraction_run(
@@ -1830,6 +1901,7 @@ def _persist_extraction(
     model_runner: StructuredModelRunner | None,
     reranker: EntityReranker | None,
     timezone: str,
+    adapter_rule=None,
 ) -> tuple[dict[str, int], list[dict[str, Any]]]:
     projection_version = current_projection_version(
         db,
@@ -1848,6 +1920,7 @@ def _persist_extraction(
         (run.stage_status or {}).get("segment", {}).get("warnings") or []
     )
     ocr_requires_review = bool(parsed.metadata.get("ocr_used"))
+    from ..task_executors import db_write_slot, llm_call_slot, pause_db_slots
     fallback_reason = str(rule_profile.get("fallback_reason") or "").strip()
     if fallback_reason:
         extraction_warnings.append(
@@ -1908,9 +1981,40 @@ def _persist_extraction(
             },
         )
 
+    def model_extract_with_slot(chunk) -> ExtractionBundle:
+        assert model_extractor is not None
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                with llm_call_slot():
+                    result = model_extractor.extract(chunk)
+                increment("llm_call_success")
+                return result
+            except (PermissionError, ValueError):
+                increment("llm_call_failed")
+                raise
+            except Exception as error:
+                last_error = error
+                increment("llm_call_retry" if attempt < 2 else "llm_call_failed")
+                if attempt < 2:
+                    time.sleep(0.3 * (2**attempt))
+        assert last_error is not None
+        raise last_error
+
     def extract_chunk(chunk) -> ExtractionBundle:
         if parsed.deterministic_records:
-            return build_deterministic_bundle(chunk, parsed.deterministic_records)
+            deterministic_bundle = build_deterministic_bundle(
+                chunk,
+                parsed.deterministic_records,
+            )
+            if adapter_rule is not None and adapter_rule.structured_pack is not None:
+                return apply_structured_rule_pack(
+                    deterministic_bundle,
+                    chunk,
+                    adapter_rule.structured_pack,
+                    preserve_base=True,
+                )
+            return deterministic_bundle
 
         def extract_rules() -> ExtractionBundle:
             with _EXTRACTION_SLOTS:
@@ -1961,7 +2065,7 @@ def _persist_extraction(
                     ),
                     lambda: combine_model_and_rules(
                         rule_bundle,
-                        model_extractor.extract(chunk),
+                        model_extract_with_slot(chunk),
                     ),
                 )
                 assert isinstance(bundle, ExtractionBundle)
@@ -2014,30 +2118,45 @@ def _persist_extraction(
         batch_size=EXTRACTION_BATCH_SIZE,
     )
     _raise_if_cancelled(db, run)
-    with ThreadPoolExecutor(
-        max_workers=min(EXTRACTION_WORKERS, max(1, len(chunks))),
-        thread_name_prefix="report-graph-extract",
-    ) as executor:
-        extracted: list[ExtractionBundle] = []
-        for batch_start in range(0, len(chunks), EXTRACTION_BATCH_SIZE):
-            _raise_if_cancelled(db, run)
-            batch = chunks[batch_start : batch_start + EXTRACTION_BATCH_SIZE]
-            extracted.extend(executor.map(extract_chunk, batch))
-            completed = len(extracted)
-            _set_stage(
-                run,
-                "extract_relations_events",
-                "running",
-                completed_chunks=completed,
-                total_chunks=len(chunks),
-                progress=round(completed / max(1, len(chunks)), 4),
-            )
-            db.commit()
+    with pause_db_slots():
+        with ThreadPoolExecutor(
+            max_workers=min(EXTRACTION_WORKERS, max(1, len(chunks))),
+            thread_name_prefix="report-graph-extract",
+        ) as executor:
+            extracted: list[ExtractionBundle] = []
+            for batch_start in range(0, len(chunks), EXTRACTION_BATCH_SIZE):
+                _raise_if_cancelled(db, run)
+                batch = chunks[batch_start : batch_start + EXTRACTION_BATCH_SIZE]
+                extracted.extend(executor.map(extract_chunk, batch))
+                completed = len(extracted)
+                _set_stage(
+                    run,
+                    "extract_relations_events",
+                    "running",
+                    completed_chunks=completed,
+                    total_chunks=len(chunks),
+                    progress=round(completed / max(1, len(chunks)), 4),
+                )
+                db.commit()
     _raise_if_cancelled(db, run)
     bundles = {
         chunk.chunk_index: bundle
         for chunk, bundle in zip(chunks, extracted, strict=True)
     }
+    from .locks import acquire_graph_write_lock
+
+    with pause_db_slots():
+        acquire_graph_write_lock(
+            db,
+            space_id=space_id,
+            graph_id=report.graph_id,
+            owner_key=run.id,
+        )
+    # End any earlier transaction so MySQL REPEATABLE READ does not keep a
+    # stale entity snapshot while this graph writer waited on the lock.
+    with db_write_slot():
+        db.commit()
+    clear_alignment_cache(db, space_id=space_id, graph_id=report.graph_id)
     chunk_rows: dict[int, ReportChunk] = {}
     for chunk in chunks:
         _raise_if_cancelled(db, run)
@@ -2475,11 +2594,26 @@ def _persist_extraction(
     review_count = 0
     candidate_count = 0
     queued_assertions: set[str] = set()
+    fact_keys_to_refresh: set[str] = set()
     relation_alignment_cache: dict[tuple[str, str, str], Any] = {}
     for chunk in chunks:
         _raise_if_cancelled(db, run)
         bundle = bundles[chunk.chunk_index]
         for relation in bundle.relations:
+            if is_derived_state_predicate(relation.predicate_raw) or is_derived_state_predicate(
+                relation.evidence.quote
+            ):
+                extraction_warnings.append(
+                    {
+                        "code": "derived_state_not_relation",
+                        "chunk_index": chunk.chunk_index,
+                        "message": (
+                            f"“{relation.evidence.quote[:80]}”属于准备/推导型状态，"
+                            "不作为关系抽取结果保存。"
+                        ),
+                    }
+                )
+                continue
             subject_lookup = mention_map.get(
                 (chunk.chunk_index, relation.subject_mention_id)
             )
@@ -2618,6 +2752,7 @@ def _persist_extraction(
                     subject.review_status == "approved"
                     and obj.review_status == "approved"
                 ),
+                modality=relation.modality,
             )
             if ocr_requires_review:
                 status = "review"
@@ -2788,24 +2923,7 @@ def _persist_extraction(
                             value={},
                         )
                     )
-            affected_assertions = _refresh_fact_conflict_counts(
-                db,
-                space_id=space_id,
-                graph_id=report.graph_id,
-                fact_key=fact_key,
-            )
-            for affected in affected_assertions:
-                if affected.status != "published":
-                    continue
-                affected.version += 1
-                affected.graph_sync_status = "pending"
-                if affected.id not in queued_assertions and _queue_assertion(
-                    db,
-                    affected,
-                    space_id=space_id,
-                    projection_version=projection_version,
-                ):
-                    queued_assertions.add(affected.id)
+            fact_keys_to_refresh.add(fact_key)
             if (
                 assertion.status == "published"
                 and assertion.id not in queued_assertions
@@ -2831,6 +2949,26 @@ def _persist_extraction(
                 review_count += 1
             else:
                 candidate_count += 1
+    db.flush()
+    for fact_key in sorted(fact_keys_to_refresh):
+        affected_assertions = _refresh_fact_conflict_counts(
+            db,
+            space_id=space_id,
+            graph_id=report.graph_id,
+            fact_key=fact_key,
+        )
+        for affected in affected_assertions:
+            if affected.status != "published":
+                continue
+            affected.version += 1
+            affected.graph_sync_status = "pending"
+            if affected.id not in queued_assertions and _queue_assertion(
+                db,
+                affected,
+                space_id=space_id,
+                projection_version=projection_version,
+            ):
+                queued_assertions.add(affected.id)
     _raise_if_cancelled(db, run)
     _set_stage(
         run,
@@ -2893,6 +3031,10 @@ def _persist_extraction(
         if review_count or candidate_count
         else []
     )
+    observe_throughput("report_files", 1)
+    observe_throughput("report_entities", counts["entities"])
+    observe_throughput("report_relations", counts["relations"])
+    observe_throughput("report_events", counts["events"])
     return counts, [*warnings, *extraction_warnings]
 
 
@@ -2972,12 +3114,19 @@ def _assertion_status(
     confidence: float,
     aligned: bool,
     entities_approved: bool,
+    modality: str = "actual",
 ) -> str:
+    if modality == "planned":
+        return "candidate"
     if aligned and entities_approved and confidence >= 0.9:
-        return "published"
-    if confidence >= 0.72:
-        return "review"
-    return "candidate"
+        status = "published"
+    elif confidence >= 0.72:
+        status = "review"
+    else:
+        status = "candidate"
+    if modality in {"possible", "reported", "negated", "denied"}:
+        return "review" if status == "published" else status
+    return status
 
 
 def _create_evidence(

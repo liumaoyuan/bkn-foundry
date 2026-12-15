@@ -187,15 +187,26 @@ class ReportIngestOptions(BaseModel):
     rule_profile_id: str = Field(default="", max_length=32)
     rule_source: Literal["user", "default"] = "default"
     rule_version: str = Field(
-        default="report-graph-default-rules-v4",
+        default="report-graph-default-rules-v5",
         max_length=160,
     )
     rule_checksum: str = Field(default="", max_length=64)
+    rule_format: str = Field(default="default", max_length=64)
+    rule_adapter: str = Field(default="", max_length=64)
+    rule_application_mode: str = Field(default="", max_length=32)
     rule_fallback_reason: str = Field(default="", max_length=2000)
     model_version: str = Field(default="rules-report-extractor-v7", max_length=120)
     prompt_version: str = Field(default="report-graph-prompt-v1", max_length=120)
     lexicon_version: str = Field(default="report-graph-lexicon-v1", max_length=120)
     ontology_version: str = Field(default="report-graph-ontology-v1", max_length=120)
+
+
+class AdapterRuleDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rule_profile_id: str = Field(min_length=1, max_length=32)
+    adapter: Literal["shooting_bulletin", "annotated_image"]
+    name: str = Field(default="", max_length=120)
 
 
 class ReviewRequest(BaseModel):

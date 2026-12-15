@@ -87,6 +87,13 @@ IDENTITY_FIELD_GROUPS: dict[str, tuple[str, set[str]]] = {
             "装备角色",
         },
     ),
+    "location_identity": (
+        "地点几何身份",
+        {
+            "location_identity",
+            "canonical_geometry_hash",
+        },
+    ),
 }
 
 COORDINATE_FIELDS = {

@@ -13,6 +13,42 @@ from .models import LexiconVersion, Predicate, RelationLexicon, TermLexicon
 
 
 DEFAULT_LEXICON_VERSION = "report-graph-lexicon-v1"
+DERIVED_STATE_PHRASES: tuple[str, ...] = tuple(
+    sorted(
+        {
+            "准备出港",
+            "出港准备",
+            "待出港",
+            "即将出港",
+            "预计出港",
+            "可出航",
+            "具备出港条件",
+        },
+        key=len,
+        reverse=True,
+    )
+)
+
+
+def derived_state_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    occupied: set[int] = set()
+    for phrase in DERIVED_STATE_PHRASES:
+        for match in re.finditer(re.escape(phrase), text):
+            positions = set(range(match.start(), match.end()))
+            if positions & occupied:
+                continue
+            spans.append((match.start(), match.end()))
+            occupied.update(positions)
+    return sorted(spans)
+
+
+def is_derived_state_predicate(value: str) -> bool:
+    normalized = re.sub(r"\s+", "", unicode_normalize("NFKC", value)).casefold()
+    return any(
+        phrase.casefold() in normalized
+        for phrase in DERIVED_STATE_PHRASES
+    )
 
 
 @dataclass(frozen=True)

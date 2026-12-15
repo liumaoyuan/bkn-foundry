@@ -12,6 +12,8 @@ from ..config import (
     RAPID_OCR_MAX_SIDE_LEN,
     RAPID_OCR_TEXT_SCORE,
 )
+from ..task_executors import ocr_call_slot
+from ..runtime_metrics import increment
 
 _ENGINE_POOL: LifoQueue = LifoQueue(maxsize=RAPID_OCR_MAX_CONCURRENCY)
 _INFERENCE_SLOTS = BoundedSemaphore(RAPID_OCR_MAX_CONCURRENCY)
@@ -87,10 +89,14 @@ def rapidocr_lines(image: Any) -> list[dict[str, Any]]:
     # RapidOCR instances own native inference state, so each concurrent call
     # leases a dedicated engine. The semaphore bounds memory/CPU usage and the
     # LIFO pool reuses initialized engines instead of reloading models.
-    with _INFERENCE_SLOTS:
+    with ocr_call_slot(), _INFERENCE_SLOTS:
         engine = _rapidocr_engine()
         try:
             result = engine(image, return_word_box=False)
+            increment("ocr_call_success")
+        except Exception:
+            increment("ocr_call_failed")
+            raise
         finally:
             _ENGINE_POOL.put(engine)
     return rapidocr_output_to_lines(

@@ -53,6 +53,7 @@ from .models import (
     Report,
     ReportAcl,
     ReportChunk,
+    ReportDerivedState,
     ReportEvent,
     ReportGraphCollection,
     ReportVersion,
@@ -6103,8 +6104,15 @@ def subgraph(
     page_nodes = [
         node_data[node_id]
         for node_id in ordered_node_ids
-        if node_id in rendered_ids and node_id in node_data
+        if node_id in seed_ids and node_id in node_data
     ]
+    page_nodes.extend(
+        node_data[node_id]
+        for node_id in ordered_node_ids
+        if node_id in rendered_ids
+        and node_id not in seed_ids
+        and node_id in node_data
+    )
     extra_node_ids = sorted(
         (
             node_id
@@ -6122,7 +6130,9 @@ def subgraph(
         1,
         min(250, int(max_nodes or GRAPH_DEFAULT_PAGE_SIZE)),
     )
-    page_nodes = page_nodes[:resolved_max_nodes]
+    # max_nodes never removes directly related context nodes: pagination and
+    # scoped limits apply to seed nodes, while every edge endpoint needed to
+    # preserve this page's relationships must stay in the returned node set.
     allowed_node_ids = {node["id"] for node in page_nodes}
     final_edges = [
         edge
@@ -8719,11 +8729,22 @@ def merge_entities(
         )
         or 0
     )
+    location_events = list(
+        db.scalars(
+            select(ReportEvent).where(
+                ReportEvent.space_id == space_id,
+                ReportEvent.graph_id == graph_id,
+                ReportEvent.location_entity_id == source.id,
+                ReportEvent.deleted_at.is_(None),
+            )
+        ).all()
+    )
     before = {
         "source_name": source.canonical_name,
         "target_name": target.canonical_name,
         "mention_count": len(mentions),
         "relation_count": relation_count,
+        "location_event_count": len(location_events),
     }
     for mention in mentions:
         mention.entity_id = target.id
@@ -8751,6 +8772,48 @@ def merge_entities(
         select(AssertionRole).where(AssertionRole.entity_id == source.id)
     ).all():
         role.entity_id = target.id
+    affected_event_ids = {event.id for event in location_events}
+    for event in location_events:
+        event.location_entity_id = target.id
+        participants = [
+            target.id if item == source.id else item
+            for item in (event.participant_entity_ids or [])
+        ]
+        event.participant_entity_ids = list(dict.fromkeys(participants))
+        event.version = int(event.version or 1) + 1
+        _queue_event(db, event, space_id=space_id)
+    for event in db.scalars(
+        select(ReportEvent).where(
+            ReportEvent.space_id == space_id,
+            ReportEvent.graph_id == graph_id,
+            ReportEvent.deleted_at.is_(None),
+        )
+    ).all():
+        participants = list(event.participant_entity_ids or [])
+        if source.id not in participants:
+            continue
+        event.participant_entity_ids = list(
+            dict.fromkeys(
+                target.id if item == source.id else item
+                for item in participants
+            )
+        )
+        event.version = int(event.version or 1) + 1
+        _queue_event(db, event, space_id=space_id)
+        affected_event_ids.add(event.id)
+    derived_states = list(
+        db.scalars(
+            select(ReportDerivedState).where(
+                ReportDerivedState.space_id == space_id,
+                ReportDerivedState.graph_id == graph_id,
+                ReportDerivedState.subject_entity_id == source.id,
+                ReportDerivedState.deleted_at.is_(None),
+            )
+        ).all()
+    )
+    for state in derived_states:
+        state.status = "withdrawn"
+        state.deleted_at = utc_now()
     old_alias = payload.redirection_alias.strip() or source.canonical_name
     if not db.scalar(
         select(EntityAlias.id)
@@ -8799,6 +8862,8 @@ def merge_entities(
             "source_status": source.status,
             "target_name": target.canonical_name,
             "redirect_to_id": target.id,
+            "affected_event_count": len(affected_event_ids),
+            "withdrawn_derived_state_count": len(derived_states),
         },
     )
     db.add(history)
@@ -8817,6 +8882,8 @@ def merge_entities(
         "target_entity_id": target.id,
         "affected_mentions": len(mentions),
         "affected_relations": int(relation_count),
+        "affected_events": len(affected_event_ids),
+        "withdrawn_derived_states": len(derived_states),
         "redirect_to_id": target.id,
         "graph_source_version": source.version,
         "graph_target_version": target.version,

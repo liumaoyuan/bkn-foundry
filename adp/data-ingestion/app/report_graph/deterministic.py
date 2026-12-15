@@ -174,13 +174,17 @@ NORMALIZED_ALIASES = {
 }
 
 
-def _column_map(headers: list[str]) -> dict[str, int]:
+def _column_map(
+    headers: list[str],
+    alias_map: dict[str, set[str]] | None = None,
+) -> dict[str, int]:
     result: dict[str, int] = {}
+    aliases_by_canonical = alias_map or NORMALIZED_ALIASES
     normalized_headers = [_normalized_header(header) for header in headers]
     known_aliases = {
-        alias for aliases in NORMALIZED_ALIASES.values() for alias in aliases
+        alias for aliases in aliases_by_canonical.values() for alias in aliases
     }
-    for canonical, aliases in NORMALIZED_ALIASES.items():
+    for canonical, aliases in aliases_by_canonical.items():
         exact = next(
             (
                 index
@@ -280,6 +284,47 @@ def _detect_csv_delimiter(text: str) -> str:
         return ","
 
 
+def _bracket_delta(value: str) -> int:
+    return (
+        value.count("[")
+        + value.count("{")
+        + value.count("(")
+        - value.count("]")
+        - value.count("}")
+        - value.count(")")
+    )
+
+
+def _repair_csv_rows(
+    rows: Iterable[list[str]],
+    *,
+    delimiter: str,
+) -> Iterable[list[str]]:
+    """Rejoin bracketed coordinate cells that were not quoted around commas."""
+    for row in rows:
+        repaired: list[str] = []
+        buffer = ""
+        depth = 0
+        for cell in row:
+            delta = _bracket_delta(cell)
+            if depth == 0:
+                if delta > 0:
+                    buffer = cell
+                    depth = delta
+                else:
+                    repaired.append(cell)
+                continue
+            buffer = f"{buffer}{delimiter}{cell}"
+            depth += delta
+            if depth <= 0:
+                repaired.append(buffer)
+                buffer = ""
+                depth = 0
+        if buffer:
+            repaired.append(buffer)
+        yield repaired
+
+
 def _header_score(columns: dict[str, int]) -> int:
     weights = {
         "date": 5,
@@ -299,6 +344,9 @@ def _header_score(columns: dict[str, int]) -> int:
 
 def _best_header(
     rows: list[list[str]],
+    *,
+    alias_map: dict[str, set[str]] | None = None,
+    required_columns: list[str] | None = None,
 ) -> tuple[int, list[str], dict[str, int]] | None:
     def temporal_columns_are_supported(
         header_index: int,
@@ -327,8 +375,9 @@ def _best_header(
 
     best: tuple[int, list[str], dict[str, int]] | None = None
     best_score = 0
+    required = set(required_columns or [])
     for index, row in enumerate(rows[:30]):
-        direct = _column_map(row)
+        direct = _column_map(row, alias_map)
         direct_score = _header_score(direct)
         candidates = [(direct_score, row, direct)]
         if index > 0 and direct_score > 0:
@@ -346,7 +395,7 @@ def _best_header(
                 )
                 for column, current in enumerate(row)
             ]
-            combined_columns = _column_map(combined)
+            combined_columns = _column_map(combined, alias_map)
             candidates.append(
                 (_header_score(combined_columns), combined, combined_columns)
             )
@@ -355,7 +404,7 @@ def _best_header(
                 "date" in columns
                 or "start_date" in columns
                 or "start" in columns
-            ) and temporal_columns_are_supported(index, columns):
+            ) and required.issubset(columns) and temporal_columns_are_supported(index, columns):
                 best = (index, header_row, columns)
                 best_score = score
     return best
@@ -640,6 +689,172 @@ def _round_geometry(pairs: list[list[float]]) -> list[list[float]]:
     return [[round(lon, 6), round(lat, 6)] for lon, lat in pairs]
 
 
+GEOMETRY_IDENTITY_DECIMALS = 5
+GEOMETRY_MATCH_TOLERANCE = max(
+    0.0,
+    float(os.getenv("REPORT_GRAPH_GEOMETRY_TOLERANCE", "0.0005")),
+)
+
+
+def _canonical_polygon_points(points: list[list[float]]) -> list[list[float]]:
+    rounded: list[list[float]] = []
+    for lon, lat in points:
+        point = [
+            round(float(lon), GEOMETRY_IDENTITY_DECIMALS),
+            round(float(lat), GEOMETRY_IDENTITY_DECIMALS),
+        ]
+        if not rounded or rounded[-1] != point:
+            rounded.append(point)
+    if len(rounded) > 1 and rounded[0] == rounded[-1]:
+        rounded.pop()
+    if len(rounded) < 3:
+        return []
+    signed_area = 0.0
+    for index, (lon, lat) in enumerate(rounded):
+        next_lon, next_lat = rounded[(index + 1) % len(rounded)]
+        signed_area += lon * next_lat - next_lon * lat
+    if signed_area < 0:
+        rounded.reverse()
+    start = min(range(len(rounded)), key=lambda index: (rounded[index][0], rounded[index][1]))
+    return rounded[start:] + rounded[:start]
+
+
+def _geometry_identity(geometry_type: str, coordinates: Any) -> str:
+    return sha256(
+        json.dumps(
+            {"geometry_type": geometry_type, "coordinates": coordinates},
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()[:12]
+
+
+def _geometry_center(geometry: dict[str, Any] | None) -> tuple[float, float] | None:
+    if not geometry:
+        return None
+    centroid = geometry.get("centroid")
+    if isinstance(centroid, list) and len(centroid) >= 2:
+        try:
+            return float(centroid[0]), float(centroid[1])
+        except (TypeError, ValueError):
+            pass
+    if geometry.get("geometry_type") == "Point":
+        coordinates = geometry.get("coordinates") or []
+        if len(coordinates) >= 2:
+            return float(coordinates[0]), float(coordinates[1])
+    bbox = geometry.get("bbox")
+    if isinstance(bbox, list) and len(bbox) >= 4:
+        return (float(bbox[0]) + float(bbox[2])) / 2, (float(bbox[1]) + float(bbox[3])) / 2
+    return None
+
+
+def _geometry_area(geometry: dict[str, Any] | None) -> float:
+    if not geometry or geometry.get("geometry_type") != "Polygon":
+        return 0.0
+    rings = geometry.get("coordinates") or []
+    ring = rings[0] if rings and isinstance(rings[0], list) else []
+    if len(ring) < 3:
+        return 0.0
+    area = 0.0
+    for index, point in enumerate(ring):
+        next_point = ring[(index + 1) % len(ring)]
+        area += float(point[0]) * float(next_point[1]) - float(next_point[0]) * float(point[1])
+    return abs(area) / 2
+
+
+def _point_in_polygon(lon: float, lat: float, ring: list[list[float]]) -> bool:
+    inside = False
+    if len(ring) < 3:
+        return False
+    for index in range(len(ring)):
+        x1, y1 = float(ring[index][0]), float(ring[index][1])
+        x2, y2 = float(ring[(index + 1) % len(ring)][0]), float(ring[(index + 1) % len(ring)][1])
+        if (y1 > lat) != (y2 > lat):
+            cross = (x2 - x1) * (lat - y1) / ((y2 - y1) or 1e-12) + x1
+            if lon < cross:
+                inside = not inside
+    return inside
+
+
+def _geometry_match_tier(
+    left: dict[str, Any] | None,
+    right: dict[str, Any] | None,
+    *,
+    tolerance: float = GEOMETRY_MATCH_TOLERANCE,
+) -> str | None:
+    if not left or not right:
+        return None
+    if left.get("location_identity") and left.get("location_identity") == right.get("location_identity"):
+        return "high"
+    left_center = _geometry_center(left)
+    right_center = _geometry_center(right)
+    if left_center is None or right_center is None:
+        return None
+    center_distance = math.hypot(
+        left_center[0] - right_center[0],
+        left_center[1] - right_center[1],
+    )
+    left_type = left.get("geometry_type")
+    right_type = right.get("geometry_type")
+    if left_type == "Point" and right_type == "Point":
+        if center_distance <= tolerance:
+            return "high"
+        if center_distance <= tolerance * 2:
+            return "medium"
+        return None
+    if {left_type, right_type} == {"Point", "Polygon"}:
+        point = left if left_type == "Point" else right
+        polygon = right if left_type == "Point" else left
+        coordinates = point.get("coordinates") or []
+        rings = polygon.get("coordinates") or []
+        ring = rings[0] if rings and isinstance(rings[0], list) else []
+        if len(coordinates) >= 2 and _point_in_polygon(
+            float(coordinates[0]),
+            float(coordinates[1]),
+            ring,
+        ):
+            return "high"
+        if center_distance <= tolerance:
+            return "high"
+        if center_distance <= tolerance * 2:
+            return "medium"
+        return None
+    if left_type == "Polygon" and right_type == "Polygon":
+        left_bbox = left.get("bbox") or []
+        right_bbox = right.get("bbox") or []
+        if len(left_bbox) < 4 or len(right_bbox) < 4:
+            return None
+        bbox_delta = max(
+            abs(float(left_bbox[index]) - float(right_bbox[index]))
+            for index in range(4)
+        )
+        left_area = _geometry_area(left)
+        right_area = _geometry_area(right)
+        area_delta = abs(left_area - right_area) / max(left_area, right_area, 1e-12)
+        if (
+            center_distance <= tolerance
+            and bbox_delta <= tolerance
+            and area_delta <= 0.02
+        ):
+            return "high"
+        if (
+            center_distance <= tolerance * 2
+            and bbox_delta <= tolerance * 2
+            and area_delta <= 0.05
+        ):
+            return "medium"
+        return None
+    return None
+
+
+def _geometry_matches(
+    left: dict[str, Any] | None,
+    right: dict[str, Any] | None,
+    *,
+    tolerance: float = GEOMETRY_MATCH_TOLERANCE,
+) -> bool:
+    return _geometry_match_tier(left, right, tolerance=tolerance) == "high"
+
+
 def _geometry(value: str, central: str) -> dict[str, Any] | None:
     points = _round_geometry(_coordinate_pairs(value))
     if len(points) >= 3 and points[0] != points[-1]:
@@ -649,23 +864,30 @@ def _geometry(value: str, central: str) -> dict[str, Any] | None:
         if not center_points:
             return None
         lon, lat = center_points[0]
+        identity = _geometry_identity(
+            "Point",
+            [
+                round(lon, GEOMETRY_IDENTITY_DECIMALS),
+                round(lat, GEOMETRY_IDENTITY_DECIMALS),
+            ],
+        )
         return {
             "geometry_type": "Point",
             "coordinates": [lon, lat],
             "centroid": [lon, lat],
             "bbox": [lon, lat, lon, lat],
+            "geometry_hash": identity,
+            "location_identity": identity,
         }
     xs = [item[0] for item in points]
     ys = [item[1] for item in points]
-    centroid = [sum(xs[:-1] if points[0] == points[-1] else xs), 0.0]
     source_points = points[:-1] if points[0] == points[-1] else points
     centroid = [
         round(sum(item[0] for item in source_points) / len(source_points), 6),
         round(sum(item[1] for item in source_points) / len(source_points), 6),
     ]
-    geometry_hash = sha256(
-        json.dumps(points, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()[:12]
+    canonical_points = _canonical_polygon_points(source_points)
+    geometry_hash = _geometry_identity("Polygon", canonical_points or points)
     return {
         "geometry_type": "Polygon",
         "coordinates": [points],
@@ -677,6 +899,7 @@ def _geometry(value: str, central: str) -> dict[str, Any] | None:
             round(max(ys), 6),
         ],
         "geometry_hash": geometry_hash,
+        "location_identity": geometry_hash,
     }
 
 
@@ -704,6 +927,7 @@ def _geometry_from_bounds(
         [round(west, 6), round(north, 6)],
         [round(west, 6), round(south, 6)],
     ]
+    identity = _geometry_identity("Polygon", _canonical_polygon_points(points))
     return {
         "geometry_type": "Polygon",
         "coordinates": [points],
@@ -712,9 +936,8 @@ def _geometry_from_bounds(
             round((south + north) / 2, 6),
         ],
         "bbox": [west, south, east, north],
-        "geometry_hash": sha256(
-            json.dumps(points, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()[:12],
+        "geometry_hash": identity,
+        "location_identity": identity,
     }
 
 
@@ -742,7 +965,11 @@ def _record(
     attributes: dict[str, Any],
 ) -> tuple[DeterministicRecord, str]:
     start_text = _format_datetime(time_start) if time_start else "未知时间"
-    parts = [f"{unit}参与{event_surface}，发生于{location}，时间{start_text}"]
+    location = _clean(location)
+    parts = [f"{unit}参与{event_surface}"]
+    if location:
+        parts.append(f"发生于{location}")
+    parts.append(f"时间{start_text}")
     if time_end and time_end != time_start:
         parts.append(f"至{_format_datetime(time_end)}")
     parts.append("。")
@@ -750,7 +977,7 @@ def _record(
     unit_offset = sentence.find(unit)
     event_offset = sentence.find(event_surface)
     location_offset = sentence.find(location)
-    mentions = (
+    mention_list = [
         MentionSpec(
             key="unit",
             surface=unit,
@@ -765,7 +992,10 @@ def _record(
             offset=event_offset,
             attributes={"source": "deterministic_adapter"},
         ),
-        MentionSpec(
+    ]
+    if location:
+        mention_list.append(
+            MentionSpec(
             key="location",
             surface=location,
             entity_type="Location",
@@ -783,33 +1013,40 @@ def _record(
                         "geometry_type",
                         "crs",
                         "geometry_hash",
+                        "location_identity",
+                        "geometry_tolerance",
                         "wkt",
                     }
                 },
             },
-        ),
-    )
+            )
+        )
+    mentions = tuple(mention_list)
     time_expression = (
         f"{_format_datetime(time_start)}~{_format_datetime(time_end)}"
         if time_start and time_end
         else start_text
     )
-    relations = (
+    relation_list = [
         RelationSpec(
             subject_key="unit",
             predicate_raw="参与",
             object_key="event",
             offset=min(unit_offset, event_offset),
             time_expression=time_expression,
-        ),
-        RelationSpec(
+        )
+    ]
+    if location:
+        relation_list.append(
+            RelationSpec(
             subject_key="event",
             predicate_raw="发生于",
             object_key="location",
             offset=min(event_offset, location_offset),
             time_expression=time_expression,
-        ),
-    )
+            )
+        )
+    relations = tuple(relation_list)
     return (
         DeterministicRecord(
             record_id=record_id,
@@ -818,7 +1055,7 @@ def _record(
             event_type=event_type,
             title=title,
             time_expression=time_expression,
-            location_key="location",
+            location_key="location" if location else None,
             participant_keys=("unit",),
             mentions=mentions,
             relations=relations,
@@ -828,6 +1065,221 @@ def _record(
     )
 
 
+def _normalized_area_name(raw_area: str) -> str:
+    value = _clean(raw_area)
+    if not value:
+        return ""
+    if _coordinate_pairs(value):
+        return ""
+    if re.fullmatch(r"[\[\]\(\)\{\},;:\s0-9.eE+\-]+", value):
+        return ""
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    return re.sub(r"[\s,，;；:：、\-—_/\\]+", "", normalized)
+
+
+def _adapter_rule_document(adapter_rule: Any, expected_adapter: str) -> Any:
+    if adapter_rule is None:
+        return None
+    if getattr(adapter_rule, "adapter", "") != expected_adapter:
+        raise ValueError(
+            f"适配器规则类型 {getattr(adapter_rule, 'adapter', '')} "
+            f"不适用于 {expected_adapter}"
+        )
+    return getattr(adapter_rule, "document", None)
+
+
+def _shooting_alias_map(adapter_rule: Any) -> dict[str, set[str]]:
+    document = _adapter_rule_document(adapter_rule, "shooting_bulletin")
+    aliases = {key: set(values) for key, values in NORMALIZED_ALIASES.items()}
+    if document is None:
+        return aliases
+    for canonical, values in document.field_aliases.items():
+        normalized = {_normalized_header(canonical)}
+        normalized.update(_normalized_header(value) for value in values if value)
+        if document.application_mode == "replace":
+            aliases[canonical] = normalized
+        else:
+            aliases.setdefault(canonical, set()).update(normalized)
+    return aliases
+
+
+@dataclass
+class _LocationGroup:
+    identity: str
+    name: str
+    geometry: dict[str, Any] | None
+    normalized_name: str
+
+
+def _location_label(item: dict[str, Any], identity: str, normalized_name: str) -> str:
+    if normalized_name:
+        base = _clean(item.get("raw_area")) or f"区域-{identity[:6]}"
+    else:
+        base = item.get("announce_no") or f"区域-{identity[:6]}"
+    return base if base.endswith("限制区") else f"{base}限制区"
+
+
+def _resolve_shooting_locations(
+    items: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+    *,
+    geometry_tolerance: float = GEOMETRY_MATCH_TOLERANCE,
+    merge_policy: dict[str, str] | None = None,
+) -> None:
+    """Aggregate physical locations independently from shooting time windows."""
+    same_region_action = str(
+        (merge_policy or {}).get("same_region") or "merge"
+    ).lower()
+    groups: list[_LocationGroup] = []
+    identity_index: dict[str, _LocationGroup] = {}
+    name_index: dict[str, _LocationGroup] = {}
+    geometry_groups: list[_LocationGroup] = []
+    used_labels: dict[str, str] = {}
+
+    ordered_items = sorted(
+        items,
+        key=lambda item: (
+            0 if _normalized_area_name(str(item.get("raw_area") or "")) else 1,
+            _normalized_area_name(str(item.get("raw_area") or "")),
+            str(item.get("announce_no") or ""),
+            item["start"].isoformat() if item.get("start") else "",
+            str(
+                (item.get("geometry") or {}).get("location_identity")
+                or (item.get("geometry") or {}).get("geometry_hash")
+                or ""
+            ),
+        ),
+    )
+    for item in ordered_items:
+        geometry = item.get("geometry")
+        normalized_name = _normalized_area_name(str(item.get("raw_area") or ""))
+        matched: _LocationGroup | None = None
+        review_warning_added = False
+
+        def add_review_warning(candidate: _LocationGroup) -> None:
+            nonlocal review_warning_added
+            if review_warning_added:
+                return
+            review_warning_added = True
+            warnings.append(
+                {
+                    "code": "location_merge_review",
+                    "file": item.get("file"),
+                    "row": item.get("row"),
+                    "message": (
+                        f"区域与“{candidate.name}”中置信近似，"
+                        "已保留为独立候选并等待复核。"
+                    ),
+                }
+            )
+
+        if geometry:
+            identity = str(
+                geometry.get("location_identity")
+                or geometry.get("geometry_hash")
+                or ""
+            )
+            if identity:
+                matched = identity_index.get(identity)
+            if matched is None:
+                ranked = [
+                    (group, tier)
+                    for group in geometry_groups
+                    if (
+                        tier := _geometry_match_tier(
+                            geometry,
+                            group.geometry,
+                            tolerance=geometry_tolerance,
+                        )
+                    )
+                ]
+                high = next(
+                    (group for group, tier in ranked if tier == "high"),
+                    None,
+                )
+                medium = next(
+                    (group for group, tier in ranked if tier == "medium"),
+                    None,
+                )
+                if same_region_action in {"merge", "skip"}:
+                    matched = high
+                    if matched is None and medium is not None:
+                        add_review_warning(medium)
+                elif same_region_action == "review" and ranked:
+                    add_review_warning(ranked[0][0])
+        if matched is None and normalized_name:
+            named = name_index.get(normalized_name)
+            if named is not None:
+                if not geometry or not named.geometry:
+                    matched = named
+                else:
+                    tier = _geometry_match_tier(
+                        geometry,
+                        named.geometry,
+                        tolerance=geometry_tolerance,
+                    )
+                    if tier == "high":
+                        matched = named
+                    elif tier == "medium":
+                        add_review_warning(named)
+
+        if matched is not None:
+            if matched.geometry is None and geometry:
+                matched.geometry = geometry
+                geometry_groups.append(matched)
+            item["location_identity"] = matched.identity
+            item["location_name"] = matched.name
+            continue
+
+        if geometry:
+            identity = str(
+                geometry.get("location_identity")
+                or geometry.get("geometry_hash")
+            )
+            name = _location_label(item, identity, normalized_name)
+            if name in used_labels and used_labels[name] != identity:
+                name = f"{name}-{identity[:6]}"
+            used_labels[name] = identity
+            group = _LocationGroup(
+                identity=identity,
+                name=name,
+                geometry=geometry,
+                normalized_name=normalized_name,
+            )
+            identity_index[identity] = group
+            geometry_groups.append(group)
+        elif normalized_name:
+            identity = f"name-{sha256(normalized_name.encode('utf-8')).hexdigest()[:12]}"
+            name = _location_label(item, identity, normalized_name)
+            if name in used_labels and used_labels[name] != identity:
+                name = f"{name}-{identity[:6]}"
+            used_labels[name] = identity
+            group = _LocationGroup(
+                identity=identity,
+                name=name,
+                geometry=None,
+                normalized_name=normalized_name,
+            )
+        else:
+            item["location_identity"] = ""
+            item["location_name"] = ""
+            warnings.append(
+                {
+                    "code": "area_unresolved",
+                    "file": item.get("file"),
+                    "row": item.get("row"),
+                    "message": "区域名称和坐标均无法解析，未创建 Location 实体。",
+                }
+            )
+            continue
+
+        if normalized_name:
+            name_index[normalized_name] = group
+        groups.append(group)
+        item["location_identity"] = group.identity
+        item["location_name"] = group.name
+
+
 def parse_shooting_bulletin_entries(
     entries: Iterable[tuple[str, bytes]],
     *,
@@ -835,8 +1287,19 @@ def parse_shooting_bulletin_entries(
     source_label: str = "",
     initial_warnings: Iterable[dict[str, Any]] = (),
     initial_diagnostics: Iterable[dict[str, Any]] = (),
+    adapter_rule: Any = None,
 ) -> DeterministicParseResult:
     warnings: list[dict[str, Any]] = [dict(item) for item in initial_warnings]
+    rule_document = _adapter_rule_document(adapter_rule, "shooting_bulletin")
+    alias_map = _shooting_alias_map(adapter_rule)
+    required_columns = list(getattr(rule_document, "required_columns", []) or [])
+    configured_tolerance = getattr(rule_document, "geometry_tolerance", None)
+    merge_policy = dict(getattr(rule_document, "merge_policy", {}) or {})
+    geometry_tolerance = float(
+        GEOMETRY_MATCH_TOLERANCE
+        if configured_tolerance is None
+        else configured_tolerance
+    )
     source_entries = list(entries)
     by_hash: dict[str, tuple[str, bytes]] = {}
     duplicate_files = 0
@@ -865,7 +1328,10 @@ def parse_shooting_bulletin_entries(
                 }
             )
         delimiter = _detect_csv_delimiter(text)
-        reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+        reader = _repair_csv_rows(
+            csv.reader(io.StringIO(text), delimiter=delimiter),
+            delimiter=delimiter,
+        )
         preview: list[list[str]] = []
         for row in reader:
             preview.append(row)
@@ -873,8 +1339,27 @@ def parse_shooting_bulletin_entries(
                 break
         if not preview:
             continue
-        selected_header = _best_header(preview)
+        selected_header = _best_header(
+            preview,
+            alias_map=alias_map,
+            required_columns=required_columns,
+        )
         if selected_header is None:
+            fallback_header = _best_header(preview, alias_map=alias_map)
+            if fallback_header is not None and required_columns:
+                missing = sorted(
+                    set(required_columns) - set(fallback_header[2])
+                )
+                warnings.append(
+                    {
+                        "code": "required_columns_missing",
+                        "file": path,
+                        "message": (
+                            f"{path} 表头未包含适配器规则要求的必需列："
+                            + "、".join(missing)
+                        ),
+                    }
+                )
             warnings.append(
                 {
                     "code": "unknown_header",
@@ -1086,6 +1571,7 @@ def parse_shooting_bulletin_entries(
                     "url": url,
                     "crs": crs,
                     "geometry": geometry,
+                    "geometry_tolerance": geometry_tolerance,
                     "raw_area": area_raw,
                     "start": start,
                     "end": end,
@@ -1097,13 +1583,22 @@ def parse_shooting_bulletin_entries(
                 }
             )
 
+    if required_columns and not candidate_records:
+        raise ValueError(
+            "未找到满足适配器规则必需列的表头："
+            + "、".join(sorted(set(required_columns)))
+        )
+    _resolve_shooting_locations(
+        candidate_records,
+        warnings,
+        geometry_tolerance=geometry_tolerance,
+        merge_policy=merge_policy,
+    )
+
     unique_events: list[dict[str, Any]] = []
     seen_fingerprints: set[str] = set()
     duplicate_events = 0
     for item in candidate_records:
-        geometry_hash = (
-            str(item["geometry"].get("geometry_hash") or "") if item["geometry"] else ""
-        )
         fingerprint = sha256(
             "\0".join(
                 [
@@ -1111,7 +1606,7 @@ def parse_shooting_bulletin_entries(
                     item["unit"],
                     item["start"].isoformat(),
                     item["end"].isoformat() if item["end"] else "",
-                    geometry_hash,
+                    item.get("location_identity", ""),
                     item["cause"],
                     item["category"],
                 ]
@@ -1134,19 +1629,6 @@ def parse_shooting_bulletin_entries(
             item["revision_sequence"] = index
             item["supersedes"] = items[index - 2]["fingerprint"] if index > 1 else ""
 
-    locations: dict[str, str] = {}
-    for item in unique_events:
-        geometry = item["geometry"]
-        hash_part = (
-            str(geometry.get("geometry_hash") or "")
-            if geometry
-            else item["fingerprint"][:8]
-        )
-        label_prefix = item["announce_no"] or f"区域-{hash_part[:6]}"
-        if hash_part not in locations:
-            locations[hash_part] = f"{label_prefix}限制区"
-        item["location_name"] = locations[hash_part]
-
     records: list[DeterministicRecord] = []
     sentences: list[str] = []
     cursor = 0
@@ -1168,7 +1650,12 @@ def parse_shooting_bulletin_entries(
             "event_fingerprint": item["fingerprint"],
             "revision_sequence": item.get("revision_sequence", 1),
             "supersedes_event_fingerprint": item.get("supersedes", ""),
+            "geometry_tolerance": item.get(
+                "geometry_tolerance",
+                geometry_tolerance,
+            ),
             **geometry,
+            "location_identity": item.get("location_identity", ""),
             "field_evidence": {
                 "notice_number": {
                     "raw_value": item["announce_no"],
@@ -1204,12 +1691,14 @@ def parse_shooting_bulletin_entries(
             record_id=f"shoot-{index}",
             char_start=cursor,
             unit=item["unit"],
-            location=item["location_name"],
+            location=item.get("location_name", ""),
             time_start=item["start"],
             time_end=item["end"],
             event_surface="实弹射击",
             title=(
                 f"{item['announce_no'] or '射击公告'} {item['location_name']}实弹射击"
+                if item.get("location_name")
+                else f"{item['announce_no'] or '射击公告'} 实弹射击"
             ),
             event_type="实弹射击",
             attributes=attributes,
@@ -1271,6 +1760,12 @@ def parse_shooting_bulletin_entries(
         "warning_count": len(aggregated_warnings),
         "excluded_files": sorted(EXCLUDED_SHOOTING_FILES),
     }
+    if adapter_rule is not None:
+        metadata["adapter_rule"] = {
+            "adapter": getattr(adapter_rule, "adapter", ""),
+            "checksum": getattr(adapter_rule, "checksum", ""),
+            "application_mode": getattr(adapter_rule, "application_mode", ""),
+        }
     return DeterministicParseResult(
         records=records,
         text=text,
@@ -1284,10 +1779,13 @@ def parse_shooting_bulletin_entries(
 def parse_shooting_bulletin_csv(
     filename: str,
     content: bytes,
+    *,
+    adapter_rule: Any = None,
 ) -> DeterministicParseResult:
     return parse_shooting_bulletin_entries(
         [(filename, content)],
         source_label=filename,
+        adapter_rule=adapter_rule,
     )
 
 
@@ -1306,6 +1804,8 @@ def _excel_cell_text(value: Any) -> str:
 def _xlsx_csv_entries_with_diagnostics(
     filename: str,
     content: bytes,
+    *,
+    adapter_rule: Any = None,
 ) -> tuple[
     list[tuple[str, bytes]],
     list[dict[str, Any]],
@@ -1326,6 +1826,9 @@ def _xlsx_csv_entries_with_diagnostics(
     entries: list[tuple[str, bytes]] = []
     warnings: list[dict[str, Any]] = []
     diagnostics: list[dict[str, Any]] = []
+    rule_document = _adapter_rule_document(adapter_rule, "shooting_bulletin")
+    alias_map = _shooting_alias_map(adapter_rule)
+    required_columns = list(getattr(rule_document, "required_columns", []) or [])
     for sheet in workbook.worksheets:
         if sheet.sheet_state != "visible":
             warnings.append(
@@ -1344,7 +1847,11 @@ def _xlsx_csv_entries_with_diagnostics(
             preview.append(row)
             if len(preview) >= 30:
                 break
-        selected_header = _best_header(preview)
+        selected_header = _best_header(
+            preview,
+            alias_map=alias_map,
+            required_columns=required_columns,
+        )
         if selected_header is None:
             nonempty_rows = [
                 row for row in preview if any(_clean(value) for value in row)
@@ -1447,6 +1954,11 @@ def _xlsx_csv_entries_with_diagnostics(
             }
         )
     if not entries:
+        if required_columns:
+            raise ValueError(
+                "Excel 中未找到满足适配器规则必需列的表头："
+                + "、".join(sorted(set(required_columns)))
+            )
         raise ValueError("Excel 中未找到可识别的射击公告表头")
     return entries, warnings, diagnostics
 
@@ -1469,11 +1981,14 @@ def _xlsx_csv_entries(
 def parse_shooting_bulletin_xlsx(
     filename: str,
     content: bytes,
+    *,
+    adapter_rule: Any = None,
 ) -> DeterministicParseResult:
     entries, conversion_warnings, conversion_diagnostics = (
         _xlsx_csv_entries_with_diagnostics(
             filename,
             content,
+            adapter_rule=adapter_rule,
         )
     )
     return parse_shooting_bulletin_entries(
@@ -1481,12 +1996,15 @@ def parse_shooting_bulletin_xlsx(
         source_label=filename,
         initial_warnings=conversion_warnings,
         initial_diagnostics=conversion_diagnostics,
+        adapter_rule=adapter_rule,
     )
 
 
 def parse_shooting_bulletin_zip(
     filename: str,
     content: bytes,
+    *,
+    adapter_rule: Any = None,
 ) -> DeterministicParseResult:
     archive = expand_homogeneous_zip(
         filename,
@@ -1503,6 +2021,7 @@ def parse_shooting_bulletin_zip(
                 _xlsx_csv_entries_with_diagnostics(
                     member.filename,
                     member.content,
+                    adapter_rule=adapter_rule,
                 )
             )
             entries.extend(sheet_entries)
@@ -1515,6 +2034,7 @@ def parse_shooting_bulletin_zip(
         source_label=filename,
         initial_warnings=conversion_warnings,
         initial_diagnostics=conversion_diagnostics,
+        adapter_rule=adapter_rule,
     )
     warnings = list(result.warnings)
     if archive.ignored_files:
@@ -1543,24 +2063,41 @@ def parse_shooting_bulletin_zip(
     )
 
 
-def _canonical_hull(value: Any) -> str:
+def _compiled_hull_patterns(patterns: Iterable[str] | None) -> tuple[re.Pattern[str], ...]:
+    compiled = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (patterns or ()))
+    return compiled or (HULL_NUMBER_PATTERN,)
+
+
+def _canonical_hull(
+    value: Any,
+    hull_patterns: tuple[re.Pattern[str], ...] | None = None,
+) -> str:
     text = _clean(value).upper()
     # Whole-page OCR can concatenate a dense interface row into one long noisy
     # string. A hull number embedded in that noise is not a reliable label.
     if not text or len(text) > 64:
         return ""
-    match = HULL_NUMBER_PATTERN.search(text)
+    match = next(
+        (
+            candidate
+            for pattern in (hull_patterns or (HULL_NUMBER_PATTERN,))
+            if (candidate := pattern.search(text)) is not None
+        ),
+        None,
+    )
     if match is None:
         return ""
     if re.match(r"[-/.]\d{1,2}[-/.]\d{1,2}", text[match.end() :]):
         return ""
+    raw = match.group(1) if match.lastindex else match.group(0)
     hull_match = re.fullmatch(
         r"([A-Z]{1,3})[\s._-]*(\d{3,5})",
-        match.group(1),
+        raw,
     )
-    if hull_match is None:
-        return ""
-    return f"{hull_match.group(1)}-{hull_match.group(2)}"
+    if hull_match is not None:
+        return f"{hull_match.group(1)}-{hull_match.group(2)}"
+    compact = re.sub(r"[\s._]+", "-", raw).strip("-")
+    return compact if re.fullmatch(r"[A-Z0-9]{1,6}-[A-Z0-9]{2,8}", compact) else ""
 
 
 def _format_image_time(
@@ -1763,6 +2300,7 @@ def extract_image_records_from_ocr(
     review_rectangle_indexes: Iterable[int] | None = None,
     extra_warnings: Iterable[dict[str, Any]] = (),
     extra_metadata: dict[str, Any] | None = None,
+    adapter_rule: Any = None,
 ) -> DeterministicParseResult:
     warnings: list[dict[str, Any]] = [dict(item) for item in extra_warnings]
     class_patterns = (
@@ -1798,6 +2336,54 @@ def extract_image_records_from_ocr(
         "南部修船区",
         "西侧泊位",
     )
+    rule_document = _adapter_rule_document(adapter_rule, "annotated_image")
+    hull_patterns: tuple[re.Pattern[str], ...] | None = None
+    exclusions: tuple[str, ...] = ()
+    rectangle_match_min_score = 0.34
+    ambiguity_margin = 0.05
+    if rule_document is not None:
+        hull_patterns = _compiled_hull_patterns(rule_document.hull_patterns)
+        exclusions = tuple(
+            item.strip().casefold()
+            for item in rule_document.exclusions
+            if item.strip()
+        )
+        rectangle_match_min_score = float(
+            rule_document.thresholds.get("rectangle_match_min_score", 0.34)
+        )
+        ambiguity_margin = float(
+            rule_document.thresholds.get("rectangle_ambiguity_margin", 0.05)
+        )
+        if rule_document.ship_classes:
+            configured = tuple(
+                (str(marker), str(label))
+                for marker, label in rule_document.ship_classes.items()
+                if str(marker).strip() and str(label).strip()
+            )
+            if rule_document.application_mode == "replace":
+                class_patterns = configured
+            else:
+                class_patterns = tuple(dict.fromkeys([*class_patterns, *configured]))
+        if rule_document.activities:
+            configured_activities = tuple(
+                item.strip() for item in rule_document.activities if item.strip()
+            )
+            if rule_document.application_mode == "replace":
+                activity_patterns = configured_activities
+            else:
+                activity_patterns = tuple(
+                    dict.fromkeys([*activity_patterns, *configured_activities])
+                )
+        if rule_document.locations:
+            configured_locations = tuple(
+                item.strip() for item in rule_document.locations if item.strip()
+            )
+            if rule_document.application_mode == "replace":
+                location_markers = configured_locations
+            else:
+                location_markers = tuple(
+                    dict.fromkeys([*location_markers, *configured_locations])
+                )
     port_name_pattern = re.compile(
         r"([\u4e00-\u9fff]{2,10}(?:军港|港区|港口|港|基地))"
     )
@@ -1855,13 +2441,21 @@ def extract_image_records_from_ocr(
         for item in ocr_lines
         if any(marker in str(item.get("text") or "") for marker in activity_patterns)
     ]
+    if exclusions:
+        def excluded_line(item: dict[str, Any]) -> bool:
+            text = str(item.get("text") or "").casefold()
+            return any(term in text for term in exclusions)
+
+        class_lines = [item for item in class_lines if not excluded_line(item)]
+        activity_lines = [item for item in activity_lines if not excluded_line(item)]
+        location_lines = [item for item in location_lines if not excluded_line(item)]
     records: list[DeterministicRecord] = []
     cursor = 0
     seen_hulls: set[str] = set()
     had_rectangles = bool(rectangles)
     hull_lines: list[tuple[dict[str, Any], str]] = []
     for item in ocr_lines:
-        hull = _canonical_hull(item.get("text"))
+        hull = _canonical_hull(item.get("text"), hull_patterns)
         if hull:
             hull_lines.append((item, hull))
     truncated_lines: set[int] = set()
@@ -1966,7 +2560,7 @@ def extract_image_records_from_ocr(
                     candidate["hull"],
                 )
                 if (
-                    evidence["score"] >= 0.34
+                    evidence["score"] >= rectangle_match_min_score
                     and evidence["geometry_eligible"] > 0
                 ):
                     scored_pairs.append(
@@ -1987,15 +2581,21 @@ def extract_image_records_from_ocr(
             same_rectangle = [
                 item
                 for item in scored_pairs
-                if item[1] == rectangle_index and item[0] >= 0.34
+                if item[1] == rectangle_index
+                and item[0] >= rectangle_match_min_score
             ]
             candidate_margin = (
                 same_rectangle[0][0] - same_rectangle[1][0]
                 if len(same_rectangle) > 1
                 else 1.0
             )
-            required_margin = 0.075 if score < 0.62 else 0.05
-            if score >= 0.42 and candidate_margin < required_margin:
+            required_margin = (
+                max(ambiguity_margin, 0.075)
+                if score < 0.62
+                else ambiguity_margin
+            )
+            strong_score = max(0.42, rectangle_match_min_score)
+            if score >= strong_score and candidate_margin < required_margin:
                 ambiguous_rectangles[rectangle_index] = [
                     {
                         "hull": hull_candidates[item[2]]["hull"],
@@ -2006,7 +2606,7 @@ def extract_image_records_from_ocr(
                 ]
                 used_rectangles.add(rectangle_index)
                 continue
-            if score >= 0.42:
+            if score >= strong_score:
                 assignments.append(
                     (
                         rectangle_index,
@@ -2028,7 +2628,7 @@ def extract_image_records_from_ocr(
                     )
                 )
             used_rectangles.add(rectangle_index)
-            if score >= 0.42:
+            if score >= strong_score:
                 used_candidates.add(candidate_index)
 
     reliable_targets: list[dict[str, Any]] = []
@@ -2096,7 +2696,7 @@ def extract_image_records_from_ocr(
             right = left + box_width
             bottom = top + box_height
             contains_non_hull_text = any(
-                not _canonical_hull(item.get("text"))
+                not _canonical_hull(item.get("text"), hull_patterns)
                 and left <= float(item["x"]) <= right
                 and top <= float(item["y"]) <= bottom
                 and float(item["width"]) <= max(20.0, box_width * 1.15)
@@ -2584,15 +3184,22 @@ def _merge_ocr_lines_by_row(
 
 def _hull_candidates_from_ocr(
     text: str,
+    hull_patterns: tuple[re.Pattern[str], ...] | None = None,
 ) -> list[str]:
     normalized = _clean(text).upper()
     if not normalized or len(normalized) > 64:
         return []
     candidates = [
         candidate
-        for match in HULL_NUMBER_PATTERN.finditer(normalized)
+        for pattern in (hull_patterns or (HULL_NUMBER_PATTERN,))
+        for match in pattern.finditer(normalized)
         if not re.match(r"[-/.]\d{1,2}[-/.]\d{1,2}", normalized[match.end() :])
-        and (candidate := _canonical_hull(match.group(1)))
+        and (
+            candidate := _canonical_hull(
+                match.group(1) if match.lastindex else match.group(0),
+                hull_patterns,
+            )
+        )
     ]
     for match in re.finditer(r"\b[5$]\s*-\s*(\d{4})\b", normalized):
         candidates.append(f"S-{match.group(1)}")
@@ -2606,8 +3213,15 @@ def _hull_candidates_from_ocr(
     )
 
 
+def _normalized_ocr_text(text: str) -> str:
+    normalized = unicodedata.normalize("NFKC", _clean(text))
+    return re.sub(r"\s+", "", normalized).casefold()
+
+
 def _consolidate_ocr_lines(
     lines: list[dict[str, Any]],
+    *,
+    duplicate_distance_px: float = 18.0,
 ) -> list[dict[str, Any]]:
     ordered = sorted(
         lines,
@@ -2617,7 +3231,22 @@ def _consolidate_ocr_lines(
         ),
     )
     deduplicated: list[dict[str, Any]] = []
-    seen_lines: set[tuple[str, int, int]] = set()
+    seen_positions: dict[str, list[tuple[float, float]]] = {}
+    distance_limit = max(0.0, float(duplicate_distance_px))
+
+    def already_seen(text: str, x: float, y: float) -> bool:
+        normalized = _normalized_ocr_text(text)
+        if not normalized:
+            return True
+        positions = seen_positions.setdefault(normalized, [])
+        if any(
+            math.hypot(x - previous_x, y - previous_y) <= distance_limit
+            for previous_x, previous_y in positions
+        ):
+            return True
+        positions.append((x, y))
+        return False
+
     for item in ordered:
         text = _clean(item.get("text"))
         if not text:
@@ -2627,24 +3256,16 @@ def _consolidate_ocr_lines(
             y = float(item["y"])
         except (KeyError, TypeError, ValueError):
             continue
-        key = (text.casefold(), round(x / 18), round(y / 18))
-        if key in seen_lines:
+        if already_seen(text, x, y):
             continue
-        seen_lines.add(key)
         deduplicated.append({**item, "text": text, "x": x, "y": y})
     merged = list(deduplicated)
     for item in _merge_ocr_lines_by_row(deduplicated):
         text = _clean(item.get("text"))
         if not text:
             continue
-        key = (
-            text.casefold(),
-            round(float(item["x"]) / 18),
-            round(float(item["y"]) / 18),
-        )
-        if key in seen_lines:
+        if already_seen(text, float(item["x"]), float(item["y"])):
             continue
-        seen_lines.add(key)
         merged.append(item)
     return merged
 
@@ -2654,6 +3275,7 @@ def parse_annotated_image(
     content: bytes,
     *,
     force_fallback: bool = False,
+    adapter_rule: Any = None,
 ) -> DeterministicParseResult:
     try:
         import cv2
@@ -2674,6 +3296,20 @@ def parse_annotated_image(
     if image is None:
         raise ValueError("图片无法解码")
     height, width = image.shape[:2]
+    rule_document = _adapter_rule_document(adapter_rule, "annotated_image")
+    duplicate_text_distance_px = float(
+        (rule_document.thresholds or {}).get(
+            "duplicate_text_distance_px",
+            18.0,
+        )
+        if rule_document is not None
+        else 18.0
+    )
+    hull_patterns = (
+        _compiled_hull_patterns(rule_document.hull_patterns)
+        if rule_document is not None and rule_document.hull_patterns
+        else None
+    )
     languages = "chi_sim+eng"
     extra_warnings: list[dict[str, Any]] = []
     tesseract_available = pytesseract is not None
@@ -2982,12 +3618,16 @@ def parse_annotated_image(
         rapidocr_failed = True
         add_rapidocr_warning(error)
 
-    primary_lines = _consolidate_ocr_lines(ocr_lines)
+    primary_lines = _consolidate_ocr_lines(
+        ocr_lines,
+        duplicate_distance_px=duplicate_text_distance_px,
+    )
     primary_hull_candidates = {
         candidate
         for item in primary_lines
         for candidate in _hull_candidates_from_ocr(
-            _clean(item.get("text"))
+            _clean(item.get("text")),
+            hull_patterns,
         )
     }
     strong_text_count = sum(
@@ -3002,7 +3642,10 @@ def parse_annotated_image(
     )
     partial_hull_hint = any(
         partial_hull_pattern.search(_clean(item.get("text")))
-        and not _hull_candidates_from_ocr(_clean(item.get("text")))
+        and not _hull_candidates_from_ocr(
+            _clean(item.get("text")),
+            hull_patterns,
+        )
         for item in primary_lines
     )
     # Fall back to the full OCR sweep only when the primary pass failed, found
@@ -3031,7 +3674,10 @@ def parse_annotated_image(
                 add_rapidocr_warning(error)
         run_tesseract_views()
 
-    ocr_lines = _consolidate_ocr_lines(ocr_lines)
+    ocr_lines = _consolidate_ocr_lines(
+        ocr_lines,
+        duplicate_distance_px=duplicate_text_distance_px,
+    )
     refined_lines: list[dict[str, Any]] = []
     for item in (
         list(ocr_lines)
@@ -3040,7 +3686,7 @@ def parse_annotated_image(
     ):
         text = _clean(item.get("text"))
         # Fully valid hull labels do not need expensive per-label retries.
-        if _hull_candidates_from_ocr(text):
+        if _hull_candidates_from_ocr(text, hull_patterns):
             continue
         if not partial_hull_pattern.search(text):
             continue
@@ -3083,7 +3729,9 @@ def parse_annotated_image(
                 )
             except Exception:  # noqa: BLE001
                 continue
-            refined_matches.extend(_hull_candidates_from_ocr(refined_text))
+            refined_matches.extend(
+                _hull_candidates_from_ocr(refined_text, hull_patterns)
+            )
         if not refined_matches:
             continue
         refined = max(refined_matches, key=len)
@@ -3100,7 +3748,10 @@ def parse_annotated_image(
                 }
             )
     if refined_lines:
-        ocr_lines = _consolidate_ocr_lines([*ocr_lines, *refined_lines])
+        ocr_lines = _consolidate_ocr_lines(
+            [*ocr_lines, *refined_lines],
+            duplicate_distance_px=duplicate_text_distance_px,
+        )
     all_ocr_text = " ".join(item["text"] for item in ocr_lines)
     observed_at, observed_at_precision = _image_time_from_text(all_ocr_text)
     observed_at_source = "image_ocr" if observed_at else ""
@@ -3265,6 +3916,7 @@ def parse_annotated_image(
             "ocr_fallback_used": fallback_used,
             "ocr_primary_hull_count": len(primary_hull_candidates),
         },
+        adapter_rule=adapter_rule,
     )
 
 
@@ -3335,6 +3987,8 @@ def _merge_annotated_image_zip(
 def parse_homogeneous_report_zip(
     filename: str,
     content: bytes,
+    *,
+    adapter_rule: Any = None,
 ) -> DeterministicParseResult:
     archive = expand_homogeneous_zip(
         filename,
@@ -3343,6 +3997,8 @@ def parse_homogeneous_report_zip(
         ignored_names=EXCLUDED_SHOOTING_FILES,
     )
     if archive.data_type_group == "tabular_group":
+        if adapter_rule is not None and getattr(adapter_rule, "adapter", "") != "shooting_bulletin":
+            raise ValueError("所选适配器规则不适用于表格 ZIP")
         entries: list[tuple[str, bytes]] = []
         conversion_warnings: list[dict[str, Any]] = []
         conversion_diagnostics: list[dict[str, Any]] = []
@@ -3352,6 +4008,7 @@ def parse_homogeneous_report_zip(
                     _xlsx_csv_entries_with_diagnostics(
                         member.filename,
                         member.content,
+                        adapter_rule=adapter_rule,
                     )
                 )
                 entries.extend(sheet_entries)
@@ -3366,6 +4023,7 @@ def parse_homogeneous_report_zip(
             source_label=filename,
             initial_warnings=conversion_warnings,
             initial_diagnostics=conversion_diagnostics,
+            adapter_rule=adapter_rule,
         )
         warnings = list(result.warnings)
         if archive.ignored_files:
@@ -3394,6 +4052,8 @@ def parse_homogeneous_report_zip(
         )
 
     if archive.data_type_group == "document_group":
+        if adapter_rule is not None:
+            raise ValueError("所选适配器规则不适用于普通文档 ZIP")
         from .document import parse_report_file
 
         parts: list[str] = []
@@ -3459,6 +4119,8 @@ def parse_homogeneous_report_zip(
 
     if any(member.file_type != "image" for member in archive.members):
         raise ValueError("图片 ZIP 中只能包含图片文件")
+    if adapter_rule is not None and getattr(adapter_rule, "adapter", "") != "annotated_image":
+        raise ValueError("所选适配器规则不适用于图片 ZIP")
     if len(archive.members) > 1 and REPORT_IMAGE_PARSE_WORKERS > 1:
         worker_count = min(REPORT_IMAGE_PARSE_WORKERS, len(archive.members))
         with ThreadPoolExecutor(
@@ -3470,13 +4132,26 @@ def parse_homogeneous_report_zip(
                     lambda member: parse_annotated_image(
                         member.path,
                         member.content,
+                        **(
+                            {"adapter_rule": adapter_rule}
+                            if adapter_rule is not None
+                            else {}
+                        ),
                     ),
                     archive.members,
                 )
             )
     else:
         results = [
-            parse_annotated_image(member.path, member.content)
+            parse_annotated_image(
+                member.path,
+                member.content,
+                **(
+                    {"adapter_rule": adapter_rule}
+                    if adapter_rule is not None
+                    else {}
+                ),
+            )
             for member in archive.members
         ]
     return _merge_annotated_image_zip(filename, archive, results)

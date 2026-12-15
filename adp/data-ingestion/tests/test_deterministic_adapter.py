@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import unittest
 from datetime import date, time
 from unittest.mock import patch
@@ -12,12 +13,14 @@ from openpyxl import Workbook
 
 from app.report_graph.deterministic import (
     DeterministicParseResult,
+    _consolidate_ocr_lines,
     _image_time_from_text,
     _merge_ocr_lines_by_row,
     build_deterministic_bundle,
     extract_image_records_from_ocr,
     parse_annotated_image,
 )
+from app.report_graph.adapter_rules import compile_adapter_rule
 from app.report_graph.document import parse_report_file, segment_document
 from app.report_graph.image_ocr import rapidocr_output_to_lines
 
@@ -1177,3 +1180,171 @@ class DeterministicAdapterUnittest(unittest.TestCase):
 
     def test_shooting_bulletin_workbook_is_normalized(self) -> None:
         test_shooting_bulletin_workbook_is_normalized()
+
+
+def test_shooting_bulletin_same_region_many_windows_creates_one_location() -> None:
+    rows = [
+        "Announce,AnnounceNo,Unit,Date,Start,End,Coords,Height",
+        *[
+            f'实弹射击,R-18,海军司令部,2026-12-{day:02d},000000,060000,'
+            f'"[[119.2,22.8],[119.3,22.8],[119.3,22.7],[119.2,22.7]]",25000呎'
+            for day in range(1, 26)
+        ],
+    ]
+    parsed = parse_report_file("many-windows.csv", "\n".join(rows).encode("utf-8"))
+    records = parsed.deterministic_records
+    assert len(records) == 25
+    assert len({item.attributes["location_identity"] for item in records}) == 1
+    chunks = segment_document(parsed)
+    bundle = build_deterministic_bundle(chunks[0], records)
+    location_surfaces = {
+        item.surface
+        for item in bundle.mentions
+        if item.candidate_type == "Location"
+    }
+    assert location_surfaces == {"R-18限制区"}
+
+
+def test_shooting_bulletin_geometry_order_and_jitter_keep_same_location() -> None:
+    content = (
+        "Announce,AnnounceNo,Unit,Date,Start,End,Coords,Height\n"
+        '实弹射击,R-18,海军司令部,2026-12-01,000000,060000,'
+        '"[[119.2,22.8],[119.3,22.8],[119.3,22.7],[119.2,22.7]]",25000呎\n'
+        '实弹射击,R-19,海军司令部,2026-12-02,000000,060000,'
+        '"[[119.20001,22.70001],[119.3,22.7],[119.30001,22.8],[119.2,22.8]]",25000呎\n'
+    ).encode("utf-8")
+    parsed = parse_report_file("jitter.csv", content)
+    records = parsed.deterministic_records
+    assert len(records) == 2
+    assert len({item.attributes["location_identity"] for item in records}) == 1
+    assert len({item.mentions[-1].surface for item in records}) == 1
+
+
+def test_shooting_bulletin_point_and_polygon_same_center_merge() -> None:
+    content = (
+        "Announce,AnnounceNo,Unit,Date,Start,End,Coords,Central,Height\n"
+        '实弹射击,R-18,海军司令部,2026-12-01,000000,060000,'
+        '"[[119.2,22.8],[119.3,22.8],[119.3,22.7],[119.2,22.7]]",[119.25,22.75],25000呎\n'
+        '实弹射击,R-19,海军司令部,2026-12-02,000000,060000,,'
+        '[119.25,22.75],25000呎\n'
+    ).encode("utf-8")
+    parsed = parse_report_file("point-polygon.csv", content)
+    records = parsed.deterministic_records
+    assert len(records) == 2
+    assert len({item.attributes["location_identity"] for item in records}) == 1
+    assert len({item.mentions[-1].surface for item in records}) == 1
+
+
+def test_shooting_bulletin_missing_area_does_not_create_synthetic_location() -> None:
+    content = (
+        "Announce,AnnounceNo,Unit,Date,Start,End,Coords,Area,Central,Height\n"
+        "实弹射击,R-18,海军司令部,2026-12-01,000000,060000,,,,25000呎\n"
+    ).encode("utf-8")
+    parsed = parse_report_file("no-area.csv", content)
+    records = parsed.deterministic_records
+    assert len(records) == 1
+    assert records[0].location_key is None
+    assert not any(item.entity_type == "Location" for item in records[0].mentions)
+    assert any(item["code"] == "area_unresolved" for item in parsed.warnings)
+
+
+def test_shooting_bulletin_same_name_far_apart_stays_distinct() -> None:
+    content = (
+        "Announce,AnnounceNo,Unit,Date,Start,End,Area,Central,Height\n"
+        "实弹射击,R-18,海军司令部,2026-12-01,000000,060000,东部限制区,[119.2,22.8],25000呎\n"
+        "实弹射击,R-19,海军司令部,2026-12-02,000000,060000,东部限制区,[121.2,24.8],25000呎\n"
+    ).encode("utf-8")
+    parsed = parse_report_file("far-apart.csv", content)
+    records = parsed.deterministic_records
+    assert len(records) == 2
+    assert len({item.attributes["location_identity"] for item in records}) == 2
+    assert len({item.mentions[-1].surface for item in records}) == 2
+
+
+def test_ocr_consolidation_uses_normalized_text_and_spatial_distance() -> None:
+    lines = [
+        {"text": "S-1234", "x": 10.0, "y": 10.0, "score": 0.95},
+        {"text": "s-1234", "x": 18.0, "y": 15.0, "score": 0.72},
+        {"text": "S-1234", "x": 120.0, "y": 120.0, "score": 0.9},
+    ]
+    consolidated = _consolidate_ocr_lines(
+        lines,
+        duplicate_distance_px=18,
+    )
+    assert sorted(item["text"] for item in consolidated) == ["S-1234", "S-1234"]
+    assert len([item for item in consolidated if item["x"] > 100]) == 1
+
+
+def test_shooting_bulletin_medium_geometry_match_enters_review() -> None:
+    content = (
+        "Announce,AnnounceNo,Unit,Date,Start,End,Coords,Height\n"
+        "实弹射击,R-18,海军司令部,2026-12-01,000000,060000,"
+        '"[[119.2,22.8],[119.3,22.8],[119.3,22.7],[119.2,22.7]]",25000呎\n'
+        "实弹射击,R-19,海军司令部,2026-12-02,000000,060000,"
+        '"[[119.2008,22.8],[119.3008,22.8],[119.3008,22.7],[119.2008,22.7]]",25000呎\n'
+    ).encode("utf-8")
+    parsed = parse_report_file("medium-review.csv", content)
+    records = parsed.deterministic_records
+    assert len(records) == 2
+    assert len({item.attributes["location_identity"] for item in records}) == 2
+    assert any(item["code"] == "location_merge_review" for item in parsed.warnings)
+
+
+def test_annotated_image_adapter_rule_applies_custom_hull_class_and_activity() -> None:
+    rule = compile_adapter_rule(
+        json.dumps(
+            {
+                "schema_version": "1",
+                "kind": "adapter_rule",
+                "name": "自定义图片规则",
+                "adapter": "annotated_image",
+                "application_mode": "extend",
+                "hull_patterns": [r"(?<![A-Z0-9])X-\d{4}(?![A-Z0-9])"],
+                "ship_classes": {"试验": "试验舰"},
+                "activities": ["测试活动"],
+                "locations": ["试验泊位"],
+                "thresholds": {"rectangle_match_min_score": 0.34},
+            },
+            ensure_ascii=False,
+        )
+    )
+    result = extract_image_records_from_ocr(
+        filename="custom-image.png",
+        width=1200,
+        height=800,
+        observed_at="2026-12-01T10:00:00+08:00",
+        ocr_lines=[
+            {
+                "text": "X-4321",
+                "x": 310,
+                "y": 210,
+                "width": 60,
+                "height": 18,
+                "score": 0.96,
+                "source": "rapidocr",
+            },
+            {
+                "text": "试验舰 测试活动 试验泊位",
+                "x": 340,
+                "y": 235,
+                "width": 180,
+                "height": 20,
+                "score": 0.94,
+                "source": "rapidocr",
+            },
+        ],
+        rectangles=[[280, 190, 95, 22]],
+        adapter_rule=rule,
+    )
+    assert len(result.records) == 1
+    record = result.records[0]
+    assert record.attributes["ship_class"] == "试验舰"
+    assert record.attributes["activity"] == "测试活动"
+    assert any(
+        mention.entity_type == "Equipment" and mention.surface == "X-4321"
+        for mention in record.mentions
+    )
+    assert any(
+        mention.entity_type == "Location" and mention.surface == "试验泊位"
+        for mention in record.mentions
+    )

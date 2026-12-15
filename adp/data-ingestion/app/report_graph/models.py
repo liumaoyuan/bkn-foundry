@@ -1551,6 +1551,56 @@ class EvaluationRun(Base):
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
+class ReportDerivedState(Base, TimestampMixin):
+    __tablename__ = "report_graph_derived_state"
+    __table_args__ = (
+        UniqueConstraint(
+            "space_id",
+            "graph_id",
+            "derivation_key",
+            name="uq_report_graph_derived_state_key",
+        ),
+        Index(
+            "ix_report_graph_derived_state_graph_status",
+            "space_id",
+            "graph_id",
+            "status",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(String(32), default="default", nullable=False, index=True)
+    subject_entity_id: Mapped[str] = mapped_column(
+        ForeignKey("report_graph_entity.id"),
+        nullable=False,
+        index=True,
+    )
+    state_type: Mapped[str] = mapped_column(String(120), nullable=False)
+    title: Mapped[str] = mapped_column(String(240), nullable=False)
+    derivation_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="inferred", index=True)
+    review_status: Mapped[str] = mapped_column(String(24), default="pending")
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    valid_from: Mapped[datetime | None] = mapped_column(UTCDateTime(), index=True)
+    valid_to: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), index=True)
+    rule_profile_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    rule_version: Mapped[str] = mapped_column(String(120), default="")
+    rule_checksum: Mapped[str] = mapped_column(String(64), default="")
+    input_fact_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    input_fact_versions: Mapped[dict[str, int]] = mapped_column(JSON, default=dict)
+    evidence_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    explanation: Mapped[str] = mapped_column(Text, default="")
+    calculated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        nullable=False,
+        index=True,
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), index=True)
+
+
 REPORT_GRAPH_TABLE_NAMES = frozenset(
     table.name
     for table in Base.metadata.tables.values()
