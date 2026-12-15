@@ -474,6 +474,28 @@ def _history_messages(db: Session, session_id: str) -> list[dict[str, Any]]:
     return result
 
 
+def _add_system_instruction(
+    messages: list[dict[str, Any]],
+    content: str,
+) -> None:
+    """Keep system guidance in the leading system message.
+
+    Some OpenAI-compatible model servers reject conversations where a system
+    message appears after user/assistant/tool messages.
+    """
+    instruction = content.strip()
+    if not instruction:
+        return
+    if messages and messages[0].get("role") == "system":
+        leading = str(messages[0].get("content") or "").strip()
+        messages[0] = {
+            **messages[0],
+            "content": f"{leading}\n\n{instruction}".strip(),
+        }
+        return
+    messages.insert(0, {"role": "system", "content": instruction})
+
+
 def _system_prompt(db: Session, session_id: str) -> str:
     session = db.get(AgentSession, session_id)
     agent_key = session.agent_key if session is not None else ""
@@ -869,15 +891,13 @@ async def _run_model_loop(
         *history,
     ]
     if requires_dataset_clarification:
-        messages.append(
-            {
-                "role": "system",
-                "content": (
-                    "本轮用户上传了附件，但没有明确指出目标数据集。"
-                    "必须先调用 list_datasets 获取可用数据集，并向用户询问要写入哪一个；"
-                    "在用户明确选择前不得调用 ingest_local_file 或 ingest_text。"
-                ),
-            }
+        _add_system_instruction(
+            messages,
+            (
+                "本轮用户上传了附件，但没有明确指出目标数据集。"
+                "必须先调用 list_datasets 获取可用数据集，并向用户询问要写入哪一个；"
+                "在用户明确选择前不得调用 ingest_local_file 或 ingest_text。"
+            ),
         )
     try:
         async with _mcp_session(
@@ -917,15 +937,13 @@ async def _run_model_loop(
                 if not content.strip() and not tool_calls:
                     if not empty_response_retried:
                         empty_response_retried = True
-                        messages.append(
-                            {
-                                "role": "system",
-                                "content": (
-                                    "上一条模型回复为空。不要再次要求用户回复确认；"
-                                    "如果用户已选择存储位置且附件仍在上下文，立即调用所需工具。"
-                                    "如无法继续，必须明确说明原因，不得静默结束。"
-                                ),
-                            }
+                        _add_system_instruction(
+                            messages,
+                            (
+                                "上一条模型回复为空。不要再次要求用户回复确认；"
+                                "如果用户已选择存储位置且附件仍在上下文，立即调用所需工具。"
+                                "如无法继续，必须明确说明原因，不得静默结束。"
+                            ),
                         )
                         continue
                     content = (
@@ -1108,15 +1126,13 @@ async def _stream_model_loop(
         *history,
     ]
     if requires_dataset_clarification:
-        messages.append(
-            {
-                "role": "system",
-                "content": (
-                    "本轮用户上传了附件，但没有明确指出目标数据集。"
-                    "必须先调用 list_datasets 获取可用数据集，并向用户询问要写入哪一个；"
-                    "在用户明确选择前不得调用 ingest_local_file 或 ingest_text。"
-                ),
-            }
+        _add_system_instruction(
+            messages,
+            (
+                "本轮用户上传了附件，但没有明确指出目标数据集。"
+                "必须先调用 list_datasets 获取可用数据集，并向用户询问要写入哪一个；"
+                "在用户明确选择前不得调用 ingest_local_file 或 ingest_text。"
+            ),
         )
     try:
         async with _mcp_session(
@@ -1207,15 +1223,13 @@ async def _stream_model_loop(
                 if not content.strip() and not tool_calls:
                     if not empty_response_retried:
                         empty_response_retried = True
-                        messages.append(
-                            {
-                                "role": "system",
-                                "content": (
-                                    "上一条模型回复为空。不要再次要求用户回复确认；"
-                                    "如果用户已选择存储位置且附件仍在上下文，立即调用所需工具。"
-                                    "如无法继续，必须明确说明原因，不得静默结束。"
-                                ),
-                            }
+                        _add_system_instruction(
+                            messages,
+                            (
+                                "上一条模型回复为空。不要再次要求用户回复确认；"
+                                "如果用户已选择存储位置且附件仍在上下文，立即调用所需工具。"
+                                "如无法继续，必须明确说明原因，不得静默结束。"
+                            ),
                         )
                         continue
                     content = (

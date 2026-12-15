@@ -56,12 +56,23 @@ def data_type_group_for_dataset(data_type: str) -> str:
 
 def dataset_slug(name: str, *, fallback: str = "dataset") -> str:
     """Return a stable ASCII-only logical identifier for a dataset."""
-    raw = unicodedata.normalize("NFKD", str(name or ""))
+    normalized = normalize_dataset_name(name)
+    raw = unicodedata.normalize("NFKD", normalized)
     ascii_text = raw.encode("ascii", "ignore").decode("ascii").lower()
     token = re.sub(r"[^a-z0-9]+", "-", ascii_text).strip("-")
     if not token:
-        digest = hashlib.sha256(str(name or fallback).encode("utf-8")).hexdigest()[:10]
+        digest = hashlib.sha256(
+            (normalized or fallback).encode("utf-8")
+        ).hexdigest()[:10]
         token = f"{fallback}-{digest}"
+    elif not normalized.isascii():
+        suffix = "-" + hashlib.sha256(
+            normalized.encode("utf-8")
+        ).hexdigest()[:8]
+        token = (
+            f"{token[: MAX_DATASET_SLUG_LENGTH - len(suffix)].rstrip('-')}"
+            f"{suffix}"
+        )
     return token[:MAX_DATASET_SLUG_LENGTH].rstrip("-")
 
 
