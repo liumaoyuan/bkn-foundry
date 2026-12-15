@@ -1357,6 +1357,28 @@ def process_extraction_run(
     reranker: EntityReranker | None = None,
     timezone: str = "Asia/Shanghai",
 ) -> ReportRunResult:
+    from ..task_executors import db_work_slot
+
+    with db_work_slot():
+        return _process_extraction_run_impl(
+            db,
+            run_id=run_id,
+            space_id=space_id,
+            model_runner=model_runner,
+            reranker=reranker,
+            timezone=timezone,
+        )
+
+
+def _process_extraction_run_impl(
+    db: Session,
+    *,
+    run_id: str,
+    space_id: str,
+    model_runner: StructuredModelRunner | None = None,
+    reranker: EntityReranker | None = None,
+    timezone: str = "Asia/Shanghai",
+) -> ReportRunResult:
     run = db.get(ExtractionRun, run_id)
     if run is None or run.space_id != space_id:
         raise LookupError("抽取运行不存在")

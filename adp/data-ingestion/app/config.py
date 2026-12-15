@@ -214,26 +214,33 @@ AGENT_MAX_ATTACHMENT_TOTAL_BYTES = int(
         str(1024 * 1024 * 1024),
     )
 )
-AGENT_BATCH_CONCURRENCY = int(os.getenv("AGENT_BATCH_CONCURRENCY", "3"))
+AGENT_BATCH_CONCURRENCY = max(
+    1,
+    min(8, int(os.getenv("AGENT_BATCH_CONCURRENCY", "4"))),
+)
 INGESTION_UPLOAD_WORKERS = max(
     1,
-    min(16, int(os.getenv("INGESTION_UPLOAD_WORKERS", "2"))),
+    min(16, int(os.getenv("INGESTION_UPLOAD_WORKERS", "4"))),
 )
 INGESTION_PIPELINE_WORKERS = max(
     1,
-    min(16, int(os.getenv("INGESTION_PIPELINE_WORKERS", "2"))),
+    min(16, int(os.getenv("INGESTION_PIPELINE_WORKERS", "4"))),
 )
 REPORT_EXTRACTION_TASK_WORKERS = max(
     1,
-    min(16, int(os.getenv("REPORT_EXTRACTION_TASK_WORKERS", "2"))),
+    min(16, int(os.getenv("REPORT_EXTRACTION_TASK_WORKERS", "4"))),
 )
 REPORT_GRAPH_EXTRACTION_WORKERS_TOTAL = max(
     1,
-    min(32, int(os.getenv("REPORT_GRAPH_EXTRACTION_WORKERS_TOTAL", "4"))),
+    min(32, int(os.getenv("REPORT_GRAPH_EXTRACTION_WORKERS_TOTAL", "6"))),
 )
 REPORT_IMAGE_PARSE_WORKERS = max(
     1,
-    min(8, int(os.getenv("REPORT_IMAGE_PARSE_WORKERS", "2"))),
+    min(8, int(os.getenv("REPORT_IMAGE_PARSE_WORKERS", "3"))),
+)
+DB_WORK_CONCURRENCY = max(
+    1,
+    min(16, int(os.getenv("DB_WORK_CONCURRENCY", "6"))),
 )
 AUTO_SCAN_ENABLED = os.getenv("AUTO_SCAN_ENABLED", "true").lower() in {
     "1",
@@ -241,7 +248,10 @@ AUTO_SCAN_ENABLED = os.getenv("AUTO_SCAN_ENABLED", "true").lower() in {
     "yes",
 }
 AUTO_SCAN_TICK_SECONDS = int(os.getenv("AUTO_SCAN_TICK_SECONDS", "5"))
-AUTO_SCAN_CONCURRENCY = int(os.getenv("AUTO_SCAN_CONCURRENCY", "3"))
+AUTO_SCAN_CONCURRENCY = max(
+    1,
+    min(8, int(os.getenv("AUTO_SCAN_CONCURRENCY", "4"))),
+)
 AUTO_SCAN_MAX_FILES_PER_RUN = int(
     os.getenv("AUTO_SCAN_MAX_FILES_PER_RUN", "20"),
 )

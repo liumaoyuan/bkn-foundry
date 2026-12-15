@@ -6,10 +6,13 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import partial
+from threading import BoundedSemaphore, local
 from typing import Any, Callable, TypeVar
 
 from .config import (
+    DB_WORK_CONCURRENCY,
     INGESTION_PIPELINE_WORKERS,
     INGESTION_UPLOAD_WORKERS,
     REPORT_EXTRACTION_TASK_WORKERS,
@@ -30,6 +33,28 @@ _report_executor = ThreadPoolExecutor(
     max_workers=REPORT_EXTRACTION_TASK_WORKERS,
     thread_name_prefix="report-extraction",
 )
+_DB_WORK_SLOTS = BoundedSemaphore(DB_WORK_CONCURRENCY)
+_DB_WORK_STATE = local()
+
+
+@contextmanager
+def db_work_slot():
+    """Bound simultaneous DB-heavy ingestion/extraction jobs."""
+    depth = int(getattr(_DB_WORK_STATE, "depth", 0) or 0)
+    if depth > 0:
+        _DB_WORK_STATE.depth = depth + 1
+        try:
+            yield
+        finally:
+            _DB_WORK_STATE.depth = depth
+        return
+    _DB_WORK_SLOTS.acquire()
+    _DB_WORK_STATE.depth = 1
+    try:
+        yield
+    finally:
+        _DB_WORK_STATE.depth = 0
+        _DB_WORK_SLOTS.release()
 
 
 def _log_future_error(label: str, future: Future[Any]) -> None:

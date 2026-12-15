@@ -778,6 +778,16 @@ def run_pipeline(
     run_id: str,
     space_id: str,
 ) -> set[str] | None:
+    from .task_executors import db_work_slot
+
+    with db_work_slot():
+        return _run_pipeline(run_id, space_id)
+
+
+def _run_pipeline(
+    run_id: str,
+    space_id: str,
+) -> set[str] | None:
     db = session_for_space(space_id)
     active_stage: StageRun | None = None
     snapshot_fingerprints: set[str] | None = None

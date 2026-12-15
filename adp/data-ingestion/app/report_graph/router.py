@@ -443,36 +443,39 @@ def _run_background(
     timezone: str,
     access_token: str,
 ) -> None:
-    db = session_for_space(space_id)
-    try:
-        with _report_extraction_guard(
-            db,
-            space_id=space_id,
-            run_id=run_id,
-        ):
-            process_extraction_run(
+    from ..task_executors import db_work_slot
+
+    with db_work_slot():
+        db = session_for_space(space_id)
+        try:
+            with _report_extraction_guard(
                 db,
-                run_id=run_id,
                 space_id=space_id,
-                model_runner=model_runner,
-                reranker=reranker,
-                timezone=timezone,
+                run_id=run_id,
+            ):
+                process_extraction_run(
+                    db,
+                    run_id=run_id,
+                    space_id=space_id,
+                    model_runner=model_runner,
+                    reranker=reranker,
+                    timezone=timezone,
+                )
+            run = db.get(ExtractionRun, run_id)
+            report = db.get(Report, run.report_id) if run is not None else None
+            sync_result = _sync_projection_now(
+                db,
+                space_id=space_id,
+                graph_id=report.graph_id if report is not None else "default",
+                access_token=access_token,
             )
-        run = db.get(ExtractionRun, run_id)
-        report = db.get(Report, run.report_id) if run is not None else None
-        sync_result = _sync_projection_now(
-            db,
-            space_id=space_id,
-            graph_id=report.graph_id if report is not None else "default",
-            access_token=access_token,
-        )
-        if run is not None:
-            stage_status = dict(run.stage_status or {})
-            stage_status["graph_sync"] = sync_result.__dict__
-            run.stage_status = stage_status
-            db.commit()
-    finally:
-        db.close()
+            if run is not None:
+                stage_status = dict(run.stage_status or {})
+                stage_status["graph_sync"] = sync_result.__dict__
+                run.stage_status = stage_status
+                db.commit()
+        finally:
+            db.close()
 
 
 @router.get("/status")
