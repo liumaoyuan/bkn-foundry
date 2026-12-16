@@ -205,7 +205,7 @@ class AdapterRuleDraftRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     rule_profile_id: str = Field(min_length=1, max_length=32)
-    adapter: Literal["shooting_bulletin", "annotated_image"]
+    adapter: Literal["shooting_bulletin", "annotated_image", "spreadsheet_table"]
     name: str = Field(default="", max_length=120)
 
 

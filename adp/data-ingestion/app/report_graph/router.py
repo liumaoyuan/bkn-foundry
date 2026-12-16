@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 
 from ..config import MAX_UPLOAD_BYTES
 from ..database import current_space_id, get_db, session_for_space
+from ..homogeneous_zip import expand_homogeneous_zip
 from ..models import utc_now
 from ..runtime_metrics import increment, observe_ms
 from ..storage import storage
@@ -173,6 +174,7 @@ from .rules import (
     resolve_rule_profile,
     rule_catalog,
     rule_profile_payload,
+    validate_rule_selection_for_input,
 )
 from .structured_rules import (
     STRUCTURED_RULE_FORMAT,
@@ -929,6 +931,13 @@ def capabilities(
         ],
         "predicate_surfaces": predicate_surfaces(),
         "rule_priority": ["explicit_user", "default", "builtin_fallback"],
+        "rule_adapters": [
+            "document_text",
+            "shooting_bulletin",
+            "annotated_image",
+            "spreadsheet_table",
+            "derivation",
+        ],
     }
 
 
@@ -1070,7 +1079,7 @@ def derivation_rules_template(
 def adapter_rules_template(
     adapter: Annotated[
         str,
-        Query(pattern="^(shooting_bulletin|annotated_image)$"),
+        Query(pattern="^(shooting_bulletin|annotated_image|spreadsheet_table)$"),
     ] = "shooting_bulletin",
     rule_format: Annotated[str, Query(pattern="^(yaml|json)$")] = "yaml",
 ) -> dict[str, str]:
@@ -1128,7 +1137,7 @@ async def preview_rule(
             profile_id=rule_profile_id,
         )
         if selection.rule_format != ADAPTER_RULE_FORMAT:
-            raise ValueError("预览接口当前只支持射击公告/图片适配器规则")
+            raise ValueError("预览接口当前只支持射击公告、图片和通用表格适配器规则")
         compiled = compile_adapter_rule_metadata(
             db,
             space_id=current_space_id(request),
@@ -1152,6 +1161,11 @@ async def preview_rule(
     except Exception as error:
         raise _lookup_error(error) from error
     records = parsed.deterministic_records
+    unique_entities = {
+        (mention.entity_type, mention.surface)
+        for item in records
+        for mention in item.mentions
+    }
     return {
         "filename": filename,
         "rule": {
@@ -1160,14 +1174,20 @@ async def preview_rule(
             "checksum": selection.checksum,
             "adapter": compiled.adapter,
             "application_mode": compiled.application_mode,
+            "applicable_file_types": compiled.applicable_file_types,
         },
         "metadata": parsed.metadata,
         "warnings": parsed.warnings,
         "counts": {
             "records": len(records),
             "mentions": sum(len(item.mentions) for item in records),
+            "entities": len(unique_entities),
             "relations": sum(len(item.relations) for item in records),
-            "events": len(records),
+            "events": sum(
+                1 for item in records if getattr(item, "create_event", True)
+            ),
+            "dedup": int(parsed.metadata.get("dedup_count") or 0),
+            "skipped_rows": int(parsed.metadata.get("skipped_row_count") or 0),
         },
         "samples": [
             {
@@ -1311,6 +1331,36 @@ async def ingest_report(
         )
     else:
         rule_fallback_reason = ""
+    if extraction_mode == "rules" and explicit_user_rule:
+        archive_group = ""
+        member_suffixes: list[str] = []
+        if Path(filename).suffix.lower() == ".zip":
+            try:
+                archive = expand_homogeneous_zip(
+                    filename,
+                    content,
+                    allowed_groups={
+                        "tabular_group",
+                        "media_group",
+                        "document_group",
+                    },
+                )
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
+            archive_group = archive.data_type_group
+            member_suffixes = [
+                Path(member.path).suffix.lower()
+                for member in archive.members
+            ]
+        try:
+            validate_rule_selection_for_input(
+                rule_selection,
+                filename=filename,
+                archive_group=archive_group,
+                member_suffixes=member_suffixes,
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
     options = ReportIngestOptions(
         title=title,
         graph_id=target_graph_id,

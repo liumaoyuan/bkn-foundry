@@ -795,29 +795,47 @@ def parse_report_file(
                 parse_shooting_bulletin_csv,
                 parse_shooting_bulletin_xlsx,
             )
+            from .spreadsheet_adapter import (
+                parse_spreadsheet_table_csv,
+                parse_spreadsheet_table_xlsx,
+            )
 
             if suffix == ".csv":
-                if adapter_rule is not None and adapter_rule.adapter != "shooting_bulletin":
+                if adapter_rule is not None and adapter_rule.adapter == "spreadsheet_table":
+                    deterministic = parse_spreadsheet_table_csv(
+                        filename,
+                        content,
+                        adapter_rule=adapter_rule,
+                    )
+                elif adapter_rule is not None and adapter_rule.adapter != "shooting_bulletin":
                     raise ReportParseError(
                         "RULE_ADAPTER_MISMATCH",
-                        "所选适配器规则不适用于射击公告 CSV/Excel。",
+                        "所选适配器规则不适用于当前 CSV 文件。",
                     )
-                deterministic = parse_shooting_bulletin_csv(
-                    filename,
-                    content,
-                    adapter_rule=adapter_rule,
-                )
+                else:
+                    deterministic = parse_shooting_bulletin_csv(
+                        filename,
+                        content,
+                        adapter_rule=adapter_rule,
+                    )
             elif suffix in {".xlsx", ".xlsm"}:
-                if adapter_rule is not None and adapter_rule.adapter != "shooting_bulletin":
+                if adapter_rule is not None and adapter_rule.adapter == "spreadsheet_table":
+                    deterministic = parse_spreadsheet_table_xlsx(
+                        filename,
+                        content,
+                        adapter_rule=adapter_rule,
+                    )
+                elif adapter_rule is not None and adapter_rule.adapter != "shooting_bulletin":
                     raise ReportParseError(
                         "RULE_ADAPTER_MISMATCH",
-                        "所选适配器规则不适用于射击公告 CSV/Excel。",
+                        "所选适配器规则不适用于当前 Excel 文件。",
                     )
-                deterministic = parse_shooting_bulletin_xlsx(
-                    filename,
-                    content,
-                    adapter_rule=adapter_rule,
-                )
+                else:
+                    deterministic = parse_shooting_bulletin_xlsx(
+                        filename,
+                        content,
+                        adapter_rule=adapter_rule,
+                    )
             elif suffix == ".zip":
                 deterministic = parse_homogeneous_report_zip(
                     filename,

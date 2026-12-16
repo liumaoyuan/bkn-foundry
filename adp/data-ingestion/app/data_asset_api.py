@@ -39,7 +39,10 @@ from .report_graph.security import (
     viewer_from_request,
     visible_report_ids,
 )
-from .report_graph.rules import resolve_no_agent_rule_profile
+from .report_graph.rules import (
+    resolve_no_agent_rule_profile,
+    validate_rule_selection_for_input,
+)
 from .task_executors import QueueCapacityError
 from .homogeneous_zip import expand_homogeneous_zip
 from .upload_names import safe_upload_filename
@@ -192,6 +195,8 @@ async def create_report_extraction_batch(
             continue
         try:
             content = await _read_upload(upload)
+            archive_group = ""
+            member_suffixes: list[str] = []
             if Path(filename).suffix.lower() == ".zip":
                 archive = expand_homogeneous_zip(
                     filename,
@@ -206,6 +211,17 @@ async def create_report_extraction_batch(
                     member.file_type != "image" for member in archive.members
                 ):
                     raise ValueError("图片 ZIP 中只能包含图片文件")
+                archive_group = archive.data_type_group
+                member_suffixes = [
+                    Path(member.path).suffix.lower()
+                    for member in archive.members
+                ]
+            validate_rule_selection_for_input(
+                rule_selection,
+                filename=filename,
+                archive_group=archive_group,
+                member_suffixes=member_suffixes,
+            )
             created = await create_no_agent_report_run(
                 db,
                 space_id=space_id,
@@ -296,6 +312,12 @@ async def create_report_extraction_batch(
             "version": rule_selection.version,
             "checksum": rule_selection.checksum,
             "rule_format": rule_selection.rule_format,
+            "adapter": str(
+                rule_selection.metadata.get("adapter") or "document_text"
+            ),
+            "applicable_file_types": list(
+                rule_selection.metadata.get("applicable_file_types") or []
+            ),
             "application_mode": str(
                 rule_selection.metadata.get("application_mode") or "builtin"
             ),

@@ -108,7 +108,7 @@ from .models import (
 )
 from .schemas import ReportIngestOptions
 from .security import Viewer, audit, initial_acl
-from .rules import compile_rule_metadata
+from .rules import compile_rule_metadata, execution_plan_for_metadata
 from .revisions import record_fact_revision
 from .review_policy import identity_signature
 from .temporal import parse_temporal_expression
@@ -733,6 +733,11 @@ def create_report_run(
         "fallback_reason": options.rule_fallback_reason,
         **rule_snapshot,
     }
+    rule_profile_stage["execution_plan"] = execution_plan_for_metadata(
+        db,
+        space_id=space_id,
+        rule_metadata=rule_profile_stage,
+    ).as_dict()
     document_key = report_document_key(
         owner_subject=viewer.subject,
         graph_id=options.graph_id,

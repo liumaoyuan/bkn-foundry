@@ -2,18 +2,30 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from hashlib import sha256
+import os
+from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .models import ExtractionRuleProfile
+from .models import ExtractionRuleProfile, ExtractionRun
 from .adapter_rules import (
     ADAPTER_RULE_FORMAT,
     AdapterRuleError,
+    adapter_applicable_file_types,
     compile_adapter_rule,
+    compile_adapter_rule_metadata,
 )
 from .derivation import DERIVATION_RULE_FORMAT
+from .rule_plan import (
+    RuleExecutionPlan,
+    adapter_execution_plan,
+    default_execution_plan,
+    derivation_execution_plan,
+    natural_language_execution_plan,
+    structured_execution_plan,
+)
 from .structured_rules import (
     STRUCTURED_RULE_FORMAT,
     StructuredRuleError,
@@ -23,7 +35,10 @@ from .structured_rules import (
 
 
 DEFAULT_RULE_VERSION = "report-graph-default-rules-v5"
-MAX_RULE_CONTENT_CHARS = 120_000
+MAX_RULE_CONTENT_CHARS = max(
+    1000,
+    int(os.getenv("REPORT_RULE_MAX_CONTENT_CHARS", "120000")),
+)
 
 DEFAULT_EXTRACTION_RULES = """# 海空情报文默认抽取方案
 
@@ -132,9 +147,47 @@ class RuleSelection:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-def rule_profile_payload(profile: ExtractionRuleProfile) -> dict[str, Any]:
+def rule_profile_reference_count(
+    db: Session,
+    *,
+    space_id: str,
+    profile_id: str,
+) -> int:
+    try:
+        return int(
+            db.scalar(
+                select(func.count(ExtractionRun.id)).where(
+                    ExtractionRun.space_id == space_id,
+                    ExtractionRun.stage_status["rule_profile"]["profile_id"]
+                    .as_string()
+                    == profile_id,
+                )
+            )
+            or 0
+        )
+    except Exception:
+        return 0
+
+
+def rule_profile_payload(
+    profile: ExtractionRuleProfile,
+    *,
+    referenced_run_count: int = 0,
+) -> dict[str, Any]:
     metadata = dict(profile.metadata_json or {})
     rule_format = str(metadata.get("rule_format") or "natural_language")
+    adapter = str(metadata.get("adapter") or "")
+    applicable_file_types = metadata.get("applicable_file_types")
+    if not isinstance(applicable_file_types, list):
+        applicable_file_types = (
+            adapter_applicable_file_types(None, adapter=adapter)
+            if rule_format == ADAPTER_RULE_FORMAT
+            else (
+                ["txt", "md", "docx", "pdf", "zip"]
+                if rule_format in {"structured-v1", "natural_language"}
+                else []
+            )
+        )
     return {
         "id": profile.id,
         "name": profile.name,
@@ -151,6 +204,11 @@ def rule_profile_payload(profile: ExtractionRuleProfile) -> dict[str, Any]:
         "rule_format": rule_format,
         "schema_version": str(metadata.get("schema_version") or ""),
         "application_mode": str(metadata.get("application_mode") or ""),
+        "adapter": adapter,
+        "applicable_file_types": applicable_file_types,
+        "builtin": False,
+        "preview_supported": rule_format == ADAPTER_RULE_FORMAT,
+        "referenced_run_count": max(0, int(referenced_run_count or 0)),
         "no_agent_compatible": bool(
             metadata.get("no_agent_compatible") or rule_format == STRUCTURED_RULE_FORMAT
         ),
@@ -169,7 +227,12 @@ def default_rule_selection() -> RuleSelection:
         content=DEFAULT_EXTRACTION_RULES,
         priority=0,
         rule_format="default",
-        metadata={"no_agent_compatible": True, "application_mode": "builtin"},
+        metadata={
+            "no_agent_compatible": True,
+            "application_mode": "builtin",
+            "adapter": "document_text",
+            "applicable_file_types": ["txt", "md", "docx", "pdf", "zip"],
+        },
     )
 
 
@@ -314,6 +377,296 @@ def compile_rule_selection(selection: RuleSelection) -> StructuredRulePack | Non
     return pack
 
 
+def compile_rule_execution_plan(selection: RuleSelection) -> RuleExecutionPlan:
+    """Compile all compatible rule formats into one internal execution plan."""
+
+    if selection.source == "default":
+        return default_execution_plan(
+            version=selection.version,
+            checksum=selection.checksum,
+        )
+    if selection.rule_format == DERIVATION_RULE_FORMAT:
+        return derivation_execution_plan(
+            version=selection.version,
+            profile_id=selection.rule_profile_id,
+            checksum=selection.checksum,
+            enabled=bool(selection.metadata.get("active", True)),
+        )
+    if selection.rule_format == ADAPTER_RULE_FORMAT:
+        try:
+            compiled = compile_adapter_rule(
+                selection.content,
+                file_name=str(selection.metadata.get("file_name") or ""),
+            )
+        except AdapterRuleError as error:
+            raise ValueError(f"适配器规则不可执行：{error}") from error
+        if compiled.checksum != selection.checksum:
+            raise ValueError("适配器规则校验值不一致，拒绝执行")
+        if compiled.application_mode != str(
+            selection.metadata.get("application_mode") or compiled.application_mode
+        ):
+            raise ValueError("适配器规则的执行模式与上传记录不一致")
+        return adapter_execution_plan(
+            compiled=compiled,
+            version=selection.version,
+            profile_id=selection.rule_profile_id,
+            checksum=selection.checksum,
+        )
+    if selection.rule_format == STRUCTURED_RULE_FORMAT:
+        pack = compile_rule_selection(selection)
+        if pack is None:
+            return default_execution_plan(
+                version=selection.version,
+                checksum=selection.checksum,
+            )
+        return structured_execution_plan(
+            pack=pack,
+            version=selection.version,
+            profile_id=selection.rule_profile_id,
+            checksum=selection.checksum,
+        )
+    return natural_language_execution_plan(
+        version=selection.version,
+        profile_id=selection.rule_profile_id,
+        checksum=selection.checksum,
+    )
+
+
+def execution_plan_for_metadata(
+    db: Session,
+    *,
+    space_id: str,
+    rule_metadata: dict[str, Any],
+) -> RuleExecutionPlan:
+    """Build a plan from the immutable snapshot stored on an extraction run."""
+
+    source = str(rule_metadata.get("source") or "default")
+    if source != "user":
+        return default_execution_plan(
+            version=str(
+                rule_metadata.get("version") or DEFAULT_RULE_VERSION
+            ),
+            checksum=str(
+                rule_metadata.get("checksum")
+                or default_rule_selection().checksum
+            ),
+        )
+    profile_id = str(rule_metadata.get("profile_id") or "").strip()
+    rule_format = str(rule_metadata.get("rule_format") or "").strip()
+    if rule_format in {"", "default"} and profile_id:
+        profile = db.get(ExtractionRuleProfile, profile_id)
+        if profile is not None and profile.space_id == space_id:
+            rule_format = str(
+                (profile.metadata_json or {}).get("rule_format")
+                or "natural_language"
+            )
+    if rule_format in {"", "default"}:
+        rule_format = "natural_language"
+    version = str(rule_metadata.get("version") or "")
+    checksum = str(rule_metadata.get("checksum") or "")
+    snapshot_content = str(rule_metadata.get("content") or "")
+    if not profile_id and not snapshot_content:
+        return natural_language_execution_plan(
+            version=version,
+            profile_id="",
+            checksum=checksum,
+        )
+    if rule_format == ADAPTER_RULE_FORMAT:
+        snapshot = snapshot_content
+        if snapshot:
+            compiled = compile_adapter_rule(
+                snapshot,
+                file_name=str(rule_metadata.get("file_name") or ""),
+            )
+            if checksum and compiled.checksum != checksum:
+                raise ValueError("适配器规则校验值发生变化，拒绝执行")
+        else:
+            compiled = compile_adapter_rule_metadata(
+                db,
+                space_id=space_id,
+                rule_metadata=rule_metadata,
+            )
+            if compiled is None:
+                raise ValueError("无法加载适配器规则快照")
+        return adapter_execution_plan(
+            compiled=compiled,
+            version=version,
+            profile_id=profile_id,
+            checksum=compiled.checksum,
+        )
+    snapshot = snapshot_content
+    if snapshot:
+        selection = RuleSelection(
+            source="user",
+            rule_profile_id=profile_id,
+            version=version,
+            checksum=checksum,
+            name=str(rule_metadata.get("file_name") or profile_id),
+            content=snapshot,
+            priority=0,
+            rule_format=rule_format or STRUCTURED_RULE_FORMAT,
+            metadata=dict(rule_metadata),
+        )
+    else:
+        selection = resolve_rule_profile(
+            db,
+            space_id=space_id,
+            profile_id=profile_id,
+        )
+    if version and selection.version != version:
+        raise ValueError("运行指定的用户规则版本已不存在或发生变化")
+    if checksum and selection.checksum != checksum:
+        raise ValueError("运行指定的用户规则校验值已发生变化")
+    return compile_rule_execution_plan(selection)
+
+
+DOCUMENT_SUFFIXES = {".txt", ".md", ".docx", ".pdf"}
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+TABULAR_SUFFIXES = {".csv", ".xlsx", ".xlsm"}
+
+
+def validate_rule_selection_for_input(
+    selection: RuleSelection,
+    *,
+    filename: str,
+    archive_group: str = "",
+    member_suffixes: list[str] | None = None,
+) -> None:
+    """Fail fast when an explicitly selected rule is incompatible with an input."""
+
+    if selection.source != "user":
+        return
+    suffix = Path(filename).suffix.lower()
+    member_suffixes = [
+        value.lower()
+        for value in (member_suffixes or [])
+        if str(value).strip()
+    ]
+    if selection.rule_format == DERIVATION_RULE_FORMAT:
+        raise ValueError("动态推导规则不能用于报文抽取")
+    if selection.rule_format == STRUCTURED_RULE_FORMAT:
+        compatible = (
+            suffix in DOCUMENT_SUFFIXES
+            or (suffix == ".zip" and archive_group == "document_group")
+        )
+        if not compatible:
+            raise ValueError(
+                "普通文档结构化规则仅适用于 TXT、MD、DOCX、PDF "
+                "或同类型文档 ZIP"
+            )
+        return
+    if selection.rule_format != ADAPTER_RULE_FORMAT:
+        return
+    compiled = compile_adapter_rule(selection.content)
+    adapter = compiled.adapter
+    if adapter == "shooting_bulletin":
+        compatible = (
+            suffix in TABULAR_SUFFIXES
+            or (
+                suffix == ".zip"
+                and archive_group == "tabular_group"
+                and bool(member_suffixes)
+                and all(item in TABULAR_SUFFIXES for item in member_suffixes)
+            )
+        )
+        expected = "CSV、XLSX、XLSM 或同类型表格 ZIP"
+    elif adapter == "spreadsheet_table":
+        allowed = {
+            f".{item.lstrip('.').lower()}"
+            for item in (
+                compiled.document.source.file_types
+                if compiled.document.source is not None
+                else ["csv", "xlsx", "xlsm"]
+            )
+        }
+        compatible = (
+            suffix in allowed
+            or (
+                suffix == ".zip"
+                and archive_group == "tabular_group"
+                and bool(member_suffixes)
+                and all(item in allowed for item in member_suffixes)
+            )
+        )
+        expected = (
+            "、".join(sorted(item.lstrip(".") for item in allowed))
+            + " 或同类型表格 ZIP"
+        )
+    elif adapter == "annotated_image":
+        compatible = (
+            suffix in IMAGE_SUFFIXES
+            or (
+                suffix == ".zip"
+                and archive_group == "media_group"
+                and bool(member_suffixes)
+                and all(item in IMAGE_SUFFIXES for item in member_suffixes)
+            )
+        )
+        expected = "带标注图片或同类型图片 ZIP"
+    else:
+        raise ValueError(f"不支持的适配器规则类型：{adapter}")
+    if not compatible:
+        raise ValueError(
+            f"规则“{selection.name}”的适配器 {adapter} 仅适用于 {expected}，"
+            f"不适用于当前文件 {filename}"
+        )
+
+
+def rule_templates_payload() -> list[dict[str, Any]]:
+    return [
+        {
+            "key": "document_text",
+            "category": "document",
+            "adapter": "document_text",
+            "name": "普通文档结构化规则模板",
+            "description": "TXT、MD、DOCX、PDF 及同类型文档 ZIP 的实体、关系和事件规则模板。",
+            "rule_format": STRUCTURED_RULE_FORMAT,
+            "file_types": ["txt", "md", "docx", "pdf", "zip"],
+            "builtin": True,
+        },
+        {
+            "key": "shooting_bulletin",
+            "category": "shooting_bulletin",
+            "adapter": "shooting_bulletin",
+            "name": "射击公告 CSV/Excel 规则模板",
+            "description": "表头别名、必需列、空间容差、区域合并和语义扩展模板。",
+            "rule_format": ADAPTER_RULE_FORMAT,
+            "file_types": ["csv", "xlsx", "xlsm", "zip"],
+            "builtin": True,
+        },
+        {
+            "key": "annotated_image",
+            "category": "annotated_image",
+            "adapter": "annotated_image",
+            "name": "带标注图片规则模板",
+            "description": "舰号正则、舰船分类、活动、地点、排除词和框文匹配阈值模板。",
+            "rule_format": ADAPTER_RULE_FORMAT,
+            "file_types": ["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "zip"],
+            "builtin": True,
+        },
+        {
+            "key": "spreadsheet_table",
+            "category": "spreadsheet_table",
+            "adapter": "spreadsheet_table",
+            "name": "通用军事表格规则模板",
+            "description": "sheet、表头、列映射、实体、事件、关系、跨表关联和去重策略模板。",
+            "rule_format": ADAPTER_RULE_FORMAT,
+            "file_types": ["csv", "xlsx", "xlsm", "zip"],
+            "builtin": True,
+        },
+        {
+            "key": "derivation",
+            "category": "derivation",
+            "adapter": "derivation",
+            "name": "动态推导规则模板",
+            "description": "基于已发布事实和事件生成独立推导状态，与抽取关系完全分离。",
+            "rule_format": DERIVATION_RULE_FORMAT,
+            "file_types": [],
+            "builtin": True,
+        },
+    ]
+
+
 def compile_rule_metadata(
     db: Session,
     *,
@@ -372,6 +725,7 @@ def rule_catalog(
     effective = resolve_rule_profile(db, space_id=space_id)
     return {
         "precedence": ["explicit_user", "default", "builtin_fallback"],
+        "templates": rule_templates_payload(),
         "effective": {
             "source": effective.source,
             "rule_profile_id": effective.rule_profile_id,
@@ -391,5 +745,15 @@ def rule_catalog(
             "rule_format": default.rule_format,
             "metadata": default.metadata,
         },
-        "user_profiles": [rule_profile_payload(item) for item in profiles],
+        "user_profiles": [
+            rule_profile_payload(
+                item,
+                referenced_run_count=rule_profile_reference_count(
+                    db,
+                    space_id=space_id,
+                    profile_id=item.id,
+                ),
+            )
+            for item in profiles
+        ],
     }

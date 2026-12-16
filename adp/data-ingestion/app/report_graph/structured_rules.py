@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any, Literal
@@ -23,10 +24,22 @@ from .schemas import CANONICAL_ENTITY_TYPES
 
 STRUCTURED_RULE_FORMAT = "structured-v1"
 STRUCTURED_RULE_SCHEMA_VERSION = "1"
-MAX_RULE_FILE_BYTES = 256 * 1024
-MAX_TERMS_PER_RULE = 500
-MAX_PATTERNS_PER_RULE = 50
-MAX_PATTERN_LENGTH = 600
+MAX_RULE_FILE_BYTES = max(
+    1024,
+    int(os.getenv("REPORT_RULE_MAX_BYTES", str(256 * 1024))),
+)
+MAX_TERMS_PER_RULE = max(
+    1,
+    min(5000, int(os.getenv("REPORT_GRAPH_RULE_MAX_TERMS", "500"))),
+)
+MAX_PATTERNS_PER_RULE = max(
+    1,
+    min(500, int(os.getenv("REPORT_GRAPH_RULE_MAX_PATTERNS", "50"))),
+)
+MAX_PATTERN_LENGTH = max(
+    32,
+    min(4000, int(os.getenv("REPORT_GRAPH_RULE_MAX_PATTERN_LENGTH", "600"))),
+)
 
 STRUCTURED_RULE_EXAMPLE_YAML = """\
 schema_version: "1"

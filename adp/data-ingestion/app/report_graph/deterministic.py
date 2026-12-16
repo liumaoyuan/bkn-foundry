@@ -71,6 +71,9 @@ class RelationSpec:
     offset: int
     time_expression: str
     confidence: float = 0.98
+    modality: str = "asserted"
+    source_stance: str = "own_assessment"
+    roles: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -86,6 +89,7 @@ class DeterministicRecord:
     mentions: tuple[MentionSpec, ...]
     relations: tuple[RelationSpec, ...]
     attributes: dict[str, Any]
+    create_event: bool = True
 
 
 @dataclass(frozen=True)
@@ -4152,6 +4156,14 @@ def parse_homogeneous_report_zip(
         ignored_names=EXCLUDED_SHOOTING_FILES,
     )
     if archive.data_type_group == "tabular_group":
+        if adapter_rule is not None and getattr(adapter_rule, "adapter", "") == "spreadsheet_table":
+            from .spreadsheet_adapter import parse_spreadsheet_table_zip
+
+            return parse_spreadsheet_table_zip(
+                filename,
+                content,
+                adapter_rule=adapter_rule,
+            )
         if adapter_rule is not None and getattr(adapter_rule, "adapter", "") != "shooting_bulletin":
             raise ValueError("所选适配器规则不适用于表格 ZIP")
         entries: list[tuple[str, bytes]] = []
@@ -4374,16 +4386,18 @@ def build_deterministic_bundle(
                     predicate_raw=spec.predicate_raw,
                     object_mention_id=obj.mention_id,
                     time_expression=spec.time_expression,
-                    modality="asserted",
-                    source_stance="own_assessment",
+                    modality=spec.modality,
+                    source_stance=spec.source_stance,
                     speaker_mention_id=None,
-                    roles={},
+                    roles=dict(spec.roles),
                     evidence=subject.evidence,
                     confidence=spec.confidence,
                     credibility=0.98,
                     certainty=0.98,
                 )
             )
+        if not record.create_event:
+            continue
         location_id = mention_ids.get(record.location_key or "")
         participant_ids = tuple(
             mention_ids[key] for key in record.participant_keys if key in mention_ids
