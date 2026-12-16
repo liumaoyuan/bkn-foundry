@@ -132,6 +132,7 @@ from app.report_graph.service import (
     _find_legacy_published_assertion,
     _refresh_fact_conflict_counts,
     repair_informational_report_statuses,
+    repair_legacy_iso_range_assertion_times,
 )
 from app.report_graph.temporal import parse_temporal_expression
 from app.storage import storage
@@ -2000,6 +2001,33 @@ class ReportGraphTest(unittest.TestCase):
             full_range.normalized_end.isoformat(),
             "2026-12-03T23:00:00+00:00",
         )
+        iso_offset_range = parse_temporal_expression(
+            "2020-12-18T07:00:00+08:00~2020-12-18T17:00:00+08:00",
+            ANCHOR,
+            timezone="Asia/Shanghai",
+        )
+        self.assertEqual(iso_offset_range.expression_type, "absolute_range")
+        self.assertEqual(
+            iso_offset_range.normalized_start.isoformat(),
+            "2020-12-17T23:00:00+00:00",
+        )
+        self.assertEqual(
+            iso_offset_range.normalized_end.isoformat(),
+            "2020-12-18T09:00:00+00:00",
+        )
+        iso_fractional_range = parse_temporal_expression(
+            "2020-12-18T07:00:00.000Z~2020-12-18T09:00:00.000Z",
+            ANCHOR,
+            timezone="Asia/Shanghai",
+        )
+        self.assertEqual(
+            iso_fractional_range.normalized_start.isoformat(),
+            "2020-12-18T07:00:00+00:00",
+        )
+        self.assertEqual(
+            iso_fractional_range.normalized_end.isoformat(),
+            "2020-12-18T09:00:00+00:00",
+        )
         dashed = parse_temporal_expression(
             "12-04 20:10",
             ANCHOR,
@@ -2009,6 +2037,51 @@ class ReportGraphTest(unittest.TestCase):
             dashed.normalized_start.isoformat(),
             "2026-12-04T12:10:00+00:00",
         )
+
+    def test_repair_legacy_iso_range_assertion_times_is_idempotent(self) -> None:
+        assertion = Assertion(
+            space_id=SPACE_ID,
+            graph_id="default",
+            subject_entity_id="entity-subject",
+            predicate_id="predicate-fire",
+            object_entity_id="entity-zone",
+            extraction_run_id="run-temporal-repair",
+            report_version_id="version-temporal-repair",
+            valid_from=datetime(2020, 12, 17, 16, 0, tzinfo=UTC),
+            valid_to=datetime(2020, 12, 12, 16, 0, tzinfo=UTC),
+            occurred_at=datetime(2020, 12, 17, 16, 0, tzinfo=UTC),
+            lower_bound=datetime(2020, 12, 17, 16, 0, tzinfo=UTC),
+            upper_bound=datetime(2020, 12, 12, 16, 0, tzinfo=UTC),
+            time_granularity="range",
+            timezone="Asia/Shanghai",
+            time_raw_text=(
+                "2020-12-18T07:00:00+08:00~2020-12-18T17:00:00+08:00"
+            ),
+            time_inferred_by="explicit_date_range",
+            validity_state="closed",
+            time_precision="range",
+            status="published",
+            assertion_key="repair-assertion-key",
+            fact_key="repair-fact-key",
+        )
+        self.db.add(assertion)
+        self.db.commit()
+
+        self.assertEqual(repair_legacy_iso_range_assertion_times(self.db), 1)
+        self.db.refresh(assertion)
+        self.assertEqual(
+            assertion.valid_from.isoformat(),
+            "2020-12-17T23:00:00+00:00",
+        )
+        self.assertEqual(
+            assertion.valid_to.isoformat(),
+            "2020-12-18T09:00:00+00:00",
+        )
+        self.assertEqual(
+            assertion.time_inferred_by,
+            "explicit_datetime_range",
+        )
+        self.assertEqual(repair_legacy_iso_range_assertion_times(self.db), 0)
 
     def test_relative_time_uses_issued_at_from_report_header(self) -> None:
         result = self.ingest(

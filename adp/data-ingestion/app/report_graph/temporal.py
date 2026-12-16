@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, timezone as dt_timezone
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -218,11 +218,28 @@ def _absolute_datetime_component(
         r"(?P<day>3[01]|[12]\d|0?[1-9])\s*日?"
         r"(?:\s*T?\s*(?P<hour>[01]?\d|2[0-3]):"
         r"(?P<minute>[0-5]\d)"
-        r"(?::(?P<second>[0-5]\d))?)?\s*",
+        r"(?::(?P<second>[0-5]\d))?"
+        r"(?:\.(?P<fraction>\d{1,6}))?)?"
+        r"\s*(?P<tz>Z|[+-]\d{2}:?\d{2})?\s*",
         value,
     )
     if match is None:
         return None
+    tz_value = match.group("tz") or ""
+    if not tz_value:
+        component_zone: ZoneInfo | dt_timezone = zone
+    elif tz_value.upper() == "Z":
+        component_zone = UTC
+    else:
+        sign = 1 if tz_value[0] == "+" else -1
+        compact = tz_value[1:].replace(":", "")
+        offset_hours = int(compact[:2])
+        offset_minutes = int(compact[2:])
+        if offset_hours > 23 or offset_minutes > 59:
+            return None
+        component_zone = dt_timezone(
+            sign * timedelta(hours=offset_hours, minutes=offset_minutes)
+        )
     try:
         parsed = datetime(
             int(match.group("year")),
@@ -231,7 +248,8 @@ def _absolute_datetime_component(
             int(match.group("hour") or 0),
             int(match.group("minute") or 0),
             int(match.group("second") or 0),
-            tzinfo=zone,
+            int((match.group("fraction") or "").ljust(6, "0")[:6] or 0),
+            tzinfo=component_zone,
         )
     except ValueError:
         return None
@@ -243,7 +261,8 @@ def _full_datetime_range(text: str) -> tuple[str, str] | None:
         r"20\d{2}\s*[年./-]\s*(?:1[0-2]|0?[1-9])\s*[月./-]\s*"
         r"(?:3[01]|[12]\d|0?[1-9])\s*日?"
         r"(?:\s*T?\s*(?:[01]?\d|2[0-3]):[0-5]\d"
-        r"(?::[0-5]\d)?)?"
+        r"(?::[0-5]\d)?(?:\.\d{1,6})?)?"
+        r"(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?"
     )
     match = re.search(
         rf"(?P<start>{component})\s*(?:至|到|~|～|—)\s*"

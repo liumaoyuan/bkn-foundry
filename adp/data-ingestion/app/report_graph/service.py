@@ -289,6 +289,82 @@ def repair_spurious_ocr_success_warnings(db: Session) -> int:
     return repaired
 
 
+def repair_legacy_iso_range_assertion_times(db: Session) -> int:
+    """Repair assertions saved by the legacy ISO datetime-range parser.
+
+    The old parser treated the hyphens inside an ISO date as a date-range
+    separator. This rewrites only rows that carry an ISO ``T`` timestamp and
+    were classified by that buggy path, then re-parses their original text.
+    The operation is idempotent because already-correct rows are skipped.
+    """
+
+    candidates = list(
+        db.scalars(
+            select(Assertion).where(
+                Assertion.time_raw_text != "",
+                Assertion.time_raw_text.like("%T%"),
+                Assertion.time_inferred_by.in_(
+                    ("reversed_date_range", "explicit_date_range")
+                ),
+            )
+        ).all()
+    )
+    repaired = 0
+    for assertion in candidates:
+        parsed = parse_temporal_expression(
+            assertion.time_raw_text,
+            assertion.reported_at
+            or assertion.observed_at
+            or assertion.processed_at
+            or assertion.asserted_at,
+            timezone=assertion.timezone or "Asia/Shanghai",
+        )
+        if parsed.time_precision == "unknown" or parsed.valid_from is None:
+            continue
+
+        def same_time(left: datetime | None, right: datetime | None) -> bool:
+            if left is None or right is None:
+                return left is right
+            return left.astimezone(UTC) == right.astimezone(UTC)
+
+        next_values = {
+            "valid_from": parsed.valid_from,
+            "valid_to": parsed.valid_to,
+            "occurred_at": parsed.occurred_at,
+            "lower_bound": parsed.lower_bound,
+            "upper_bound": parsed.upper_bound,
+            "validity_state": parsed.validity_state,
+            "time_precision": parsed.time_precision,
+            "time_granularity": parsed.granularity,
+            "time_inferred_by": parsed.inferred_by,
+        }
+        changed = False
+        for field in (
+            "valid_from",
+            "valid_to",
+            "occurred_at",
+            "lower_bound",
+            "upper_bound",
+        ):
+            if not same_time(getattr(assertion, field), next_values[field]):
+                setattr(assertion, field, next_values[field])
+                changed = True
+        for field in (
+            "validity_state",
+            "time_precision",
+            "time_granularity",
+            "time_inferred_by",
+        ):
+            if getattr(assertion, field) != next_values[field]:
+                setattr(assertion, field, next_values[field])
+                changed = True
+        if changed:
+            repaired += 1
+    if repaired:
+        db.commit()
+    return repaired
+
+
 def _media_type(filename: str) -> str:
     suffix = Path(filename).suffix.lower()
     return {
@@ -375,7 +451,7 @@ def _parse_time_cached(
     timezone: str,
 ):
     key = (
-        "temporal-v1",
+        "temporal-v2",
         expression,
         anchor.isoformat() if anchor is not None else "",
         timezone,
