@@ -1,8 +1,42 @@
 # 无 Agent 报文抽取结构化规则
 
-无 Agent 抽取支持 JSON、YAML 结构化用户规则，不调用模型、MCP 或 Agent。规则必须符合 `structured-v1` Schema，并在上传和提交任务时分别校验。
+无 Agent 抽取支持 JSON、YAML 结构化文档规则与适配器规则，不调用模型、MCP 或 Agent。规则必须符合对应 Schema，并在上传、预览和提交任务时分别校验。
 
 未选择用户规则时使用平台默认规则。选择用户规则后，任务不会静默回退。
+
+## 规则模式隔离
+
+- 规则按 `rule_mode` 分为 `agent` 与 `no_agent` 两套规则库，页面、目录、接口和任务执行均按模式过滤。
+- Agent 默认规则与无 Agent 默认规则分别版本化，不再共用一个 `default` 对象。
+- 跨模式调用会被后端直接拒绝；同一条规则如需两边使用，必须通过“复制发布到另一模式”生成独立版本。
+- 模板上传后不会自动生效，本次导入必须明确选择规则。
+- 既有规则迁移规则：自然语言规则归入 `agent`；`structured-v1` 归入 `no_agent`；已确认的 `adapter-v1` 同时复制为两套独立规则。
+
+## 详细模板包
+
+每个文件类型与模式分别提供：
+
+1. 带中文注释的 YAML/JSON 模板；
+2. 字段说明；
+3. JSON Schema；
+4. 样例文件。
+
+接口：
+
+- `GET /api/report-graph/rules?mode=agent|no_agent`
+- `GET /api/report-graph/rule-packages/{document|shooting_bulletin|annotated_image|spreadsheet_table|derivation}?mode=agent|no_agent&rule_format=yaml|json`
+- `POST /api/report-graph/rules/{profile_id}/copy`
+
+## 表格类型必须显式选择
+
+CSV、XLSX、XLSM 或表格 ZIP 必须由用户明确选择：
+
+- `shooting_bulletin`：进入射击公告专用适配器，可使用平台默认规则或自定义射击公告规则；
+- `spreadsheet_table`：进入通用军事表格映射规则，无内置列映射时必须选择或生成映射规则。
+
+未选择表格类型时后端拒绝提交，不隐式走射击公告。通用军事表格可通过
+`POST /api/report-graph/rules/spreadsheet-mapping-draft` 根据表头和可视化列映射生成草稿，
+预览确认后再保存复用。
 
 ## 执行模式
 

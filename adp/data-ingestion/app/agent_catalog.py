@@ -390,7 +390,10 @@ REPORT_GRAPH_MCP_TOOLS = [
     {
         "name": "upload_report_rule_file",
         "display_name": "上传抽取规则",
-        "description": "把用户指定的 TXT、MD、DOCX 或 PDF 规则文件保存为可版本化抽取方案。",
+        "description": (
+            "把用户指定的 TXT、MD、DOCX、PDF、YAML 或 JSON Agent 规则文件"
+            "保存为可版本化方案；不会保存到无 Agent 规则库。"
+        ),
         "read_only": False,
         "requires_approval": True,
     },
@@ -412,8 +415,8 @@ REPORT_GRAPH_MCP_TOOLS = [
         "name": "ingest_report_file",
         "display_name": "导入报文并抽取",
         "description": (
-            "把允许目录中的普通报文、射击公告 CSV/Excel/ZIP "
-            "或带标注图片提交到报文图谱管线。"
+            "把允许目录中的普通报文、图片，或已由用户明确选择类型的"
+            "射击公告/通用军事表格 CSV/Excel/ZIP 提交到报文图谱管线。"
         ),
         "read_only": False,
         "requires_approval": True,
@@ -522,6 +525,12 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
             {"name": "rule_profile_id", "type": "string", "required": False},
             {"name": "model_id", "type": "string", "required": False},
             {"name": "model_name", "type": "string", "required": False},
+            {
+                "name": "table_type",
+                "type": "string",
+                "required": False,
+                "description": "表格文件必填：shooting_bulletin 或 spreadsheet_table",
+            },
             {"name": "wait", "type": "boolean", "required": False},
         ],
         "returns": "报文任务 ID、运行 ID 和本次生效规则版本；默认提交后立即返回",
@@ -941,7 +950,8 @@ def _report_graph_agent_manifest() -> dict[str, Any]:
             "检查用户规则版本和平台默认抽取方案",
             "检查报文附件或文件路径",
             "读取报文图谱能力与现有报文任务",
-            "提交 report_graph_standard；仅在用户明确指定时传 rule_profile_id，否则使用默认规则",
+            "表格文件必须先由用户明确选择射击公告或通用军事表格，再调用 ingest_report_file 传 table_type",
+            "提交 report_graph_standard；仅在用户明确指定时传 rule_profile_id，否则使用 Agent 默认规则",
             "查询抽取状态和原文证据",
             "审核实体、关系事实和事件",
             "检查 Outbox 与图投影同步",

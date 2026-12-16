@@ -353,11 +353,13 @@ def init_database() -> None:
                 repair_informational_report_statuses,
                 repair_legacy_iso_range_assertion_times,
             )
+            from .report_graph.rules import migrate_rule_profile_modes
             from .ingestion_service import backfill_dataset_versions
 
             space_db = session_factory_for_space(space.id)()
             try:
                 migrate_plaintext_source_headers(space_db)
+                migrate_rule_profile_modes(space_db, space_id=space.id)
                 space_db.query(PipelineExecution).filter(
                     PipelineExecution.status == "running"
                 ).update(

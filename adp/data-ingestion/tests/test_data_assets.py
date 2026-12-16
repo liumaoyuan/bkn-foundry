@@ -471,7 +471,10 @@ class DataAssetApiTest(unittest.TestCase):
         ):
             response = self.client().post(
                 "/api/data-assets/report-extraction-batches",
-                data={"graph_id": "graph-main"},
+                data={
+                    "graph_id": "graph-main",
+                    "table_type": "shooting_bulletin",
+                },
                 files=[
                     ("files", ("notice.csv", b"Announce,Unit\n", "text/csv")),
                     (

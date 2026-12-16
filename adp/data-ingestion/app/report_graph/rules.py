@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -10,14 +11,21 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .models import ExtractionRuleProfile, ExtractionRun
+from .agent_rules import (
+    AGENT_RULE_FORMAT,
+    AgentRuleError,
+    compile_agent_rule,
+)
 from .adapter_rules import (
     ADAPTER_RULE_FORMAT,
     AdapterRuleError,
     adapter_applicable_file_types,
     compile_adapter_rule,
     compile_adapter_rule_metadata,
+    parse_adapter_rule_document,
 )
 from .derivation import DERIVATION_RULE_FORMAT
+from .rule_packages import rule_package, rule_templates_payload as build_rule_templates
 from .rule_plan import (
     RuleExecutionPlan,
     adapter_execution_plan,
@@ -31,10 +39,18 @@ from .structured_rules import (
     StructuredRuleError,
     StructuredRulePack,
     compile_structured_rule,
+    parse_structured_rule_document,
+    structured_rule_metadata,
 )
 
 
 DEFAULT_RULE_VERSION = "report-graph-default-rules-v5"
+AGENT_DEFAULT_RULE_VERSION = DEFAULT_RULE_VERSION
+NO_AGENT_DEFAULT_RULE_VERSION = "report-graph-no-agent-default-rules-v1"
+RULE_MODE_AGENT = "agent"
+RULE_MODE_NO_AGENT = "no_agent"
+RULE_MODES = (RULE_MODE_AGENT, RULE_MODE_NO_AGENT)
+VALID_TABLE_TYPES = ("shooting_bulletin", "spreadsheet_table")
 MAX_RULE_CONTENT_CHARS = max(
     1000,
     int(os.getenv("REPORT_RULE_MAX_CONTENT_CHARS", "120000")),
@@ -133,6 +149,36 @@ DEFAULT_EXTRACTION_RULES = """# 海空情报文默认抽取方案
 - 无法确认的信息保留为空或候选状态，不得猜测国家、舰名、坐标、时间或关系方向。
 """
 
+NO_AGENT_DEFAULT_RULES = """# 无 Agent 平台默认抽取规则
+
+## 1. 适用范围
+
+- 普通文档 TXT、MD、DOCX、PDF 及同类型文档 ZIP 使用内置文档规则。
+- 带标注图片及同类型图片 ZIP 使用内置图片适配器。
+- 射击公告 CSV、XLSX、XLSM 及同类型表格 ZIP：仅当用户在本次导入中明确选择
+  “射击公告”时，才使用内置射击公告适配器。
+
+## 2. 表格类型必须显式选择
+
+- 后端不得自动判断 CSV/Excel 是射击公告还是通用军事表格。
+- 未选择表格类型时拒绝提交，不隐式走射击公告。
+- 通用军事表格没有内置列映射，必须选择已有映射规则或先生成映射草稿；不得回退到
+  射击公告规则。
+
+## 3. 保留的确定性能力
+
+- 普通文档：实体词典、安全正则、关系与事件抽取、时间规范化和证据绑定。
+- 射击公告：表头别名、时间展开、区域合并、坐标容差、公告与事件去重。
+- 带标注图片：OCR、标注框关联、舰号识别、分类、活动与地点词典、歧义复核。
+- 通用军事表格：列映射、实体、事件、关系、跨表关联、表头指纹和行级去重。
+
+## 4. 规则执行与失败策略
+
+- 本次未选择用户规则时，只执行本模式内置规则。
+- 本次明确选择用户规则后，失败直接终止，不跨模式或不静默改用默认规则。
+- 动态推导规则独立运行，不用于普通报文导入。
+"""
+
 
 @dataclass(frozen=True)
 class RuleSelection:
@@ -145,6 +191,103 @@ class RuleSelection:
     priority: int
     rule_format: str = "natural_language"
     metadata: dict[str, Any] = field(default_factory=dict)
+    rule_mode: str = RULE_MODE_AGENT
+
+
+def normalize_rule_mode(value: str | None, *, default: str = "") -> str:
+    normalized = str(value or "").strip().lower().replace("-", "_")
+    if normalized in {"", "default"}:
+        return default
+    if normalized in {"agent", "no_agent"}:
+        return normalized
+    if normalized in {"noagent", "non_agent", "without_agent"}:
+        return RULE_MODE_NO_AGENT
+    raise ValueError("规则模式必须是 agent 或 no_agent")
+
+
+def normalize_table_type(value: str | None, *, allow_empty: bool = True) -> str:
+    normalized = str(value or "").strip().lower()
+    if not normalized and allow_empty:
+        return ""
+    if normalized not in VALID_TABLE_TYPES:
+        raise ValueError("表格类型必须明确选择 shooting_bulletin 或 spreadsheet_table")
+    return normalized
+
+
+def profile_rule_modes(profile: ExtractionRuleProfile) -> list[str]:
+    metadata = dict(profile.metadata_json or {})
+    raw_modes = metadata.get("rule_modes")
+    modes: list[str] = []
+    if isinstance(raw_modes, list):
+        for item in raw_modes:
+            try:
+                normalized = normalize_rule_mode(str(item))
+            except ValueError:
+                continue
+            if normalized not in modes:
+                modes.append(normalized)
+    explicit = ""
+    try:
+        explicit = normalize_rule_mode(str(metadata.get("rule_mode") or ""))
+    except ValueError:
+        explicit = ""
+    if explicit and explicit not in modes:
+        modes.insert(0, explicit)
+    if modes:
+        return modes
+    rule_format = str(metadata.get("rule_format") or "natural_language")
+    if rule_format == ADAPTER_RULE_FORMAT:
+        if bool(metadata.get("confirmed_adapter_draft")):
+            # Preserve both original entry points until startup migration
+            # creates independent mode-specific copies.
+            return [RULE_MODE_AGENT, RULE_MODE_NO_AGENT]
+        return [RULE_MODE_NO_AGENT]
+    if rule_format in {STRUCTURED_RULE_FORMAT, DERIVATION_RULE_FORMAT}:
+        return [RULE_MODE_NO_AGENT]
+    return [RULE_MODE_AGENT]
+
+
+def profile_supports_mode(profile: ExtractionRuleProfile, mode: str) -> bool:
+    resolved = normalize_rule_mode(mode, default=RULE_MODE_AGENT)
+    return resolved in profile_rule_modes(profile)
+
+
+def profile_content_rule_mode(profile: ExtractionRuleProfile) -> str:
+    """Return an explicit mode embedded in a canonical rule document."""
+
+    metadata = dict(profile.metadata_json or {})
+    rule_format = str(metadata.get("rule_format") or "natural_language")
+    try:
+        if rule_format == ADAPTER_RULE_FORMAT:
+            document, _ = parse_adapter_rule_document(
+                profile.content,
+                file_name=profile.file_name,
+            )
+            return str(document.rule_mode or "")
+        if rule_format == STRUCTURED_RULE_FORMAT:
+            document, _ = parse_structured_rule_document(
+                profile.content,
+                file_name=profile.file_name,
+            )
+            return str(document.rule_mode or "")
+    except Exception:
+        return ""
+    return ""
+
+
+def profile_primary_rule_mode(profile: ExtractionRuleProfile) -> str:
+    content_mode = profile_content_rule_mode(profile)
+    if content_mode:
+        return content_mode
+    metadata = dict(profile.metadata_json or {})
+    try:
+        explicit = normalize_rule_mode(str(metadata.get("rule_mode") or ""))
+    except ValueError:
+        explicit = ""
+    if explicit:
+        return explicit
+    modes = profile_rule_modes(profile)
+    return modes[0] if modes else RULE_MODE_NO_AGENT
 
 
 def rule_profile_reference_count(
@@ -175,19 +318,39 @@ def rule_profile_payload(
     referenced_run_count: int = 0,
 ) -> dict[str, Any]:
     metadata = dict(profile.metadata_json or {})
+    modes = profile_rule_modes(profile)
+    rule_mode = profile_primary_rule_mode(profile)
     rule_format = str(metadata.get("rule_format") or "natural_language")
     adapter = str(metadata.get("adapter") or "")
     applicable_file_types = metadata.get("applicable_file_types")
     if not isinstance(applicable_file_types, list):
-        applicable_file_types = (
-            adapter_applicable_file_types(None, adapter=adapter)
-            if rule_format == ADAPTER_RULE_FORMAT
-            else (
-                ["txt", "md", "docx", "pdf", "zip"]
-                if rule_format in {"structured-v1", "natural_language"}
-                else []
+        if rule_format == ADAPTER_RULE_FORMAT:
+            applicable_file_types = adapter_applicable_file_types(
+                None,
+                adapter=adapter,
             )
-        )
+        elif rule_format == AGENT_RULE_FORMAT:
+            category = str(metadata.get("target_category") or "document")
+            applicable_file_types = {
+                "document": ["txt", "md", "docx", "pdf", "zip"],
+                "shooting_bulletin": ["csv", "xlsx", "xlsm", "zip"],
+                "annotated_image": [
+                    "jpg",
+                    "jpeg",
+                    "png",
+                    "webp",
+                    "bmp",
+                    "tif",
+                    "tiff",
+                    "zip",
+                ],
+                "spreadsheet_table": ["csv", "xlsx", "xlsm", "zip"],
+                "derivation": [],
+            }.get(category, [])
+        elif rule_format in {"structured-v1", "natural_language"}:
+            applicable_file_types = ["txt", "md", "docx", "pdf", "zip"]
+        else:
+            applicable_file_types = []
     return {
         "id": profile.id,
         "name": profile.name,
@@ -204,35 +367,89 @@ def rule_profile_payload(
         "rule_format": rule_format,
         "schema_version": str(metadata.get("schema_version") or ""),
         "application_mode": str(metadata.get("application_mode") or ""),
+        "rule_mode": rule_mode,
+        "rule_modes": modes,
+        "table_type": str(metadata.get("table_type") or ""),
+        "header_fingerprint": str(metadata.get("header_fingerprint") or ""),
         "adapter": adapter,
         "applicable_file_types": applicable_file_types,
         "builtin": False,
-        "preview_supported": rule_format == ADAPTER_RULE_FORMAT,
+        "preview_supported": rule_format
+        in {
+            ADAPTER_RULE_FORMAT,
+            STRUCTURED_RULE_FORMAT,
+            AGENT_RULE_FORMAT,
+            "natural_language",
+        },
         "referenced_run_count": max(0, int(referenced_run_count or 0)),
         "no_agent_compatible": bool(
-            metadata.get("no_agent_compatible") or rule_format == STRUCTURED_RULE_FORMAT
+            RULE_MODE_NO_AGENT in modes
+            or metadata.get("no_agent_compatible")
+            or rule_format == STRUCTURED_RULE_FORMAT
         ),
+        "agent_compatible": RULE_MODE_AGENT in modes,
         "metadata": metadata,
     }
 
 
-def default_rule_selection() -> RuleSelection:
+def default_rule_selection(mode: str = RULE_MODE_AGENT) -> RuleSelection:
+    resolved_mode = normalize_rule_mode(mode, default=RULE_MODE_AGENT)
+    if resolved_mode == RULE_MODE_NO_AGENT:
+        checksum = sha256(NO_AGENT_DEFAULT_RULES.encode("utf-8")).hexdigest()
+        return RuleSelection(
+            source="default",
+            rule_profile_id="",
+            version=NO_AGENT_DEFAULT_RULE_VERSION,
+            checksum=checksum,
+            name="无 Agent 平台默认抽取规则",
+            content=NO_AGENT_DEFAULT_RULES,
+            priority=0,
+            rule_format="no_agent_default",
+            metadata={
+                "rule_mode": RULE_MODE_NO_AGENT,
+                "no_agent_compatible": True,
+                "agent_compatible": False,
+                "application_mode": "builtin",
+                "adapter": "builtin_adapters",
+                "applicable_file_types": [
+                    "txt",
+                    "md",
+                    "docx",
+                    "pdf",
+                    "jpg",
+                    "jpeg",
+                    "png",
+                    "webp",
+                    "bmp",
+                    "tif",
+                    "tiff",
+                    "csv",
+                    "xlsx",
+                    "xlsm",
+                    "zip",
+                ],
+            },
+            rule_mode=RULE_MODE_NO_AGENT,
+        )
     checksum = sha256(DEFAULT_EXTRACTION_RULES.encode("utf-8")).hexdigest()
     return RuleSelection(
         source="default",
         rule_profile_id="",
-        version=DEFAULT_RULE_VERSION,
+        version=AGENT_DEFAULT_RULE_VERSION,
         checksum=checksum,
         name="平台默认抽取方案",
         content=DEFAULT_EXTRACTION_RULES,
         priority=0,
         rule_format="default",
         metadata={
-            "no_agent_compatible": True,
+            "no_agent_compatible": False,
+            "agent_compatible": True,
+            "rule_mode": RULE_MODE_AGENT,
             "application_mode": "builtin",
             "adapter": "document_text",
             "applicable_file_types": ["txt", "md", "docx", "pdf", "zip"],
         },
+        rule_mode=RULE_MODE_AGENT,
     )
 
 
@@ -254,6 +471,8 @@ def create_rule_profile(
     if len(normalized) > MAX_RULE_CONTENT_CHARS:
         raise ValueError(f"规则文件最多 {MAX_RULE_CONTENT_CHARS} 个字符")
     checksum = sha256(normalized.encode("utf-8")).hexdigest()
+    normalized_metadata = dict(metadata_json or {})
+    requested_mode = str(normalized_metadata.get("rule_mode") or "").strip()
     existing = db.scalar(
         select(ExtractionRuleProfile)
         .where(
@@ -263,6 +482,13 @@ def create_rule_profile(
         .limit(1)
     )
     if existing is not None:
+        if requested_mode:
+            existing_modes = profile_rule_modes(existing)
+            if requested_mode in existing_modes:
+                return existing
+            raise ValueError(
+                "相同内容的规则已存在于另一模式；请使用“复制发布到另一模式”生成独立版本"
+            )
         return existing
     profile = ExtractionRuleProfile(
         space_id=space_id,
@@ -275,7 +501,7 @@ def create_rule_profile(
         active=active,
         priority=0,
         created_by=created_by,
-        metadata_json=metadata_json or {},
+        metadata_json=normalized_metadata,
     )
     db.add(profile)
     db.flush()
@@ -300,7 +526,9 @@ def resolve_rule_profile(
     *,
     space_id: str,
     profile_id: str = "",
+    mode: str = "",
 ) -> RuleSelection:
+    requested_mode = normalize_rule_mode(mode) if str(mode or "").strip() else ""
     profile = None
     requested = profile_id.strip()
     if requested:
@@ -308,7 +536,20 @@ def resolve_rule_profile(
         if profile is None or profile.space_id != space_id:
             raise LookupError("抽取规则方案不存在")
     if profile is None:
-        return default_rule_selection()
+        return default_rule_selection(requested_mode or RULE_MODE_AGENT)
+    modes = profile_rule_modes(profile)
+    if requested_mode and requested_mode not in modes:
+        actual_modes = "、".join(
+            "Agent" if item == RULE_MODE_AGENT else "无 Agent" for item in modes
+        )
+        requested_label = (
+            "Agent" if requested_mode == RULE_MODE_AGENT else "无 Agent"
+        )
+        raise ValueError(
+            f"规则“{profile.name}”仅适用于 {actual_modes} 模式，"
+            f"不能用于 {requested_label} 模式"
+        )
+    resolved_mode = requested_mode or (modes[0] if modes else RULE_MODE_NO_AGENT)
     return RuleSelection(
         source="user",
         rule_profile_id=profile.id,
@@ -321,6 +562,7 @@ def resolve_rule_profile(
             (profile.metadata_json or {}).get("rule_format") or "natural_language"
         ),
         metadata=dict(profile.metadata_json or {}),
+        rule_mode=resolved_mode,
     )
 
 
@@ -329,18 +571,44 @@ def resolve_no_agent_rule_profile(
     *,
     space_id: str,
     profile_id: str = "",
+    table_type: str = "",
 ) -> RuleSelection:
-    selection = resolve_rule_profile(db, space_id=space_id, profile_id=profile_id)
+    resolved_table_type = normalize_table_type(table_type)
+    selection = resolve_rule_profile(
+        db,
+        space_id=space_id,
+        profile_id=profile_id,
+        mode=RULE_MODE_NO_AGENT,
+    )
     if selection.source == "default":
+        if resolved_table_type == "spreadsheet_table":
+            raise ValueError(
+                "通用军事表格没有内置列映射；必须先选择已有映射规则或生成并确认映射草稿"
+            )
+        if resolved_table_type == "shooting_bulletin":
+            metadata = {
+                **selection.metadata,
+                "adapter": "shooting_bulletin",
+                "table_type": "shooting_bulletin",
+            }
+            return replace(selection, metadata=metadata)
         return selection
     if selection.rule_format == ADAPTER_RULE_FORMAT:
-        compile_adapter_rule(selection.content)
+        compiled = compile_adapter_rule(selection.content)
+        if resolved_table_type:
+            if compiled.adapter != resolved_table_type:
+                raise ValueError(
+                    f"所选规则适配器为 {compiled.adapter}，"
+                    f"与用户选择的表格类型 {resolved_table_type} 不一致"
+                )
         return selection
     if selection.rule_format != STRUCTURED_RULE_FORMAT:
         raise ValueError(
             "无 Agent 抽取只能使用结构化 JSON/YAML 规则；"
             "自然语言 Markdown 规则请使用 Agent 抽取。"
         )
+    if resolved_table_type:
+        raise ValueError("普通文档结构化规则不能用于射击公告或通用军事表格")
     compile_rule_selection(selection)
     return selection
 
@@ -350,6 +618,14 @@ def compile_rule_selection(selection: RuleSelection) -> StructuredRulePack | Non
         return None
     if selection.rule_format == DERIVATION_RULE_FORMAT:
         raise ValueError("动态推导规则不能用于报文抽取，请在推导状态任务中使用")
+    if selection.rule_format == AGENT_RULE_FORMAT:
+        try:
+            compiled_agent = compile_agent_rule(selection.content)
+        except AgentRuleError as error:
+            raise ValueError(f"Agent 规则不可执行：{error}") from error
+        if compiled_agent.checksum != selection.checksum:
+            raise ValueError("Agent 规则校验值不一致，拒绝执行")
+        return None
     if selection.rule_format == ADAPTER_RULE_FORMAT:
         try:
             compiled = compile_adapter_rule(selection.content)
@@ -377,6 +653,15 @@ def compile_rule_selection(selection: RuleSelection) -> StructuredRulePack | Non
     return pack
 
 
+def rule_selection_prompt_content(selection: RuleSelection) -> str:
+    if selection.source == "user" and selection.rule_format == AGENT_RULE_FORMAT:
+        compiled = compile_agent_rule(selection.content)
+        if compiled.checksum != selection.checksum:
+            raise ValueError("Agent 规则校验值不一致，拒绝执行")
+        return compiled.prompt_content
+    return selection.content
+
+
 def compile_rule_execution_plan(selection: RuleSelection) -> RuleExecutionPlan:
     """Compile all compatible rule formats into one internal execution plan."""
 
@@ -384,6 +669,7 @@ def compile_rule_execution_plan(selection: RuleSelection) -> RuleExecutionPlan:
         return default_execution_plan(
             version=selection.version,
             checksum=selection.checksum,
+            rule_mode=selection.rule_mode,
         )
     if selection.rule_format == DERIVATION_RULE_FORMAT:
         return derivation_execution_plan(
@@ -391,6 +677,7 @@ def compile_rule_execution_plan(selection: RuleSelection) -> RuleExecutionPlan:
             profile_id=selection.rule_profile_id,
             checksum=selection.checksum,
             enabled=bool(selection.metadata.get("active", True)),
+            rule_mode=selection.rule_mode,
         )
     if selection.rule_format == ADAPTER_RULE_FORMAT:
         try:
@@ -411,6 +698,7 @@ def compile_rule_execution_plan(selection: RuleSelection) -> RuleExecutionPlan:
             version=selection.version,
             profile_id=selection.rule_profile_id,
             checksum=selection.checksum,
+            rule_mode=selection.rule_mode,
         )
     if selection.rule_format == STRUCTURED_RULE_FORMAT:
         pack = compile_rule_selection(selection)
@@ -418,17 +706,22 @@ def compile_rule_execution_plan(selection: RuleSelection) -> RuleExecutionPlan:
             return default_execution_plan(
                 version=selection.version,
                 checksum=selection.checksum,
+                rule_mode=selection.rule_mode,
             )
         return structured_execution_plan(
             pack=pack,
             version=selection.version,
             profile_id=selection.rule_profile_id,
             checksum=selection.checksum,
+            rule_mode=selection.rule_mode,
         )
+    if selection.rule_format == AGENT_RULE_FORMAT:
+        compile_rule_selection(selection)
     return natural_language_execution_plan(
         version=selection.version,
         profile_id=selection.rule_profile_id,
         checksum=selection.checksum,
+        rule_mode=selection.rule_mode,
     )
 
 
@@ -441,15 +734,34 @@ def execution_plan_for_metadata(
     """Build a plan from the immutable snapshot stored on an extraction run."""
 
     source = str(rule_metadata.get("source") or "default")
+    metadata_mode = ""
+    try:
+        metadata_mode = normalize_rule_mode(
+            str(rule_metadata.get("rule_mode") or "")
+        )
+    except ValueError:
+        metadata_mode = ""
     if source != "user":
+        resolved_mode = metadata_mode or (
+            RULE_MODE_NO_AGENT
+            if str(rule_metadata.get("version") or "")
+            == NO_AGENT_DEFAULT_RULE_VERSION
+            else RULE_MODE_AGENT
+        )
         return default_execution_plan(
             version=str(
-                rule_metadata.get("version") or DEFAULT_RULE_VERSION
+                rule_metadata.get("version")
+                or (
+                    NO_AGENT_DEFAULT_RULE_VERSION
+                    if resolved_mode == RULE_MODE_NO_AGENT
+                    else DEFAULT_RULE_VERSION
+                )
             ),
             checksum=str(
                 rule_metadata.get("checksum")
-                or default_rule_selection().checksum
+                or default_rule_selection(resolved_mode).checksum
             ),
+            rule_mode=resolved_mode,
         )
     profile_id = str(rule_metadata.get("profile_id") or "").strip()
     rule_format = str(rule_metadata.get("rule_format") or "").strip()
@@ -462,6 +774,17 @@ def execution_plan_for_metadata(
             )
     if rule_format in {"", "default"}:
         rule_format = "natural_language"
+    if not metadata_mode:
+        metadata_mode = (
+            RULE_MODE_NO_AGENT
+            if rule_format
+            in {
+                STRUCTURED_RULE_FORMAT,
+                ADAPTER_RULE_FORMAT,
+                DERIVATION_RULE_FORMAT,
+            }
+            else RULE_MODE_AGENT
+        )
     version = str(rule_metadata.get("version") or "")
     checksum = str(rule_metadata.get("checksum") or "")
     snapshot_content = str(rule_metadata.get("content") or "")
@@ -470,6 +793,7 @@ def execution_plan_for_metadata(
             version=version,
             profile_id="",
             checksum=checksum,
+            rule_mode=metadata_mode or RULE_MODE_AGENT,
         )
     if rule_format == ADAPTER_RULE_FORMAT:
         snapshot = snapshot_content
@@ -493,6 +817,7 @@ def execution_plan_for_metadata(
             version=version,
             profile_id=profile_id,
             checksum=compiled.checksum,
+            rule_mode=metadata_mode or compiled.metadata.get("rule_mode", RULE_MODE_NO_AGENT),
         )
     snapshot = snapshot_content
     if snapshot:
@@ -506,12 +831,14 @@ def execution_plan_for_metadata(
             priority=0,
             rule_format=rule_format or STRUCTURED_RULE_FORMAT,
             metadata=dict(rule_metadata),
+            rule_mode=metadata_mode or RULE_MODE_AGENT,
         )
     else:
         selection = resolve_rule_profile(
             db,
             space_id=space_id,
             profile_id=profile_id,
+            mode=metadata_mode,
         )
     if version and selection.version != version:
         raise ValueError("运行指定的用户规则版本已不存在或发生变化")
@@ -531,6 +858,7 @@ def validate_rule_selection_for_input(
     filename: str,
     archive_group: str = "",
     member_suffixes: list[str] | None = None,
+    table_type: str = "",
 ) -> None:
     """Fail fast when an explicitly selected rule is incompatible with an input."""
 
@@ -542,8 +870,48 @@ def validate_rule_selection_for_input(
         for value in (member_suffixes or [])
         if str(value).strip()
     ]
+    resolved_table_type = normalize_table_type(table_type)
     if selection.rule_format == DERIVATION_RULE_FORMAT:
         raise ValueError("动态推导规则不能用于报文抽取")
+    if selection.rule_format == AGENT_RULE_FORMAT:
+        try:
+            compiled_agent = compile_agent_rule(selection.content)
+        except AgentRuleError as error:
+            raise ValueError(f"Agent 规则不可执行：{error}") from error
+        category = compiled_agent.document.target_category
+        if category == "derivation":
+            raise ValueError("动态推导规则不能用于普通报文抽取")
+        if category == "document":
+            compatible = (
+                suffix in DOCUMENT_SUFFIXES
+                or (suffix == ".zip" and archive_group == "document_group")
+            )
+            expected = "普通文档或同类型文档 ZIP"
+        elif category in {"shooting_bulletin", "spreadsheet_table"}:
+            compatible = (
+                suffix in TABULAR_SUFFIXES
+                or (suffix == ".zip" and archive_group == "tabular_group")
+            )
+            expected = "CSV、XLSX、XLSM 或同类型表格 ZIP"
+            if resolved_table_type and resolved_table_type != category:
+                raise ValueError(
+                    f"Agent 规则目标类型为 {category}，"
+                    f"与用户选择的表格类型 {resolved_table_type} 不一致"
+                )
+        elif category == "annotated_image":
+            compatible = (
+                suffix in IMAGE_SUFFIXES
+                or (suffix == ".zip" and archive_group == "media_group")
+            )
+            expected = "带标注图片或同类型图片 ZIP"
+        else:
+            compatible = False
+            expected = "支持的文件类型"
+        if not compatible:
+            raise ValueError(
+                f"Agent 规则仅适用于 {expected}，不适用于当前文件 {filename}"
+            )
+        return
     if selection.rule_format == STRUCTURED_RULE_FORMAT:
         compatible = (
             suffix in DOCUMENT_SUFFIXES
@@ -559,6 +927,11 @@ def validate_rule_selection_for_input(
         return
     compiled = compile_adapter_rule(selection.content)
     adapter = compiled.adapter
+    if resolved_table_type and adapter != resolved_table_type:
+        raise ValueError(
+            f"规则“{selection.name}”的适配器为 {adapter}，"
+            f"与用户选择的表格类型 {resolved_table_type} 不一致"
+        )
     if adapter == "shooting_bulletin":
         compatible = (
             suffix in TABULAR_SUFFIXES
@@ -612,59 +985,18 @@ def validate_rule_selection_for_input(
         )
 
 
-def rule_templates_payload() -> list[dict[str, Any]]:
-    return [
-        {
-            "key": "document_text",
-            "category": "document",
-            "adapter": "document_text",
-            "name": "普通文档结构化规则模板",
-            "description": "TXT、MD、DOCX、PDF 及同类型文档 ZIP 的实体、关系和事件规则模板。",
-            "rule_format": STRUCTURED_RULE_FORMAT,
-            "file_types": ["txt", "md", "docx", "pdf", "zip"],
-            "builtin": True,
-        },
-        {
-            "key": "shooting_bulletin",
-            "category": "shooting_bulletin",
-            "adapter": "shooting_bulletin",
-            "name": "射击公告 CSV/Excel 规则模板",
-            "description": "表头别名、必需列、空间容差、区域合并和语义扩展模板。",
-            "rule_format": ADAPTER_RULE_FORMAT,
-            "file_types": ["csv", "xlsx", "xlsm", "zip"],
-            "builtin": True,
-        },
-        {
-            "key": "annotated_image",
-            "category": "annotated_image",
-            "adapter": "annotated_image",
-            "name": "带标注图片规则模板",
-            "description": "舰号正则、舰船分类、活动、地点、排除词和框文匹配阈值模板。",
-            "rule_format": ADAPTER_RULE_FORMAT,
-            "file_types": ["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "zip"],
-            "builtin": True,
-        },
-        {
-            "key": "spreadsheet_table",
-            "category": "spreadsheet_table",
-            "adapter": "spreadsheet_table",
-            "name": "通用军事表格规则模板",
-            "description": "sheet、表头、列映射、实体、事件、关系、跨表关联和去重策略模板。",
-            "rule_format": ADAPTER_RULE_FORMAT,
-            "file_types": ["csv", "xlsx", "xlsm", "zip"],
-            "builtin": True,
-        },
-        {
-            "key": "derivation",
-            "category": "derivation",
-            "adapter": "derivation",
-            "name": "动态推导规则模板",
-            "description": "基于已发布事实和事件生成独立推导状态，与抽取关系完全分离。",
-            "rule_format": DERIVATION_RULE_FORMAT,
-            "file_types": [],
-            "builtin": True,
-        },
-    ]
+def rule_templates_payload(mode: str = "") -> list[dict[str, Any]]:
+    resolved_mode = normalize_rule_mode(mode) if str(mode or "").strip() else ""
+    return build_rule_templates(resolved_mode)
+
+
+def rule_template_package(
+    category: str,
+    *,
+    mode: str = RULE_MODE_NO_AGENT,
+    rule_format: str = "yaml",
+) -> dict[str, Any]:
+    return rule_package(category, mode=mode, rule_format=rule_format)
 
 
 def compile_rule_metadata(
@@ -693,12 +1025,22 @@ def compile_rule_metadata(
                 or STRUCTURED_RULE_FORMAT
             ),
             metadata=dict(rule_metadata),
+            rule_mode=str(
+                rule_metadata.get("rule_mode")
+                or (
+                    RULE_MODE_NO_AGENT
+                    if str(rule_metadata.get("rule_format") or "")
+                    in {STRUCTURED_RULE_FORMAT, ADAPTER_RULE_FORMAT}
+                    else RULE_MODE_AGENT
+                )
+            ),
         )
     else:
         selection = resolve_rule_profile(
             db,
             space_id=space_id,
             profile_id=profile_id,
+            mode=str(rule_metadata.get("rule_mode") or ""),
         )
     expected_version = str(rule_metadata.get("version") or "")
     expected_checksum = str(rule_metadata.get("checksum") or "")
@@ -709,11 +1051,224 @@ def compile_rule_metadata(
     return compile_rule_selection(selection)
 
 
+def _selection_payload(selection: RuleSelection) -> dict[str, Any]:
+    return {
+        "source": selection.source,
+        "rule_profile_id": selection.rule_profile_id,
+        "version": selection.version,
+        "checksum": selection.checksum,
+        "name": selection.name,
+        "content": selection.content,
+        "rule_format": selection.rule_format,
+        "rule_mode": selection.rule_mode,
+        "metadata": selection.metadata,
+    }
+
+
+def _mode_specific_copy_content(
+    profile: ExtractionRuleProfile,
+    *,
+    target_mode: str,
+) -> tuple[str, dict[str, Any]]:
+    metadata = dict(profile.metadata_json or {})
+    rule_format = str(metadata.get("rule_format") or "natural_language")
+    if rule_format == ADAPTER_RULE_FORMAT:
+        document, _ = parse_adapter_rule_document(
+            profile.content,
+            file_name=profile.file_name,
+        )
+        document = document.model_copy(update={"rule_mode": target_mode})
+        content = json.dumps(
+            document.model_dump(mode="json"),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        compiled = compile_adapter_rule(content, file_name=profile.file_name)
+        copy_metadata = {
+            **compiled.metadata,
+            **{
+                key: value
+                for key, value in metadata.items()
+                if key
+                in {
+                    "confirmed_adapter_draft",
+                    "table_type",
+                    "header_fingerprint",
+                }
+            },
+            "rule_mode": target_mode,
+            "rule_modes": [target_mode],
+            "no_agent_compatible": target_mode == RULE_MODE_NO_AGENT,
+            "agent_compatible": target_mode == RULE_MODE_AGENT,
+            "copied_from_profile_id": profile.id,
+            "copied_from_version": f"user-rule-{profile.id}-v{profile.version}",
+            "copied_from_checksum": profile.checksum,
+        }
+        return content, copy_metadata
+    if rule_format == STRUCTURED_RULE_FORMAT:
+        if target_mode != RULE_MODE_NO_AGENT:
+            raise ValueError("普通文档结构化规则只能用于无 Agent 模式")
+        document, _ = parse_structured_rule_document(
+            profile.content,
+            file_name=profile.file_name,
+        )
+        document = document.model_copy(update={"rule_mode": RULE_MODE_NO_AGENT})
+        content = json.dumps(
+            document.model_dump(mode="json"),
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+        pack = compile_structured_rule(content, file_name=profile.file_name)
+        copy_metadata = {
+            **structured_rule_metadata(pack),
+            "rule_mode": RULE_MODE_NO_AGENT,
+            "rule_modes": [RULE_MODE_NO_AGENT],
+            "copied_from_profile_id": profile.id,
+            "copied_from_version": f"user-rule-{profile.id}-v{profile.version}",
+            "copied_from_checksum": profile.checksum,
+        }
+        return content, copy_metadata
+    if rule_format == DERIVATION_RULE_FORMAT:
+        raise ValueError("动态推导规则不参与普通报文双模式复制发布")
+    raise ValueError(
+        "自然语言或 Agent 指令规则只能用于 Agent 模式；"
+        "无 Agent 模式需要使用结构化规则或适配器规则"
+    )
+
+
+def copy_rule_profile(
+    db: Session,
+    *,
+    space_id: str,
+    profile_id: str,
+    target_mode: str,
+    created_by: str,
+) -> ExtractionRuleProfile:
+    source = db.get(ExtractionRuleProfile, profile_id)
+    if source is None or source.space_id != space_id:
+        raise LookupError("抽取规则方案不存在")
+    resolved_target = normalize_rule_mode(target_mode)
+    source_primary_mode = profile_primary_rule_mode(source)
+    if resolved_target == source_primary_mode:
+        raise ValueError("目标模式与当前规则模式相同，无需复制发布")
+    content, metadata = _mode_specific_copy_content(
+        source,
+        target_mode=resolved_target,
+    )
+    target_label = "Agent" if resolved_target == RULE_MODE_AGENT else "无 Agent"
+    return create_rule_profile(
+        db,
+        space_id=space_id,
+        name=f"{source.name}（{target_label}）",
+        file_name=source.file_name,
+        media_type=source.media_type,
+        content=content,
+        created_by=created_by,
+        metadata_json=metadata,
+        active=False,
+    )
+
+
+def migrate_rule_profile_modes(
+    db: Session,
+    *,
+    space_id: str = "",
+) -> int:
+    """Make legacy rules explicitly mode-scoped without losing either entry point.
+
+    - Natural-language rules become Agent rules.
+    - Structured rules become No-Agent rules.
+    - Confirmed adapter rules are copied into independent Agent and No-Agent
+      profiles, preserving both existing entry points.
+    """
+
+    query = select(ExtractionRuleProfile)
+    if space_id:
+        query = query.where(ExtractionRuleProfile.space_id == space_id)
+    profiles = list(db.scalars(query).all())
+    changed = 0
+    for profile in profiles:
+        metadata = dict(profile.metadata_json or {})
+        if metadata.get("rule_mode") or metadata.get("rule_modes"):
+            continue
+        rule_format = str(metadata.get("rule_format") or "natural_language")
+        if rule_format == ADAPTER_RULE_FORMAT and bool(
+            metadata.get("confirmed_adapter_draft")
+        ):
+            original_mode = (
+                profile_content_rule_mode(profile) or RULE_MODE_AGENT
+            )
+            copy_mode = (
+                RULE_MODE_NO_AGENT
+                if original_mode == RULE_MODE_AGENT
+                else RULE_MODE_AGENT
+            )
+            metadata.update(
+                {
+                    "rule_mode": original_mode,
+                    "rule_modes": [original_mode],
+                    "agent_compatible": original_mode == RULE_MODE_AGENT,
+                    "no_agent_compatible": original_mode == RULE_MODE_NO_AGENT,
+                }
+            )
+            profile.metadata_json = metadata
+            changed += 1
+            content, copy_metadata = _mode_specific_copy_content(
+                profile,
+                target_mode=copy_mode,
+            )
+            checksum = sha256(content.encode("utf-8")).hexdigest()
+            existing = db.scalar(
+                select(ExtractionRuleProfile).where(
+                    ExtractionRuleProfile.space_id == profile.space_id,
+                    ExtractionRuleProfile.checksum == checksum,
+                )
+            )
+            if existing is None:
+                db.add(
+                    ExtractionRuleProfile(
+                        space_id=profile.space_id,
+                        name=(
+                            f"{profile.name}"
+                            f"（{'Agent' if copy_mode == RULE_MODE_AGENT else '无 Agent'}）"
+                        ),
+                        file_name=profile.file_name,
+                        media_type=profile.media_type,
+                        checksum=checksum,
+                        content=content,
+                        version=1,
+                        active=False,
+                        priority=profile.priority,
+                        created_by=profile.created_by,
+                        metadata_json=copy_metadata,
+                    )
+                )
+                changed += 1
+            continue
+        inferred = profile_rule_modes(profile)[0]
+        metadata.update(
+            {
+                "rule_mode": inferred,
+                "rule_modes": [inferred],
+                "agent_compatible": inferred == RULE_MODE_AGENT,
+                "no_agent_compatible": inferred == RULE_MODE_NO_AGENT,
+            }
+        )
+        profile.metadata_json = metadata
+        changed += 1
+    db.flush()
+    return changed
+
+
 def rule_catalog(
     db: Session,
     *,
     space_id: str,
+    mode: str = "",
 ) -> dict[str, Any]:
+    requested_mode = normalize_rule_mode(mode) if str(mode or "").strip() else ""
     profiles = list(
         db.scalars(
             select(ExtractionRuleProfile)
@@ -721,30 +1276,28 @@ def rule_catalog(
             .order_by(ExtractionRuleProfile.updated_at.desc())
         ).all()
     )
-    default = default_rule_selection()
-    effective = resolve_rule_profile(db, space_id=space_id)
+    if requested_mode:
+        profiles = [
+            item for item in profiles if requested_mode in profile_rule_modes(item)
+        ]
+    defaults = {
+        current_mode: default_rule_selection(current_mode)
+        for current_mode in RULE_MODES
+    }
+    selected_mode = requested_mode or RULE_MODE_AGENT
+    default = defaults[selected_mode]
+    effective = default
     return {
-        "precedence": ["explicit_user", "default", "builtin_fallback"],
-        "templates": rule_templates_payload(),
-        "effective": {
-            "source": effective.source,
-            "rule_profile_id": effective.rule_profile_id,
-            "version": effective.version,
-            "checksum": effective.checksum,
-            "name": effective.name,
-            "content": effective.content,
-            "rule_format": effective.rule_format,
-            "metadata": effective.metadata,
+        "mode": requested_mode,
+        "rule_modes": list(RULE_MODES),
+        "precedence": ["explicit_user", "mode_default", "builtin_fallback"],
+        "templates": rule_templates_payload(requested_mode),
+        "defaults": {
+            current_mode: _selection_payload(selection)
+            for current_mode, selection in defaults.items()
         },
-        "default": {
-            "source": "default",
-            "version": default.version,
-            "checksum": default.checksum,
-            "name": default.name,
-            "content": default.content,
-            "rule_format": default.rule_format,
-            "metadata": default.metadata,
-        },
+        "effective": _selection_payload(effective),
+        "default": _selection_payload(default),
         "user_profiles": [
             rule_profile_payload(
                 item,

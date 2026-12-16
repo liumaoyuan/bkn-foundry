@@ -28,17 +28,23 @@ from sqlalchemy.orm import Session
 
 from ..config import MAX_UPLOAD_BYTES
 from ..database import current_space_id, get_db, session_for_space
+from ..file_inspector import inspect_file
 from ..homogeneous_zip import expand_homogeneous_zip
 from ..models import utc_now
 from ..runtime_metrics import increment, observe_ms
 from ..storage import storage
 from .adapter_rules import (
     ADAPTER_RULE_FORMAT,
-    adapter_rule_example,
     compile_adapter_rule,
     compile_adapter_rule_metadata,
     compile_natural_language_adapter_draft,
     looks_like_adapter_rule,
+)
+from .agent_rules import (
+    AGENT_RULE_FORMAT,
+    AgentRuleError,
+    compile_agent_rule,
+    looks_like_agent_rule,
 )
 from .cache import (
     GRAPH_QUERY_CACHE,
@@ -46,11 +52,11 @@ from .cache import (
     graph_cache_generation,
     invalidate_graph_query_cache,
 )
-from .document import parse_report_file
+from .document import ParsedDocument, parse_report_file, segment_document
 from .derivation import (
+    DERIVATION_RULE_FORMAT,
     cleanup_derived_relations,
     compile_derivation_rule,
-    derivation_rule_example,
     list_derived_states,
     looks_like_derivation_rule,
     recompute_derived_states,
@@ -75,6 +81,7 @@ from .graph_projection import (
 from .lexicon import PREDICATE_ALIASES, predicate_surfaces
 from .location_repair import repair_duplicate_locations
 from .locks import graph_write_guard
+from .mapping_drafts import build_spreadsheet_mapping_rule
 from .model_adapter import (
     OpenAICompatibleEntityReranker,
     OpenAICompatibleStructuredRunner,
@@ -159,6 +166,8 @@ from .schemas import (
     ReviewRequest,
     HardCaseRequest,
     ReportIngestOptions,
+    RuleCopyRequest,
+    SpreadsheetMappingDraftRequest,
 )
 from .security import (
     audit,
@@ -169,19 +178,32 @@ from .security import (
     viewer_from_request,
 )
 from .rules import (
+    RULE_MODE_AGENT,
+    RULE_MODE_NO_AGENT,
+    VALID_TABLE_TYPES,
+    RuleSelection,
+    copy_rule_profile,
     create_rule_profile,
     delete_rule_profile,
+    normalize_rule_mode,
+    normalize_table_type,
     resolve_rule_profile,
     rule_catalog,
     rule_profile_payload,
+    rule_selection_prompt_content,
+    rule_template_package,
     validate_rule_selection_for_input,
 )
 from .structured_rules import (
     STRUCTURED_RULE_FORMAT,
     compile_structured_rule,
     parse_structured_rule_document,
-    structured_rule_example,
     structured_rule_metadata,
+)
+from .extractor import (
+    ExtractionBundle,
+    RuleBasedExtractor,
+    apply_structured_rule_pack,
 )
 from .sync_coordinator import GRAPH_SYNC_COORDINATOR
 from .service import (
@@ -931,6 +953,8 @@ def capabilities(
         ],
         "predicate_surfaces": predicate_surfaces(),
         "rule_priority": ["explicit_user", "default", "builtin_fallback"],
+        "rule_modes": [RULE_MODE_AGENT, RULE_MODE_NO_AGENT],
+        "table_types": list(VALID_TABLE_TYPES),
         "rule_adapters": [
             "document_text",
             "shooting_bulletin",
@@ -944,9 +968,17 @@ def capabilities(
 @router.get("/rules")
 def rules(
     request: Request,
+    mode: Annotated[str, Query(pattern="^(agent|no_agent)?$")] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    return rule_catalog(db, space_id=current_space_id(request))
+    try:
+        return rule_catalog(
+            db,
+            space_id=current_space_id(request),
+            mode=normalize_rule_mode(mode) if mode else "",
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 
 @router.post("/rules", status_code=201)
@@ -956,6 +988,9 @@ async def upload_rule(
     name: Annotated[str, Form()] = "",
     confirmed_adapter_draft: Annotated[bool, Form()] = False,
     source_rule_profile_id: Annotated[str, Form()] = "",
+    rule_mode: Annotated[str, Form()] = "",
+    table_type: Annotated[str, Form()] = "",
+    header_fingerprint: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     filename = safe_upload_filename(file.filename or "", "rules.md")
@@ -968,15 +1003,50 @@ async def upload_rule(
         )
     content = await _read_upload(file)
     try:
+        requested_mode = (
+            normalize_rule_mode(rule_mode) if rule_mode.strip() else ""
+        )
+        resolved_table_type = normalize_table_type(table_type)
+        normalized_fingerprint = header_fingerprint.strip()[:128]
         is_adapter = structured_upload and looks_like_adapter_rule(content)
         is_derivation = structured_upload and looks_like_derivation_rule(content)
+        is_agent_rule = structured_upload and looks_like_agent_rule(content)
         if is_adapter:
             compiled_adapter = compile_adapter_rule(content, file_name=filename)
+            content_mode = compiled_adapter.document.rule_mode or ""
+            inferred_mode = content_mode or (
+                RULE_MODE_AGENT
+                if confirmed_adapter_draft
+                else RULE_MODE_NO_AGENT
+            )
+            resolved_mode = requested_mode or inferred_mode
+            if content_mode and content_mode != resolved_mode:
+                raise ValueError(
+                    f"规则文件声明的模式为 {content_mode}，"
+                    f"与当前上传模式 {resolved_mode} 不一致"
+                )
+            if confirmed_adapter_draft and resolved_mode != RULE_MODE_AGENT:
+                raise ValueError("已确认的自然语言适配器草稿只能保存为 Agent 规则")
+            if resolved_table_type and compiled_adapter.adapter != resolved_table_type:
+                raise ValueError(
+                    f"规则适配器为 {compiled_adapter.adapter}，"
+                    f"与表格类型 {resolved_table_type} 不一致"
+                )
+            if compiled_adapter.adapter in {"shooting_bulletin", "spreadsheet_table"}:
+                resolved_table_type = (
+                    resolved_table_type or compiled_adapter.adapter
+                )
             stored_content = compiled_adapter.normalized_content
             stored_name = name.strip() or compiled_adapter.document.name
             media_type = "application/json"
             metadata = {
                 **compiled_adapter.metadata,
+                "rule_mode": resolved_mode,
+                "rule_modes": [resolved_mode],
+                "agent_compatible": resolved_mode == RULE_MODE_AGENT,
+                "no_agent_compatible": resolved_mode == RULE_MODE_NO_AGENT,
+                "table_type": resolved_table_type,
+                "header_fingerprint": normalized_fingerprint,
                 "confirmed_adapter_draft": bool(confirmed_adapter_draft),
                 "confirmed_from_profile_id": source_rule_profile_id.strip(),
             }
@@ -1000,13 +1070,45 @@ async def upload_rule(
                 raise ValueError(
                     "确认适配器草稿时必须关联同一空间内原自然语言规则"
                 )
+        elif is_agent_rule:
+            if requested_mode and requested_mode != RULE_MODE_AGENT:
+                raise ValueError("Agent 规则只能保存在 Agent 规则库")
+            compiled_agent = compile_agent_rule(content, file_name=filename)
+            stored_content = compiled_agent.normalized_content
+            stored_name = name.strip() or compiled_agent.document.name
+            media_type = "application/json"
+            metadata = {
+                **compiled_agent.metadata,
+                "rule_mode": RULE_MODE_AGENT,
+                "rule_modes": [RULE_MODE_AGENT],
+                "agent_compatible": True,
+                "no_agent_compatible": False,
+                "table_type": resolved_table_type
+                or str(compiled_agent.document.table_type or ""),
+                "header_fingerprint": normalized_fingerprint,
+            }
+            resolved_mode = RULE_MODE_AGENT
         elif is_derivation:
+            resolved_mode = requested_mode or RULE_MODE_NO_AGENT
             compiled_derivation = compile_derivation_rule(content, file_name=filename)
             stored_content = compiled_derivation.normalized_content
             stored_name = name.strip() or compiled_derivation.document.name
             media_type = "application/json"
-            metadata = compiled_derivation.metadata
+            metadata = {
+                **compiled_derivation.metadata,
+                "rule_mode": resolved_mode,
+                "rule_modes": [resolved_mode],
+                "agent_compatible": resolved_mode == RULE_MODE_AGENT,
+                "no_agent_compatible": False,
+                "table_type": "",
+                "header_fingerprint": normalized_fingerprint,
+            }
         elif structured_upload:
+            if requested_mode and requested_mode != RULE_MODE_NO_AGENT:
+                raise ValueError("structured-v1 普通文档规则只能保存在无 Agent 规则库")
+            resolved_mode = RULE_MODE_NO_AGENT
+            if resolved_table_type:
+                raise ValueError("普通文档结构化规则不能声明表格类型")
             document, normalized_content = parse_structured_rule_document(
                 content,
                 file_name=filename,
@@ -1015,8 +1117,21 @@ async def upload_rule(
             stored_content = normalized_content
             stored_name = name.strip() or document.name
             media_type = "application/json"
-            metadata = structured_rule_metadata(pack)
+            metadata = {
+                **structured_rule_metadata(pack),
+                "rule_mode": RULE_MODE_NO_AGENT,
+                "rule_modes": [RULE_MODE_NO_AGENT],
+                "agent_compatible": False,
+                "no_agent_compatible": True,
+                "table_type": "",
+                "header_fingerprint": normalized_fingerprint,
+            }
         else:
+            if requested_mode and requested_mode != RULE_MODE_AGENT:
+                raise ValueError("自然语言规则只能保存在 Agent 规则库")
+            resolved_mode = RULE_MODE_AGENT
+            if resolved_table_type:
+                raise ValueError("自然语言规则不能单独声明表格类型")
             parsed = await run_upload_parse(parse_report_file, filename, content)
             stored_content = parsed.text
             stored_name = name
@@ -1028,6 +1143,9 @@ async def upload_rule(
             metadata = {
                 "rule_format": "natural_language",
                 "no_agent_compatible": False,
+                "agent_compatible": True,
+                "rule_mode": RULE_MODE_AGENT,
+                "rule_modes": [RULE_MODE_AGENT],
                 "application_mode": "model_prompt",
             }
         profile = create_rule_profile(
@@ -1051,6 +1169,8 @@ async def upload_rule(
             detail={
                 "name": profile.name,
                 "checksum": profile.checksum,
+                "rule_mode": resolved_mode,
+                "table_type": resolved_table_type,
             },
         )
         db.commit()
@@ -1064,15 +1184,25 @@ async def upload_rule(
 @router.get("/rules/template")
 def structured_rule_template(
     rule_format: Annotated[str, Query(pattern="^(yaml|json)$")] = "yaml",
-) -> dict[str, str]:
-    return structured_rule_example(rule_format)
+    mode: Annotated[str, Query(pattern="^(agent|no_agent)?$")] = "",
+) -> dict[str, Any]:
+    return rule_template_package(
+        "document",
+        mode=normalize_rule_mode(mode, default=RULE_MODE_NO_AGENT),
+        rule_format=rule_format,
+    )
 
 
 @router.get("/derivation-rules/template")
 def derivation_rules_template(
     rule_format: Annotated[str, Query(pattern="^(yaml|json)$")] = "yaml",
-) -> dict[str, str]:
-    return derivation_rule_example(rule_format)
+    mode: Annotated[str, Query(pattern="^(agent|no_agent)?$")] = "",
+) -> dict[str, Any]:
+    return rule_template_package(
+        "derivation",
+        mode=normalize_rule_mode(mode, default=RULE_MODE_NO_AGENT),
+        rule_format=rule_format,
+    )
 
 
 @router.get("/adapter-rules/template")
@@ -1082,8 +1212,49 @@ def adapter_rules_template(
         Query(pattern="^(shooting_bulletin|annotated_image|spreadsheet_table)$"),
     ] = "shooting_bulletin",
     rule_format: Annotated[str, Query(pattern="^(yaml|json)$")] = "yaml",
-) -> dict[str, str]:
-    return adapter_rule_example(adapter, rule_format)
+    mode: Annotated[str, Query(pattern="^(agent|no_agent)?$")] = "",
+) -> dict[str, Any]:
+    return rule_template_package(
+        adapter,
+        mode=normalize_rule_mode(mode, default=RULE_MODE_NO_AGENT),
+        rule_format=rule_format,
+    )
+
+
+@router.get("/rule-packages/{category}")
+def rule_package_route(
+    category: str,
+    mode: Annotated[str, Query(pattern="^(agent|no_agent)$")] = RULE_MODE_NO_AGENT,
+    rule_format: Annotated[str, Query(pattern="^(yaml|json)$")] = "yaml",
+) -> dict[str, Any]:
+    try:
+        return rule_template_package(
+            category,
+            mode=normalize_rule_mode(mode),
+            rule_format=rule_format,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@router.post("/rules/spreadsheet-mapping-draft")
+def spreadsheet_mapping_draft(
+    payload: SpreadsheetMappingDraftRequest,
+    request: Request,
+) -> dict[str, Any]:
+    require_internal_business_actor(request)
+    try:
+        return build_spreadsheet_mapping_rule(
+            name=payload.name,
+            pattern=payload.pattern,
+            file_types=payload.file_types,
+            sheets=payload.sheets,
+            header_row=payload.header_row,
+            headers=payload.headers,
+            mapping=payload.mapping,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 
 @router.post("/rules/compile-adapter-draft")
@@ -1101,6 +1272,8 @@ def compile_adapter_draft_route(
         )
         if selection.source != "user" or selection.rule_format != "natural_language":
             raise ValueError("只有用户上传的自然语言规则可以编译为适配器草稿")
+        if selection.rule_mode != RULE_MODE_AGENT:
+            raise ValueError("只有 Agent 模式的自然语言规则可以编译为适配器草稿")
         result = compile_natural_language_adapter_draft(
             selection.content,
             adapter=payload.adapter,
@@ -1115,51 +1288,55 @@ def compile_adapter_draft_route(
             "version": selection.version,
             "checksum": selection.checksum,
             "name": selection.name,
+            "rule_mode": selection.rule_mode,
         },
     }
 
 
-@router.post("/rules/preview")
-async def preview_rule(
+@router.post("/rules/{profile_id}/copy")
+def copy_rule(
+    profile_id: str,
+    payload: RuleCopyRequest,
     request: Request,
-    file: Annotated[UploadFile, File()],
-    rule_profile_id: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     require_internal_business_actor(request)
-    if not rule_profile_id.strip():
-        raise HTTPException(status_code=400, detail="请选择要预览的适配器规则")
-    filename = safe_upload_filename(file.filename or "", "preview")
     try:
-        selection = resolve_rule_profile(
+        copied = copy_rule_profile(
             db,
             space_id=current_space_id(request),
-            profile_id=rule_profile_id,
+            profile_id=profile_id,
+            target_mode=payload.target_mode,
+            created_by=viewer_from_request(request).subject,
         )
-        if selection.rule_format != ADAPTER_RULE_FORMAT:
-            raise ValueError("预览接口当前只支持射击公告、图片和通用表格适配器规则")
-        compiled = compile_adapter_rule_metadata(
+        audit(
             db,
             space_id=current_space_id(request),
-            rule_metadata={
-                "source": "user",
-                "profile_id": selection.rule_profile_id,
-                "checksum": selection.checksum,
+            viewer=viewer_from_request(request),
+            action="report.rules.copy",
+            target_type="rule_profile",
+            target_id=copied.id,
+            detail={
+                "source_profile_id": profile_id,
+                "target_mode": payload.target_mode,
+                "checksum": copied.checksum,
             },
         )
-        if compiled is None:
-            raise ValueError("无法编译适配器规则")
-        content = await _read_upload(file)
-        parsed = await run_upload_parse(
-            parse_report_file,
-            filename,
-            content,
-            adapter_rule=compiled,
-        )
-    except HTTPException:
-        raise
+        db.commit()
+        db.refresh(copied)
+        return rule_profile_payload(copied)
     except Exception as error:
+        db.rollback()
         raise _lookup_error(error) from error
+
+
+def _adapter_preview_payload(
+    *,
+    filename: str,
+    parsed: ParsedDocument,
+    selection,
+    compiled,
+) -> dict[str, Any]:
     records = parsed.deterministic_records
     unique_entities = {
         (mention.entity_type, mention.surface)
@@ -1175,6 +1352,7 @@ async def preview_rule(
             "adapter": compiled.adapter,
             "application_mode": compiled.application_mode,
             "applicable_file_types": compiled.applicable_file_types,
+            "rule_mode": getattr(selection, "rule_mode", RULE_MODE_NO_AGENT),
         },
         "metadata": parsed.metadata,
         "warnings": parsed.warnings,
@@ -1214,6 +1392,367 @@ async def preview_rule(
             for item in records[:20]
         ],
     }
+
+
+def _structured_preview_payload(
+    *,
+    filename: str,
+    parsed: ParsedDocument,
+    selection,
+    pack,
+) -> dict[str, Any]:
+    chunks = segment_document(parsed)
+    extractor = RuleBasedExtractor([])
+    mentions = []
+    relations = []
+    events = []
+    sample_rows: list[dict[str, Any]] = []
+    for chunk in chunks:
+        base = (
+            ExtractionBundle()
+            if pack.application_mode == "replace"
+            else extractor.extract(chunk)
+        )
+        bundle = apply_structured_rule_pack(base, chunk, pack)
+        mentions.extend(bundle.mentions)
+        relations.extend(bundle.relations)
+        events.extend(bundle.events)
+        if len(sample_rows) < 20:
+            sample_rows.append(
+                {
+                    "record_id": f"chunk-{chunk.chunk_index + 1}",
+                    "title": chunk.metadata.get("title_candidate") or filename,
+                    "location_key": None,
+                    "mentions": [
+                        {
+                            "surface": item.surface,
+                            "entity_type": item.candidate_type,
+                            "attributes": item.attributes,
+                        }
+                        for item in bundle.mentions[:30]
+                    ],
+                    "relations": [
+                        {
+                            "predicate": item.predicate_raw,
+                            "subject_key": item.subject_mention_id,
+                            "object_key": item.object_mention_id,
+                        }
+                        for item in bundle.relations[:30]
+                    ],
+                }
+            )
+    unique_entities = {
+        (item.candidate_type, item.surface)
+        for item in mentions
+    }
+    return {
+        "filename": filename,
+        "rule": {
+            "profile_id": selection.rule_profile_id,
+            "version": selection.version,
+            "checksum": selection.checksum,
+            "adapter": "document_text",
+            "application_mode": pack.application_mode,
+            "rule_mode": getattr(selection, "rule_mode", RULE_MODE_NO_AGENT),
+            "applicable_file_types": [
+                "txt",
+                "md",
+                "docx",
+                "pdf",
+                "zip",
+            ],
+        },
+        "metadata": {
+            **parsed.metadata,
+            "parser": "structured-preview-v1",
+            "chunk_count": len(chunks),
+        },
+        "warnings": parsed.warnings,
+        "counts": {
+            "records": len(chunks),
+            "mentions": len(mentions),
+            "entities": len(unique_entities),
+            "relations": len(relations),
+            "events": len(events),
+            "dedup": 0,
+            "skipped_rows": 0,
+        },
+        "samples": sample_rows,
+    }
+
+
+async def _run_rule_preview(
+    db: Session,
+    *,
+    space_id: str,
+    selection,
+    filename: str,
+    content: bytes,
+) -> dict[str, Any]:
+    if selection.rule_format == ADAPTER_RULE_FORMAT:
+        compiled = compile_adapter_rule_metadata(
+            db,
+            space_id=space_id,
+            rule_metadata={
+                "source": "user",
+                "profile_id": selection.rule_profile_id,
+                "checksum": selection.checksum,
+                "rule_format": ADAPTER_RULE_FORMAT,
+                "content": selection.content,
+                "file_name": str(selection.metadata.get("file_name") or ""),
+            },
+        )
+        if compiled is None:
+            compiled = compile_adapter_rule(selection.content)
+        parsed = await run_upload_parse(
+            parse_report_file,
+            filename,
+            content,
+            adapter_rule=compiled,
+        )
+        return _adapter_preview_payload(
+            filename=filename,
+            parsed=parsed,
+            selection=selection,
+            compiled=compiled,
+        )
+    if selection.rule_format == STRUCTURED_RULE_FORMAT:
+        pack = compile_structured_rule(selection.content)
+        if pack.checksum != selection.checksum:
+            raise ValueError("结构化规则校验值不一致，拒绝预览")
+        parsed = await run_upload_parse(parse_report_file, filename, content)
+        return _structured_preview_payload(
+            filename=filename,
+            parsed=parsed,
+            selection=selection,
+            pack=pack,
+        )
+    if selection.rule_format in {AGENT_RULE_FORMAT, "natural_language"}:
+        target_category = str(selection.metadata.get("target_category") or "")
+        if selection.rule_format == AGENT_RULE_FORMAT:
+            target_category = compile_agent_rule(selection.content).document.target_category
+        if target_category == "spreadsheet_table":
+            inspection = await run_upload_parse(inspect_file, filename, content)
+            rows = inspection.get("rows") if isinstance(inspection.get("rows"), list) else []
+            columns = (
+                inspection.get("columns")
+                if isinstance(inspection.get("columns"), list)
+                else []
+            )
+            return {
+                "filename": filename,
+                "rule": {
+                    "profile_id": selection.rule_profile_id,
+                    "version": selection.version,
+                    "checksum": selection.checksum,
+                    "adapter": "spreadsheet_table",
+                    "application_mode": "model_prompt",
+                    "rule_mode": selection.rule_mode,
+                    "applicable_file_types": ["csv", "xlsx", "xlsm", "zip"],
+                },
+                "metadata": {
+                    **dict(inspection.get("metadata") or {}),
+                    "preview_mode": "agent_rule_parse_only",
+                    "columns": columns,
+                },
+                "warnings": [
+                    *(
+                        [
+                            {
+                                "code": "inspection_warning",
+                                "message": item,
+                            }
+                            if isinstance(item, str)
+                            else item
+                            for item in (
+                                inspection.get("warnings")
+                                if isinstance(inspection.get("warnings"), list)
+                                else []
+                            )
+                        ]
+                    ),
+                    {
+                        "code": "agent_rule_preview_parse_only",
+                        "message": (
+                            "Agent 规则由模型执行；样例预览已完成文件解析，"
+                            "实际实体和关系抽取结果以 Agent 运行为准。"
+                        ),
+                    },
+                ],
+                "counts": {
+                    "records": len(rows),
+                    "mentions": 0,
+                    "entities": 0,
+                    "relations": 0,
+                    "events": 0,
+                    "dedup": 0,
+                    "skipped_rows": 0,
+                },
+                "samples": [],
+            }
+        parsed = await run_upload_parse(parse_report_file, filename, content)
+        records = parsed.deterministic_records
+        return {
+            "filename": filename,
+            "rule": {
+                "profile_id": selection.rule_profile_id,
+                "version": selection.version,
+                "checksum": selection.checksum,
+                "adapter": str(
+                    selection.metadata.get("adapter") or "document_text"
+                ),
+                "application_mode": "model_prompt",
+                "rule_mode": selection.rule_mode,
+                "applicable_file_types": list(
+                    selection.metadata.get("applicable_file_types") or []
+                ),
+            },
+            "metadata": {
+                **parsed.metadata,
+                "preview_mode": "agent_rule_parse_only",
+                "character_count": len(parsed.text),
+                "chunk_count": len(segment_document(parsed)),
+            },
+            "warnings": [
+                *parsed.warnings,
+                {
+                    "code": "agent_rule_preview_parse_only",
+                    "message": (
+                        "Agent 规则由模型执行；样例预览已完成文件解析，"
+                        "实际实体和关系抽取结果以 Agent 运行为准。"
+                    ),
+                },
+            ],
+            "counts": {
+                "records": len(records) or len(segment_document(parsed)),
+                "mentions": sum(len(item.mentions) for item in records),
+                "entities": len(
+                    {
+                        (mention.entity_type, mention.surface)
+                        for item in records
+                        for mention in item.mentions
+                    }
+                ),
+                "relations": sum(len(item.relations) for item in records),
+                "events": sum(
+                    1 for item in records if getattr(item, "create_event", True)
+                ),
+                "dedup": int(parsed.metadata.get("dedup_count") or 0),
+                "skipped_rows": int(parsed.metadata.get("skipped_row_count") or 0),
+            },
+            "samples": [],
+        }
+    if selection.rule_format == DERIVATION_RULE_FORMAT:
+        raise ValueError("动态推导规则不用于普通报文样例预览")
+    raise ValueError("该规则格式不支持样例预览")
+
+
+@router.post("/rules/preview")
+async def preview_rule(
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    rule_profile_id: Annotated[str, Form()] = "",
+    rule_mode: Annotated[str, Form()] = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    require_internal_business_actor(request)
+    if not rule_profile_id.strip():
+        raise HTTPException(status_code=400, detail="请选择要预览的规则")
+    filename = safe_upload_filename(file.filename or "", "preview")
+    try:
+        selection = resolve_rule_profile(
+            db,
+            space_id=current_space_id(request),
+            profile_id=rule_profile_id,
+            mode=normalize_rule_mode(rule_mode) if rule_mode.strip() else "",
+        )
+        content = await _read_upload(file)
+        return await _run_rule_preview(
+            db,
+            space_id=current_space_id(request),
+            selection=selection,
+            filename=filename,
+            content=content,
+        )
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.post("/rules/preview-draft")
+async def preview_rule_draft(
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    rule_content: Annotated[str, Form()],
+    rule_mode: Annotated[str, Form()] = RULE_MODE_NO_AGENT,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    require_internal_business_actor(request)
+    filename = safe_upload_filename(file.filename or "", "preview")
+    try:
+        resolved_mode = normalize_rule_mode(rule_mode)
+        content = await _read_upload(file)
+        normalized_rule = rule_content.replace("\x00", "").strip()
+        if not normalized_rule:
+            raise ValueError("规则草稿内容为空")
+        if looks_like_adapter_rule(normalized_rule):
+            compiled = compile_adapter_rule(normalized_rule)
+            selection = RuleSelection(
+                source="user",
+                rule_profile_id="",
+                version="draft",
+                checksum=compiled.checksum,
+                name=compiled.document.name,
+                content=compiled.normalized_content,
+                priority=0,
+                rule_format=ADAPTER_RULE_FORMAT,
+                metadata={
+                    **compiled.metadata,
+                    "rule_mode": resolved_mode,
+                    "file_name": filename,
+                },
+                rule_mode=resolved_mode,
+            )
+            if compiled.document.rule_mode and compiled.document.rule_mode != resolved_mode:
+                raise ValueError("规则草稿声明的模式与当前预览模式不一致")
+        elif looks_like_agent_rule(normalized_rule):
+            compile_agent_rule(normalized_rule)
+            raise ValueError("Agent 指令规则必须由 Agent/模型执行，不能做确定性样例预览")
+        else:
+            _document, canonical = parse_structured_rule_document(
+                normalized_rule,
+                file_name="draft.yaml",
+            )
+            if resolved_mode != RULE_MODE_NO_AGENT:
+                raise ValueError("结构化规则草稿只能用于无 Agent 模式")
+            pack = compile_structured_rule(canonical)
+            selection = RuleSelection(
+                source="user",
+                rule_profile_id="",
+                version="draft",
+                checksum=pack.checksum,
+                name=pack.name,
+                content=canonical,
+                priority=0,
+                rule_format=STRUCTURED_RULE_FORMAT,
+                metadata={
+                    "rule_mode": RULE_MODE_NO_AGENT,
+                    "file_name": "draft.yaml",
+                },
+                rule_mode=RULE_MODE_NO_AGENT,
+            )
+        return await _run_rule_preview(
+            db,
+            space_id=current_space_id(request),
+            selection=selection,
+            filename=filename,
+            content=content,
+        )
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise _lookup_error(error) from error
 
 
 @router.delete("/rules/{profile_id}", status_code=204)
@@ -1265,6 +1804,7 @@ async def ingest_report(
     model_id: Annotated[str, Form()] = "",
     model_name: Annotated[str, Form()] = "",
     rule_profile_id: Annotated[str, Form()] = "",
+    table_type: Annotated[str, Form()] = "",
     model_version: Annotated[str, Form()] = "rules-report-extractor-v7",
     prompt_version: Annotated[str, Form()] = "report-graph-prompt-v5",
     lexicon_version: Annotated[str, Form()] = "report-graph-lexicon-v1",
@@ -1286,81 +1826,113 @@ async def ingest_report(
         for item in available_graphs
     ):
         raise HTTPException(status_code=404, detail="目标图谱库不存在")
+    suffix = Path(filename).suffix.lower()
     try:
+        resolved_table_type = normalize_table_type(table_type)
         rule_selection = resolve_rule_profile(
             db,
             space_id=current_space_id(request),
             profile_id=rule_profile_id,
+            mode=RULE_MODE_AGENT,
         )
     except Exception as error:
         raise _lookup_error(error) from error
-    explicit_user_rule = rule_selection.source == "user"
-    confirmed_adapter_rule = (
-        rule_selection.rule_format == ADAPTER_RULE_FORMAT
-        and bool(rule_selection.metadata.get("confirmed_adapter_draft"))
+    archive_group = ""
+    member_suffixes: list[str] = []
+    if suffix == ".zip":
+        try:
+            archive = expand_homogeneous_zip(
+                filename,
+                content,
+                allowed_groups={
+                    "tabular_group",
+                    "media_group",
+                    "document_group",
+                },
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        archive_group = archive.data_type_group
+        member_suffixes = [
+            Path(member.path).suffix.lower()
+            for member in archive.members
+        ]
+    is_tabular = suffix in {".csv", ".xlsx", ".xlsm"} or (
+        suffix == ".zip" and archive_group == "tabular_group"
     )
+    if is_tabular and not resolved_table_type:
+        raise HTTPException(
+            status_code=400,
+            detail="表格文件必须由用户明确选择表格类型：射击公告或通用军事表格",
+        )
+    if not is_tabular and resolved_table_type:
+        raise HTTPException(
+            status_code=400,
+            detail="表格类型只适用于 CSV、XLSX、XLSM 或同类型表格 ZIP",
+        )
+    explicit_user_rule = rule_selection.source == "user"
+    adapter_rule_selected = (
+        explicit_user_rule and rule_selection.rule_format == ADAPTER_RULE_FORMAT
+    )
+    if not explicit_user_rule and resolved_table_type == "spreadsheet_table":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "通用军事表格没有内置列映射；请先选择通用军事表格映射规则，"
+                "或生成并确认映射草稿"
+            ),
+        )
     if (
         extraction_mode == "rules"
         and explicit_user_rule
-        and rule_selection.rule_format
-        not in {STRUCTURED_RULE_FORMAT, ADAPTER_RULE_FORMAT}
+        and rule_selection.rule_format != ADAPTER_RULE_FORMAT
     ):
         raise HTTPException(
             status_code=400,
             detail=(
                 "“仅内置规则”模式不能执行自然语言 Markdown 或动态推导规则；"
-                "请改用 Agent 抽取、结构化 JSON/YAML 或适配器规则。"
+                "请改用 Agent 抽取或适配器规则。"
             ),
         )
     if (
         extraction_mode in {"auto", "model"}
         and explicit_user_rule
-        and not confirmed_adapter_rule
+        and not adapter_rule_selected
+        and rule_selection.rule_format
+        not in {"natural_language", AGENT_RULE_FORMAT}
     ):
         raise HTTPException(
             status_code=400,
             detail=(
-                "Agent 模式不能直接执行自然语言、结构化或动态推导规则；"
-                "请先在规则面板把自然语言规则编译为适配器草稿，确认保存后再应用。"
+                "Agent 模式不能执行无 Agent 结构化规则或动态推导规则；"
+                "请选择 Agent 规则、Agent 适配器规则，或先复制发布到另一模式。"
             ),
         )
-    if extraction_mode in {"auto", "model"} and confirmed_adapter_rule:
+    if extraction_mode in {"auto", "model"} and adapter_rule_selected:
         extraction_mode = "rules"
         rule_fallback_reason = (
-            "已确认的适配器规则草稿使用确定性适配器路径执行，未调用模型抽取。"
+            "本次明确选择的 Agent 适配器规则使用确定性适配器路径执行，未调用模型抽取。"
         )
     else:
         rule_fallback_reason = ""
-    if extraction_mode == "rules" and explicit_user_rule:
-        archive_group = ""
-        member_suffixes: list[str] = []
-        if Path(filename).suffix.lower() == ".zip":
-            try:
-                archive = expand_homogeneous_zip(
-                    filename,
-                    content,
-                    allowed_groups={
-                        "tabular_group",
-                        "media_group",
-                        "document_group",
-                    },
-                )
-            except ValueError as error:
-                raise HTTPException(status_code=400, detail=str(error)) from error
-            archive_group = archive.data_type_group
-            member_suffixes = [
-                Path(member.path).suffix.lower()
-                for member in archive.members
-            ]
+    if explicit_user_rule:
         try:
             validate_rule_selection_for_input(
                 rule_selection,
                 filename=filename,
                 archive_group=archive_group,
                 member_suffixes=member_suffixes,
+                table_type=resolved_table_type,
             )
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+    try:
+        prompt_rules = rule_selection_prompt_content(rule_selection)
+    except (AgentRuleError, ValueError) as error:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Agent 规则不可执行：{error}",
+        ) from error
     options = ReportIngestOptions(
         title=title,
         graph_id=target_graph_id,
@@ -1387,10 +1959,16 @@ async def ingest_report(
         model_name=model_name,
         rule_profile_id=rule_selection.rule_profile_id,
         rule_source=rule_selection.source,
+        rule_mode=rule_selection.rule_mode,
+        table_type=resolved_table_type,
         rule_version=rule_selection.version,
         rule_checksum=rule_selection.checksum,
         rule_format=rule_selection.rule_format,
-        rule_adapter=str(rule_selection.metadata.get("adapter") or ""),
+        rule_adapter=(
+            resolved_table_type
+            if not explicit_user_rule
+            else str(rule_selection.metadata.get("adapter") or "")
+        ),
         rule_application_mode=str(
             rule_selection.metadata.get("application_mode") or ""
         ),
@@ -1427,13 +2005,13 @@ async def ingest_report(
             access_token=_request_access_token(request),
             model_id=resolved_model.model_id,
             model_name=resolved_model.model_name,
-            rules=rule_selection.content,
+            rules=prompt_rules,
         )
         reranker = OpenAICompatibleEntityReranker(
             access_token=_request_access_token(request),
             model_id=resolved_model.model_id,
             model_name=resolved_model.model_name,
-            rules=rule_selection.content,
+            rules=prompt_rules,
         )
     access_token = _request_access_token(request)
     try:
@@ -1476,6 +2054,8 @@ async def ingest_report(
             "rules": {
                 "source": rule_selection.source,
                 "profile_id": rule_selection.rule_profile_id,
+                "rule_mode": rule_selection.rule_mode,
+                "table_type": resolved_table_type,
                 "version": rule_selection.version,
             },
         }
@@ -1523,6 +2103,8 @@ async def ingest_report(
             "rules": {
                 "source": rule_selection.source,
                 "profile_id": rule_selection.rule_profile_id,
+                "rule_mode": rule_selection.rule_mode,
+                "table_type": resolved_table_type,
                 "version": rule_selection.version,
             },
         }
@@ -1557,6 +2139,8 @@ async def ingest_report(
         "rules": {
             "source": rule_selection.source,
             "profile_id": rule_selection.rule_profile_id,
+            "rule_mode": rule_selection.rule_mode,
+            "table_type": resolved_table_type,
             "version": rule_selection.version,
         },
     }
@@ -1633,15 +2217,23 @@ async def retry_run(
             db,
             space_id=current_space_id(request),
             profile_id=str(rule_metadata.get("profile_id") or ""),
+            mode=str(rule_metadata.get("rule_mode") or ""),
         )
-    except LookupError:
+    except (LookupError, ValueError) as error:
         raise HTTPException(
             status_code=409,
             detail=(
-                "原运行指定的用户规则已被删除，无法安全沿用原规则重试；"
-                "请重新选择或上传规则后发起新的抽取。"
+                "原运行指定的用户规则已被删除或模式不兼容，"
+                "无法安全沿用原规则重试；请重新选择或上传规则后发起新的抽取。"
             ),
-        )
+        ) from error
+    try:
+        prompt_rules = rule_selection_prompt_content(rule_selection)
+    except (AgentRuleError, ValueError) as error:
+        raise HTTPException(
+            status_code=409,
+            detail=f"原运行指定的 Agent 规则不可执行：{error}",
+        ) from error
     model_resolution = (run.stage_status or {}).get("model_resolution")
     fallback_reason = str(rule_metadata.get("fallback_reason") or "")
     retry_with_default_model = bool(fallback_reason) and "模型" in fallback_reason
@@ -1663,13 +2255,13 @@ async def retry_run(
             access_token=_request_access_token(request),
             model_id=selection.model_id,
             model_name=selection.model_name,
-            rules=rule_selection.content,
+            rules=prompt_rules,
         )
         reranker = OpenAICompatibleEntityReranker(
             access_token=_request_access_token(request),
             model_id=selection.model_id,
             model_name=selection.model_name,
-            rules=rule_selection.content,
+            rules=prompt_rules,
         )
     elif run.model_version and not run.model_version.startswith("rules-"):
         selection = await _resolve_model_or_error(
@@ -1680,13 +2272,13 @@ async def retry_run(
             access_token=_request_access_token(request),
             model_id=selection.model_id,
             model_name=selection.model_name,
-            rules=rule_selection.content,
+            rules=prompt_rules,
         )
         reranker = OpenAICompatibleEntityReranker(
             access_token=_request_access_token(request),
             model_id=selection.model_id,
             model_name=selection.model_name,
-            rules=rule_selection.content,
+            rules=prompt_rules,
         )
     try:
 

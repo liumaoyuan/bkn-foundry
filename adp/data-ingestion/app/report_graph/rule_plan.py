@@ -23,6 +23,7 @@ class RuleExecutionPlan:
     rule_profile_id: str = ""
     rule_checksum: str = ""
     rule_format: str = ""
+    rule_mode: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -58,6 +59,7 @@ def default_execution_plan(
     *,
     version: str,
     checksum: str,
+    rule_mode: str = "agent",
 ) -> RuleExecutionPlan:
     return RuleExecutionPlan(
         adapter="document_text",
@@ -76,6 +78,7 @@ def default_execution_plan(
         rule_version=version,
         rule_checksum=checksum,
         rule_format="default",
+        rule_mode=rule_mode,
     )
 
 
@@ -85,6 +88,7 @@ def structured_execution_plan(
     version: str,
     profile_id: str,
     checksum: str,
+    rule_mode: str = "no_agent",
 ) -> RuleExecutionPlan:
     return RuleExecutionPlan(
         adapter="document_text",
@@ -110,6 +114,7 @@ def structured_execution_plan(
         rule_profile_id=profile_id,
         rule_checksum=checksum,
         rule_format="structured-v1",
+        rule_mode=rule_mode,
     )
 
 
@@ -119,6 +124,7 @@ def adapter_execution_plan(
     version: str,
     profile_id: str,
     checksum: str,
+    rule_mode: str = "no_agent",
 ) -> RuleExecutionPlan:
     document = compiled.document
     adapter = compiled.adapter
@@ -216,6 +222,7 @@ def adapter_execution_plan(
         rule_profile_id=profile_id,
         rule_checksum=checksum,
         rule_format="adapter-v1",
+        rule_mode=rule_mode,
     )
 
 
@@ -225,6 +232,7 @@ def derivation_execution_plan(
     profile_id: str,
     checksum: str,
     enabled: bool,
+    rule_mode: str = "no_agent",
 ) -> RuleExecutionPlan:
     return RuleExecutionPlan(
         adapter="derivation",
@@ -252,6 +260,7 @@ def derivation_execution_plan(
         rule_profile_id=profile_id,
         rule_checksum=checksum,
         rule_format="derivation-v1",
+        rule_mode=rule_mode,
     )
 
 
@@ -260,6 +269,7 @@ def natural_language_execution_plan(
     version: str,
     profile_id: str,
     checksum: str,
+    rule_mode: str = "agent",
 ) -> RuleExecutionPlan:
     return RuleExecutionPlan(
         adapter="document_text",
@@ -279,4 +289,5 @@ def natural_language_execution_plan(
         rule_profile_id=profile_id,
         rule_checksum=checksum,
         rule_format="natural_language",
+        rule_mode=rule_mode,
     )

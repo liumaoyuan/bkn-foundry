@@ -15,7 +15,7 @@ from .report_graph.models import (
     Report,
     ReportGraphCollection,
 )
-from .report_graph.rules import resolve_no_agent_rule_profile
+from .report_graph.rules import RULE_MODE_NO_AGENT, resolve_no_agent_rule_profile
 from .report_graph.schemas import ReportIngestOptions
 from .report_graph.security import Viewer, can_review_report
 from .report_graph.service import create_report_run
@@ -51,6 +51,7 @@ async def create_no_agent_report_run(
     batch_size: int,
     rule_profile_id: str = "",
     rule_selection=None,
+    table_type: str = "",
     target_report_id: str = "",
 ):
     if rule_selection is None:
@@ -58,6 +59,7 @@ async def create_no_agent_report_run(
             db,
             space_id=space_id,
             profile_id=rule_profile_id,
+            table_type=table_type,
         )
     options = ReportIngestOptions(
         title=Path(filename).stem,
@@ -66,6 +68,8 @@ async def create_no_agent_report_run(
         extraction_mode="rules",
         rule_profile_id=rule_selection.rule_profile_id,
         rule_source=rule_selection.source,
+        rule_mode=RULE_MODE_NO_AGENT,
+        table_type=table_type,
         rule_version=rule_selection.version,
         rule_checksum=rule_selection.checksum,
         rule_format=rule_selection.rule_format,

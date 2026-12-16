@@ -714,6 +714,7 @@ def _run_report_graph_pipeline(
             model_version="rules-report-extractor-v7",
             rule_profile_id=rule_selection.rule_profile_id,
             rule_source=rule_selection.source,
+            rule_mode=rule_selection.rule_mode,
             rule_version=rule_selection.version,
             rule_checksum=rule_selection.checksum,
             rule_format=rule_selection.rule_format,

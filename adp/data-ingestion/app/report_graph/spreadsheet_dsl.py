@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 import math
 import re
 import unicodedata
@@ -55,6 +56,19 @@ def normalize_header(value: Any) -> str:
 
     normalized = unicodedata.normalize("NFKC", str(value or ""))
     return re.sub(r"[\s_\-—–.·/\\]+", "", normalized).casefold()
+
+
+def header_fingerprint(headers: list[str]) -> str:
+    """Return a stable fingerprint for a table header set."""
+
+    normalized = sorted(
+        {
+            normalize_header(value)
+            for value in headers
+            if str(value or "").strip()
+        }
+    )
+    return sha256("\n".join(normalized).encode("utf-8")).hexdigest()
 
 
 def _unescape_template(value: str) -> str:

@@ -11,6 +11,7 @@ from pathlib import Path
 import threading
 from typing import Any, Callable
 
+from .report_graph.spreadsheet_dsl import header_fingerprint
 from .document_extraction import extract_document_content
 from .config import MAX_TABULAR_ROWS
 from .media_inspection import image_metadata, video_metadata
@@ -185,6 +186,7 @@ def _parse_csv(
             "row_count": len(parsed_rows),
             "row_limit": MAX_TABULAR_ROWS,
             "column_count": len(parsed["columns"]),
+            "header_fingerprint": header_fingerprint(parsed["columns"]),
             "header_mode": parsed["header_mode"],
             "header_row": parsed["header_row"],
             "data_start_row": parsed["data_start_row"],
@@ -237,6 +239,7 @@ def inspect_csv(
         "row_count": row_count,
         "row_limit": MAX_TABULAR_ROWS,
         "column_count": len(parsed["columns"]),
+        "header_fingerprint": header_fingerprint(parsed["columns"]),
         "header_mode": parsed["header_mode"],
         "header_row": parsed["header_row"],
         "data_start_row": parsed["data_start_row"],
@@ -359,6 +362,7 @@ def inspect_excel(
             "row_count": row_count,
             "row_limit": MAX_TABULAR_ROWS,
             "column_count": len(columns),
+            "header_fingerprint": header_fingerprint(columns),
             "header_mode": parsed["header_mode"],
             "header_row": parsed["header_row"],
             "data_start_row": parsed["data_start_row"],
@@ -405,6 +409,7 @@ def inspect_excel(
         "sheet_count": len(sheet_previews),
         "sheet_names": [sheet["name"] for sheet in sheet_previews],
         "active_sheet": active_preview["name"],
+        "header_fingerprint": active_preview["metadata"]["header_fingerprint"],
         "total_row_count": total_rows,
         "row_limit": MAX_TABULAR_ROWS,
     }

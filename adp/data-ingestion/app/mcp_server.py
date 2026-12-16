@@ -924,8 +924,13 @@ def report_graph_capabilities() -> dict[str, Any]:
 
 @mcp.tool()
 def report_graph_rules() -> dict[str, Any]:
-    """读取平台默认方案和用户规则版本，供本次抽取明确选择。"""
-    return _request("GET", "/api/report-graph/rules", timeout=20)
+    """读取 Agent 模式的默认方案和 Agent 用户规则版本，供本次抽取明确选择。"""
+    return _request(
+        "GET",
+        "/api/report-graph/rules",
+        params={"mode": "agent"},
+        timeout=20,
+    )
 
 
 @mcp.tool()
@@ -933,10 +938,18 @@ def upload_report_rule_file(
     file_path: str,
     name: str = "",
 ) -> dict[str, Any]:
-    """保存用户规则文件；上传不会自动应用，抽取时需显式传 rule_profile_id。"""
+    """保存 Agent 模式用户规则；上传不会自动应用，抽取时需显式传 rule_profile_id。"""
     path = _allowed_path(file_path)
-    if path.suffix.lower() not in {".txt", ".md", ".docx", ".pdf"}:
-        raise ValueError("抽取规则只接受 TXT、MD、DOCX 或 PDF")
+    if path.suffix.lower() not in {
+        ".txt",
+        ".md",
+        ".docx",
+        ".pdf",
+        ".yaml",
+        ".yml",
+        ".json",
+    }:
+        raise ValueError("Agent 抽取规则只接受 TXT、MD、DOCX、PDF、YAML 或 JSON")
     return _request(
         "POST",
         "/api/report-graph/rules",
@@ -949,6 +962,7 @@ def upload_report_rule_file(
         },
         data={
             "name": name,
+            "rule_mode": "agent",
         },
         timeout=120,
     )
@@ -1005,12 +1019,15 @@ def ingest_report_file(
     model_id: str = "",
     model_name: str = "",
     rule_profile_id: str = "",
+    table_type: str = "",
     wait: bool = False,
 ) -> dict[str, Any]:
     """
     把允许目录中的普通报文、射击公告 CSV/Excel/ZIP 或带标注图片提交到
     report_graph_standard。
     目标图谱库由用户在页面确认，并通过当前 Agent 会话内部传递。
+    表格文件（CSV/XLSX/XLSM 或表格 ZIP）必须传用户明确选择的 table_type：
+    shooting_bulletin 或 spreadsheet_table；不得自动判断，也不得缺省走射击公告。
     extraction_mode=auto 时使用本次明确选择的规则；未选择时使用平台默认规则和平台默认 LLM，
     未指定用户规则时，模型不可用或失败可回退到内置规则；
     指定用户规则时不得回退，必须返回失败；extraction_mode=model 时强制使用模型。
@@ -1064,6 +1081,7 @@ def ingest_report_file(
             "model_id": model_id,
             "model_name": model_name,
             "rule_profile_id": rule_profile_id,
+            "table_type": table_type,
             "wait": str(wait).lower(),
         },
         timeout=900 if wait else 120,

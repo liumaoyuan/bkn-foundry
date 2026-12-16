@@ -40,6 +40,8 @@ from .report_graph.security import (
     visible_report_ids,
 )
 from .report_graph.rules import (
+    RULE_MODE_NO_AGENT,
+    normalize_table_type,
     resolve_no_agent_rule_profile,
     validate_rule_selection_for_input,
 )
@@ -138,6 +140,7 @@ async def create_report_extraction_batch(
     files: Annotated[list[UploadFile], File()],
     graph_id: Annotated[str, Form()],
     rule_profile_id: Annotated[str, Form()] = "",
+    table_type: Annotated[str, Form()] = "",
     target_report_id: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -156,6 +159,20 @@ async def create_report_extraction_batch(
         )
     space_id = current_space_id(request)
     try:
+        resolved_table_type = normalize_table_type(table_type)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    direct_table_files = [
+        upload.filename or ""
+        for upload in files
+        if Path(upload.filename or "").suffix.lower() in {".csv", ".xlsx", ".xlsm"}
+    ]
+    if direct_table_files and not resolved_table_type:
+        raise HTTPException(
+            status_code=400,
+            detail="表格文件必须由用户明确选择表格类型：射击公告或通用军事表格",
+        )
+    try:
         validate_graph_id(db, space_id=space_id, graph_id=graph_id)
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
@@ -164,6 +181,7 @@ async def create_report_extraction_batch(
             db,
             space_id=space_id,
             profile_id=rule_profile_id,
+            table_type=resolved_table_type,
         )
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
@@ -197,6 +215,11 @@ async def create_report_extraction_batch(
             content = await _read_upload(upload)
             archive_group = ""
             member_suffixes: list[str] = []
+            item_table_type = (
+                resolved_table_type
+                if Path(filename).suffix.lower() in {".csv", ".xlsx", ".xlsm"}
+                else ""
+            )
             if Path(filename).suffix.lower() == ".zip":
                 archive = expand_homogeneous_zip(
                     filename,
@@ -216,11 +239,19 @@ async def create_report_extraction_batch(
                     Path(member.path).suffix.lower()
                     for member in archive.members
                 ]
+                if archive_group == "tabular_group":
+                    if not resolved_table_type:
+                        raise ValueError(
+                            "表格 ZIP 必须由用户明确选择表格类型："
+                            "射击公告或通用军事表格"
+                        )
+                    item_table_type = resolved_table_type
             validate_rule_selection_for_input(
                 rule_selection,
                 filename=filename,
                 archive_group=archive_group,
                 member_suffixes=member_suffixes,
+                table_type=item_table_type,
             )
             created = await create_no_agent_report_run(
                 db,
@@ -234,6 +265,7 @@ async def create_report_extraction_batch(
                 batch_size=len(files),
                 rule_profile_id=rule_selection.rule_profile_id,
                 rule_selection=rule_selection,
+                table_type=item_table_type,
                 target_report_id=target_report_id,
             )
             if not created.reused:
@@ -309,6 +341,8 @@ async def create_report_extraction_batch(
         "rule": {
             "source": rule_selection.source,
             "profile_id": rule_selection.rule_profile_id,
+            "rule_mode": RULE_MODE_NO_AGENT,
+            "table_type": resolved_table_type,
             "version": rule_selection.version,
             "checksum": rule_selection.checksum,
             "rule_format": rule_selection.rule_format,
