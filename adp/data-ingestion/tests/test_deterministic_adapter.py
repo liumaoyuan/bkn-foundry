@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 import unittest
 from datetime import date, time
 from unittest.mock import patch
@@ -1049,7 +1050,7 @@ def _test_png_bytes() -> bytes:
     return buffer.getvalue()
 
 
-def test_annotated_image_primary_ocr_skips_full_fallback_when_hulls_found() -> None:
+def test_annotated_image_adaptive_ocr_skips_full_sweep_when_hulls_complete() -> None:
     lines = [
         {
             "text": hull,
@@ -1069,11 +1070,11 @@ def test_annotated_image_primary_ocr_skips_full_fallback_when_hulls_found() -> N
         ),
         patch(
             "pytesseract.image_to_data",
-            side_effect=AssertionError("Tesseract fallback should not run"),
+            side_effect=AssertionError("Tesseract full sweep should not run"),
         ),
         patch(
             "pytesseract.image_to_string",
-            side_effect=AssertionError("Tesseract refinement should not run"),
+            side_effect=AssertionError("Tesseract full sweep should not run"),
         ),
     ):
         parsed = parse_annotated_image("annotated.png", _test_png_bytes())
@@ -1110,7 +1111,7 @@ def test_annotated_image_runs_fallback_when_only_one_hull_is_seen() -> None:
     assert image_to_data.called
 
 
-def test_annotated_image_no_data_text_does_not_trigger_tesseract_sweep() -> None:
+def test_annotated_image_no_data_text_skips_full_fallback() -> None:
     lines = [
         {
             "text": text,
@@ -1137,7 +1138,11 @@ def test_annotated_image_no_data_text_does_not_trigger_tesseract_sweep() -> None
         ),
         patch(
             "pytesseract.image_to_data",
-            side_effect=AssertionError("No-data text frame should stay fast"),
+            side_effect=AssertionError("No-data frame should stay on primary OCR"),
+        ),
+        patch(
+            "pytesseract.image_to_string",
+            side_effect=AssertionError("No-data frame should stay on primary OCR"),
         ),
     ):
         parsed = parse_annotated_image("no-data.png", _test_png_bytes())
@@ -1218,6 +1223,55 @@ def test_shooting_bulletin_geometry_order_and_jitter_keep_same_location() -> Non
     assert len(records) == 2
     assert len({item.attributes["location_identity"] for item in records}) == 1
     assert len({item.mentions[-1].surface for item in records}) == 1
+
+
+def test_shooting_bulletin_coordinate_only_region_uses_source_filename_label() -> None:
+    content = (
+        "Announce,Unit,Date,Start,End,Coords,Height\n"
+        '实弹射击,海军司令部,2026-12-01,000000,060000,'
+        '"[[119.2,22.8],[119.3,22.8],[119.3,22.7],[119.2,22.8]]",25000呎\n'
+        '实弹射击,海军司令部,2026-12-02,000000,060000,'
+        '"[[119.2,22.8],[119.3,22.8],[119.3,22.7],[119.2,22.80026]]",25000呎\n'
+    ).encode("utf-8")
+    parsed = parse_report_file(
+        "9597931290994dd4-2020-11-26_20896_海军109年12月份R-27靶区公告.csv",
+        content,
+    )
+    records = parsed.deterministic_records
+    assert len(records) == 2
+    assert len({item.attributes["location_identity"] for item in records}) == 1
+    chunks = segment_document(parsed)
+    bundle = build_deterministic_bundle(chunks[0], records)
+    surfaces = {
+        item.surface
+        for item in bundle.mentions
+        if item.candidate_type == "Location"
+    }
+    assert surfaces == {"R-27靶区"}
+    assert not any(item.get("code") == "area_name_missing" for item in parsed.warnings)
+
+
+def test_shooting_bulletin_unnamed_coordinates_use_traceable_coordinate_label() -> None:
+    content = (
+        "Announce,Unit,Date,Start,End,Coords,Height\n"
+        '实弹射击,海军司令部,2026-12-01,000000,060000,'
+        '"[[119.2,22.8],[119.3,22.8],[119.3,22.7],[119.2,22.7]]",25000呎\n'
+    ).encode("utf-8")
+    parsed = parse_report_file("unlabelled-bulletin.csv", content)
+    records = parsed.deterministic_records
+    assert len(records) == 1
+    chunks = segment_document(parsed)
+    bundle = build_deterministic_bundle(chunks[0], records)
+    surfaces = {
+        item.surface
+        for item in bundle.mentions
+        if item.candidate_type == "Location"
+    }
+    assert len(surfaces) == 1
+    surface = next(iter(surfaces))
+    assert surface.startswith("未命名限制区(")
+    assert not re.fullmatch(r"区域-[0-9a-f]+限制区", surface)
+    assert any(item.get("code") == "area_name_missing" for item in parsed.warnings)
 
 
 def test_shooting_bulletin_point_and_polygon_same_center_merge() -> None:

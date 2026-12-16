@@ -696,9 +696,74 @@ GEOMETRY_MATCH_TOLERANCE = max(
 )
 
 
+def _clean_polygon_points(
+    points: Iterable[Iterable[float]],
+    *,
+    tolerance: float = GEOMETRY_MATCH_TOLERANCE,
+) -> list[list[float]]:
+    cleaned: list[list[float]] = []
+    for raw_point in points:
+        point_pair = list(raw_point)
+        if len(point_pair) < 2:
+            continue
+        point = [round(float(point_pair[0]), 6), round(float(point_pair[1]), 6)]
+        if cleaned and math.hypot(
+            point[0] - cleaned[-1][0],
+            point[1] - cleaned[-1][1],
+        ) <= tolerance:
+            continue
+        cleaned.append(point)
+    while (
+        len(cleaned) > 1
+        and math.hypot(
+            cleaned[-1][0] - cleaned[0][0],
+            cleaned[-1][1] - cleaned[0][1],
+        )
+        <= tolerance
+    ):
+        cleaned.pop()
+    return cleaned
+
+
+def _polygon_centroid(points: list[list[float]]) -> tuple[float, float] | None:
+    if len(points) < 3:
+        return None
+    twice_area = 0.0
+    weighted_x = 0.0
+    weighted_y = 0.0
+    for index, point in enumerate(points):
+        next_point = points[(index + 1) % len(points)]
+        cross = point[0] * next_point[1] - next_point[0] * point[1]
+        twice_area += cross
+        weighted_x += (point[0] + next_point[0]) * cross
+        weighted_y += (point[1] + next_point[1]) * cross
+    if abs(twice_area) <= 1e-15:
+        return (
+            sum(point[0] for point in points) / len(points),
+            sum(point[1] for point in points) / len(points),
+        )
+    return (
+        round(weighted_x / (3 * twice_area), 6),
+        round(weighted_y / (3 * twice_area), 6),
+    )
+
+
+def _polygon_ring(geometry: dict[str, Any] | None) -> list[list[float]]:
+    if not geometry:
+        return []
+    coordinates = geometry.get("coordinates") or []
+    if (
+        geometry.get("geometry_type") == "Polygon"
+        and coordinates
+        and isinstance(coordinates[0], list)
+    ):
+        return _clean_polygon_points(coordinates[0])
+    return []
+
+
 def _canonical_polygon_points(points: list[list[float]]) -> list[list[float]]:
     rounded: list[list[float]] = []
-    for lon, lat in points:
+    for lon, lat in _clean_polygon_points(points):
         point = [
             round(float(lon), GEOMETRY_IDENTITY_DECIMALS),
             round(float(lat), GEOMETRY_IDENTITY_DECIMALS),
@@ -731,6 +796,10 @@ def _geometry_identity(geometry_type: str, coordinates: Any) -> str:
 def _geometry_center(geometry: dict[str, Any] | None) -> tuple[float, float] | None:
     if not geometry:
         return None
+    if geometry.get("geometry_type") == "Polygon":
+        polygon_centroid = _polygon_centroid(_polygon_ring(geometry))
+        if polygon_centroid is not None:
+            return polygon_centroid
     centroid = geometry.get("centroid")
     if isinstance(centroid, list) and len(centroid) >= 2:
         try:
@@ -750,8 +819,7 @@ def _geometry_center(geometry: dict[str, Any] | None) -> tuple[float, float] | N
 def _geometry_area(geometry: dict[str, Any] | None) -> float:
     if not geometry or geometry.get("geometry_type") != "Polygon":
         return 0.0
-    rings = geometry.get("coordinates") or []
-    ring = rings[0] if rings and isinstance(rings[0], list) else []
+    ring = _polygon_ring(geometry)
     if len(ring) < 3:
         return 0.0
     area = 0.0
@@ -805,8 +873,7 @@ def _geometry_match_tier(
         point = left if left_type == "Point" else right
         polygon = right if left_type == "Point" else left
         coordinates = point.get("coordinates") or []
-        rings = polygon.get("coordinates") or []
-        ring = rings[0] if rings and isinstance(rings[0], list) else []
+        ring = _polygon_ring(polygon)
         if len(coordinates) >= 2 and _point_in_polygon(
             float(coordinates[0]),
             float(coordinates[1]),
@@ -857,8 +924,7 @@ def _geometry_matches(
 
 def _geometry(value: str, central: str) -> dict[str, Any] | None:
     points = _round_geometry(_coordinate_pairs(value))
-    if len(points) >= 3 and points[0] != points[-1]:
-        points.append(points[0])
+    points = _clean_polygon_points(points)
     if len(points) < 3:
         center_points = _round_geometry(_coordinate_pairs(central))
         if not center_points:
@@ -879,18 +945,15 @@ def _geometry(value: str, central: str) -> dict[str, Any] | None:
             "geometry_hash": identity,
             "location_identity": identity,
         }
+    ring = [*points, points[0]]
     xs = [item[0] for item in points]
     ys = [item[1] for item in points]
-    source_points = points[:-1] if points[0] == points[-1] else points
-    centroid = [
-        round(sum(item[0] for item in source_points) / len(source_points), 6),
-        round(sum(item[1] for item in source_points) / len(source_points), 6),
-    ]
-    canonical_points = _canonical_polygon_points(source_points)
+    centroid = list(_polygon_centroid(points) or (points[0][0], points[0][1]))
+    canonical_points = _canonical_polygon_points(points)
     geometry_hash = _geometry_identity("Polygon", canonical_points or points)
     return {
         "geometry_type": "Polygon",
-        "coordinates": [points],
+        "coordinates": [ring],
         "centroid": centroid,
         "bbox": [
             round(min(xs), 6),
@@ -1077,6 +1140,56 @@ def _normalized_area_name(raw_area: str) -> str:
     return re.sub(r"[\s,，;；:：、\-—_/\\]+", "", normalized)
 
 
+_SOURCE_AREA_LABEL_PATTERN = re.compile(
+    r"(?<![A-Z0-9])([A-Z]{1,4}[-－]?\d{1,5}(?:[-－]\d{1,5})?\s*(?:靶区|限制区|区域))",
+    re.IGNORECASE,
+)
+_GENERIC_SOURCE_AREA_LABEL_PATTERN = re.compile(
+    r"([\u4e00-\u9fff]{2,12}(?:靶区|限制区|区域))",
+)
+
+
+def _source_area_name(source: str) -> str:
+    raw = _clean(source).split("#", 1)[0]
+    if not raw:
+        return ""
+    stem = Path(raw.replace("\\", "/")).stem
+    text = unicodedata.normalize("NFKC", stem)
+    for pattern in (
+        _SOURCE_AREA_LABEL_PATTERN,
+        _GENERIC_SOURCE_AREA_LABEL_PATTERN,
+    ):
+        matches = pattern.findall(text)
+        if matches:
+            return _clean(matches[-1])
+    return ""
+
+
+def _finish_area_label(value: str) -> str:
+    base = _clean(value)
+    if not base:
+        return ""
+    if base.endswith(("限制区", "靶区", "区域")):
+        return base
+    return f"{base}限制区"
+
+
+def _coordinate_area_label(geometry: dict[str, Any] | None) -> str:
+    center = _geometry_center(geometry)
+    if center is None:
+        return "未命名限制区"
+    return f"未命名限制区({center[0]:.4f},{center[1]:.4f})"
+
+
+def _unique_location_label(label: str, used_labels: set[str]) -> str:
+    if label not in used_labels:
+        return label
+    index = 2
+    while f"{label} ({index})" in used_labels:
+        index += 1
+    return f"{label} ({index})"
+
+
 def _adapter_rule_document(adapter_rule: Any, expected_adapter: str) -> Any:
     if adapter_rule is None:
         return None
@@ -1107,16 +1220,26 @@ def _shooting_alias_map(adapter_rule: Any) -> dict[str, set[str]]:
 class _LocationGroup:
     identity: str
     name: str
+    name_source: str
     geometry: dict[str, Any] | None
     normalized_name: str
 
 
-def _location_label(item: dict[str, Any], identity: str, normalized_name: str) -> str:
+def _location_label(
+    item: dict[str, Any],
+    geometry: dict[str, Any] | None,
+    normalized_name: str,
+) -> tuple[str, str]:
     if normalized_name:
-        base = _clean(item.get("raw_area")) or f"区域-{identity[:6]}"
-    else:
-        base = item.get("announce_no") or f"区域-{identity[:6]}"
-    return base if base.endswith("限制区") else f"{base}限制区"
+        return _finish_area_label(str(item.get("raw_area") or "")), "source_area"
+    if _clean(str(item.get("announce_no") or "")):
+        return _finish_area_label(str(item.get("announce_no") or "")), "announce_no"
+    source_label = _source_area_name(str(item.get("file") or ""))
+    if source_label:
+        return source_label, "source_file"
+    if geometry:
+        return _coordinate_area_label(geometry), "coordinates"
+    return "", ""
 
 
 def _resolve_shooting_locations(
@@ -1134,7 +1257,7 @@ def _resolve_shooting_locations(
     identity_index: dict[str, _LocationGroup] = {}
     name_index: dict[str, _LocationGroup] = {}
     geometry_groups: list[_LocationGroup] = []
-    used_labels: dict[str, str] = {}
+    used_labels: set[str] = set()
 
     ordered_items = sorted(
         items,
@@ -1229,6 +1352,7 @@ def _resolve_shooting_locations(
                 geometry_groups.append(matched)
             item["location_identity"] = matched.identity
             item["location_name"] = matched.name
+            item["location_name_source"] = matched.name_source
             continue
 
         if geometry:
@@ -1236,13 +1360,24 @@ def _resolve_shooting_locations(
                 geometry.get("location_identity")
                 or geometry.get("geometry_hash")
             )
-            name = _location_label(item, identity, normalized_name)
-            if name in used_labels and used_labels[name] != identity:
-                name = f"{name}-{identity[:6]}"
-            used_labels[name] = identity
+            name, name_source = _location_label(item, geometry, normalized_name)
+            name = _unique_location_label(name, used_labels)
+            used_labels.add(name)
+            if name_source == "coordinates":
+                warnings.append(
+                    {
+                        "code": "area_name_missing",
+                        "file": item.get("file"),
+                        "row": item.get("row"),
+                        "message": (
+                            f"原表未提供区域名称，已按坐标生成可追溯标签“{name}”。"
+                        ),
+                    }
+                )
             group = _LocationGroup(
                 identity=identity,
                 name=name,
+                name_source=name_source,
                 geometry=geometry,
                 normalized_name=normalized_name,
             )
@@ -1250,13 +1385,13 @@ def _resolve_shooting_locations(
             geometry_groups.append(group)
         elif normalized_name:
             identity = f"name-{sha256(normalized_name.encode('utf-8')).hexdigest()[:12]}"
-            name = _location_label(item, identity, normalized_name)
-            if name in used_labels and used_labels[name] != identity:
-                name = f"{name}-{identity[:6]}"
-            used_labels[name] = identity
+            name, name_source = _location_label(item, geometry, normalized_name)
+            name = _unique_location_label(name, used_labels)
+            used_labels.add(name)
             group = _LocationGroup(
                 identity=identity,
                 name=name,
+                name_source=name_source,
                 geometry=None,
                 normalized_name=normalized_name,
             )
@@ -1278,6 +1413,7 @@ def _resolve_shooting_locations(
         groups.append(group)
         item["location_identity"] = group.identity
         item["location_name"] = group.name
+        item["location_name_source"] = name_source
 
 
 def parse_shooting_bulletin_entries(
@@ -1654,6 +1790,7 @@ def parse_shooting_bulletin_entries(
                 "geometry_tolerance",
                 geometry_tolerance,
             ),
+            "location_name_source": item.get("location_name_source", ""),
             **geometry,
             "location_identity": item.get("location_identity", ""),
             "field_evidence": {
@@ -3274,7 +3411,6 @@ def parse_annotated_image(
     filename: str,
     content: bytes,
     *,
-    force_fallback: bool = False,
     adapter_rule: Any = None,
 ) -> DeterministicParseResult:
     try:
@@ -3508,7 +3644,7 @@ def parse_annotated_image(
             }
         )
 
-    def run_tesseract_views() -> None:
+    def run_tesseract_views(*, include_hull_labels: bool = True) -> None:
         nonlocal ocr_view_count
         if pytesseract is None or not tesseract_available:
             if not any(
@@ -3526,7 +3662,8 @@ def parse_annotated_image(
             return
         ocr_lines.extend(read_ocr_lines(image))
         ocr_view_count += 1
-        ocr_lines.extend(read_hull_label_lines())
+        if include_hull_labels:
+            ocr_lines.extend(read_hull_label_lines())
         for _, variant in ocr_variants[2:]:
             ocr_lines.extend(
                 read_ocr_lines(
@@ -3618,51 +3755,69 @@ def parse_annotated_image(
         rapidocr_failed = True
         add_rapidocr_warning(error)
 
-    primary_lines = _consolidate_ocr_lines(
-        ocr_lines,
-        duplicate_distance_px=duplicate_text_distance_px,
-    )
-    primary_hull_candidates = {
-        candidate
-        for item in primary_lines
-        for candidate in _hull_candidates_from_ocr(
-            _clean(item.get("text")),
-            hull_patterns,
-        )
-    }
-    strong_text_count = sum(
-        1
-        for item in primary_lines
-        if len(_clean(item.get("text"))) >= 2
-        and float(item.get("score") or 0) >= 0.78
-    )
     partial_hull_pattern = re.compile(
         r"\b[A-Z]{1,3}\s*[-_.]?\s*\d{1,4}\b",
         re.IGNORECASE,
     )
-    partial_hull_hint = any(
-        partial_hull_pattern.search(_clean(item.get("text")))
-        and not _hull_candidates_from_ocr(
-            _clean(item.get("text")),
-            hull_patterns,
+
+    def primary_quality() -> tuple[set[str], int, bool]:
+        consolidated = _consolidate_ocr_lines(
+            ocr_lines,
+            duplicate_distance_px=duplicate_text_distance_px,
         )
-        for item in primary_lines
+        candidates = {
+            candidate
+            for item in consolidated
+            for candidate in _hull_candidates_from_ocr(
+                _clean(item.get("text")),
+                hull_patterns,
+            )
+        }
+        strong_text = sum(
+            1
+            for item in consolidated
+            if len(_clean(item.get("text"))) >= 2
+            and float(item.get("score") or 0) >= 0.78
+        )
+        partial_hint = any(
+            partial_hull_pattern.search(_clean(item.get("text")))
+            and not _hull_candidates_from_ocr(
+                _clean(item.get("text")),
+                hull_patterns,
+            )
+            for item in consolidated
+        )
+        return candidates, strong_text, partial_hint
+
+    primary_hull_candidates, strong_text_count, partial_hull_hint = primary_quality()
+    # A cheap plaque-focused Tesseract pass supplements the tiled RapidOCR
+    # primary view without running the full multi-variant sweep.
+    plaque_lines = read_hull_label_lines()
+    if plaque_lines:
+        ocr_lines.extend(plaque_lines)
+        primary_hull_candidates, strong_text_count, partial_hull_hint = primary_quality()
+    complete_hull_count = sum(
+        1
+        for hull in primary_hull_candidates
+        if len(hull.partition("-")[2]) >= 4
     )
-    # Fall back to the full OCR sweep only when the primary pass failed, found
-    # no reliable hull labels, and the image does not already contain plenty
-    # of clear text (for example a "no data" frame).
-    fallback_used = bool(
-        force_fallback
-        or rapidocr_failed
-        or partial_hull_hint
-        or (
-            len(primary_hull_candidates) < 3
-            and (
-                primary_hull_candidates
-                or strong_text_count < 4
+    no_data_frame = any(
+        marker in _clean(str(item.get("text") or ""))
+        for item in ocr_lines
+        for marker in ("无数据", "云层遮挡", "有效影像不足")
+    )
+    primary_sufficient = (
+        not partial_hull_hint
+        and (
+            complete_hull_count >= 3
+            or (
+                no_data_frame
+                and not primary_hull_candidates
+                and strong_text_count >= 4
             )
         )
     )
+    fallback_used = bool(rapidocr_failed or not primary_sufficient)
     if fallback_used:
         if not rapidocr_failed:
             try:
@@ -3672,7 +3827,7 @@ def parse_annotated_image(
             except Exception as error:  # noqa: BLE001
                 rapidocr_failed = True
                 add_rapidocr_warning(error)
-        run_tesseract_views()
+        run_tesseract_views(include_hull_labels=False)
 
     ocr_lines = _consolidate_ocr_lines(
         ocr_lines,
