@@ -279,6 +279,7 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 			resources.GET("/:id/schema", r.GetResourceSchemaForDependency)
 			resources.GET("/:id", r.GetResourcesByIn) // The ID is the resource ID, and multiple resource ids are separated by commas
 			resources.PUT("/:id", r.verifyJsonContentType(), r.UpdateResourceByIn)
+			resources.POST("/:id/object-sync", r.verifyJsonContentType(), r.SyncObjectTableByIn)
 			resources.DELETE("/:id", r.DeleteResourcesByIn) // The ID is the resource ID, and multiple resource ids are separated by commas
 			resources.POST("/:id/enable", r.EnableResourceByIn)
 			resources.POST("/:id/disable", r.DisableResourceByIn)

@@ -572,3 +572,22 @@ func readResourceDiscoverStrategy(c *gin.Context) (string, error) {
 	}
 	return request.Strategy, nil
 }
+
+// SyncObjectTableByIn accepts a constrained change set from the object service.
+func (r *restHandler) SyncObjectTableByIn(c *gin.Context) {
+	ctx, span := oteltrace.StartServerSpan(c)
+	defer span.End()
+	caller := visitor.GenerateVisitor(c)
+	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)})
+	var change interfaces.ObjectTableSync
+	if err := common.BindPreciseJSON(c.Request.Body, &change); err != nil || change.Version <= 0 || caller.ID == "" {
+		rest.ReplyError(c, rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody))
+		return
+	}
+	req := &interfaces.ResourceRequest{ID: c.Param("id"), ExpectedUpdateTime: change.Version, ObjectSync: &change}
+	if err := r.rs.Update(ctx, req); err != nil {
+		rest.ReplyError(c, httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InternalError))
+		return
+	}
+	rest.ReplyOK(c, http.StatusOK, gin.H{"id": req.ID})
+}

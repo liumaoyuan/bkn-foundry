@@ -214,6 +214,19 @@ func (rs *resourceService) Create(ctx context.Context, req *interfaces.ResourceR
 		return nil, err
 	}
 
+	// Never accept ownership markers from generic source metadata.
+	delete(req.SourceMetadata, ownerNetwork)
+	delete(req.SourceMetadata, ownerObject)
+	if owner := req.ObjectOwner; owner != nil {
+		if !req.AutoCreateTable || owner.Network == "" || owner.Object == "" || req.ID != "" {
+			return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody)
+		}
+		if req.SourceMetadata == nil {
+			req.SourceMetadata = map[string]any{}
+		}
+		req.SourceMetadata[ownerNetwork] = owner.Network
+		req.SourceMetadata[ownerObject] = owner.Object
+	}
 	var tableRef *physicalTableRef
 	if req.AutoCreateTable {
 		tableRef = &physicalTableRef{
@@ -744,6 +757,13 @@ func (rs *resourceService) Update(ctx context.Context, req *interfaces.ResourceR
 		return rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).
 			WithErrorDetails("resource built_in is immutable")
 	}
+	var additions []*interfaces.Property
+	if req.ObjectSync != nil {
+		additions, err = rs.prepareObjectSync(ctx, resource, req)
+		if err != nil {
+			return err
+		}
+	}
 	if req.Enabled != resource.Enabled {
 		return rest.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Resource_EnabledFieldNotAllowed).
 			WithErrorDetails("use POST /resources/{id}/enable or /disable to change enabled state")
@@ -819,7 +839,7 @@ func (rs *resourceService) Update(ctx context.Context, req *interfaces.ResourceR
 		resource.SchemaDefinition = applyMutableSchemaFields(
 			resource.SchemaDefinition,
 			req.SchemaDefinition,
-			resource.Category == interfaces.ResourceCategoryDataset,
+			resource.Category == interfaces.ResourceCategoryDataset || req.ObjectSync != nil,
 		)
 	}
 	if req.IndexConfig != nil {
@@ -905,6 +925,11 @@ func (rs *resourceService) Update(ctx context.Context, req *interfaces.ResourceR
 	if rowsAffected == 0 {
 		span.SetStatus(codes.Error, "Resource update conflict")
 		return rest.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Resource_UpdateConflict)
+	}
+	if len(additions) > 0 {
+		if err := rs.extendObjectTable(ctx, resource, additions); err != nil {
+			return err
+		}
 	}
 	if resource.Category == interfaces.ResourceCategoryLogicalView && buildRelevantChanged {
 		resource.RowCount = nil
@@ -1369,6 +1394,13 @@ func (rs *resourceService) InternalUpdateDiscoveryMetadata(ctx context.Context, 
 		span.SetStatus(codes.Error, "Resource not found")
 		return rest.NewHTTPError(ctx, http.StatusNotFound, verrors.VegaBackend_Resource_NotFound)
 	}
+	if current.Category == interfaces.ResourceCategoryTable && current.SourceMetadata[ownerNetwork] != nil {
+		if resource.SourceMetadata == nil {
+			resource.SourceMetadata = map[string]any{}
+		}
+		resource.SourceMetadata[ownerNetwork] = current.SourceMetadata[ownerNetwork]
+		resource.SourceMetadata[ownerObject] = current.SourceMetadata[ownerObject]
+	}
 	previousFingerprint, err := ResourceIndexConfigFingerprint(current)
 	if err != nil {
 		span.SetStatus(codes.Error, "Fingerprint current discovered resource failed")
@@ -1586,7 +1618,7 @@ func (rs *resourceService) validateResourceUpdateScope(ctx context.Context,
 		ctx,
 		resource.SchemaDefinition,
 		req.SchemaDefinition,
-		resource.Category == interfaces.ResourceCategoryDataset,
+		resource.Category == interfaces.ResourceCategoryDataset || req.ObjectSync != nil,
 	)
 	return schemaChanged || indexConfigChanged, err
 }
