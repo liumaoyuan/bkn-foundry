@@ -120,3 +120,59 @@ func (c *MariaDBConnector) DropTable(ctx context.Context, schema, table string) 
 	}
 	return nil
 }
+
+// AddObjectColumns uses one ALTER statement. A column left behind after
+// a metadata commit failure may only be reused with the same native shape.
+func (c *MariaDBConnector) AddObjectColumns(ctx context.Context, schema, table string, fields []*interfaces.Property) error {
+	if c.db == nil || schema == "" || table == "" {
+		return errors.New("invalid table connection")
+	}
+	rows, err := c.db.QueryContext(ctx, `SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,EXTRA,COALESCE(COLUMN_DEFAULT,'NULL') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=?`, schema, table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	existing := map[string]string{}
+	for rows.Next() {
+		var name, typ, nullable, extra, defaultValue string
+		if err := rows.Scan(&name, &typ, &nullable, &extra, &defaultValue); err != nil {
+			return err
+		}
+		if nullable != "YES" || extra != "" || defaultValue != "NULL" {
+			typ = "incompatible"
+		}
+		existing[name] = strings.ToUpper(typ)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(existing) == 0 {
+		return errors.New("physical table not found")
+	}
+	var clauses []string
+	for _, field := range fields {
+		typ, ok := mariadbColumnTypes[field.Type]
+		if !ok || field.Name == "" || len([]rune(field.Name)) > 64 || strings.ContainsRune(field.Name, 0) {
+			return errors.New("unsupported new column")
+		}
+		if actual, found := existing[field.Name]; found {
+			actual = strings.ReplaceAll(actual, "BIGINT(20)", "BIGINT")
+			if actual == "TINYINT(1)" {
+				actual = "BOOLEAN"
+			}
+			if actual != typ {
+				return fmt.Errorf("incompatible existing column %q", field.Name)
+			}
+			continue
+		}
+		clauses = append(clauses, "ADD COLUMN "+mariadbQuoteIdent(field.Name)+" "+typ+" NULL")
+	}
+	if len(clauses) == 0 {
+		return nil
+	}
+	statement := "ALTER TABLE " + mariadbQuoteIdent(schema) + "." + mariadbQuoteIdent(table) + " " + strings.Join(clauses, ", ")
+	if _, err = c.db.ExecContext(ctx, statement); err != nil {
+		return sourceForbiddenError("add columns", err)
+	}
+	return nil
+}

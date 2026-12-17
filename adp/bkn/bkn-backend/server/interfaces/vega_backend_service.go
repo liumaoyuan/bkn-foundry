@@ -30,3 +30,8 @@ type VegaBackendService interface {
 	UpdateTableRow(ctx context.Context, resourceID string, req *TableRowUpdateRequest) (*TableRowWriteResult, error)
 	DeleteTableRow(ctx context.Context, resourceID string, req *TableRowDeleteRequest) (*TableRowWriteResult, error)
 }
+
+// ObjectResourceSyncer is available to interactive mutations, never proxy identities.
+type ObjectResourceSyncer interface {
+	SyncObjectResource(context.Context, string, *ObjectResourceChange) (int, error)
+}

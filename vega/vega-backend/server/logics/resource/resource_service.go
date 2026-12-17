@@ -1400,6 +1400,7 @@ func (rs *resourceService) InternalUpdateDiscoveryMetadata(ctx context.Context, 
 		}
 		resource.SourceMetadata[ownerNetwork] = current.SourceMetadata[ownerNetwork]
 		resource.SourceMetadata[ownerObject] = current.SourceMetadata[ownerObject]
+		preserveObjectTableLabels(current, resource)
 	}
 	previousFingerprint, err := ResourceIndexConfigFingerprint(current)
 	if err != nil {

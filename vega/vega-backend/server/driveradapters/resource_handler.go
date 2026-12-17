@@ -584,6 +584,18 @@ func (r *restHandler) SyncObjectTableByIn(c *gin.Context) {
 		rest.ReplyError(c, rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody))
 		return
 	}
+	if change.Name != nil {
+		if err := validateName(ctx, *change.Name); err != nil {
+			rest.ReplyError(c, httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InvalidParameter))
+			return
+		}
+	}
+	if change.Description != nil {
+		if err := validateDescription(ctx, *change.Description); err != nil {
+			rest.ReplyError(c, httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InvalidParameter))
+			return
+		}
+	}
 	req := &interfaces.ResourceRequest{ID: c.Param("id"), ExpectedUpdateTime: change.Version, ObjectSync: &change}
 	if err := r.rs.Update(ctx, req); err != nil {
 		rest.ReplyError(c, httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InternalError))

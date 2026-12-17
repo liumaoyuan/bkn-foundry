@@ -89,10 +89,35 @@ func keepUndeclared(update *interfaces.ObjectType, stored *interfaces.ObjectType
 			storedByName[p.Name] = p
 		}
 	}
-	for _, p := range update.DataProperties {
-		if p != nil {
-			p.KeepUndeclared(storedByName[p.Name])
+	// The editor preserves the physical mapping when renaming a property.
+	// Carry declarations across that rename only if its old name disappeared.
+	renamed := make(map[string]*interfaces.DataProperty)
+	if stored.DataSource != nil && update.DataSource != nil && stored.DataSource.ID != "" &&
+		stored.DataSource.ID == update.DataSource.ID && stored.DataSource.Type == update.DataSource.Type {
+		for _, p := range stored.DataProperties {
+			if p != nil && p.MappedField != nil && p.MappedField.Name != "" {
+				renamed[p.MappedField.Name] = p
+			}
 		}
+		for _, p := range update.DataProperties {
+			if p != nil {
+				if old := storedByName[p.Name]; old != nil && old.MappedField != nil {
+					delete(renamed, old.MappedField.Name)
+				}
+			}
+		}
+	}
+	for _, p := range update.DataProperties {
+		if p == nil {
+			continue
+		}
+		old := storedByName[p.Name]
+		if old == nil && p.MappedField != nil {
+			if mapped := renamed[p.MappedField.Name]; mapped != nil && mapped.Type == p.Type {
+				old = mapped
+			}
+		}
+		p.KeepUndeclared(old)
 	}
 }
 

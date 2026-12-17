@@ -7,6 +7,7 @@ package vega_backend
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common"
@@ -100,4 +101,12 @@ func (vbs *vegaBackendService) UpdateTableRow(ctx context.Context, resourceID st
 func (vbs *vegaBackendService) DeleteTableRow(ctx context.Context, resourceID string,
 	req *interfaces.TableRowDeleteRequest) (*interfaces.TableRowWriteResult, error) {
 	return vbs.vba.DeleteTableRow(ctx, resourceID, req)
+}
+
+func (vbs *vegaBackendService) SyncObjectResource(ctx context.Context, id string, change *interfaces.ObjectResourceChange) (int, error) {
+	syncer, ok := vbs.vba.(interfaces.ObjectResourceSyncer)
+	if !ok {
+		return 0, fmt.Errorf("resource sync unavailable")
+	}
+	return syncer.SyncObjectResource(ctx, id, change)
 }

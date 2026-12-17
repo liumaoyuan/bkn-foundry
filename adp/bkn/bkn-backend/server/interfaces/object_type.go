@@ -94,6 +94,8 @@ type ObjectTypeWithKeyField struct {
 
 // object type
 type ObjectType struct {
+	ResourceShared         *bool                `json:"resource_shared,omitempty" mapstructure:"-"`
+	ResourceSync           *ResourceSyncRequest `json:"resource_sync,omitempty" mapstructure:"-"`
 	ObjectTypeWithKeyField `mapstructure:",squash"`
 	CommonInfo             `mapstructure:",squash"`
 
@@ -438,4 +440,27 @@ type ObjectTypeSampleData struct {
 	Name        string                        `json:"name"`
 	TotalCount  int64                         `json:"total_count,omitempty"`
 	SearchAfter []any                         `json:"search_after,omitempty"`
+}
+
+// ResourceSyncRequest is a confirmation of the versions and additions reviewed
+// by the editor. All field definitions are derived from the object mutation.
+type ResourceSyncRequest struct {
+	ObjectVersion   int64    `json:"object_version"`
+	ResourceVersion int64    `json:"resource_version"`
+	AddFields       []string `json:"add_fields"`
+}
+type ObjectResourceChange struct {
+	Network     string              `json:"kn_id"`
+	Object      string              `json:"object_type_id"`
+	Version     int64               `json:"expected_update_time"`
+	Name        *string             `json:"name,omitempty"`
+	Description *string             `json:"description,omitempty"`
+	Fields      []ObjectFieldChange `json:"fields"`
+}
+type ObjectFieldChange struct {
+	Name        string  `json:"name"`
+	Type        string  `json:"type"`
+	DisplayName *string `json:"display_name,omitempty"`
+	Description *string `json:"description,omitempty"`
+	Add         bool    `json:"add,omitempty"`
 }

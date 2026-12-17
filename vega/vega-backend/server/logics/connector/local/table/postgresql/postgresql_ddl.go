@@ -130,3 +130,59 @@ func postgresqlSourceForbiddenError(operation string, err error) error {
 	}
 	return err
 }
+
+// AddObjectColumns rejects type drift instead of silently accepting a name collision.
+func (c *PostgresqlConnector) AddObjectColumns(ctx context.Context, schema, table string, fields []*interfaces.Property) error {
+	if c.db == nil || schema == "" || table == "" {
+		return errors.New("invalid table connection")
+	}
+	rows, err := c.db.QueryContext(ctx, `SELECT a.attname,pg_catalog.format_type(a.atttypid,a.atttypmod),a.attnotnull OR a.atthasdef
+ FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class t ON a.attrelid=t.oid
+ JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+ WHERE n.nspname=$1 AND t.relname=$2 AND a.attnum>0 AND NOT a.attisdropped`, schema, table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	existing := map[string]string{}
+	for rows.Next() {
+		var name, typ string
+		var constrained bool
+		if err := rows.Scan(&name, &typ, &constrained); err != nil {
+			return err
+		}
+		if constrained {
+			typ = "incompatible"
+		}
+		typ = strings.TrimSuffix(strings.ToUpper(typ), " WITHOUT TIME ZONE")
+		existing[name] = strings.ReplaceAll(typ, "CHARACTER VARYING", "VARCHAR")
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(existing) == 0 {
+		return errors.New("physical table not found")
+	}
+	var clauses []string
+	for _, field := range fields {
+		typ, ok := postgresqlColumnTypes[field.Type]
+		if !ok || field.Name == "" || len(field.Name) > 63 || strings.ContainsRune(field.Name, 0) {
+			return errors.New("unsupported new column")
+		}
+		if actual, found := existing[field.Name]; found {
+			if actual != typ {
+				return fmt.Errorf("incompatible existing column %q", field.Name)
+			}
+			continue
+		}
+		clauses = append(clauses, "ADD COLUMN "+pgQuoteIdent(field.Name)+" "+typ+" NULL")
+	}
+	if len(clauses) == 0 {
+		return nil
+	}
+	statement := "ALTER TABLE " + pgQuoteIdent(schema) + "." + pgQuoteIdent(table) + " " + strings.Join(clauses, ", ")
+	if _, err = c.db.ExecContext(ctx, statement); err != nil {
+		return postgresqlSourceForbiddenError("add columns", err)
+	}
+	return nil
+}

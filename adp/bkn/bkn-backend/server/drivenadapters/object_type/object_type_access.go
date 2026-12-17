@@ -1884,3 +1884,44 @@ func (ota *objectTypeAccess) GetAllObjectTypesByKnID(ctx context.Context, knID s
 	span.SetStatus(codes.Ok, "")
 	return objectTypes, nil
 }
+
+// Check all networks and branches, without revealing another object's identity.
+func (ota *objectTypeAccess) ResourceShared(ctx context.Context, tx *sql.Tx, current *interfaces.ObjectType) (bool, error) {
+	if current.DataSource == nil || current.DataSource.ID == "" {
+		return true, nil
+	}
+	var q interface {
+		QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	} = ota.db
+	if tx != nil {
+		q = tx
+	}
+	rows, err := q.QueryContext(ctx, "SELECT f_data_source FROM "+OT_TABLE_NAME+
+		" WHERE NOT (f_kn_id=? AND f_branch=? AND f_id=?) AND f_data_source LIKE ?",
+		current.KNID, current.Branch, current.OTID, "%"+current.DataSource.ID+"%")
+	if err != nil {
+		return true, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return true, err
+		}
+		var source interfaces.ResourceInfo
+		if err := common.UnmarshalStoredJSON(raw, &source); err != nil {
+			return true, err
+		}
+		if source.ID == current.DataSource.ID {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// Lock the version the user reviewed before contacting the source database.
+func (ota *objectTypeAccess) LockObjectVersion(ctx context.Context, tx *sql.Tx, ot *interfaces.ObjectType) (int64, error) {
+	var version int64
+	err := tx.QueryRowContext(ctx, "SELECT f_update_time FROM "+OT_TABLE_NAME+" WHERE f_kn_id=? AND f_branch=? AND f_id=? FOR UPDATE", ot.KNID, ot.Branch, ot.OTID).Scan(&version)
+	return version, err
+}

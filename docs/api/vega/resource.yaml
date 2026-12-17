@@ -349,6 +349,53 @@ paths:
           $ref: "#/components/responses/InternalServerError"
         "501":
           $ref: "#/components/responses/NotImplemented"
+  /resources/{id}/object-sync:
+    post:
+      servers:
+        - url: /api/vega-backend/in/v1
+      summary: 同步对象类专属资源（仅供 BKN 内部调用）
+      description: |
+        使用原调用者身份校验资源修改和目录资源管理权限。仅更新资源和字段元数据、追加允许为空的列。
+        表名、已有列名、已有类型和主键保持不变。跨服务保存失败后，应重新读取资源再重试。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kn_id, object_type_id, expected_update_time]
+              properties:
+                kn_id: { type: string }
+                object_type_id: { type: string }
+                expected_update_time: { type: integer, format: int64 }
+                name: { type: string }
+                description: { type: string }
+                fields:
+                  type: array
+                  items:
+                    type: object
+                    required: [name, type]
+                    properties:
+                      name: { type: string }
+                      type: { type: string }
+                      display_name: { type: string }
+                      description: { type: string }
+                      add: { type: boolean, default: false }
+      responses:
+        "200":
+          description: 同步完成，返回资源 ID
+        "400":
+          description: 归属校验失败或字段变更不受支持
+        "403":
+          description: 缺少资源或目录权限
+        "409":
+          description: 资源版本冲突或存在运行中的构建任务
   /resources/{id}/discover:
     parameters:
       - name: id
@@ -783,6 +830,7 @@ components:
         source_metadata:
           description: |
             源端配置（JSON）。物理资源由 connector 提供；derived 逻辑视图由服务端生成，
+            对象类自动建表时，bkn_owner_kn_id 和 bkn_owner_object_type_id 分别记录所属知识网络和对象类。
             SQL 表的 source_metadata 保存完整 TableMeta 原始元数据，database/schema/name 为未引用、保留大小写的原始名称组件；
             description 是源端描述，新写入不额外保存 original_description 或 original_name。
             旧源元数据允许读取 original_name、original_description 恢复缺失字段，刷新成功后保存为完整新格式。
@@ -925,6 +973,15 @@ components:
         schema:
           description: 所属 schema；自动创建物理表时必填，作为目标数据库/模式
           type: string
+        object_owner:
+          description: 仅在自动建表且由服务端生成资源 ID 时使用。服务端记录知识网络与对象类的归属信息。
+          type: object
+          required: [kn_id, object_type_id]
+          properties:
+            kn_id:
+              type: string
+            object_type_id:
+              type: string
         auto_create_table:
           description: |
             仅创建 `category=table` 资源时生效；为 true 时服务端先创建与 `schema_definition`

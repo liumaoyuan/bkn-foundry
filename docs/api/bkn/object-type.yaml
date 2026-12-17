@@ -1383,6 +1383,12 @@ paths:
   /api/bkn-backend/v1/knowledge-networks/{kn_id}/object-types/{ob_ids}:
     get:
       parameters:
+        - name: include_resource_usage
+          in: query
+          description: For a single object type, request the sharing status of its bound resource.
+          schema:
+            type: boolean
+            default: false
         - name: ob_ids
           description: Object type ID
           schema:
@@ -2461,6 +2467,27 @@ components:
         - base_version
       type: object
       properties:
+        resource_sync:
+          type: object
+          description: |
+            Optional confirmation for a resource created for this object type and used exclusively by it.
+            Both versions are update_time values in milliseconds. The server derives metadata changes
+            from the object edit. Omitted properties leave existing columns and data intact.
+            A version or binding conflict requires reloading before retrying.
+          required: [object_version, resource_version, add_fields]
+          properties:
+            object_version:
+              type: integer
+              format: int64
+            resource_version:
+              type: integer
+              format: int64
+            add_fields:
+              description: Approved names of new nullable columns with same-name property mappings.
+              type: array
+              uniqueItems: true
+              items:
+                type: string
         name:
           description: Name
           type: string
@@ -2658,6 +2685,10 @@ components:
         - create_time
       type: object
       properties:
+        resource_shared:
+          type: boolean
+          readOnly: true
+          description: Whether another object type uses this resource. Omitted if unknown or not requested.
         id:
           description: Object type ID
           type: string
