@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +19,7 @@ from sqlalchemy.pool import StaticPool
 from starlette.testclient import TestClient
 
 from app.agent_attachments import (
+    _safe_filename,
     cleanup_agent_attachments,
     store_agent_attachment,
     store_agent_attachments,
@@ -31,6 +33,7 @@ from app.agent_api import (
 from app.agent_runtime import (
     _approval_execution_arguments,
     _encrypted_tool_arguments,
+    _enforce_report_attachment_manifest,
     _history_messages,
     _redact_tool_arguments,
     _requires_dataset_clarification,
@@ -42,6 +45,15 @@ from app.models import AgentApproval, AgentMessage, AgentSession, Base, Dataset
 
 
 class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
+    def test_rfc2047_chinese_filename_is_decoded(self) -> None:
+        filename = "台湾海军数据入库测试.docx"
+        encoded = (
+            "=?utf-8?B?"
+            + base64.b64encode(filename.encode("utf-8")).decode("ascii")
+            + "?="
+        )
+        self.assertEqual(_safe_filename(encoded), filename)
+
     async def test_uploaded_attachment_is_stored_inside_an_allowed_root(self) -> None:
         with TemporaryDirectory() as temporary:
             upload = UploadFile(
@@ -133,7 +145,7 @@ class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
                 [
                     {
                         "filename": "spoofed.pdf",
-                        "file_type": "image",
+                        "file_type": "video",
                     }
                 ],
             )
@@ -146,12 +158,22 @@ class AgentAttachmentTest(unittest.IsolatedAsyncioTestCase):
         )
         validate_agent_attachments(
             session,
-            [
+            supported := [
                 {"filename": "report.txt", "file_type": "txt"},
                 {"filename": "report.md", "file_type": "txt"},
                 {"filename": "report.pdf", "file_type": "pdf"},
                 {"filename": "report.docx", "file_type": "document"},
+                {"filename": "bulletin.csv", "file_type": "csv"},
+                {"filename": "bulletin.xlsx", "file_type": "excel"},
+                {"filename": "bulletins.zip", "file_type": "unknown"},
+                {"filename": "annotated.png", "file_type": "image"},
             ],
+        )
+        self.assertTrue(
+            all(
+                item["recommended_pipeline"] == "report_graph_standard"
+                for item in supported
+            )
         )
 
     async def test_stream_cleanup_preserves_persisted_attachment_only(
@@ -383,6 +405,178 @@ class AgentHistoryTest(unittest.TestCase):
 
         self.assertIn("[用户上传附件]", history[0]["content"])
         self.assertIn("file_path=/data/agent-uploads/orders.csv", history[0]["content"])
+
+    def test_report_attachment_manifest_binds_rule_and_table_type_per_file(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as temporary:
+            doc_path = str(Path(temporary) / "report.txt")
+            table_path = str(Path(temporary) / "generic.csv")
+            self.db.add(
+                AgentMessage(
+                    session_id=self.session.id,
+                    role="user",
+                    content="\n".join(
+                        [
+                            "[本次附件处理清单]",
+                            "mode=agent",
+                            "- file_name=report.txt; file_type=txt; category=document; table_type=; rule_profile_id=doc-rule; rule_source=user",
+                            "- file_name=generic.csv; file_type=csv; category=spreadsheet_table; table_type=spreadsheet_table; rule_profile_id=sheet-rule; rule_source=user",
+                        ]
+                    ),
+                    attachments=[
+                        {
+                            "id": "attachment-doc",
+                            "filename": "report.txt",
+                            "file_type": "txt",
+                            "file_path": doc_path,
+                        },
+                        {
+                            "id": "attachment-table",
+                            "filename": "generic.csv",
+                            "file_type": "csv",
+                            "file_path": table_path,
+                        },
+                    ],
+                )
+            )
+            self.db.commit()
+
+            _enforce_report_attachment_manifest(
+                self.db,
+                self.session.id,
+                "ingest_report_file",
+                {
+                    "file_path": doc_path,
+                    "table_type": "",
+                    "rule_profile_id": "doc-rule",
+                },
+            )
+            _enforce_report_attachment_manifest(
+                self.db,
+                self.session.id,
+                "ingest_report_file",
+                {
+                    "file_path": table_path,
+                    "table_type": "spreadsheet_table",
+                    "rule_profile_id": "sheet-rule",
+                },
+            )
+            with self.assertRaisesRegex(ValueError, "rule_profile_id"):
+                _enforce_report_attachment_manifest(
+                    self.db,
+                    self.session.id,
+                    "ingest_report_file",
+                    {
+                        "file_path": doc_path,
+                        "table_type": "",
+                        "rule_profile_id": "",
+                    },
+                )
+            with self.assertRaisesRegex(ValueError, "table_type"):
+                _enforce_report_attachment_manifest(
+                    self.db,
+                    self.session.id,
+                    "ingest_report_file",
+                    {
+                        "file_path": table_path,
+                        "table_type": "shooting_bulletin",
+                        "rule_profile_id": "sheet-rule",
+                    },
+                )
+            with self.assertRaisesRegex(ValueError, "不属于本轮用户上传的附件"):
+                _enforce_report_attachment_manifest(
+                    self.db,
+                    self.session.id,
+                    "ingest_report_file",
+                    {
+                        "file_path": str(Path(temporary) / "other.txt"),
+                        "table_type": "",
+                        "rule_profile_id": "doc-rule",
+                    },
+                )
+
+    def test_report_attachment_manifest_rejects_unmapped_generic_table(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as temporary:
+            table_path = str(Path(temporary) / "generic.csv")
+            self.db.add(
+                AgentMessage(
+                    session_id=self.session.id,
+                    role="user",
+                    content=(
+                        "[本次附件处理清单]\n"
+                        "- file_name=generic.csv; file_type=csv; "
+                        "category=spreadsheet_table; table_type=spreadsheet_table; "
+                        "rule_profile_id=; rule_source=default"
+                    ),
+                    attachments=[
+                        {
+                            "id": "attachment-table",
+                            "filename": "generic.csv",
+                            "file_type": "csv",
+                            "file_path": table_path,
+                        }
+                    ],
+                )
+            )
+            self.db.commit()
+
+            with self.assertRaisesRegex(ValueError, "映射规则"):
+                _enforce_report_attachment_manifest(
+                    self.db,
+                    self.session.id,
+                    "ingest_report_file",
+                    {
+                        "file_path": table_path,
+                        "table_type": "spreadsheet_table",
+                        "rule_profile_id": "",
+                    },
+                )
+
+    def test_report_manifest_only_applies_to_latest_user_turn(self) -> None:
+        with TemporaryDirectory() as temporary:
+            doc_path = str(Path(temporary) / "report.txt")
+            self.db.add(
+                AgentMessage(
+                    session_id=self.session.id,
+                    role="user",
+                    content=(
+                        "[本次附件处理清单]\n"
+                        "- file_name=report.txt; file_type=txt; category=document; "
+                        "table_type=; rule_profile_id=doc-rule; rule_source=user"
+                    ),
+                    attachments=[
+                        {
+                            "id": "attachment-doc",
+                            "filename": "report.txt",
+                            "file_type": "txt",
+                            "file_path": doc_path,
+                        }
+                    ],
+                )
+            )
+            self.db.commit()
+            self.db.add(
+                AgentMessage(
+                    session_id=self.session.id,
+                    role="user",
+                    content="继续处理",
+                )
+            )
+            self.db.commit()
+
+            _enforce_report_attachment_manifest(
+                self.db,
+                self.session.id,
+                "ingest_report_file",
+                {
+                    "file_path": doc_path,
+                    "table_type": "",
+                    "rule_profile_id": "",
+                },
+            )
 
     def test_dataset_mention_is_detected_before_requesting_clarification(self) -> None:
         self.db.add(

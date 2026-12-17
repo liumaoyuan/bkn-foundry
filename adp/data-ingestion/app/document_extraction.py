@@ -16,6 +16,7 @@ from .config import (
     MAX_DOCUMENT_FAILED_PAGES,
     MAX_DOCUMENT_PAGES,
     MAX_DOCUMENT_PROCESSING_SECONDS,
+    PDF_OCR_MIN_TEXT_CHARS,
 )
 from .pdf_ocr import ocr_pdf_pages
 
@@ -384,7 +385,7 @@ def _extract_pdf(
         tables_by_page.setdefault(int(table["page"]), []).append(table)
     page_sections: dict[int, list[str]] = {}
     locations: list[dict[str, Any]] = []
-    text_pages = 0
+    text_pages: set[int] = set()
     ocr_pending_pages: list[int] = []
     ocr_metadata: dict[str, Any] = {}
     for page_number, page in enumerate(reader.pages[:selected_pages], start=1):
@@ -401,8 +402,9 @@ def _extract_pdf(
                 f"第 {page_number} 页正文提取失败：{type(error).__name__}: {error}"
             )
             page_text = ""
-        if page_text:
-            text_pages += 1
+        native_character_count = len("".join(page_text.split()))
+        if native_character_count:
+            text_pages.add(page_number)
             locations.append(
                 {
                     "kind": "page",
@@ -410,7 +412,7 @@ def _extract_pdf(
                     "character_count": len(page_text),
                 }
             )
-        else:
+        if native_character_count < max(0, PDF_OCR_MIN_TEXT_CHARS):
             ocr_pending_pages.append(page_number)
         page_tables = tables_by_page.get(page_number, [])
         if page_text:
@@ -432,7 +434,7 @@ def _extract_pdf(
             ocr_metadata = ocr_result.metadata
             warnings.extend(ocr_result.warnings)
             for page_number, ocr_text in sorted(ocr_result.text_by_page.items()):
-                text_pages += 1
+                text_pages.add(page_number)
                 failed_pages = [
                     page for page in failed_pages if page != page_number
                 ]
@@ -447,16 +449,7 @@ def _extract_pdf(
                         "character_count": len(ocr_text),
                     }
                 )
-            if ocr_metadata.get("recognized_pages"):
-                warnings.append(
-                    "PDF 无文本层页面已通过 OCR 识别："
-                    + "、".join(
-                        str(page)
-                        for page in ocr_metadata["recognized_pages"]
-                    )
-                    + "。"
-                )
-            elif not ocr_result.warnings:
+            if not ocr_metadata.get("recognized_pages") and not ocr_result.warnings:
                 warnings.append("PDF OCR 未识别出可用文本。")
         except Exception as error:
             logger.exception("PDF OCR fallback failed")
@@ -494,7 +487,9 @@ def _extract_pdf(
     metadata = {
         "page_count": page_count,
         "processed_page_count": selected_pages,
-        "text_page_count": text_pages,
+        "text_page_count": len(text_pages),
+        "pdf_ocr_min_text_chars": max(0, PDF_OCR_MIN_TEXT_CHARS),
+        "remaining_page_count": max(0, page_count - selected_pages),
         "character_count": len(text),
         "encrypted": False,
         "extraction_status": status,

@@ -1011,6 +1011,8 @@ def _execute_item(item_id: str, space_id: str) -> str:
                 template_code=template_code,
                 space_id=space_id,
                 source_object=item.filename,
+                resource_key=f"agent:{item.file_path or item.attachment_id}",
+                member_key=item.filename,
                 source_context={
                     "kind": "agent_batch",
                     "batch_plan_id": plan.id,
@@ -1043,6 +1045,8 @@ def _execute_item(item_id: str, space_id: str) -> str:
             source_id=None,
             space_id=space_id,
             source_object=item.filename,
+            resource_key=f"agent:{item.file_path or item.attachment_id}",
+            member_key=item.filename,
             sheet_names=item.sheet_names or None,
             source_context={
                 "kind": "agent_batch",
@@ -1327,6 +1331,25 @@ def retry_batch_items(
     ]
     if not retryable:
         raise ValueError("没有可重试的失败项")
+    retry_group_ids = {item.group_id for item in retryable}
+    retry_groups = {
+        group.id: group for group in plan.groups if group.id in retry_group_ids
+    }
+    for group in retry_groups.values():
+        group.status = "approved"
+    stale_prefixes = {
+        f"{group.data_type_group} 数据集准备失败："
+        for group in retry_groups.values()
+    }
+    if stale_prefixes and plan.warnings:
+        plan.warnings = [
+            warning
+            for warning in plan.warnings
+            if not any(
+                str(warning).startswith(prefix)
+                for prefix in stale_prefixes
+            )
+        ]
     for item in retryable:
         item.status = "queued"
         item.error = ""

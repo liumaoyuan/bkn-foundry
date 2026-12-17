@@ -26,7 +26,6 @@ from app.ingestion_service import (
 from app.main import (
     app,
     datasets,
-    delete_dataset,
     overview,
     sync_catalog_serialized,
 )
@@ -105,9 +104,11 @@ class PipelineAuditFixTest(unittest.TestCase):
                 description="",
                 data_type="media",
             )
-            run_count_before = db.query(IngestionRun).filter(
-                IngestionRun.dataset_id == dataset.id
-            ).count()
+            run_count_before = (
+                db.query(IngestionRun)
+                .filter(IngestionRun.dataset_id == dataset.id)
+                .count()
+            )
             db.rollback()
             with patch("app.auth.AUTH_ENABLED", False):
                 with TestClient(app) as client:
@@ -124,9 +125,9 @@ class PipelineAuditFixTest(unittest.TestCase):
             self.assertIn("媒体资产", response.json()["detail"])
             db.expire_all()
             self.assertEqual(
-                db.query(IngestionRun).filter(
-                    IngestionRun.dataset_id == dataset.id
-                ).count(),
+                db.query(IngestionRun)
+                .filter(IngestionRun.dataset_id == dataset.id)
+                .count(),
                 run_count_before,
             )
         finally:
@@ -184,6 +185,8 @@ class PipelineAuditFixTest(unittest.TestCase):
                         }
                     ],
                 )
+            parent.record_count += 1
+            db.commit()
             self.assertEqual(overview(db)["records"], before + 1)
             visible = datasets(q=suffix, db=db)
             self.assertEqual([dataset.id for dataset in visible], [parent.id])
@@ -252,8 +255,7 @@ class PipelineAuditFixTest(unittest.TestCase):
                 original_name="book.xlsx",
                 file_type="excel",
                 media_type=(
-                    "application/vnd.openxmlformats-officedocument."
-                    "spreadsheetml.sheet"
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 ),
                 file_size=10,
                 fingerprint=uuid4().hex,
@@ -348,9 +350,7 @@ class PipelineAuditFixTest(unittest.TestCase):
             for key in ("validate", "extract", "normalize", "persist", "verify"):
                 self.assertEqual(by_key[key].input_count, 1, key)
                 self.assertEqual(by_key[key].output_count, 1, key)
-            asset = db.scalar(
-                select(DataAsset).where(DataAsset.run_id == run.id)
-            )
+            asset = db.scalar(select(DataAsset).where(DataAsset.run_id == run.id))
             self.assertTrue(asset.thumbnail_path)
             self.assertTrue(asset.preview_path)
         finally:
@@ -371,9 +371,9 @@ class PipelineAuditFixTest(unittest.TestCase):
                         ):
                             if path:
                                 storage.delete(path)
-                    db.query(DataAsset).filter(
-                        DataAsset.run_id == run_id
-                    ).delete(synchronize_session=False)
+                    db.query(DataAsset).filter(DataAsset.run_id == run_id).delete(
+                        synchronize_session=False
+                    )
                     db.delete(run)
                     db.commit()
             if dataset is not None:

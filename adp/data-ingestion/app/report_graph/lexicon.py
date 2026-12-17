@@ -13,6 +13,42 @@ from .models import LexiconVersion, Predicate, RelationLexicon, TermLexicon
 
 
 DEFAULT_LEXICON_VERSION = "report-graph-lexicon-v1"
+DERIVED_STATE_PHRASES: tuple[str, ...] = tuple(
+    sorted(
+        {
+            "准备出港",
+            "出港准备",
+            "待出港",
+            "即将出港",
+            "预计出港",
+            "可出航",
+            "具备出港条件",
+        },
+        key=len,
+        reverse=True,
+    )
+)
+
+
+def derived_state_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    occupied: set[int] = set()
+    for phrase in DERIVED_STATE_PHRASES:
+        for match in re.finditer(re.escape(phrase), text):
+            positions = set(range(match.start(), match.end()))
+            if positions & occupied:
+                continue
+            spans.append((match.start(), match.end()))
+            occupied.update(positions)
+    return sorted(spans)
+
+
+def is_derived_state_predicate(value: str) -> bool:
+    normalized = re.sub(r"\s+", "", unicode_normalize("NFKC", value)).casefold()
+    return any(
+        phrase.casefold() in normalized
+        for phrase in DERIVED_STATE_PHRASES
+    )
 
 
 @dataclass(frozen=True)
@@ -87,7 +123,8 @@ PREDICATE_ALIASES: dict[str, tuple[str, ...]] = {
         "arrived",
         "returned",
     ),
-    "经过": ("经过", "途经", "通过", "穿越", "进入", "经", "passed"),
+    "经过": ("经过", "途经", "通过", "穿越", "经", "passed"),
+    "进入": ("进入", "驶入", "进港", "入港", "entered", "entering"),
     "巡逻": ("巡逻", "巡航", "战备巡航", "patrolled"),
     "侦察": ("侦察", "抵近侦察", "监视", "观察"),
     "跟踪": ("跟踪", "尾随", "持续跟踪"),
@@ -146,6 +183,7 @@ TYPE_CONSTRAINTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "出发": (("Equipment", "Organization"), ("Location", "Facility")),
     "驶往": (("Equipment", "Organization"), ("Location", "Facility")),
     "经过": (("Equipment", "Organization"), ("Location", "Facility")),
+    "进入": (("Equipment", "Organization"), ("Location", "Facility")),
     "巡逻": (("Equipment", "Organization"), ("Location", "Facility")),
     "侦察": (("Equipment", "Organization"), ("Equipment", "Facility", "Location")),
     "跟踪": (("Equipment",), ("Equipment",)),
@@ -235,7 +273,7 @@ def _ensure_predicates(db: Session, space_id: str) -> None:
 
 def _ensure_relation_lexicon(db: Session, space_id: str) -> None:
     existing = {
-        normalize_term(item.surface_form)
+        normalize_term(item.surface_form): item
         for item in db.scalars(
             select(RelationLexicon).where(
                 RelationLexicon.space_id == space_id,
@@ -256,24 +294,31 @@ def _ensure_relation_lexicon(db: Session, space_id: str) -> None:
         source_types, target_types = TYPE_CONSTRAINTS.get(canonical, ((), ()))
         for surface_form in aliases:
             normalized_surface = normalize_term(surface_form)
-            if normalized_surface in existing:
+            relation_term = existing.get(normalized_surface)
+            if relation_term is not None:
+                if relation_term.canonical_predicate_name != canonical:
+                    relation_term.canonical_predicate_name = canonical
+                    relation_term.inverse_predicate_id = predicate.inverse_predicate_id
+                    relation_term.source_type_constraint = list(source_types)
+                    relation_term.target_type_constraint = list(target_types)
+                    relation_term.examples = list(aliases)
+                    relation_term.review_status = "approved"
                 continue
-            existing.add(normalized_surface)
-            db.add(
-                RelationLexicon(
-                    space_id=space_id,
-                    surface_form=surface_form,
-                    canonical_predicate_name=canonical,
-                    inverse_predicate_id=predicate.inverse_predicate_id,
-                    source_type_constraint=list(source_types),
-                    target_type_constraint=list(target_types),
-                    scope="default",
-                    examples=list(aliases),
-                    negative_examples=[],
-                    review_status="approved",
-                    version=1,
-                )
+            relation_term = RelationLexicon(
+                space_id=space_id,
+                surface_form=surface_form,
+                canonical_predicate_name=canonical,
+                inverse_predicate_id=predicate.inverse_predicate_id,
+                source_type_constraint=list(source_types),
+                target_type_constraint=list(target_types),
+                scope="default",
+                examples=list(aliases),
+                negative_examples=[],
+                review_status="approved",
+                version=1,
             )
+            db.add(relation_term)
+            existing[normalized_surface] = relation_term
 
 
 def seed_default_lexicon(

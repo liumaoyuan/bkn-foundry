@@ -119,6 +119,22 @@ class DatasetNamingTest(unittest.TestCase):
                 data_type="tabular",
             )
 
+    def test_create_dataset_keeps_distinct_mixed_chinese_names(self) -> None:
+        first = create_dataset_record(
+            self.db,
+            name="海洋观测实测-20261215",
+            data_type="tabular",
+        )
+        second = create_dataset_record(
+            self.db,
+            name="台湾海洋观测-20261215",
+            data_type="tabular",
+        )
+
+        self.assertNotEqual(first.slug, second.slug)
+        self.assertNotEqual(first.target_table, second.target_table)
+        self.assertNotEqual(first.physical_table, second.physical_table)
+
     def test_database_constraint_rejects_normalized_duplicate_name(self) -> None:
         normalized = normalize_dataset_name("Fleet Data")
         self.db.add(

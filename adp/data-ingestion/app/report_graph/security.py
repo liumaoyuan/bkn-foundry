@@ -43,6 +43,24 @@ def viewer_from_request(request: Request) -> Viewer:
     )
 
 
+def require_internal_business_actor(request: Request) -> None:
+    if not getattr(request.state, "internal_service_call", False):
+        return
+    actor_subject = request.headers.get(
+        "x-data-ingestion-actor-subject",
+        "",
+    ).strip()
+    if actor_subject:
+        return
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            "内部服务导入必须通过 x-data-ingestion-actor-subject "
+            "指定业务归属主体，不能创建不可见的服务账号孤儿报文。"
+        ),
+    )
+
+
 def can_view_audit(viewer: Viewer) -> bool:
     """Audit access is separate from report read/review permissions."""
 

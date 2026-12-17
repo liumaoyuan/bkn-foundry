@@ -4,13 +4,14 @@ import hashlib
 import json
 from pathlib import Path
 from typing import Any
+import unicodedata
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .database import load_pipeline_template
 from .file_inspector import inspect_file
-from .models import Dataset, IngestionRun, StageRun
+from .models import Dataset, IngestionRun, StageRun, utc_now
 from .storage import storage
 
 
@@ -46,9 +47,7 @@ def ingestion_dedupe_fingerprint(
     if isinstance(parse_plans, dict):
         normalized_plans = [parse_plans]
     elif isinstance(parse_plans, list):
-        normalized_plans = [
-            item for item in parse_plans if isinstance(item, dict)
-        ]
+        normalized_plans = [item for item in parse_plans if isinstance(item, dict)]
     normalized_plans.sort(
         key=lambda item: json.dumps(
             item,
@@ -81,15 +80,13 @@ def media_validation_failed(
     if data_type not in {"image", "video"}:
         return False
     metadata = (
-        payload.get("metadata")
-        if isinstance(payload.get("metadata"), dict)
-        else {}
+        payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
     )
-    status = str(
-        metadata.get("validation_status")
-        or payload.get("validation_status")
-        or ""
-    ).strip().lower()
+    status = (
+        str(metadata.get("validation_status") or payload.get("validation_status") or "")
+        .strip()
+        .lower()
+    )
     return status in {"failed", "invalid"}
 
 
@@ -105,31 +102,120 @@ def find_duplicate_ingestion_run(
     effective_fingerprint = (dedupe_fingerprint or fingerprint).strip()
     if not effective_fingerprint:
         return None
-    fingerprint_match = IngestionRun.dedupe_fingerprint == effective_fingerprint
-    if not dedupe_fingerprint:
-        # A content-hash lookup intentionally ignores the parse plan. This
-        # keeps callers that only know the raw file hash working across both
-        # legacy runs and new header-aware runs.
-        fingerprint_match = or_(
-            fingerprint_match,
-            IngestionRun.fingerprint == effective_fingerprint,
-        )
+    normalized_fingerprint = fingerprint.strip()
+    if dedupe_fingerprint:
+        fingerprint_match = IngestionRun.dedupe_fingerprint == effective_fingerprint
+    elif normalized_fingerprint:
+        fingerprint_match = IngestionRun.fingerprint == normalized_fingerprint
     statement = select(IngestionRun).where(
         IngestionRun.dataset_id == dataset_id,
         fingerprint_match,
         IngestionRun.status.in_(["queued", "running", "success"]),
     )
-    if source_id is not None:
-        statement = statement.where(IngestionRun.source_id == source_id)
-    if source_object is not None:
-        statement = statement.where(
-            IngestionRun.source_object == source_object
+    return db.scalar(statement.order_by(IngestionRun.created_at.desc()).limit(1))
+
+
+def activate_dataset_version(
+    db: Session,
+    run: IngestionRun,
+) -> IngestionRun:
+    dataset = db.get(Dataset, run.dataset_id)
+    if dataset is None:
+        return run
+    resource_key = run.resource_key.strip() or f"run:{run.id}"
+    member_key = run.member_key.strip() or dataset_file_member_key(run.original_name)
+    run.resource_key = resource_key
+    run.member_key = member_key
+    if run.is_current and run.version_number > 0:
+        dataset.current_run_id = run.id
+        return run
+    next_version = (
+        int(
+            db.scalar(
+                select(func.max(IngestionRun.version_number)).where(
+                    IngestionRun.dataset_id == run.dataset_id,
+                    IngestionRun.resource_key == resource_key,
+                    IngestionRun.member_key == member_key,
+                    IngestionRun.version_number > 0,
+                )
+            )
+            or 0
         )
-    return db.scalar(
-        statement
-        .order_by(IngestionRun.created_at.desc())
-        .limit(1)
+        + 1
     )
+    db.query(IngestionRun).filter(
+        IngestionRun.dataset_id == run.dataset_id,
+        IngestionRun.resource_key == resource_key,
+        IngestionRun.member_key == member_key,
+        IngestionRun.is_current.is_(True),
+    ).update(
+        {
+            IngestionRun.is_current: False,
+        },
+        synchronize_session=False,
+    )
+    run.version_number = next_version
+    run.is_current = True
+    run.activated_at = utc_now()
+    dataset.current_run_id = run.id
+    return run
+
+
+def dataset_file_member_key(filename: str) -> str:
+    return (
+        unicodedata.normalize("NFKC", Path(filename or "unnamed").name)
+        .strip()
+        .casefold()
+    )
+
+
+def backfill_dataset_versions(db: Session) -> int:
+    changed = 0
+    datasets = list(db.scalars(select(Dataset)).all())
+    for dataset in datasets:
+        runs = list(
+            db.scalars(
+                select(IngestionRun)
+                .where(IngestionRun.dataset_id == dataset.id)
+                .order_by(IngestionRun.created_at.asc(), IngestionRun.id.asc())
+            ).all()
+        )
+        successful = [item for item in runs if item.status == "success"]
+        grouped: dict[tuple[str, str], list[IngestionRun]] = {}
+        for run in successful:
+            resource_key = run.resource_key.strip() or f"run:{run.id}"
+            member_key = run.member_key.strip() or dataset_file_member_key(
+                run.original_name
+            )
+            if run.resource_key != resource_key:
+                run.resource_key = resource_key
+                changed += 1
+            if run.member_key != member_key:
+                run.member_key = member_key
+                changed += 1
+            grouped.setdefault((resource_key, member_key), []).append(run)
+        current_ids: set[str] = set()
+        for group in grouped.values():
+            group.sort(key=lambda item: (item.created_at, item.id))
+            current = group[-1]
+            current_ids.add(current.id)
+            for version_number, run in enumerate(group, start=1):
+                if int(run.version_number or 0) != version_number:
+                    run.version_number = version_number
+                    changed += 1
+        for run in runs:
+            expected = run.id in current_ids
+            if bool(run.is_current) != expected:
+                run.is_current = expected
+                changed += 1
+        current = successful[-1] if successful else None
+        expected_current_run_id = current.id if current is not None else ""
+        if dataset.current_run_id != expected_current_run_id:
+            dataset.current_run_id = expected_current_run_id
+            changed += 1
+    if changed:
+        db.commit()
+    return changed
 
 
 class IngestionValidationError(RuntimeError):
@@ -171,6 +257,8 @@ def create_ingestion_run(
     source_id: str | None = None,
     space_id: str = "default",
     source_object: str = "",
+    resource_key: str = "",
+    member_key: str = "",
     source_context: dict[str, Any] | None = None,
     inspection_override: dict[str, Any] | None = None,
     source_path_override: str = "",
@@ -206,7 +294,9 @@ def create_ingestion_run(
             "image": "图片",
             "video": "视频",
         }
-        supported = "、".join(labels.get(item, item) for item in template.supported_types)
+        supported = "、".join(
+            labels.get(item, item) for item in template.supported_types
+        )
         raise IngestionValidationError(
             400,
             f"{inspection['file_type']} 文件不能使用 {template.name}，"
@@ -224,6 +314,8 @@ def create_ingestion_run(
         fingerprint=fingerprint,
         dedupe_fingerprint=dedupe_fingerprint or fingerprint,
         source_object=source_object or safe_filename,
+        resource_key=resource_key.strip()[:160],
+        member_key=member_key.strip()[:160],
         source_context=source_context or {},
         file_type=inspection["file_type"],
         media_type=inspection["media_type"],

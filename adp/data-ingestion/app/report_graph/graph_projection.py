@@ -15,7 +15,6 @@ from sqlalchemy.orm import Session
 
 from ..config import (
     BKN_GATEWAY_URL,
-    INTERNAL_SERVICE_TOKEN,
     REPORT_GRAPH_OUTBOX_LEASE_SECONDS,
 )
 from ..models import utc_now
@@ -79,9 +78,9 @@ def projection_storage_version(graph_id: str, version: str) -> str:
     version = version or LIVE_PROJECTION_VERSION
     if graph_id == "default" and version == LIVE_PROJECTION_VERSION:
         return LIVE_PROJECTION_VERSION
-    suffix = hashlib.sha256(
-        "\0".join((graph_id, version)).encode("utf-8")
-    ).hexdigest()[:16]
+    suffix = hashlib.sha256("\0".join((graph_id, version)).encode("utf-8")).hexdigest()[
+        :16
+    ]
     return f"pv-{suffix}"
 
 
@@ -119,6 +118,10 @@ def current_projection_version(
 
 
 class GraphProjectionError(RuntimeError):
+    pass
+
+
+class GraphProjectionAuthRequired(GraphProjectionError):
     pass
 
 
@@ -259,6 +262,7 @@ class BKNRestGraphProjectionAdapter:
             projection_version=self.projection_version,
         )
         self._client = client
+        self._owned_client: httpx.Client | None = None
         self._schema_ready = False
         headers = {
             "Accept": "application/json",
@@ -266,9 +270,24 @@ class BKNRestGraphProjectionAdapter:
         }
         if access_token.strip():
             headers["Authorization"] = f"Bearer {access_token.strip()}"
-        elif INTERNAL_SERVICE_TOKEN:
-            headers["Authorization"] = f"Bearer {INTERNAL_SERVICE_TOKEN}"
         self.headers = headers
+
+    def _http_client(self) -> httpx.Client:
+        if self._client is not None:
+            return self._client
+        if self._owned_client is None or self._owned_client.is_closed:
+            self._owned_client = httpx.Client(
+                base_url=self.gateway_url,
+                headers=self.headers,
+                timeout=httpx.Timeout(30, connect=5),
+                follow_redirects=True,
+            )
+        return self._owned_client
+
+    def close(self) -> None:
+        if self._owned_client is not None:
+            self._owned_client.close()
+            self._owned_client = None
 
     def _request(
         self,
@@ -276,29 +295,24 @@ class BKNRestGraphProjectionAdapter:
         path: str,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        owns_client = self._client is None
-        client = self._client or httpx.Client(
-            base_url=self.gateway_url,
-            headers=self.headers,
-            timeout=httpx.Timeout(30, connect=5),
-            follow_redirects=True,
-        )
-        try:
-            response = client.request(method, path, **kwargs)
-            if response.status_code == 404:
-                raise FileNotFoundError(path)
-            if response.is_error:
-                raise GraphProjectionError(
-                    f"{method} {path} HTTP {response.status_code}: "
-                    f"{response.text[:500]}"
-                )
-            if not response.content:
-                return {}
-            payload = response.json()
-            return payload if isinstance(payload, dict) else {"entries": payload}
-        finally:
-            if owns_client:
-                client.close()
+        client = self._http_client()
+        response = client.request(method, path, **kwargs)
+        if response.status_code == 404:
+            raise FileNotFoundError(path)
+        if response.status_code in {401, 403}:
+            raise GraphProjectionAuthRequired(
+                f"{method} {path} HTTP {response.status_code}: "
+                f"{response.text[:500]}"
+            )
+        if response.is_error:
+            raise GraphProjectionError(
+                f"{method} {path} HTTP {response.status_code}: "
+                f"{response.text[:500]}"
+            )
+        if not response.content:
+            return {}
+        payload = response.json()
+        return payload if isinstance(payload, dict) else {"entries": payload}
 
     def _optional_get(self, path: str) -> dict[str, Any] | None:
         try:
@@ -411,14 +425,8 @@ class BKNRestGraphProjectionAdapter:
         )
 
     def _delete_document(self, document_id: str) -> None:
-        response = httpx.Client(
-            base_url=self.gateway_url,
-            headers=self.headers,
-            timeout=httpx.Timeout(20, connect=5),
-            follow_redirects=True,
-        )
         try:
-            result = response.request(
+            self._request(
                 "POST",
                 f"{self._resource_path}/data",
                 headers={"x-http-method-override": "DELETE"},
@@ -430,12 +438,8 @@ class BKNRestGraphProjectionAdapter:
                     }
                 },
             )
-            if result.status_code not in {200, 204, 404}:
-                raise GraphProjectionError(
-                    f"删除旧投影 HTTP {result.status_code}: {result.text[:300]}"
-                )
-        finally:
-            response.close()
+        except FileNotFoundError:
+            return
 
     def query_subgraph(
         self,
@@ -802,6 +806,8 @@ class OutboxProcessResult:
     skipped: int
     failed: int
     dead_lettered: int
+    deferred: int = 0
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -813,6 +819,7 @@ class OutboxStatus:
     synced: int
     lag_seconds: float
     dead_letter_count: int
+    failure_details: list[dict[str, Any]]
 
 
 def _json_safe(value: Any) -> Any:
@@ -839,11 +846,7 @@ def outbox_event(
     payload: dict[str, Any],
 ) -> GraphOutbox:
     payload = _json_safe(payload)
-    graph_id = (
-        graph_id
-        or str(payload.get("graph_id") or "")
-        or "default"
-    )
+    graph_id = graph_id or str(payload.get("graph_id") or "") or "default"
     payload = {"graph_id": graph_id, **payload}
     encoded = json.dumps(
         payload,
@@ -877,11 +880,33 @@ def process_outbox(
     worker_id: str = "report-graph-worker",
     max_attempts: int = MAX_RETRIES,
 ) -> OutboxProcessResult:
-    now = utc_now()
     target_version = projection_version or LIVE_PROJECTION_VERSION
     adapter_version = str(getattr(adapter, "projection_version", "") or "")
     if adapter_version and adapter_version != target_version:
         raise ValueError("Outbox 目标投影版本与图适配器版本不一致")
+    if (
+        isinstance(adapter, BKNRestGraphProjectionAdapter)
+        and not str(adapter.headers.get("Authorization") or "").strip()
+    ):
+        has_deferred = db.scalar(
+            select(GraphOutbox.id)
+            .where(
+                GraphOutbox.space_id == space_id,
+                GraphOutbox.projection_version == target_version,
+                GraphOutbox.status.in_(("pending", "processing", "failed")),
+            )
+            .limit(1)
+        )
+        return OutboxProcessResult(
+            processed=0,
+            succeeded=0,
+            skipped=0,
+            failed=0,
+            dead_lettered=0,
+            deferred=1 if has_deferred else 0,
+            reason="graph_projection_auth_required",
+        )
+    now = utc_now()
     stale_cutoff = now - timedelta(seconds=max(1, REPORT_GRAPH_OUTBOX_LEASE_SECONDS))
     db.execute(
         update(GraphOutbox)
@@ -917,7 +942,7 @@ def process_outbox(
             .limit(limit)
         ).all()
     )
-    succeeded = skipped = failed = dead_lettered = processed = 0
+    succeeded = skipped = failed = dead_lettered = deferred = processed = 0
     for event_id in candidate_ids:
         claimed = db.execute(
             update(GraphOutbox)
@@ -989,6 +1014,22 @@ def process_outbox(
             mark_aggregate_synced(db, event)
             db.commit()
             succeeded += 1
+        except GraphProjectionAuthRequired as error:
+            db.rollback()
+            event = db.get(GraphOutbox, event_id)
+            if event is None:
+                continue
+            event.status = "pending"
+            event.last_error = f"graph_projection_auth_required: {error}"
+            event.next_retry_at = now
+            event.locked_by = ""
+            event.locked_at = None
+            db.commit()
+            deferred += 1
+            # Every event uses the same gateway credential. Once it is
+            # rejected, retrying the rest of the batch would only amplify
+            # failed requests and leave rows with misleading retry errors.
+            break
         except Exception as error:
             db.rollback()
             event = db.get(GraphOutbox, event.id)
@@ -1039,6 +1080,8 @@ def process_outbox(
         skipped=skipped,
         failed=failed,
         dead_lettered=dead_lettered,
+        deferred=deferred,
+        reason="graph_projection_auth_required" if deferred else "",
     )
 
 
@@ -1103,6 +1146,34 @@ def sync_status(
     dead_letter_count = (
         db.scalar(select(func.count(GraphDeadLetter.id)).where(*dead_filters)) or 0
     )
+    failure_details = [
+        {
+            "error": str(error or "未记录失败原因"),
+            "aggregate_type": str(aggregate_type or ""),
+            "operation": str(operation or ""),
+            "count": int(count or 0),
+            "oldest_at": oldest_at,
+            "latest_at": latest_at,
+        }
+        for error, aggregate_type, operation, count, oldest_at, latest_at in db.execute(
+            select(
+                GraphOutbox.last_error,
+                GraphOutbox.aggregate_type,
+                GraphOutbox.operation,
+                func.count(GraphOutbox.id),
+                func.min(GraphOutbox.created_at),
+                func.max(GraphOutbox.created_at),
+            )
+            .where(*filters, GraphOutbox.status == "failed")
+            .group_by(
+                GraphOutbox.last_error,
+                GraphOutbox.aggregate_type,
+                GraphOutbox.operation,
+            )
+            .order_by(func.count(GraphOutbox.id).desc())
+            .limit(10)
+        ).all()
+    ]
     return OutboxStatus(
         pending=counts.get("pending", 0),
         processing=counts.get("processing", 0),
@@ -1111,6 +1182,7 @@ def sync_status(
         synced=counts.get("synced", 0),
         lag_seconds=round(lag, 1),
         dead_letter_count=int(dead_letter_count),
+        failure_details=failure_details,
     )
 
 
@@ -1540,7 +1612,6 @@ def rebuild_projection(
                     "participants": event.participant_entity_ids or [],
                     "participant_entity_ids": event.participant_entity_ids or [],
                     "confidence": event.confidence,
-                    "graph_id": event.graph_id,
                 },
             ),
         )
@@ -1953,6 +2024,11 @@ def assertion_projection_payload(
         "occurred_at": assertion.occurred_at,
         "valid_from": assertion.valid_from,
         "valid_to": assertion.valid_to,
+        "validity_state": assertion.validity_state,
+        "time_precision": assertion.time_precision,
+        "asserted_at": assertion.asserted_at,
+        "superseded_at": assertion.superseded_at,
+        "revision_no": assertion.revision_no,
         "modality": assertion.modality,
         "source_stance": assertion.source_stance,
         "confidence": assertion.confidence,

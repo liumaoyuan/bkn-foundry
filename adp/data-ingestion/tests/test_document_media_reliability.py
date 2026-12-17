@@ -91,10 +91,44 @@ class DocumentReliabilityTest(unittest.TestCase):
         ):
             extracted = extract_document_content("pdf", b"%PDF")
 
-        self.assertEqual(extracted.status, "warning")
+        self.assertEqual(extracted.status, "success")
         self.assertIn("扫描件正文", extracted.text)
         self.assertTrue(extracted.metadata["ocr_used"])
-        self.assertIn("OCR", " ".join(extracted.warnings))
+        self.assertNotIn("OCR 识别", " ".join(extracted.warnings))
+
+    def test_pdf_with_sparse_text_also_uses_ocr(self) -> None:
+        with (
+            patch(
+                "pypdf.PdfReader",
+                return_value=FakePdfReader([FakePdfPage("页眉水印")]),
+            ),
+            patch(
+                "app.document_extraction._pdf_tables",
+                return_value=([], [], []),
+            ),
+            patch(
+                "app.document_extraction.PDF_OCR_MIN_TEXT_CHARS",
+                40,
+            ),
+            patch(
+                "app.document_extraction.ocr_pdf_pages",
+                return_value=PdfOcrResult(
+                    text_by_page={1: "扫描正文：A-3101 靠泊"},
+                    metadata={
+                        "engine": "rapidocr",
+                        "engines": ["rapidocr"],
+                        "recognized_pages": [1],
+                        "processed_pages": [1],
+                    },
+                ),
+            ) as ocr,
+        ):
+            extracted = extract_document_content("pdf", b"%PDF")
+
+        self.assertEqual(ocr.call_args.args[1], [1])
+        self.assertIn("页眉水印", extracted.text)
+        self.assertIn("扫描正文", extracted.text)
+        self.assertEqual(extracted.metadata["text_page_count"], 1)
 
     def test_scanned_pdf_requires_ocr_when_no_text_is_recognized(self) -> None:
         with (

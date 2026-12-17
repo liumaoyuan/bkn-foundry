@@ -19,7 +19,7 @@ export function readModelSettings(): ModelSettings | null {
   return resolveSettings().settings;
 }
 
-/** 仅 manual 模式返回 OpenAI 兼容配置；平台模式下若开启兜底（COPILOT_LLM_FALLBACK），返回环境变量里的直连模型。 */
+/** 仅 manual 模式返回 OpenAI 兼容配置；平台模式返回 null，由调用方显式报错（不再静默切换直连模型）。 */
 export function readLlmConfig(): LlmConfig | null {
   const settings = readModelSettings();
   if (!settings) {
@@ -27,13 +27,6 @@ export function readLlmConfig(): LlmConfig | null {
   }
   if (settings.mode === "manual" && settings.baseUrl && settings.model) {
     return { baseUrl: settings.baseUrl, apiKey: settings.apiKey ?? "", model: settings.model };
-  }
-  const fallback = (process.env.COPILOT_LLM_FALLBACK ?? "").trim().toLowerCase();
-  if (settings.mode === "platform" && (fallback === "1" || fallback === "true" || fallback === "yes")) {
-    const env = readEnvSettings();
-    if (env?.baseUrl && env.model) {
-      return { baseUrl: env.baseUrl, apiKey: env.apiKey ?? "", model: env.model };
-    }
   }
   return null;
 }

@@ -17,10 +17,17 @@ from app.database import get_db
 from app.models import Base
 from app.report_graph import models as _report_graph_models  # noqa: F401
 from app.report_graph.router import router
+from app.report_graph.document import ReportChunkData
 from app.report_graph.evaluation import run_evaluation
+from app.report_graph.extractor import RuleBasedExtractor
+from app.report_graph.lexicon import LexiconTerm
 from app.report_graph.schemas import ReportIngestOptions
 from app.report_graph.security import Viewer
-from app.report_graph.service import create_report_run, process_extraction_run
+from app.report_graph.service import (
+    _assertion_status,
+    create_report_run,
+    process_extraction_run,
+)
 from app.storage import storage
 from app.report_graph.rules import (
     DEFAULT_EXTRACTION_RULES,
@@ -28,6 +35,14 @@ from app.report_graph.rules import (
     delete_rule_profile,
     resolve_rule_profile,
     rule_catalog,
+)
+from app.report_graph.structured_rules import (
+    STRUCTURED_RULE_EXAMPLE_YAML,
+    compile_structured_rule,
+)
+from app.report_graph.warning_policy import (
+    report_status_for_warnings,
+    serialize_warning_details,
 )
 
 
@@ -53,6 +68,82 @@ class ReportGraphRulesTest(unittest.TestCase):
         self.assertIn("MMSI", DEFAULT_EXTRACTION_RULES)
         self.assertIn("AIS 航迹", DEFAULT_EXTRACTION_RULES)
         self.assertIn("国家/所属力量冲突时禁止自动合并", DEFAULT_EXTRACTION_RULES)
+
+    def test_preparation_phrase_never_becomes_departure_relation(self) -> None:
+        terms = [
+            LexiconTerm("辽宁舰", "辽宁舰", "Equipment"),
+            LexiconTerm("宁波", "宁波", "Location"),
+        ]
+
+        def extract(text: str):
+            return RuleBasedExtractor(terms).extract(
+                ReportChunkData(
+                    chunk_index=0,
+                    page_start=1,
+                    page_end=1,
+                    paragraph_start=1,
+                    paragraph_end=1,
+                    char_start=0,
+                    char_end=len(text),
+                    text=text,
+                    text_hash="chunk",
+                    metadata={},
+                )
+            )
+
+        prepared = extract("辽宁舰准备出港。")
+        self.assertFalse(
+            any(
+                item.predicate_raw in {"出港", "出发"}
+                for item in prepared.relations
+            )
+        )
+        departed = extract("辽宁舰已出港，驶离宁波。")
+        self.assertTrue(
+            any(
+                item.predicate_raw in {"出港", "驶离"}
+                and item.modality == "actual"
+                for item in departed.relations
+            )
+        )
+        planned = extract("辽宁舰计划驶往宁波。")
+        planned_relation = next(
+            item for item in planned.relations if item.predicate_raw == "驶往"
+        )
+        self.assertEqual(planned_relation.modality, "planned")
+        self.assertEqual(
+            _assertion_status(
+                confidence=0.99,
+                aligned=True,
+                entities_approved=True,
+                modality="planned",
+            ),
+            "candidate",
+        )
+        self.assertEqual(
+            _assertion_status(
+                confidence=0.99,
+                aligned=True,
+                entities_approved=True,
+                modality="actual",
+            ),
+            "published",
+        )
+
+    def test_informational_rule_notice_does_not_mark_run_as_warning(self) -> None:
+        warnings = [
+            {
+                "code": "user_structured_rules_replaced_builtin",
+                "message": "用户规则已替换内置业务规则。",
+            }
+        ]
+        self.assertEqual(report_status_for_warnings(warnings), "success")
+        details = serialize_warning_details(warnings)
+        self.assertEqual(details[0]["severity"], "info")
+        self.assertEqual(
+            report_status_for_warnings([{"code": "ocr_required", "message": ""}]),
+            "warning",
+        )
         for heading in (
             "## 3. 实体",
             "## 4. 事件",
@@ -196,6 +287,64 @@ class ReportGraphRulesTest(unittest.TestCase):
         after_delete_body = after_delete.json()
         self.assertEqual(after_delete_body["effective"]["source"], "default")
         self.assertEqual(after_delete_body["user_profiles"], [])
+
+    def test_structured_rule_upload_and_downloadable_template_are_valid(self) -> None:
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_space(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        client = TestClient(app)
+
+        template = client.get(
+            "/api/report-graph/rules/template",
+            params={"rule_format": "yaml"},
+        )
+        self.assertEqual(template.status_code, 200, template.text)
+        template_body = template.json()
+        self.assertTrue(template_body["filename"].endswith(".yaml"))
+        pack = compile_structured_rule(
+            template_body["content"],
+            file_name=template_body["filename"],
+        )
+        self.assertEqual(pack.application_mode, "extend")
+        self.assertGreaterEqual(len(pack.entity_rules), 2)
+        json_template = client.get(
+            "/api/report-graph/rules/template",
+            params={"rule_format": "json"},
+        )
+        self.assertEqual(json_template.status_code, 200, json_template.text)
+        json_template_body = json_template.json()
+        self.assertTrue(json_template_body["filename"].endswith(".json"))
+        compile_structured_rule(
+            json_template_body["content"],
+            file_name=json_template_body["filename"],
+        )
+
+        response = client.post(
+            "/api/report-graph/rules",
+            files={
+                "file": (
+                    "rules.yaml",
+                    STRUCTURED_RULE_EXAMPLE_YAML,
+                    "application/yaml",
+                )
+            },
+            data={"name": "结构化测试规则"},
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        profile = response.json()
+        self.assertEqual(profile["name"], "结构化测试规则")
+        self.assertEqual(profile["rule_format"], "structured-v1")
+        self.assertTrue(profile["no_agent_compatible"])
+        self.assertEqual(profile["application_mode"], "extend")
+        catalog = client.get("/api/report-graph/rules").json()
+        self.assertEqual(catalog["user_profiles"][0]["id"], profile["id"])
+        self.assertEqual(catalog["effective"]["source"], "default")
 
     def test_default_rule_model_failure_falls_back_with_warning(self) -> None:
         evaluation = run_evaluation(

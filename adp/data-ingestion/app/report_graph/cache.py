@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import Future
 from dataclasses import dataclass
 import threading
 import time
@@ -28,6 +29,7 @@ class VersionedTTLCache(Generic[T]):
             tuple[float, T],
         ] = OrderedDict()
         self._lock = threading.RLock()
+        self._inflight: dict[Hashable, Future[T]] = {}
         self._hits = 0
         self._misses = 0
 
@@ -45,12 +47,33 @@ class VersionedTTLCache(Generic[T]):
                 return cached[1]
             if cached is not None:
                 self._values.pop(key, None)
-            self._misses += 1
+            pending = self._inflight.get(key)
+            if pending is None:
+                pending = Future()
+                self._inflight[key] = pending
+                self._misses += 1
+                leader = True
+            else:
+                self._hits += 1
+                leader = False
+
+        if not leader:
+            return pending.result()
+
+        try:
             value = factory()
+        except BaseException as error:
+            with self._lock:
+                self._inflight.pop(key, None)
+            pending.set_exception(error)
+            raise
+        with self._lock:
             self._values[key] = (now + self.ttl_seconds, value)
             while len(self._values) > self.max_entries:
                 self._values.popitem(last=False)
-            return value
+            self._inflight.pop(key, None)
+        pending.set_result(value)
+        return value
 
     def clear(self) -> None:
         with self._lock:
@@ -72,6 +95,26 @@ CHUNK_CACHE: VersionedTTLCache[object] = VersionedTTLCache(max_entries=256)
 EXTRACTION_CACHE: VersionedTTLCache[object] = VersionedTTLCache(max_entries=1024)
 TEMPORAL_CACHE: VersionedTTLCache[object] = VersionedTTLCache(max_entries=4096)
 VECTOR_CACHE: VersionedTTLCache[object] = VersionedTTLCache(max_entries=8192)
+GRAPH_QUERY_CACHE: VersionedTTLCache[object] = VersionedTTLCache(
+    max_entries=256,
+    ttl_seconds=3,
+)
+_GRAPH_GENERATIONS: dict[tuple[str, str], int] = {}
+_GRAPH_GENERATIONS_LOCK = threading.Lock()
+
+
+def graph_cache_generation(space_id: str, graph_id: str = "default") -> int:
+    with _GRAPH_GENERATIONS_LOCK:
+        return _GRAPH_GENERATIONS.get((space_id, graph_id or "default"), 0)
+
+
+def invalidate_graph_query_cache(
+    space_id: str,
+    graph_id: str = "default",
+) -> None:
+    key = (space_id, graph_id or "default")
+    with _GRAPH_GENERATIONS_LOCK:
+        _GRAPH_GENERATIONS[key] = _GRAPH_GENERATIONS.get(key, 0) + 1
 
 
 def all_stats() -> dict[str, dict[str, int]]:
@@ -81,4 +124,5 @@ def all_stats() -> dict[str, dict[str, int]]:
         "extractions": EXTRACTION_CACHE.stats().__dict__,
         "temporal": TEMPORAL_CACHE.stats().__dict__,
         "vectors": VECTOR_CACHE.stats().__dict__,
+        "graph_queries": GRAPH_QUERY_CACHE.stats().__dict__,
     }

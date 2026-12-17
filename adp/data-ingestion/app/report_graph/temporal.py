@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, timezone as dt_timezone
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -22,6 +22,8 @@ class TemporalResult:
     processed_at: datetime | None
     valid_from: datetime | None
     valid_to: datetime | None
+    validity_state: str
+    time_precision: str
     granularity: str
     anchor: str
     expression_type: str
@@ -107,7 +109,38 @@ def _result(
 ) -> TemporalResult:
     processed_at = datetime.now(UTC)
     reported_at = _utc(anchor)
-    occurred_at = _utc(end)
+    occurred_at = _utc(start or end)
+    resolved_valid_from = _utc(valid_from or start)
+    resolved_valid_to = _utc(valid_to or end)
+    explicit_closed_range = (
+        expression_type == "absolute_range"
+        and resolved_valid_to is not None
+    )
+    explicit_point = (
+        granularity in {"minute", "second"}
+        and resolved_valid_to is not None
+    )
+    if granularity == "unknown":
+        validity_state = "unknown"
+        time_precision = "unknown"
+    elif granularity in {"minute", "second"}:
+        validity_state = "closed" if explicit_point else "unknown"
+        time_precision = "exact"
+    elif explicit_closed_range:
+        validity_state = "closed"
+        time_precision = "range"
+    elif granularity == "range":
+        validity_state = "unknown"
+        time_precision = "range"
+    elif granularity in {"day", "day_part"}:
+        validity_state = "unknown"
+        time_precision = "approximate"
+    elif granularity == "fuzzy_range":
+        validity_state = "unknown"
+        time_precision = "approximate"
+    else:
+        validity_state = "unknown"
+        time_precision = "approximate"
     return TemporalResult(
         raw_text=raw_text,
         normalized_start=_utc(start),
@@ -118,8 +151,10 @@ def _result(
         observed_at=_utc(observed_at) if observed_at else reported_at,
         reported_at=reported_at,
         processed_at=processed_at,
-        valid_from=_utc(valid_from or start),
-        valid_to=_utc(valid_to or end),
+        valid_from=resolved_valid_from,
+        valid_to=resolved_valid_to,
+        validity_state=validity_state,
+        time_precision=time_precision,
         granularity=granularity,
         anchor="report.issued_at",
         expression_type=expression_type,
@@ -141,7 +176,8 @@ def _month_day_pattern(
     text: str,
 ) -> re.Match[str] | None:
     return re.search(
-        r"(?<!\d)(?P<month>1[0-2]|0?[1-9])\s*月\s*"
+        r"(?<!\d)(?P<month>1[0-2]|0?[1-9])"
+        r"(?:\s*月\s*|[-/.])\s*"
         r"(?P<day>3[01]|[12]\d|0?[1-9])\s*日?",
         text,
     )
@@ -172,6 +208,72 @@ def _safe_date(year: int, month: int, day: int) -> date | None:
         return None
 
 
+def _absolute_datetime_component(
+    value: str,
+    zone: ZoneInfo,
+) -> tuple[datetime, bool] | None:
+    match = re.fullmatch(
+        r"\s*(?P<year>20\d{2})\s*[年./-]\s*"
+        r"(?P<month>1[0-2]|0?[1-9])\s*[月./-]\s*"
+        r"(?P<day>3[01]|[12]\d|0?[1-9])\s*日?"
+        r"(?:\s*T?\s*(?P<hour>[01]?\d|2[0-3]):"
+        r"(?P<minute>[0-5]\d)"
+        r"(?::(?P<second>[0-5]\d))?"
+        r"(?:\.(?P<fraction>\d{1,6}))?)?"
+        r"\s*(?P<tz>Z|[+-]\d{2}:?\d{2})?\s*",
+        value,
+    )
+    if match is None:
+        return None
+    tz_value = match.group("tz") or ""
+    if not tz_value:
+        component_zone: ZoneInfo | dt_timezone = zone
+    elif tz_value.upper() == "Z":
+        component_zone = UTC
+    else:
+        sign = 1 if tz_value[0] == "+" else -1
+        compact = tz_value[1:].replace(":", "")
+        offset_hours = int(compact[:2])
+        offset_minutes = int(compact[2:])
+        if offset_hours > 23 or offset_minutes > 59:
+            return None
+        component_zone = dt_timezone(
+            sign * timedelta(hours=offset_hours, minutes=offset_minutes)
+        )
+    try:
+        parsed = datetime(
+            int(match.group("year")),
+            int(match.group("month")),
+            int(match.group("day")),
+            int(match.group("hour") or 0),
+            int(match.group("minute") or 0),
+            int(match.group("second") or 0),
+            int((match.group("fraction") or "").ljust(6, "0")[:6] or 0),
+            tzinfo=component_zone,
+        )
+    except ValueError:
+        return None
+    return parsed, match.group("hour") is not None
+
+
+def _full_datetime_range(text: str) -> tuple[str, str] | None:
+    component = (
+        r"20\d{2}\s*[年./-]\s*(?:1[0-2]|0?[1-9])\s*[月./-]\s*"
+        r"(?:3[01]|[12]\d|0?[1-9])\s*日?"
+        r"(?:\s*T?\s*(?:[01]?\d|2[0-3]):[0-5]\d"
+        r"(?::[0-5]\d)?(?:\.\d{1,6})?)?"
+        r"(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?"
+    )
+    match = re.search(
+        rf"(?P<start>{component})\s*(?:至|到|~|～|—)\s*"
+        rf"(?P<end>{component})",
+        text,
+    )
+    if match is None:
+        return None
+    return match.group("start"), match.group("end")
+
+
 def parse_temporal_expression(
     raw_text: str,
     anchor: datetime | None,
@@ -194,6 +296,26 @@ def parse_temporal_expression(
             inferred_by="none",
             observed_at=observed_at,
         )
+
+    full_range = _full_datetime_range(text)
+    if full_range is not None:
+        start_component = _absolute_datetime_component(full_range[0], zone)
+        end_component = _absolute_datetime_component(full_range[1], zone)
+        if start_component is not None and end_component is not None:
+            start, start_has_time = start_component
+            end, end_has_time = end_component
+            if end >= start:
+                return _result(
+                    raw_text=text,
+                    start=start,
+                    end=end,
+                    granularity="range" if start_has_time or end_has_time else "day",
+                    anchor=anchor_local,
+                    expression_type="absolute_range",
+                    timezone=timezone,
+                    inferred_by="explicit_datetime_range",
+                    observed_at=observed_at,
+                )
 
     absolute = _absolute_date_pattern(text)
     if absolute:

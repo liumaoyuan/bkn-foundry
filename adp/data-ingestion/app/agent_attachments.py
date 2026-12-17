@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from email.header import decode_header
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -30,7 +31,17 @@ def _attachment_root() -> Path:
 
 
 def _safe_filename(filename: str) -> str:
-    basename = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    decoded: list[str] = []
+    try:
+        for part, charset in decode_header(filename):
+            decoded.append(
+                part.decode(charset or "utf-8", errors="replace")
+                if isinstance(part, bytes)
+                else part
+            )
+    except Exception:  # noqa: BLE001
+        decoded = [filename]
+    basename = "".join(decoded).replace("\\", "/").rsplit("/", 1)[-1].strip()
     basename = re.sub(r"[\x00-\x1f\x7f]", "_", basename)
     if not basename or basename in {".", ".."}:
         return "attachment"

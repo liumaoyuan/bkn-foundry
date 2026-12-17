@@ -26,10 +26,13 @@ S3_FORCE_PATH_STYLE = os.getenv("S3_FORCE_PATH_STYLE", "true").lower() in {
     "yes",
 }
 APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
-EXPLICIT_DATABASE_URL = os.getenv("DATA_INGESTION_DATABASE_URL", "").strip() or os.getenv(
-    "DATABASE_URL",
-    "",
-).strip()
+EXPLICIT_DATABASE_URL = (
+    os.getenv("DATA_INGESTION_DATABASE_URL", "").strip()
+    or os.getenv(
+        "DATABASE_URL",
+        "",
+    ).strip()
+)
 
 
 def internal_control_database_url() -> str:
@@ -43,9 +46,7 @@ def internal_control_database_url() -> str:
     host = os.getenv("MARIADB_HOST", "mariadb").strip() or "mariadb"
     port = os.getenv("MARIADB_PORT", "3306").strip() or "3306"
     user = os.getenv("MARIADB_USER", "jiuge-bkn").strip() or "jiuge-bkn"
-    database = (
-        os.getenv("DATA_INGESTION_CONTROL_DATABASE_NAME", "adp").strip() or "adp"
-    )
+    database = os.getenv("DATA_INGESTION_CONTROL_DATABASE_NAME", "adp").strip() or "adp"
     return (
         f"mysql+pymysql://{quote(user, safe='')}:{quote(password, safe='')}"
         f"@{host}:{port}/{database}?charset=utf8mb4"
@@ -91,9 +92,7 @@ STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
 APP_NAME = os.getenv("APP_NAME", "九格多源数据入库系统")
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(512 * 1024 * 1024)))
-MAX_DOCUMENT_TEXT_CHARS = int(
-    os.getenv("MAX_DOCUMENT_TEXT_CHARS", "1000000")
-)
+MAX_DOCUMENT_TEXT_CHARS = int(os.getenv("MAX_DOCUMENT_TEXT_CHARS", "1000000"))
 MAX_DOCUMENT_PAGES = int(os.getenv("MAX_DOCUMENT_PAGES", "500"))
 MAX_DOCUMENT_OCR_PAGES = int(os.getenv("MAX_DOCUMENT_OCR_PAGES", "50"))
 MAX_DOCUMENT_PROCESSING_SECONDS = float(
@@ -104,17 +103,44 @@ PDF_OCR_LANGUAGE = os.getenv(
     "PDF_OCR_LANGUAGE",
     "chi_sim+chi_tra+eng",
 ).strip()
-MAX_DOCUMENT_FAILED_PAGES = int(
-    os.getenv("MAX_DOCUMENT_FAILED_PAGES", "20")
+PDF_OCR_MIN_TEXT_CHARS = max(
+    0,
+    int(os.getenv("PDF_OCR_MIN_TEXT_CHARS", "40")),
 )
+RAPID_OCR_ENABLED = os.getenv("RAPID_OCR_ENABLED", "true").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
+RAPID_OCR_TEXT_SCORE = min(
+    1.0,
+    max(0.0, float(os.getenv("RAPID_OCR_TEXT_SCORE", "0.5"))),
+)
+RAPID_OCR_INTRA_OP_THREADS = max(
+    1,
+    int(os.getenv("RAPID_OCR_INTRA_OP_THREADS", "2")),
+)
+RAPID_OCR_INTER_OP_THREADS = max(
+    1,
+    int(os.getenv("RAPID_OCR_INTER_OP_THREADS", "1")),
+)
+RAPID_OCR_MAX_SIDE_LEN = max(
+    640,
+    int(os.getenv("RAPID_OCR_MAX_SIDE_LEN", "2000")),
+)
+RAPID_OCR_MAX_CONCURRENCY = max(
+    1,
+    min(8, int(os.getenv("RAPID_OCR_MAX_CONCURRENCY", "2"))),
+)
+MAX_DOCUMENT_FAILED_PAGES = int(os.getenv("MAX_DOCUMENT_FAILED_PAGES", "20"))
 MAX_TABULAR_ROWS = int(os.getenv("MAX_TABULAR_ROWS", "500000"))
+INGESTION_INSERT_BATCH_SIZE = max(
+    100,
+    int(os.getenv("INGESTION_INSERT_BATCH_SIZE", "2000")),
+)
 MAX_MEDIA_PIXELS = int(os.getenv("MAX_MEDIA_PIXELS", "100000000"))
-MEDIA_FFPROBE_TIMEOUT_SECONDS = int(
-    os.getenv("MEDIA_FFPROBE_TIMEOUT_SECONDS", "20")
-)
-DEDICATED_RECORD_THRESHOLD = int(
-    os.getenv("DEDICATED_RECORD_THRESHOLD", "100000")
-)
+MEDIA_FFPROBE_TIMEOUT_SECONDS = int(os.getenv("MEDIA_FFPROBE_TIMEOUT_SECONDS", "20"))
+DEDICATED_RECORD_THRESHOLD = int(os.getenv("DEDICATED_RECORD_THRESHOLD", "100000"))
 TRUSTED_PROXY_HEADERS = os.getenv("TRUSTED_PROXY_HEADERS", "false").lower() in {
     "1",
     "true",
@@ -180,9 +206,7 @@ if APP_ENV == "production" and DATA_SOURCE_SECRET_KEY == "change-me-data-source-
 AGENT_MAX_TOOL_ROUNDS = int(os.getenv("AGENT_MAX_TOOL_ROUNDS", "20"))
 AGENT_HISTORY_LIMIT = int(os.getenv("AGENT_HISTORY_LIMIT", "60"))
 AGENT_MAX_OUTPUT_TOKENS = int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "65536"))
-AGENT_MAX_OUTPUT_CONTINUATIONS = int(
-    os.getenv("AGENT_MAX_OUTPUT_CONTINUATIONS", "1")
-)
+AGENT_MAX_OUTPUT_CONTINUATIONS = int(os.getenv("AGENT_MAX_OUTPUT_CONTINUATIONS", "1"))
 AGENT_MAX_ATTACHMENTS = int(os.getenv("AGENT_MAX_ATTACHMENTS", "20"))
 AGENT_MAX_ATTACHMENT_TOTAL_BYTES = int(
     os.getenv(
@@ -190,18 +214,85 @@ AGENT_MAX_ATTACHMENT_TOTAL_BYTES = int(
         str(1024 * 1024 * 1024),
     )
 )
-AGENT_BATCH_CONCURRENCY = int(os.getenv("AGENT_BATCH_CONCURRENCY", "3"))
+AGENT_BATCH_CONCURRENCY = max(
+    1,
+    min(8, int(os.getenv("AGENT_BATCH_CONCURRENCY", "6"))),
+)
 INGESTION_UPLOAD_WORKERS = max(
     1,
-    int(os.getenv("INGESTION_UPLOAD_WORKERS", "2")),
+    min(16, int(os.getenv("INGESTION_UPLOAD_WORKERS", "6"))),
 )
 INGESTION_PIPELINE_WORKERS = max(
     1,
-    int(os.getenv("INGESTION_PIPELINE_WORKERS", "2")),
+    min(16, int(os.getenv("INGESTION_PIPELINE_WORKERS", "6"))),
 )
 REPORT_EXTRACTION_TASK_WORKERS = max(
     1,
-    int(os.getenv("REPORT_EXTRACTION_TASK_WORKERS", "2")),
+    min(16, int(os.getenv("REPORT_EXTRACTION_TASK_WORKERS", "6"))),
+)
+REPORT_GRAPH_PREPARE_CONCURRENCY = max(
+    1,
+    min(4, int(os.getenv("REPORT_GRAPH_PREPARE_CONCURRENCY", "2"))),
+)
+REPORT_GRAPH_EXTRACTION_WORKERS_TOTAL = max(
+    1,
+    min(32, int(os.getenv("REPORT_GRAPH_EXTRACTION_WORKERS_TOTAL", "8"))),
+)
+REPORT_IMAGE_PARSE_WORKERS = max(
+    1,
+    min(8, int(os.getenv("REPORT_IMAGE_PARSE_WORKERS", "3"))),
+)
+DB_WORK_CONCURRENCY = max(
+    1,
+    min(16, int(os.getenv("DB_WORK_CONCURRENCY", "8"))),
+)
+DB_WRITE_CONCURRENCY = max(
+    1,
+    min(16, int(os.getenv("DB_WRITE_CONCURRENCY", "4"))),
+)
+LLM_CALL_CONCURRENCY = max(
+    1,
+    min(32, int(os.getenv("LLM_CALL_CONCURRENCY", "7"))),
+)
+OCR_CONCURRENCY = max(
+    1,
+    min(8, int(os.getenv("OCR_CONCURRENCY", "2"))),
+)
+REPORT_TASK_MAX_PENDING = max(
+    1,
+    min(5000, int(os.getenv("REPORT_TASK_MAX_PENDING", "200"))),
+)
+REPORT_TASK_MAX_PENDING_PER_GRAPH = max(
+    1,
+    min(500, int(os.getenv("REPORT_TASK_MAX_PENDING_PER_GRAPH", "50"))),
+)
+INGESTION_TASK_MAX_PENDING = max(
+    1,
+    min(5000, int(os.getenv("INGESTION_TASK_MAX_PENDING", "200"))),
+)
+INGESTION_TASK_MAX_PENDING_PER_DATASET = max(
+    1,
+    min(500, int(os.getenv("INGESTION_TASK_MAX_PENDING_PER_DATASET", "50"))),
+)
+DB_PRESSURE_THREADS_RUNNING = max(
+    1,
+    int(os.getenv("DB_PRESSURE_THREADS_RUNNING", "35")),
+)
+DB_PRESSURE_CONNECTIONS = max(
+    1,
+    int(os.getenv("DB_PRESSURE_CONNECTIONS", "100")),
+)
+BACKPRESSURE_SECONDS = max(
+    1,
+    min(300, int(os.getenv("BACKPRESSURE_SECONDS", "15"))),
+)
+DB_PRESSURE_MONITOR_SECONDS = max(
+    2.0,
+    min(60.0, float(os.getenv("DB_PRESSURE_MONITOR_SECONDS", "5"))),
+)
+GRAPH_SYNC_DEBOUNCE_SECONDS = max(
+    0.0,
+    min(10.0, float(os.getenv("GRAPH_SYNC_DEBOUNCE_SECONDS", "0.75"))),
 )
 AUTO_SCAN_ENABLED = os.getenv("AUTO_SCAN_ENABLED", "true").lower() in {
     "1",
@@ -209,7 +300,10 @@ AUTO_SCAN_ENABLED = os.getenv("AUTO_SCAN_ENABLED", "true").lower() in {
     "yes",
 }
 AUTO_SCAN_TICK_SECONDS = int(os.getenv("AUTO_SCAN_TICK_SECONDS", "5"))
-AUTO_SCAN_CONCURRENCY = int(os.getenv("AUTO_SCAN_CONCURRENCY", "3"))
+AUTO_SCAN_CONCURRENCY = max(
+    1,
+    min(8, int(os.getenv("AUTO_SCAN_CONCURRENCY", "6"))),
+)
 AUTO_SCAN_MAX_FILES_PER_RUN = int(
     os.getenv("AUTO_SCAN_MAX_FILES_PER_RUN", "20"),
 )

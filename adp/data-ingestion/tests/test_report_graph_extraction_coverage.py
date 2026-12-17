@@ -8,6 +8,7 @@ import io
 import shutil
 import unittest
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -81,6 +82,91 @@ TAIWAN_05 = """报文编号：TWN-AUD-05
 
 
 class ReportGraphExtractionCoverageTest(unittest.TestCase):
+    def test_markdown_headings_lists_and_tables_keep_block_boundaries(self) -> None:
+        parsed = parse_report_file(
+            "notice.md",
+            (
+                "# 航情通报\n\n"
+                "- 第一项\n"
+                "- 第二项\n\n"
+                "|舰号|状态|\n"
+                "|---|---|\n"
+                "|A-3101|靠泊|\n"
+            ).encode(),
+        )
+
+        kinds = [block.kind for block in parsed.blocks]
+        self.assertIn("heading", kinds)
+        self.assertIn("list", kinds)
+        self.assertIn("table", kinds)
+        self.assertEqual(parsed.metadata["heading_count"], 1)
+        self.assertEqual(parsed.metadata["list_item_count"], 2)
+        self.assertEqual(parsed.metadata["table_block_count"], 1)
+
+    def test_docx_reads_header_footer_and_nested_textbox(self) -> None:
+        from docx import Document
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+
+        document = Document()
+        document.sections[0].header.paragraphs[0].text = "页眉：机密"
+        document.sections[0].footer.paragraphs[0].text = "页脚：第 1 页"
+        document.add_paragraph("正文：A-3101 靠泊。")
+        paragraph = document.add_paragraph()
+        paragraph._p.append(
+            parse_xml(
+                f'<w:r {nsdecls("w")}>'
+                "<w:txbxContent><w:p><w:r><w:t>文本框：B-2201</w:t>"
+                "</w:r></w:p></w:txbxContent></w:r>"
+            )
+        )
+        buffer = io.BytesIO()
+        document.save(buffer)
+
+        parsed = parse_report_file("notice.docx", buffer.getvalue())
+
+        self.assertIn("页眉：机密", parsed.text)
+        self.assertIn("页脚：第 1 页", parsed.text)
+        self.assertIn("文本框：B-2201", parsed.text)
+        self.assertGreaterEqual(parsed.metadata["source_regions"]["header"], 1)
+        self.assertGreaterEqual(parsed.metadata["source_regions"]["footer"], 1)
+        self.assertGreaterEqual(parsed.metadata["source_regions"]["body"], 2)
+
+    def test_pdf_with_short_native_text_still_requests_ocr(self) -> None:
+        reader = SimpleNamespace(
+            is_encrypted=False,
+            pages=[SimpleNamespace(extract_text=lambda: "短标题")],
+        )
+        with (
+            patch("pypdf.PdfReader", return_value=reader),
+            patch(
+                "app.report_graph.document._pdf_tables",
+                return_value=([], [], []),
+            ),
+            patch(
+                "app.report_graph.document.ocr_pdf_pages",
+                return_value=PdfOcrResult(
+                    text_by_page={1: "扫描正文：A-3101 靠泊"},
+                    metadata={
+                        "engine": "rapidocr",
+                        "engines": ["rapidocr"],
+                        "recognized_pages": [1],
+                        "processed_pages": [1],
+                    },
+                ),
+            ) as ocr,
+        ):
+            parsed = parse_report_file("mixed-text.pdf", b"%PDF")
+
+        self.assertEqual(ocr.call_args.args[1], [1])
+        self.assertIn("短标题", parsed.text)
+        self.assertIn("扫描正文", parsed.text)
+        self.assertEqual(parsed.metadata["pages_with_text"], 1)
+        self.assertEqual(
+            parsed.metadata["page_diagnostics"][0]["ocr_status"],
+            "recognized",
+        )
+
     def extract(self, text: str):
         chunk = ReportChunkData(
             chunk_index=0,
@@ -154,6 +240,149 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
         self.assertEqual(
             first_track.attributes["points"][-1]["heading"],
             "175",
+        )
+
+    def test_event_titles_are_structured_instead_of_copying_long_sentences(
+        self,
+    ) -> None:
+        bundle = self.extract(
+            "2026年12月4日06:40，海锋一号在台湾南部海域执行巡逻任务，"
+            "航向120度、航速16节，并向蓝鲸联合演训指挥部报告。"
+        )
+
+        self.assertTrue(bundle.events)
+        for event in bundle.events:
+            self.assertLessEqual(len(event.title), 120)
+            self.assertNotIn("120度", event.title)
+            self.assertNotIn("16节", event.title)
+            self.assertNotIn("2026年12月4日", event.title)
+
+    def test_relation_event_title_is_short_and_structured(self) -> None:
+        bundle = self.extract(
+            "2026年12月4日05:30，海锋一号离开东岸甲训练港。"
+        )
+        relation_event = next(
+            event for event in bundle.events if event.relation_ids
+        )
+
+        self.assertEqual(
+            relation_event.title,
+            "海锋一号离开东岸甲训练港",
+        )
+
+    def test_document_metadata_lines_do_not_become_events(self) -> None:
+        bundle = self.extract(
+            "蓝鲸联合演训情况通报（样本 TW-001）\n"
+            "签发单位：海蓝观察站 签发时间：2026-12-05 08:30 "
+            "数据性质：模拟测试\n"
+            "2026年12月4日05:30，海锋一号离开东岸甲训练港。"
+        )
+
+        self.assertTrue(bundle.events)
+        self.assertTrue(
+            all(
+                "签发单位" not in event.title
+                and "情况通报" not in event.title
+                for event in bundle.events
+            )
+        )
+
+    def test_detachment_is_organization_and_action_phrase_is_not_entity(self) -> None:
+        bundle = self.extract(
+            "雷达保障分队负责对港区外围进行监视。"
+        )
+        mentions = {
+            (item.surface, item.candidate_type)
+            for item in bundle.mentions
+        }
+
+        self.assertIn(("雷达保障分队", "Organization"), mentions)
+        self.assertNotIn(
+            ("雷达保障分队负责对港", "Facility"),
+            mentions,
+        )
+
+    def test_signal_phrase_is_not_an_equipment_entity(self) -> None:
+        bundle = self.extract(
+            "云雀二号向海锋一号发送识别信号。"
+        )
+        surfaces = {
+            item.mention_id: item.surface for item in bundle.mentions
+        }
+        triples = {
+            (
+                surfaces[item.subject_mention_id],
+                item.predicate_raw,
+                surfaces[item.object_mention_id],
+            )
+            for item in bundle.relations
+        }
+
+        self.assertNotIn("识别信号", set(surfaces.values()))
+        self.assertIn(
+            ("云雀二号", "发送", "海锋一号"),
+            triples,
+        )
+
+        bundle = self.extract(
+            "“云雀二号向海锋一号发送识别信号”与"
+            "“海锋一号接收云雀二号识别信号”应识别为同一信号交互，"
+            "不能创建方向相反的两个事实。"
+        )
+        surfaces = {
+            item.mention_id: item.surface for item in bundle.mentions
+        }
+        signal_relations = [
+            item
+            for item in bundle.relations
+            if item.predicate_raw in {"发送", "接收"}
+        ]
+        self.assertTrue(signal_relations)
+        for relation in signal_relations:
+            self.assertEqual(relation.modality, "actual")
+        send_relation = next(
+            item
+            for item in signal_relations
+            if item.predicate_raw == "发送"
+        )
+        self.assertEqual(
+            (
+                surfaces[send_relation.subject_mention_id],
+                surfaces[send_relation.object_mention_id],
+            ),
+            ("云雀二号", "海锋一号"),
+        )
+        self.assertEqual(bundle.events, [])
+
+    def test_named_vessel_without_numeric_hull_suffix_is_equipment(self) -> None:
+        bundle = self.extract(
+            "2027年2月28日，北辰联合海上指挥部指挥白鹭号离开北辰训练港。"
+        )
+        mentions = [(item.surface, item.candidate_type) for item in bundle.mentions]
+
+        self.assertIn(("白鹭号", "Equipment"), mentions)
+        self.assertIn(("北辰联合海上指挥部", "Organization"), mentions)
+        self.assertIn(("北辰训练港", "Facility"), mentions)
+
+    def test_negated_entering_relation_keeps_vessel_as_subject(self) -> None:
+        bundle = self.extract(
+            "2027年3月1日，玄武保障中心否认赤潮号进入西湾锚地。"
+        )
+        surfaces = {item.mention_id: item.surface for item in bundle.mentions}
+        relations = {
+            (
+                surfaces[item.subject_mention_id],
+                item.predicate_raw,
+                surfaces[item.object_mention_id],
+                item.modality,
+            )
+            for item in bundle.relations
+        }
+
+        self.assertIn(("赤潮号", "进入", "西湾锚地", "denied"), relations)
+        self.assertNotIn(
+            ("玄武保障中心", "进入", "西湾锚地", "denied"),
+            relations,
         )
 
     def test_large_table_metadata_keeps_bounded_previews(self) -> None:
@@ -448,8 +677,12 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
         self.assertTrue(parsed.metadata["ocr_used"])
         self.assertFalse(parsed.metadata["ocr_required"])
         self.assertIn(
-            "OCR",
-            " ".join(item["message"] for item in parsed.warnings),
+            "pdf_ocr_review_required",
+            {item["code"] for item in parsed.warnings},
+        )
+        self.assertNotIn(
+            "pdf_ocr",
+            {item["code"] for item in parsed.warnings},
         )
 
     def test_pdf_body_honors_page_limit_and_ocr_cache_identity(self) -> None:
@@ -498,6 +731,8 @@ class ReportGraphExtractionCoverageTest(unittest.TestCase):
             patch("app.report_graph.document.PDF_OCR_DPI", 600),
             patch("app.report_graph.document.PDF_OCR_LANGUAGE", "chi_sim+eng"),
             patch("app.report_graph.document.MAX_DOCUMENT_OCR_PAGES", 10),
+            patch("app.report_graph.document.PDF_OCR_MIN_TEXT_CHARS", 80),
+            patch("app.report_graph.document.RAPID_OCR_TEXT_SCORE", 0.72),
         ):
             second_key = report_parser_cache_key(
                 filename="a.pdf",

@@ -112,7 +112,9 @@ def _validate_http_config(config: dict[str, Any]) -> dict[str, Any]:
     method = str(config.get("method") or "POST").strip().upper()
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise HTTPException(status_code=400, detail="MCP HTTP 工具必须配置有效的 http/https URL")
+        raise HTTPException(
+            status_code=400, detail="MCP HTTP 工具必须配置有效的 http/https URL"
+        )
     if method not in HTTP_METHODS:
         raise HTTPException(status_code=400, detail="不支持的 HTTP 方法")
     headers_value = config.get("headers")
@@ -123,13 +125,19 @@ def _validate_http_config(config: dict[str, Any]) -> dict[str, Any]:
             not isinstance(key, str) or not isinstance(value, str)
             for key, value in headers.items()
         ):
-            raise HTTPException(status_code=400, detail="HTTP headers 必须是字符串键值对")
+            raise HTTPException(
+                status_code=400, detail="HTTP headers 必须是字符串键值对"
+            )
     try:
         timeout = float(config.get("timeout_seconds") or 30)
     except (TypeError, ValueError) as error:
-        raise HTTPException(status_code=400, detail="timeout_seconds 必须是数字") from error
+        raise HTTPException(
+            status_code=400, detail="timeout_seconds 必须是数字"
+        ) from error
     if timeout < 1 or timeout > 300:
-        raise HTTPException(status_code=400, detail="timeout_seconds 必须在 1 到 300 之间")
+        raise HTTPException(
+            status_code=400, detail="timeout_seconds 必须在 1 到 300 之间"
+        )
     validated = {
         **config,
         "url": url,
@@ -160,10 +168,14 @@ def _validate_pipeline_steps(
     normalized_steps: list[dict[str, Any]] = []
     for index, step in enumerate(steps, start=1):
         if not isinstance(step, dict):
-            raise HTTPException(status_code=400, detail=f"第 {index} 个管线步骤格式无效")
+            raise HTTPException(
+                status_code=400, detail=f"第 {index} 个管线步骤格式无效"
+            )
         step_key = str(step.get("key") or f"step-{index}").strip()
         if step_key in step_keys:
-            raise HTTPException(status_code=400, detail=f"管线步骤 key 重复：{step_key}")
+            raise HTTPException(
+                status_code=400, detail=f"管线步骤 key 重复：{step_key}"
+            )
         step_keys.add(step_key)
         tool_name = str(step.get("tool_name") or "").strip()
         if tool_name not in available:
@@ -173,7 +185,9 @@ def _validate_pipeline_steps(
             )
         parameters = step.get("parameters", {})
         if not isinstance(parameters, dict):
-            raise HTTPException(status_code=400, detail=f"管线步骤 {index} 的 parameters 必须是对象")
+            raise HTTPException(
+                status_code=400, detail=f"管线步骤 {index} 的 parameters 必须是对象"
+            )
         custom_tool = db.scalar(
             select(McpToolDefinition).where(McpToolDefinition.name == tool_name)
         )
@@ -194,7 +208,9 @@ def _validate_pipeline_steps(
                 "key": step_key,
                 "name": display_name,
                 "kind": str(step.get("kind") or "mcp_tool"),
-                "input": str(step.get("input") or (f"step-{index}" if index > 1 else "run input")),
+                "input": str(
+                    step.get("input") or (f"step-{index}" if index > 1 else "run input")
+                ),
                 "output": str(step.get("output") or "tool result"),
                 "parameters": parameters,
                 "retryable": bool(step.get("retryable", True)),
@@ -204,7 +220,9 @@ def _validate_pipeline_steps(
 
 
 @router.get("/mcp-tools")
-def list_custom_mcp_tools(db: Session = Depends(get_control_db)) -> list[dict[str, Any]]:
+def list_custom_mcp_tools(
+    db: Session = Depends(get_control_db),
+) -> list[dict[str, Any]]:
     tools = db.scalars(
         select(McpToolDefinition).order_by(McpToolDefinition.created_at.asc())
     ).all()
@@ -218,7 +236,9 @@ def create_mcp_tool(
 ) -> dict[str, Any]:
     if payload.name in BUILTIN_MCP_TOOL_NAMES:
         raise HTTPException(status_code=409, detail="不能覆盖内置 MCP 工具")
-    if db.scalar(select(McpToolDefinition.id).where(McpToolDefinition.name == payload.name)):
+    if db.scalar(
+        select(McpToolDefinition.id).where(McpToolDefinition.name == payload.name)
+    ):
         raise HTTPException(status_code=409, detail="MCP 工具名称已存在")
     tool = McpToolDefinition(
         name=payload.name,
@@ -331,7 +351,9 @@ def create_skill(
     payload: SkillCreate,
     db: Session = Depends(get_control_db),
 ) -> dict[str, Any]:
-    if db.scalar(select(SkillDefinition.id).where(SkillDefinition.name == payload.name)):
+    if db.scalar(
+        select(SkillDefinition.id).where(SkillDefinition.name == payload.name)
+    ):
         raise HTTPException(status_code=409, detail="Skill 名称已存在")
     skill = SkillDefinition(
         name=payload.name,
@@ -436,14 +458,19 @@ def list_pipeline_executions(
 def page_pipeline_executions(
     page: int = 1,
     page_size: int = 100,
+    status: str = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     page = max(1, page)
     page_size = max(1, min(page_size, 200))
-    total = db.scalar(select(func.count(PipelineExecution.id))) or 0
+    filters = []
+    if status:
+        filters.append(PipelineExecution.status == status)
+    total = db.scalar(select(func.count(PipelineExecution.id)).where(*filters)) or 0
     executions = db.scalars(
         select(PipelineExecution)
-        .order_by(PipelineExecution.created_at.desc())
+        .where(*filters)
+        .order_by(PipelineExecution.created_at.desc(), PipelineExecution.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
     ).all()
@@ -477,14 +504,18 @@ def create_pipeline(
 ) -> dict[str, Any]:
     if payload.code in BUILTIN_PIPELINE_CODES:
         raise HTTPException(status_code=409, detail="不能覆盖内置管线")
-    if db.scalar(select(PipelineTemplate.id).where(PipelineTemplate.code == payload.code)):
+    if db.scalar(
+        select(PipelineTemplate.id).where(PipelineTemplate.code == payload.code)
+    ):
         raise HTTPException(status_code=409, detail="管线代码已存在")
     steps = _validate_pipeline_steps(db, payload.steps)
     pipeline = PipelineTemplate(
         code=payload.code,
         name=payload.name.strip(),
         description=payload.description.strip(),
-        supported_types=[item.strip() for item in payload.supported_types if item.strip()],
+        supported_types=[
+            item.strip() for item in payload.supported_types if item.strip()
+        ],
         steps=steps,
         enabled=payload.enabled,
     )

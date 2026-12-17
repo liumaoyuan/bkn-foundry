@@ -166,6 +166,8 @@ class ReportIngestOptions(BaseModel):
 
     title: str = Field(default="", max_length=500)
     graph_id: str = Field(default="default", min_length=1, max_length=32)
+    document_key: str = Field(default="", max_length=200)
+    target_report_id: str = Field(default="", max_length=32)
     report_type: str = Field(default="report", max_length=64)
     issuer: str = Field(default="", max_length=255)
     receiver: str = Field(default="", max_length=255)
@@ -184,16 +186,57 @@ class ReportIngestOptions(BaseModel):
     ] = "rules"
     rule_profile_id: str = Field(default="", max_length=32)
     rule_source: Literal["user", "default"] = "default"
+    rule_mode: Literal["agent", "no_agent", ""] = ""
+    table_type: Literal["shooting_bulletin", "spreadsheet_table", ""] = ""
     rule_version: str = Field(
-        default="report-graph-default-rules-v4",
+        default="report-graph-default-rules-v5",
         max_length=160,
     )
     rule_checksum: str = Field(default="", max_length=64)
+    rule_format: str = Field(default="default", max_length=64)
+    rule_adapter: str = Field(default="", max_length=64)
+    rule_application_mode: str = Field(default="", max_length=32)
     rule_fallback_reason: str = Field(default="", max_length=2000)
-    model_version: str = Field(default="rules-report-extractor-v3", max_length=120)
+    model_version: str = Field(default="rules-report-extractor-v7", max_length=120)
     prompt_version: str = Field(default="report-graph-prompt-v1", max_length=120)
     lexicon_version: str = Field(default="report-graph-lexicon-v1", max_length=120)
     ontology_version: str = Field(default="report-graph-ontology-v1", max_length=120)
+
+
+class AdapterRuleDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rule_profile_id: str = Field(min_length=1, max_length=32)
+    adapter: Literal["shooting_bulletin", "annotated_image", "spreadsheet_table"]
+    name: str = Field(default="", max_length=120)
+    rule_mode: Literal["agent", "no_agent"] = "agent"
+
+
+class RuleCopyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_mode: Literal["agent", "no_agent"]
+
+
+class SpreadsheetMappingDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(default="通用军事表格映射规则", max_length=120)
+    pattern: Literal[
+        "activity_record",
+        "entity_list",
+        "relation_table",
+        "cross_table",
+    ] = "activity_record"
+    file_types: list[Literal["csv", "xlsx", "xlsm"]] = Field(
+        default_factory=lambda: ["csv", "xlsx", "xlsm"],
+        min_length=1,
+        max_length=3,
+    )
+    sheets: list[str] = Field(default_factory=list, max_length=100)
+    header_row: int = Field(default=1, ge=1, le=10000)
+    headers: list[str] = Field(min_length=1, max_length=500)
+    mapping: dict[str, Any] = Field(default_factory=dict)
 
 
 class ReviewRequest(BaseModel):
@@ -215,6 +258,94 @@ class ReviewRequest(BaseModel):
     ]
     reason: str = Field(default="", max_length=4000)
     correction: dict[str, Any] = Field(default_factory=dict)
+
+
+class EventReplacementRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    replacement_event_id: str = Field(min_length=1, max_length=32)
+    reason: str = Field(min_length=1, max_length=4000)
+    evidence_ids: list[str] = Field(default_factory=list, max_length=200)
+
+
+class CancelRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(default="", max_length=2000)
+
+
+class FactRevisionOut(BaseModel):
+    id: str
+    space_id: str
+    graph_id: str
+    target_type: str
+    target_id: str
+    revision_no: int
+    supersedes_revision_id: str
+    replacement_target_id: str
+    status: str
+    change_type: str
+    changed_fields: list[str]
+    valid_from: datetime | None
+    valid_to: datetime | None
+    occurred_at: datetime | None
+    event_id: str | None
+    asserted_at: datetime
+    superseded_at: datetime | None
+    changed_at: datetime
+    changed_by: str
+    change_reason: str
+    evidence_ids: list[str]
+    report_version_id: str
+    before_snapshot: dict[str, Any]
+    after_snapshot: dict[str, Any]
+
+
+class TemporalQueryOut(BaseModel):
+    mode: Literal["snapshot", "interval", "evolution"] = "interval"
+    at: datetime | None = None
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+    as_of_system_time: datetime | None = None
+    include_history: bool = False
+    include_superseded: bool = False
+    perspective: Literal["current", "system_historical"] = "current"
+
+
+class TimelineEntryOut(BaseModel):
+    kind: Literal["assertion", "event"]
+    temporal_kind: Literal["relation_interval", "event_point", "event_interval"]
+    id: str
+    title: str
+    start: datetime | None
+    end: datetime | None
+    occurred_at: datetime | None = None
+    observed_at: datetime | None = None
+    reported_at: datetime | None = None
+    processed_at: datetime | None = None
+    validity_state: str
+    time_precision: str
+    status: str
+    evidence_ids: list[str] = Field(default_factory=list)
+    report_version_id: str = ""
+    revision_id: str = ""
+    revision_no: int = 1
+    change_type: str = ""
+    changed_fields: list[str] = Field(default_factory=list)
+    asserted_at: datetime | None = None
+    superseded_at: datetime | None = None
+
+
+class TimelineOut(BaseModel):
+    query: TemporalQueryOut
+    entries: list[TimelineEntryOut]
+    total: int
+    page: int = 1
+    page_size: int = 200
+    limit: int = 200
+    truncated: bool = False
+    window_truncated: bool = False
+    next_cursor: str | None = None
 
 
 class ReviewBatchItem(BaseModel):
@@ -334,7 +465,7 @@ class EvaluationRunRequest(BaseModel):
 
     dataset_version: str = Field(min_length=1, max_length=64)
     thresholds: dict[str, float] = Field(default_factory=dict)
-    model_version: str = Field(default="rules-report-extractor-v3", max_length=120)
+    model_version: str = Field(default="rules-report-extractor-v7", max_length=120)
     prompt_version: str = Field(default="report-graph-prompt-v1", max_length=120)
     lexicon_version: str = Field(default="report-graph-lexicon-v1", max_length=120)
     ontology_version: str = Field(default="report-graph-ontology-v1", max_length=120)
@@ -375,6 +506,8 @@ class TemporalExpressionOut(BaseModel):
     processed_at: datetime | None
     valid_from: datetime | None
     valid_to: datetime | None
+    validity_state: str
+    time_precision: str
     granularity: str
     anchor: str
     expression_type: str

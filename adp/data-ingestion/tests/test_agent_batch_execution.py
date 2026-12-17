@@ -1175,6 +1175,13 @@ class AgentBatchExecutionTest(unittest.TestCase):
             status="failed",
         )
         first.status = "failed"
+        group = self.db.get(AgentBatchGroup, first.group_id)
+        assert group is not None
+        group.status = "failed"
+        plan.warnings = [
+            "tabular_group 数据集准备失败：ValueError: 同名数据集已存在",
+            "保留其他提示",
+        ]
         self.db.add(second)
         self.db.commit()
 
@@ -1192,4 +1199,12 @@ class AgentBatchExecutionTest(unittest.TestCase):
         self.assertEqual(
             self.db.get(AgentBatchItem, second.id).status,
             "failed",
+        )
+        self.assertEqual(
+            plan.warnings,
+            ["保留其他提示"],
+        )
+        self.assertEqual(
+            self.db.get(AgentBatchGroup, first.group_id).status,
+            "approved",
         )
