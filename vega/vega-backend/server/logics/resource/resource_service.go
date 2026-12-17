@@ -33,6 +33,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/catalog"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/connector/factory"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/local_index"
 	model_factory "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/model_factory"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/permission"
@@ -61,6 +62,7 @@ type resourceService struct {
 	dta        interfaces.DiscoverTaskAccess
 	lim        interfaces.LocalIndexManager
 	mfs        interfaces.ModelFactoryService
+	cf         interfaces.ConnectorFactory
 }
 
 // NewResourceService creates a new ResourceService.
@@ -78,6 +80,7 @@ func NewResourceService(appSetting *common.AppSetting, datasetService interfaces
 			dta:        logics.DTA,
 			lim:        local_index.NewLocalIndexManager(appSetting),
 			mfs:        model_factory.NewModelFactoryService(appSetting),
+			cf:         factory.NewConnectorFactory(appSetting),
 		}
 	})
 	return rService
@@ -116,6 +119,22 @@ func (rs *resourceService) Create(ctx context.Context, req *interfaces.ResourceR
 	if !allowed {
 		return nil, rest.NewHTTPError(ctx, http.StatusForbidden, rest.PublicError_Forbidden).
 			WithErrorDetails("Access denied: insufficient permissions for catalog's resource_manage operation.")
+	}
+
+	if req.AutoCreateTable {
+		if req.Category != interfaces.ResourceCategoryTable {
+			return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).
+				WithErrorDetails("auto_create_table requires category table")
+		}
+		req.Schema = strings.TrimSpace(req.Schema)
+		if req.Schema == "" {
+			return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).
+				WithErrorDetails("schema is required when auto_create_table is true")
+		}
+		if len(req.SchemaDefinition) == 0 {
+			return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).
+				WithErrorDetails("schema_definition is required when auto_create_table is true")
+		}
 	}
 
 	// Check a caller-supplied ID only after catalog authorization so create
@@ -194,6 +213,24 @@ func (rs *resourceService) Create(ctx context.Context, req *interfaces.ResourceR
 	if err := rs.validateIndexConfigAnalyzers(ctx, req.SchemaDefinition, req.IndexConfig); err != nil {
 		return nil, err
 	}
+
+	var tableRef *physicalTableRef
+	if req.AutoCreateTable {
+		tableRef = &physicalTableRef{
+			catalogID: req.CatalogID,
+			schema:    strings.TrimSpace(req.Schema),
+			table:     autoPhysicalTableName(id),
+		}
+		primaryKeys, _ := interfaces.ResolvePrimaryKeyFields(&interfaces.Resource{
+			IndexConfig: req.IndexConfig, SourceMetadata: req.SourceMetadata,
+		})
+		sourceIdentifier, err := rs.createPhysicalTable(ctx, *tableRef, req.SchemaDefinition, primaryKeys)
+		if err != nil {
+			return nil, err
+		}
+		req.SourceIdentifier = sourceIdentifier
+	}
+
 	resource := &interfaces.Resource{
 		ID:               id,
 		CatalogID:        req.CatalogID,
@@ -218,15 +255,18 @@ func (rs *resourceService) Create(ctx context.Context, req *interfaces.ResourceR
 		UpdateTime:       now,
 	}
 
-	if resource.Category == interfaces.ResourceCategoryDataset {
-		if err := rs.ds.Create(ctx, resource); err != nil {
-			return nil, err
-		}
-	}
 	creationCompleted := false
 	defer func() {
 		if creationCompleted {
 			return
+		}
+		if tableRef != nil {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), resourceParentCleanupTimeout)
+			if cleanupErr := rs.dropPhysicalTable(cleanupCtx, *tableRef); cleanupErr != nil {
+				logger.Errorf("Drop physical table after resource creation failure: resource %s table %s.%s: %v",
+					resource.ID, tableRef.schema, tableRef.table, cleanupErr)
+			}
+			cleanupCancel()
 		}
 		if resource.Category == interfaces.ResourceCategoryDataset {
 			if cleanupErr := rs.ds.Delete(context.WithoutCancel(ctx), resource); cleanupErr != nil {
@@ -235,6 +275,12 @@ func (rs *resourceService) Create(ctx context.Context, req *interfaces.ResourceR
 			}
 		}
 	}()
+
+	if resource.Category == interfaces.ResourceCategoryDataset {
+		if err := rs.ds.Create(ctx, resource); err != nil {
+			return nil, err
+		}
+	}
 
 	tx, err := rs.db.BeginTx(ctx, nil)
 	if err != nil {

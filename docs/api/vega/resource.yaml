@@ -156,8 +156,14 @@ paths:
 
         - `id` 字段可选；后端在不指定时生成。
         - `category` 必须为支持的取值之一。**仅 `dataset` 与 `logical_view` 允许通过本 API 创建**；
-          其他类别（`table` / `file` / `fileset` / `api` / `metric` / `topic` / `index`）由 discover 任务产出，
+          `table` 仅在 `auto_create_table=true` 时允许通过本 API 创建；
+          其他类别（`file` / `fileset` / `api` / `metric` / `topic` / `index`）由 discover 任务产出，
           直接调用本接口创建会返回 400 `VegaBackend.Resource.CategoryNotCreatable`。
+        - `auto_create_table=true` 仅支持 `category=table`，且要求非空 `schema` 与非空
+          `schema_definition`。服务端在目标 catalog 对应的数据库/模式中按 `schema_definition`
+          创建系统命名的物理表，生成资源 ID 与 `source_identifier` 后再登记资源；若登记失败会补偿删除
+          本次创建的物理表。目标连接器必须支持建表（MariaDB/MySQL、PostgreSQL），否则返回 400
+          `VegaBackend.Resource.TableCreate.Unsupported`。不指定 `id` 时使用后端生成的 UUIDv7。
         - `name` 在 catalog 内唯一；冲突返回 409 `VegaBackend.Resource.NameExists`。
         - `category=logical_view` 仅在 EE 专业版及以上授权可创建，且必须提交
           `logic_type=derived` 与对应的
@@ -917,16 +923,26 @@ components:
             - deprecated
             - stale
         schema:
-          description: 所属 schema，由发现流程写入
+          description: 所属 schema；自动创建物理表时必填，作为目标数据库/模式
           type: string
+        auto_create_table:
+          description: |
+            仅创建 `category=table` 资源时生效；为 true 时服务端先创建与 `schema_definition`
+            对应的物理表，再登记资源，物理表名和 `source_identifier` 由服务端生成。
+            PUT 时忽略此字段。
+          type: boolean
+          default: false
         source_identifier:
           description: |
             物理资源由发现流程写入，SQL 表保存连接器生成的源方言表引用；
-            API 不允许创建物理表资源。PUT 时忽略此字段。
+            普通 API 不允许创建物理表资源；`auto_create_table=true` 时由服务端生成并覆盖。
+            PUT 时忽略此字段。
           type: string
         source_metadata:
           description: |
             物理资源的源元数据由发现流程维护，API 不允许创建物理表资源。
+            `auto_create_table=true` 时可在 `source_metadata.primary_keys` 中声明资源主键，
+            服务端会据此创建物理表主键约束（连接器不支持该字段类型时仅保留资源主键元数据）。
             请求中的值不参与 derived 逻辑视图写入；PUT 时由内部流程维护。
           type: object
           additionalProperties: true

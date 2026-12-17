@@ -179,8 +179,14 @@ func (r *restHandler) createResource(c *gin.Context, visitor hydra.Visitor) {
 		return
 	}
 
-	if err := validateCreateResourceCategory(ctx, req.Category); err != nil {
-		httpErr := httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InternalError)
+	var categoryErr error
+	if req.AutoCreateTable {
+		categoryErr = validateAutoCreateTableRequest(ctx, &req)
+	} else {
+		categoryErr = validateCreateResourceCategory(ctx, req.Category)
+	}
+	if categoryErr != nil {
+		httpErr := httpErrorOrInternal(ctx, categoryErr, verrors.VegaBackend_Resource_InternalError)
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
 		return

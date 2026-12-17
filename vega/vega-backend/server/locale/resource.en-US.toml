@@ -13,6 +13,11 @@ Description = "Resource category cannot be created via API"
 Solution = "Only 'dataset' and 'logical_view' resources can be created via this API. Other categories must be created via a discover task."
 ErrorLink = ""
 
+[VegaBackend.Resource.TableCreate.Unsupported]
+Description = "The data source does not support automatic physical table creation"
+Solution = "Use a connector that supports table creation (MariaDB/MySQL, PostgreSQL), or check the field type configuration."
+ErrorLink = ""
+
 [VegaBackend.Resource.InvalidParameter.Type]
 Description = "Invalid resource type"
 Solution = "Please check the parameter"

@@ -268,6 +268,24 @@ func validateCreateResourceCategory(ctx context.Context, category string) error 
 	}
 }
 
+// validateAutoCreateTableRequest validates the extra fields required when the
+// create request asks the service to create a physical table.
+func validateAutoCreateTableRequest(ctx context.Context, req *interfaces.ResourceRequest) error {
+	if req.Category != interfaces.ResourceCategoryTable {
+		return rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).
+			WithErrorDetails("auto_create_table requires category table")
+	}
+	if strings.TrimSpace(req.Schema) == "" {
+		return rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).
+			WithErrorDetails("schema is required when auto_create_table is true")
+	}
+	if len(req.SchemaDefinition) == 0 {
+		return rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).
+			WithErrorDetails("schema_definition is required when auto_create_table is true")
+	}
+	return nil
+}
+
 func validateResourceCategoryQueryParam(ctx context.Context, category string) error {
 	if category == "" {
 		return nil

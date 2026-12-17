@@ -111,6 +111,23 @@ type TableWriteConnector interface {
 	DeleteRow(ctx context.Context, resource *Resource, identity map[string]any) (int64, error)
 }
 
+// TableDDLConnector defines optional physical table DDL capability for table
+// connectors. Connectors that do not implement it cannot create tables through
+// the resource API.
+type TableDDLConnector interface {
+	Connector
+
+	// CreateTable creates a physical table for the supplied schema. Database
+	// and table are raw identifier components; the connector applies source
+	// dialect quoting. primaryKeys are logical field names declared in
+	// properties; connectors may omit the database constraint when a key type
+	// cannot be used as a native primary key.
+	CreateTable(ctx context.Context, schema, table string, properties []*Property, primaryKeys []string) error
+	// DropTable removes a physical table. It is used only to compensate for a
+	// failed resource creation and must be idempotent.
+	DropTable(ctx context.Context, schema, table string) error
+}
+
 // FileConnector defines the interface for file/document storage connectors.
 // Implementations: s3, hdfs, minio, feishu, notion, etc.
 type FileConnector interface {

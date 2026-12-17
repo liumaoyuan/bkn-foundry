@@ -288,4 +288,8 @@ type ResourceRequest struct {
 	LogicDefinition any    `json:"logic_definition,omitempty"` // Definition shape depends on logic_type
 
 	ExpectedUpdateTime int64 `json:"expected_update_time,omitempty"`
+
+	// AutoCreateTable asks the service to create a physical table for a table
+	// resource before persisting the resource metadata. Only valid on create.
+	AutoCreateTable bool `json:"auto_create_table,omitempty"`
 }
