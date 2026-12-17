@@ -118,7 +118,7 @@ TEMPLATES = [
         "code": "document_standard",
         "name": "文档正文与表格入库",
         "description": "适用于带正文和表格的 PDF、DOCX。DOCX 按正文顺序保留内嵌表格；PDF 按页组合文本层、原生页面表格和扫描页 OCR 文本，并转为 Markdown。随后归档原文与提取结果。",
-        "supported_types": ["pdf", "document"],
+        "supported_types": ["txt", "pdf", "document"],
         "steps": [
             pipeline_step(
                 "receive",

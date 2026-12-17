@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 from collections.abc import AsyncIterator
@@ -140,6 +141,15 @@ SAFE_ARGUMENT_KEYS = {
     "token",
 }
 BACKEND_DIR = Path(__file__).resolve().parents[1]
+REPORT_ATTACHMENT_MANIFEST_MARKER = "[本次附件处理清单]"
+REPORT_ATTACHMENT_MANIFEST_PATTERN = re.compile(
+    r"^- file_name=(?P<file_name>.*?); "
+    r"file_type=(?P<file_type>.*?); "
+    r"category=(?P<category>.*?); "
+    r"table_type=(?P<table_type>.*?); "
+    r"rule_profile_id=(?P<rule_profile_id>.*?); "
+    r"rule_source=(?P<rule_source>.*?)$"
+)
 
 LOCAL_TOOL_DEFINITIONS = [
     {
@@ -381,6 +391,7 @@ async def _execute_tool(
             ]
         }
 
+    _enforce_report_attachment_manifest(db, session_id, name, arguments)
     result = await mcp.call_tool(name, arguments)
     payload: Any
     if result.structuredContent is not None:
@@ -404,6 +415,91 @@ async def _execute_tool(
         )
         raise RuntimeError(message or f"工具 {name} 执行失败")
     return _bounded_tool_result(name, payload)
+
+
+def _normalize_runtime_path(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        return os.path.normcase(str(Path(raw).expanduser().resolve()))
+    except (OSError, RuntimeError, ValueError):
+        return os.path.normcase(raw)
+
+
+def _latest_report_attachment_manifest(
+    db: Session,
+    session_id: str,
+) -> tuple[AgentMessage, dict[str, dict[str, str]]] | None:
+    message = db.scalar(
+        select(AgentMessage)
+        .where(
+            AgentMessage.session_id == session_id,
+            AgentMessage.role == "user",
+        )
+        .order_by(AgentMessage.created_at.desc(), AgentMessage.id.desc())
+        .limit(1)
+    )
+    if message is None:
+        return None
+    content = message.content or ""
+    if (
+        REPORT_ATTACHMENT_MANIFEST_MARKER not in content
+        or not (message.attachments or [])
+    ):
+        return None
+    entries: dict[str, dict[str, str]] = {}
+    for raw_line in content.splitlines():
+        match = REPORT_ATTACHMENT_MANIFEST_PATTERN.match(raw_line.strip())
+        if match is not None:
+            entries[match.group("file_name")] = match.groupdict()
+    return message, entries
+
+
+def _enforce_report_attachment_manifest(
+    db: Session,
+    session_id: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> None:
+    """Bind report ingest arguments to the per-file choices confirmed in the UI."""
+
+    if tool_name != "ingest_report_file":
+        return
+    manifest = _latest_report_attachment_manifest(db, session_id)
+    if manifest is None:
+        return
+    message, entries = manifest
+    requested_path = _normalize_runtime_path(arguments.get("file_path"))
+    attachment = next(
+        (
+            item
+            for item in (message.attachments or [])
+            if _normalize_runtime_path(item.get("file_path"))
+            == requested_path
+        ),
+        None,
+    )
+    if attachment is None:
+        raise ValueError("file_path 不属于本轮用户上传的附件，已拒绝执行")
+    filename = str(attachment.get("filename") or "")
+    entry = entries.get(filename)
+    if entry is None:
+        raise ValueError(f"附件 {filename} 不在本轮附件处理清单中，已拒绝执行")
+    if entry.get("category") == "spreadsheet_table" and not entry.get("rule_profile_id"):
+        raise ValueError("通用军事表格缺少映射规则，已拒绝执行")
+    requested_table_type = str(arguments.get("table_type") or "").strip()
+    if requested_table_type != entry.get("table_type", ""):
+        raise ValueError(
+            f"文件 {filename} 的 table_type 必须使用页面确认值 "
+            f"{entry.get('table_type') or '空值'}"
+        )
+    requested_rule_profile_id = str(arguments.get("rule_profile_id") or "").strip()
+    if requested_rule_profile_id != entry.get("rule_profile_id", ""):
+        raise ValueError(
+            f"文件 {filename} 的 rule_profile_id 必须使用页面确认值 "
+            f"{entry.get('rule_profile_id') or '空值（默认规则）'}"
+        )
 
 
 def _history_messages(db: Session, session_id: str) -> list[dict[str, Any]]:
@@ -538,15 +634,16 @@ def _system_prompt(db: Session, session_id: str) -> str:
 3. 抽取前先调用 report_graph_rules，该工具只返回 Agent 规则库。只有用户明确指定某一份 Agent 规则时才传 rule_profile_id；未指定必须留空并使用 Agent 默认规则。不得使用无 Agent 规则，也不得静默换规则。文件名或 ID 不能唯一匹配时必须先请用户澄清。
 4. 用户上传自己的 Agent 规则文件时，先从附件元数据取得路径，调用 upload_report_rule_file。上传后不会自动应用；若用户明确要用该文件，把返回的规则 ID 传给本次 ingest_report_file。
 5. CSV、XLSX、XLSM 或表格 ZIP 的表格类型必须由用户在界面明确选择为 shooting_bulletin（射击公告）或 spreadsheet_table（通用军事表格）。你不得自行分类、不得缺省走射击公告；调用 ingest_report_file 时必须原样传 table_type。通用军事表格没有内置列映射，用户未确认映射规则时不得提交。普通文档和图片的 table_type 留空。
-6. 默认使用 report_graph_standard 和 extraction_mode=auto。未指定用户规则时，模型不可用或失败可回退 Agent 默认规则并明确说明 fallback；明确指定用户规则时不得回退，必须报告失败。
-7. 默认使用模型管理中的平台 LLM；只有用户明确指定时才覆盖模型。Agent 规则和无 Agent 规则完全隔离；两边都要用时必须由用户显式复制发布。
-8. 每条实体、关系和事件结果必须保留原文证据位置。低置信度结果不能自动发布。
-9. 写入、规则上传/启用、重试和审核操作必须直接发起工具调用，由系统的“批准/拒绝”审批卡等待人工批准；
+6. 如果用户消息包含“[本次附件处理清单]”，先按清单中的 file_name 匹配“[用户上传附件]”里的 file_path，再逐文件严格遵守清单：category、table_type、rule_profile_id 必须原样传给 ingest_report_file；不得把某个文件的规则或表格类型套用到其他文件，不得自行更改 rule_profile_id 或 table_type。清单中的 rule_profile_id 为空表示使用当前类型的 Agent 默认规则；非空表示用户为该类型明确选择的 Agent 用户规则，失败时不得改用默认规则。
+7. 默认使用 report_graph_standard 和 extraction_mode=auto。未指定用户规则时，模型不可用或失败可回退 Agent 默认规则并明确说明 fallback；明确指定用户规则时不得回退，必须报告失败。
+8. 默认使用模型管理中的平台 LLM；只有用户明确指定时才覆盖模型。Agent 规则和无 Agent 规则完全隔离；两边都要用时必须由用户显式复制发布。
+9. 每条实体、关系和事件结果必须保留原文证据位置。低置信度结果不能自动发布。
+10. 写入、规则上传/启用、重试和审核操作必须直接发起工具调用，由系统的“批准/拒绝”审批卡等待人工批准；
    不要在聊天中要求用户先回复“确认”。审批完成后最多核验一次结果。
    如果运行仍在 queued/running，说明后台仍在处理并结束本轮，不得持续轮询；只有 failed 才建议重试。
-10. 本 Agent 只执行报文抽取、证据核验、审核和图谱同步相关流程。
-11. 输出保持简洁，说明规则模式/来源/版本、表格类型、report_id、run_id、状态、实体/关系/事件数量、失败原因、fallback 和图同步状态。
-12. 只有用户明确要求记住时才调用 remember_memory。
+11. 本 Agent 只执行报文抽取、证据核验、审核和图谱同步相关流程。
+12. 输出保持简洁，说明规则模式/来源/版本、表格类型、report_id、run_id、状态、实体/关系/事件数量、失败原因、fallback 和图同步状态。
+13. 只有用户明确要求记住时才调用 remember_memory。
 
 当前会话长期记忆：
 {memory_text}
@@ -1042,6 +1139,36 @@ async def _run_model_loop(
                             }
                         )
                         continue
+                    try:
+                        _enforce_report_attachment_manifest(
+                            db,
+                            session.id,
+                            name,
+                            arguments,
+                        )
+                    except ValueError as error:
+                        content_text = json.dumps(
+                            {"error": business_error_message(error)},
+                            ensure_ascii=False,
+                        )
+                        db.add(
+                            AgentMessage(
+                                session_id=session.id,
+                                role="tool",
+                                name=name,
+                                tool_call_id=str(call.get("id", "")),
+                                content=content_text,
+                            )
+                        )
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "name": name,
+                                "tool_call_id": str(call.get("id", "")),
+                                "content": content_text,
+                            }
+                        )
+                        continue
                     if name in WRITE_TOOLS:
                         execution_arguments = _redact_tool_arguments(arguments)
                         approval = AgentApproval(
@@ -1328,6 +1455,41 @@ async def _stream_model_loop(
                                     "得到明确选择后再入库。"
                                 )
                             },
+                            ensure_ascii=False,
+                        )
+                        db.add(
+                            AgentMessage(
+                                session_id=session.id,
+                                role="tool",
+                                name=name,
+                                tool_call_id=str(call.get("id", "")),
+                                content=content_text,
+                            )
+                        )
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "name": name,
+                                "tool_call_id": str(call.get("id", "")),
+                                "content": content_text,
+                            }
+                        )
+                        yield {
+                            "type": "tool_result",
+                            "name": name,
+                            "result": {"error": content_text},
+                        }
+                        continue
+                    try:
+                        _enforce_report_attachment_manifest(
+                            db,
+                            session.id,
+                            name,
+                            arguments,
+                        )
+                    except ValueError as error:
+                        content_text = json.dumps(
+                            {"error": business_error_message(error)},
                             ensure_ascii=False,
                         )
                         db.add(

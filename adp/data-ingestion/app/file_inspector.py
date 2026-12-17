@@ -65,7 +65,7 @@ def _tabular_capacity_warnings(row_count: int) -> list[str]:
 PIPELINE_BY_TYPE = {
     "csv": "tabular_standard",
     "excel": "tabular_standard",
-    "txt": "report_graph_standard",
+    "txt": "document_standard",
     "pdf": "document_standard",
     "document": "document_standard",
     "image": "media_standard",

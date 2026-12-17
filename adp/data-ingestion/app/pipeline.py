@@ -22,6 +22,7 @@ from .document_extraction import extract_document_content
 from .errors import IngestionCancelled
 from .file_inspector import (
     READ_ONLY_EXCEL_THRESHOLD_BYTES,
+    decode_text,
     inspect_file,
     read_csv_rows,
 )
@@ -420,6 +421,18 @@ def extract_rows(
         }
         workbook.close()
         return rows, metadata, ""
+
+    if file_type == "txt":
+        text = decode_text(content)
+        return (
+            [],
+            {
+                "character_count": len(text),
+                "line_count": len(text.splitlines()),
+                "excerpt": text[:1200],
+            },
+            text,
+        )
 
     if file_type in {"pdf", "document"}:
         extracted = extract_document_content(
