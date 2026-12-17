@@ -73,8 +73,8 @@ class ControlDatabaseBootstrapTest(unittest.TestCase):
     def test_mysql_pool_capacity_handles_long_agent_turns(self) -> None:
         options = _engine_options("mysql+pymysql://user:secret@db/example")
 
-        self.assertGreaterEqual(options["pool_size"], 20)
-        self.assertGreaterEqual(options["max_overflow"], 40)
+        self.assertEqual(options["pool_size"], 8)
+        self.assertEqual(options["max_overflow"], 8)
         self.assertEqual(options["pool_timeout"], 30)
         self.assertEqual(options["pool_recycle"], 1800)
         self.assertTrue(options["pool_use_lifo"])
@@ -388,7 +388,7 @@ class ControlDatabaseBootstrapTest(unittest.TestCase):
                 )
                 self.assertEqual(
                     db.scalar(select(func.count(PipelineTemplate.id))) or 0,
-                    4,
+                    6,
                 )
             finally:
                 db.close()

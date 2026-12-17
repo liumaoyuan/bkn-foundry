@@ -44,6 +44,8 @@ SOURCE_FIELDS = (
     "source_space_name",
     "dataset_id",
     "dataset_name",
+    "table_id",
+    "table_name",
     "record_id",
     "stable_record_id",
     "run_id",
@@ -73,6 +75,8 @@ def _source_values(payload: InstanceMountCreate) -> dict[str, Any]:
         "source_space_name": payload.source_space_name,
         "dataset_id": payload.dataset_id,
         "dataset_name": payload.dataset_name,
+        "table_id": payload.table_id,
+        "table_name": payload.table_name,
         "record_id": payload.record_id,
         "stable_record_id": payload.stable_record_id,
         "content_fingerprint": _content_fingerprint(payload),
@@ -297,6 +301,7 @@ def list_instance_mounts_by_record(
     source_space_id: str,
     dataset_id: str,
     record_id: str = "",
+    table_id: str = "",
     stable_record_id: str = "",
     include_unhealthy: bool = False,
 ) -> list[InstanceMount]:
@@ -320,6 +325,8 @@ def list_instance_mounts_by_record(
         source_filters.append(
             InstanceMountSource.stable_record_id == stable_record_id
         )
+    if table_id:
+        source_filters.append(InstanceMountSource.table_id == table_id)
     statement = select(InstanceMount).where(
         InstanceMount.sources.any(and_(*source_filters)),
         InstanceMount.status.in_(visible_statuses),
@@ -340,6 +347,7 @@ def page_instance_mounts_by_record(
     source_space_id: str,
     dataset_id: str,
     record_id: str = "",
+    table_id: str = "",
     stable_record_id: str = "",
     include_unhealthy: bool = False,
     page: int = 1,
@@ -365,6 +373,8 @@ def page_instance_mounts_by_record(
         source_filters.append(
             InstanceMountSource.stable_record_id == stable_record_id
         )
+    if table_id:
+        source_filters.append(InstanceMountSource.table_id == table_id)
     filters = [
         InstanceMount.sources.any(and_(*source_filters)),
         InstanceMount.status.in_(visible_statuses),
@@ -642,12 +652,12 @@ def mark_dataset_mounts_stale(
     )
 
 
-def mark_source_object_mounts_stale(
+def mark_table_mounts_stale(
     db: Session,
     *,
     source_space_id: str,
     dataset_id: str,
-    source_object: str,
+    table_id: str,
     actor: str,
 ) -> int:
     return _mark_source_scope_stale(
@@ -655,8 +665,31 @@ def mark_source_object_mounts_stale(
         filters=[
             InstanceMountSource.source_space_id == source_space_id,
             InstanceMountSource.dataset_id == dataset_id,
-            InstanceMountSource.source_object == source_object,
+            InstanceMountSource.table_id == table_id,
         ],
+        actor=actor,
+    )
+
+
+def mark_source_object_mounts_stale(
+    db: Session,
+    *,
+    source_space_id: str,
+    dataset_id: str,
+    source_object: str,
+    actor: str,
+    table_id: str = "",
+) -> int:
+    filters = [
+        InstanceMountSource.source_space_id == source_space_id,
+        InstanceMountSource.dataset_id == dataset_id,
+        InstanceMountSource.source_object == source_object,
+    ]
+    if table_id:
+        filters.append(InstanceMountSource.table_id == table_id)
+    return _mark_source_scope_stale(
+        db,
+        filters=filters,
         actor=actor,
     )
 
@@ -667,12 +700,16 @@ def mark_run_mounts_stale(
     source_space_id: str,
     run_id: str,
     actor: str,
+    table_id: str = "",
 ) -> int:
+    filters = [
+        InstanceMountSource.source_space_id == source_space_id,
+        InstanceMountSource.run_id == run_id,
+    ]
+    if table_id:
+        filters.append(InstanceMountSource.table_id == table_id)
     return _mark_source_scope_stale(
         db,
-        filters=[
-            InstanceMountSource.source_space_id == source_space_id,
-            InstanceMountSource.run_id == run_id,
-        ],
+        filters=filters,
         actor=actor,
     )

@@ -1,0 +1,1554 @@
+# Copyright openbkn.ai
+#
+# Licensed under the OpenBKN License. See LICENSE-OPENBKN.txt in the project root.
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import unicodedata
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from sqlalchemy import func, inspect, or_, select
+from sqlalchemy.orm import Session
+
+from .models import (
+    AgentBatchGroup,
+    AgentBatchItem,
+    AgentBatchRun,
+    AutoScanEvent,
+    AutoScanJob,
+    AutoScanRun,
+    DataQualityCheck,
+    DataSourceRoute,
+    Dataset,
+    DatasetPublication,
+    DatasetRecord,
+    DatasetRecordDedupe,
+    DatasetRecordRevision,
+    DatasetRecordSnapshot,
+    DatasetTable,
+    DatasetTablePublication,
+    IngestionBatch,
+    IngestionRun,
+    new_id,
+    utc_now,
+)
+from .record_storage import count_dedicated_records, ensure_record_table
+from .cleaning import cleaning_rule_version, resolve_cleaning_rules
+
+
+_MAX_TABLE_NAME_LENGTH = 64
+def _ascii_fragment(value: str, *, fallback: str, limit: int) -> str:
+    raw = unicodedata.normalize("NFKD", str(value or ""))
+    token = re.sub(
+        r"[^a-zA-Z0-9]+",
+        "_",
+        raw.encode("ascii", "ignore").decode("ascii").lower(),
+    ).strip("_")
+    return (token or fallback)[:limit].strip("_") or fallback
+
+
+def normalize_table_display_name(value: str, *, fallback: str = "数据表") -> str:
+    normalized = " ".join(
+        unicodedata.normalize("NFKC", str(value or "")).split()
+    ).strip()
+    return (normalized or fallback)[:160]
+
+
+def table_slug(value: str, *, fallback: str = "table") -> str:
+    normalized = normalize_table_display_name(value, fallback=fallback).casefold()
+    raw = unicodedata.normalize("NFKD", normalized)
+    token = re.sub(
+        r"[^a-z0-9]+",
+        "-",
+        raw.encode("ascii", "ignore").decode("ascii").lower(),
+    ).strip("-")
+    if not token:
+        token = f"{fallback}-{hashlib.sha256(normalized.encode('utf-8')).hexdigest()[:10]}"
+    return token[:120].strip("-") or fallback
+
+
+def table_type_for(
+    *,
+    data_type: str = "mixed",
+    file_type: str = "",
+    preview_type: str = "",
+) -> str:
+    concrete = str(file_type or "").strip().lower()
+    if concrete in {"image", "video", "document"}:
+        return concrete
+    if concrete in {"pdf", "txt"}:
+        return "document"
+    if concrete in {"csv", "excel"}:
+        return "tabular"
+    concrete_preview = str(preview_type or "").strip().lower()
+    if concrete_preview == "document":
+        return "document"
+    if concrete_preview == "media":
+        return "mixed"
+    normalized = str(data_type or "").strip().lower()
+    if normalized in {"tabular", "document", "image", "video", "mixed"}:
+        return normalized
+    return "mixed"
+
+
+def _scalar_type(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    text = str(value).strip()
+    if not text:
+        return "null"
+    lowered = text.casefold()
+    if lowered in {"true", "false", "yes", "no", "y", "n", "是", "否"}:
+        return "boolean"
+    if re.fullmatch(r"[+-]?\d+", text):
+        return "integer"
+    if re.fullmatch(r"[+-]?(?:\d+\.\d*|\d*\.\d+)", text):
+        return "number"
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}[ T].+", text):
+        return "datetime"
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return "date"
+    return "string"
+
+
+def _summarize_types(values: list[str]) -> str:
+    concrete = {value for value in values if value != "null"}
+    if not concrete:
+        return "string"
+    if concrete == {"integer", "number"}:
+        return "number"
+    if len(concrete) == 1:
+        return next(iter(concrete))
+    return "string"
+
+
+def infer_table_field_schema(
+    columns: list[str],
+    rows: list[dict[str, Any]] | None = None,
+    *,
+    primary_keys: list[str] | None = None,
+    media_kind: str = "",
+    extraction_schema: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build a stable table field contract from preview columns and rows."""
+    rows = rows or []
+    primary_key_set = {str(item).strip() for item in primary_keys or [] if str(item).strip()}
+    ordered_columns: list[str] = []
+    seen: set[str] = set()
+    for raw in columns:
+        name = " ".join(str(raw or "").split()).strip()
+        if not name or name.startswith("__"):
+            continue
+        folded = name.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        ordered_columns.append(name)
+
+    fields: list[dict[str, Any]] = []
+    for position, name in enumerate(ordered_columns, start=1):
+        values = [row.get(name) for row in rows if isinstance(row, dict)]
+        observed = [_scalar_type(value) for value in values]
+        fields.append(
+            {
+                "name": name,
+                "data_type": _summarize_types(observed),
+                "nullable": any(value is None or value == "" for value in values)
+                if values
+                else True,
+                "primary_key": name in primary_key_set
+                or name.casefold() in {item.casefold() for item in primary_key_set},
+                "position": position,
+            }
+        )
+    if not fields and (media_kind or extraction_schema):
+        if media_kind:
+            fields.append(
+                {
+                    "name": "media_kind",
+                    "data_type": "string",
+                    "nullable": False,
+                    "primary_key": False,
+                    "position": 1,
+                    "semantic_value": str(media_kind),
+                }
+            )
+        for key, value in sorted((extraction_schema or {}).items()):
+            fields.append(
+                {
+                    "name": str(key),
+                    "data_type": "string",
+                    "nullable": True,
+                    "primary_key": False,
+                    "position": len(fields) + 1,
+                    "semantic_value": str(value) if value is not None else "",
+                }
+            )
+    return fields
+
+
+def table_schema_signature(
+    field_schema: list[dict[str, Any]],
+    *,
+    table_type: str,
+    media_kind: str = "",
+) -> str:
+    canonical_fields = sorted(
+        (
+            {
+                "name": " ".join(str(field.get("name") or "").split()).casefold(),
+                "data_type": str(field.get("data_type") or "string").casefold(),
+            }
+            for field in field_schema
+            if str(field.get("name") or "").strip()
+        ),
+        key=lambda item: (item["name"], item["data_type"]),
+    )
+    payload = {
+        "table_type": str(table_type or "mixed").casefold(),
+        "media_kind": str(media_kind or "").casefold(),
+        "fields": canonical_fields,
+    }
+    return hashlib.sha256(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def physical_table_for(
+    *,
+    dataset_id: str,
+    slug: str,
+    table_id: str,
+    table_type: str,
+) -> str:
+    prefix = "di_table"
+    if table_type == "tabular":
+        prefix = "di_records"
+    elif table_type == "document":
+        prefix = "di_excel"
+    fragment = _ascii_fragment(slug, fallback="table", limit=30)
+    digest = hashlib.sha256(
+        f"{dataset_id}\0{table_id}\0{slug}".encode("utf-8")
+    ).hexdigest()[:10]
+    return f"{prefix}_{fragment}_{digest}"[:_MAX_TABLE_NAME_LENGTH].rstrip("_")
+
+
+def _next_unique_name_and_slug(
+    db: Session,
+    dataset_id: str,
+    display_name: str,
+    *,
+    exclude_table_id: str = "",
+) -> tuple[str, str]:
+    base_name = normalize_table_display_name(display_name)
+    base_slug = table_slug(base_name)
+    existing_names = {
+        row[0]
+        for row in db.execute(
+            select(DatasetTable.display_name).where(
+                DatasetTable.dataset_id == dataset_id,
+                DatasetTable.id != exclude_table_id,
+            )
+        ).all()
+    }
+    existing_slugs = {
+        row[0]
+        for row in db.execute(
+            select(DatasetTable.slug).where(
+                DatasetTable.dataset_id == dataset_id,
+                DatasetTable.id != exclude_table_id,
+            )
+        ).all()
+    }
+    if base_name not in existing_names and base_slug not in existing_slugs:
+        return base_name, base_slug
+    for suffix in range(2, 10000):
+        candidate_name = f"{base_name} ({suffix})"[:160]
+        candidate_slug = f"{base_slug}-{suffix}"[:160]
+        if candidate_name not in existing_names and candidate_slug not in existing_slugs:
+            return candidate_name, candidate_slug
+    token = uuid4().hex[:8]
+    return f"{base_name} ({token})"[:160], f"{base_slug}-{token}"[:160]
+
+
+def _physical_table_owner(
+    db: Session,
+    physical_table: str,
+    *,
+    exclude_table_id: str = "",
+) -> str | None:
+    if not physical_table:
+        return None
+    query = select(DatasetTable.id).where(
+        DatasetTable.physical_table == physical_table
+    )
+    if exclude_table_id:
+        query = query.where(DatasetTable.id != exclude_table_id)
+    return db.scalar(query.limit(1))
+
+
+def create_dataset_table_record(
+    db: Session,
+    *,
+    dataset: Dataset,
+    display_name: str,
+    table_type: str = "tabular",
+    field_schema: list[dict[str, Any]] | None = None,
+    schema_signature: str = "",
+    media_kind: str = "",
+    upsert_keys: list[str] | None = None,
+    is_default: bool = False,
+    legacy_dataset_id: str | None = None,
+    physical_table: str = "",
+    source_metadata: dict[str, Any] | None = None,
+    table_id: str | None = None,
+    commit: bool = False,
+) -> DatasetTable:
+    fields = list(field_schema or [])
+    normalized_name, normalized_slug = _next_unique_name_and_slug(
+        db,
+        dataset.id,
+        display_name,
+    )
+    resolved_id = table_id or new_id()
+    signature = schema_signature or table_schema_signature(
+        fields,
+        table_type=table_type,
+        media_kind=media_kind,
+    )
+    resolved_physical = physical_table
+    if not resolved_physical or _physical_table_owner(
+        db,
+        resolved_physical,
+        exclude_table_id=resolved_id,
+    ):
+        resolved_physical = physical_table_for(
+            dataset_id=dataset.id,
+            slug=normalized_slug,
+            table_id=resolved_id,
+            table_type=table_type,
+        )
+    resolved_upsert_keys = (
+        list(dataset.upsert_keys or [])
+        if upsert_keys is None
+        else list(upsert_keys)
+    )
+    table = DatasetTable(
+        id=resolved_id,
+        dataset_id=dataset.id,
+        display_name=normalized_name,
+        slug=normalized_slug,
+        is_default=is_default,
+        table_type=table_type,
+        schema_signature=signature,
+        field_schema=fields,
+        physical_table=resolved_physical,
+        storage_mode="dedicated",
+        partition_mode="",
+        upsert_keys=resolved_upsert_keys,
+        source_metadata={
+            **dict(source_metadata or {}),
+            **({"media_kind": media_kind} if media_kind else {}),
+        },
+        legacy_dataset_id=legacy_dataset_id,
+    )
+    ensure_record_table(db.connection(), table.physical_table)
+    if db.get_bind().dialect.name in {"mysql", "mariadb"}:
+        table.partition_mode = "month"
+    db.add(table)
+    db.flush()
+    if commit:
+        db.commit()
+        db.refresh(table)
+    return table
+
+
+def ensure_default_dataset_table(
+    db: Session,
+    dataset: Dataset,
+    *,
+    commit: bool = False,
+) -> DatasetTable:
+    existing = db.scalar(
+        select(DatasetTable)
+        .where(
+            DatasetTable.dataset_id == dataset.id,
+            DatasetTable.is_default.is_(True),
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        return existing
+    physical_table = dataset.physical_table
+    if not physical_table or _physical_table_owner(
+        db,
+        physical_table,
+    ):
+        physical_table = ""
+    table = create_dataset_table_record(
+        db,
+        dataset=dataset,
+        display_name=dataset.name,
+        table_type=table_type_for(data_type=dataset.data_type),
+        upsert_keys=list(dataset.upsert_keys or []),
+        is_default=True,
+        physical_table=physical_table,
+        source_metadata={
+            "kind": "default",
+            "migrated_from_dataset": dataset.id,
+        },
+        commit=False,
+    )
+    if dataset.storage_mode == "dedicated" or dataset.physical_table:
+        dataset.physical_table = table.physical_table
+        dataset.partition_mode = table.partition_mode
+    db.flush()
+    if commit:
+        db.commit()
+        db.refresh(table)
+    return table
+
+
+def tables_for_dataset(
+    db: Session,
+    dataset_id: str,
+    *,
+    create_default: bool = True,
+) -> list[DatasetTable]:
+    dataset = db.get(Dataset, dataset_id)
+    alias = db.scalar(
+        select(DatasetTable).where(DatasetTable.legacy_dataset_id == dataset_id)
+    )
+    if alias is not None:
+        parent = db.get(Dataset, alias.dataset_id)
+        if parent is not None and create_default:
+            ensure_default_dataset_table(db, parent)
+        # A legacy derived dataset ID is a compatibility alias for exactly one
+        # table. Never expose sibling tables through that historical identifier.
+        return [alias]
+    if dataset is None:
+        return []
+    tables = list(
+        db.scalars(
+            select(DatasetTable)
+            .where(DatasetTable.dataset_id == dataset.id)
+            .order_by(
+                DatasetTable.is_default.desc(),
+                DatasetTable.created_at.asc(),
+                DatasetTable.id.asc(),
+            )
+        ).all()
+    )
+    if not tables and create_default:
+        tables = [ensure_default_dataset_table(db, dataset)]
+    return tables
+
+
+def resolve_dataset_table(
+    db: Session,
+    *,
+    dataset_id: str,
+    table_id: str | None = None,
+    allow_default: bool = True,
+    create_default: bool = True,
+) -> tuple[DatasetTable | None, list[DatasetTable], str]:
+    dataset = db.get(Dataset, dataset_id)
+    alias = db.scalar(
+        select(DatasetTable).where(DatasetTable.legacy_dataset_id == dataset_id)
+    )
+    effective_dataset_id = alias.dataset_id if alias is not None else dataset_id
+    if dataset is None and alias is None:
+        return None, [], "数据集不存在"
+    tables = tables_for_dataset(
+        db,
+        dataset_id,
+        create_default=create_default,
+    )
+    if table_id:
+        table = next((item for item in tables if item.id == table_id), None)
+        if table is None:
+            return None, tables, "目标表不存在或不属于当前数据集"
+        return table, tables, ""
+    if alias is not None:
+        return alias, tables, ""
+    if len(tables) == 1:
+        return tables[0], tables, ""
+    if allow_default:
+        default = next((item for item in tables if item.is_default), None)
+        if default is not None:
+            return default, tables, ""
+    if len(tables) > 1:
+        return None, tables, "当前数据集包含多张表，请选择 table_id"
+    return None, tables, "数据集中没有可用的表"
+
+
+def _resolve_legacy_table_map(db: Session) -> tuple[dict[str, str], dict[str, str]]:
+    datasets = list(db.scalars(select(Dataset).order_by(Dataset.created_at.asc())))
+    dataset_by_id = {item.id: item for item in datasets}
+    table_by_dataset: dict[str, DatasetTable] = {}
+    table_by_legacy: dict[str, DatasetTable] = {}
+    for table in db.scalars(select(DatasetTable)):
+        if table.legacy_dataset_id:
+            table_by_legacy[table.legacy_dataset_id] = table
+        elif table.is_default:
+            table_by_dataset[table.dataset_id] = table
+    return (
+        {item.id: item.id for item in datasets},
+        {
+            **{dataset_id: table.id for dataset_id, table in table_by_dataset.items()},
+            **{
+                legacy_id: table.id
+                for legacy_id, table in table_by_legacy.items()
+            },
+        },
+    )
+
+
+def _backfill_versions_for_table(db: Session, table: DatasetTable) -> None:
+    runs = list(
+        db.scalars(
+            select(IngestionRun)
+            .where(IngestionRun.table_id == table.id)
+            .order_by(IngestionRun.created_at.asc(), IngestionRun.id.asc())
+        ).all()
+    )
+    grouped: dict[tuple[str, str], list[IngestionRun]] = {}
+    for run in runs:
+        resource_key = run.resource_key.strip() or f"run:{run.id}"
+        member_key = run.member_key.strip() or run.original_name.casefold()
+        run.resource_key = resource_key
+        run.member_key = member_key
+        if run.status == "success":
+            grouped.setdefault((resource_key, member_key), []).append(run)
+    current_ids: set[str] = set()
+    for group in grouped.values():
+        group.sort(key=lambda item: (item.created_at, item.id))
+        current = group[-1]
+        current_ids.add(current.id)
+        for version_number, run in enumerate(group, start=1):
+            run.version_number = version_number
+    for run in runs:
+        run.is_current = run.id in current_ids
+        if run.is_current and run.activated_at is None:
+            run.activated_at = run.finished_at or run.created_at
+    successful = [run for run in runs if run.status == "success"]
+    current = successful[-1] if successful else None
+    table.current_run_id = current.id if current is not None else ""
+    table.current_version_number = int(current.version_number if current else 0)
+    table.table_revision = max(table.table_revision, table.current_version_number)
+    if current is not None and current.finished_at and (
+        table.updated_at is None or current.finished_at > table.updated_at
+    ):
+        table.updated_at = current.finished_at
+
+
+def backfill_dataset_tables(
+    db: Session,
+    *,
+    space_id: str = "",
+) -> dict[str, int]:
+    """Idempotently create default/compatibility tables and backfill table IDs."""
+    counts = {
+        "tables_created": 0,
+        "runs_backfilled": 0,
+        "records_backfilled": 0,
+        "batches_created": 0,
+        "publications_backfilled": 0,
+        "checks_backfilled": 0,
+        "scan_links_backfilled": 0,
+        "agent_links_backfilled": 0,
+    }
+    before_tables = set(db.scalars(select(DatasetTable.id)).all())
+    datasets = list(db.scalars(select(Dataset).order_by(Dataset.created_at.asc())))
+    dataset_by_id = {item.id: item for item in datasets}
+
+    # First create default tables for every existing logical dataset.
+    for dataset in datasets:
+        kind = str((dataset.source_metadata or {}).get("kind") or "")
+        if kind in {"excel_sheet", "database_table"}:
+            continue
+        existing = db.scalar(
+            select(DatasetTable)
+            .where(
+                DatasetTable.dataset_id == dataset.id,
+                DatasetTable.is_default.is_(True),
+            )
+            .limit(1)
+        )
+        if existing is None:
+            ensure_default_dataset_table(db, dataset)
+        db.commit()
+
+    # Then map legacy derived datasets to compatibility tables under their parent.
+    for dataset in datasets:
+        metadata = dict(dataset.source_metadata or {})
+        kind = str(metadata.get("kind") or "")
+        if kind not in {"excel_sheet", "database_table"}:
+            continue
+        parent = dataset_by_id.get(str(metadata.get("base_dataset_id") or ""))
+        if parent is None:
+            continue
+        alias = db.scalar(
+            select(DatasetTable).where(DatasetTable.legacy_dataset_id == dataset.id)
+        )
+        if alias is None:
+            display_name = str(
+                metadata.get("sheet_name")
+                or metadata.get("qualified_name")
+                or metadata.get("table_name")
+                or dataset.name
+            )
+            physical = dataset.physical_table
+            if physical and _physical_table_owner(db, physical):
+                physical = ""
+            alias = create_dataset_table_record(
+                db,
+                dataset=parent,
+                display_name=display_name,
+                table_type=table_type_for(data_type=dataset.data_type),
+                upsert_keys=list(dataset.upsert_keys or []),
+                is_default=False,
+                legacy_dataset_id=dataset.id,
+                physical_table=physical,
+                source_metadata={
+                    **metadata,
+                    "compatibility_alias": dataset.id,
+                    "legacy_dataset_name": dataset.name,
+                },
+                commit=False,
+            )
+        db.commit()
+
+    _, table_id_by_dataset = _resolve_legacy_table_map(db)
+    tables = list(db.scalars(select(DatasetTable)))
+    table_by_id = {item.id: item for item in tables}
+    after_tables = set(table_by_id)
+    counts["tables_created"] += len(after_tables - before_tables)
+
+    # Backfill ingestion runs and batches.
+    runs = list(
+        db.scalars(select(IngestionRun).order_by(IngestionRun.created_at.asc()))
+    )
+    batch_by_run = {}
+    for run in runs:
+        if not run.table_id or run.table_id not in table_by_id:
+            target_table_id = table_id_by_dataset.get(run.dataset_id)
+            if target_table_id:
+                run.table_id = target_table_id
+                counts["runs_backfilled"] += 1
+        if run.table_id and not run.pipeline_signature:
+            run.pipeline_signature = run.template_code
+        if not run.batch_id:
+            batch = IngestionBatch(
+                dataset_id=run.dataset_id,
+                original_name=run.original_name,
+                file_sha256=run.fingerprint,
+                file_size=run.file_size,
+                source=str((run.source_context or {}).get("kind") or "upload"),
+                resource_key=run.resource_key,
+                member_key=run.member_key,
+                raw_snapshot_path=run.source_path,
+                raw_snapshot_sha256=run.fingerprint,
+                raw_snapshot_format=run.file_type,
+                status=run.status,
+                created_at=run.created_at,
+                completed_at=run.finished_at,
+            )
+            db.add(batch)
+            db.flush()
+            run.batch_id = batch.id
+            batch_by_run[run.id] = batch.id
+            counts["batches_created"] += 1
+    db.commit()
+
+    # Backfill table IDs onto shared control records.
+    for record in db.scalars(
+        select(DatasetRecord)
+        .where(DatasetRecord.table_id.is_(None))
+        .execution_options(yield_per=1000)
+    ):
+        run = db.get(IngestionRun, record.run_id)
+        target_table_id = (
+            run.table_id if run is not None and run.table_id else None
+        ) or table_id_by_dataset.get(record.dataset_id)
+        if target_table_id:
+            record.table_id = target_table_id
+            counts["records_backfilled"] += 1
+    db.commit()
+
+    # Recompute version chains per table.
+    for table in tables:
+        _backfill_versions_for_table(db, table)
+        if table.legacy_dataset_id:
+            legacy_dataset = dataset_by_id.get(table.legacy_dataset_id)
+            if legacy_dataset is not None:
+                table.record_count = (
+                    count_dedicated_records(db.connection(), table.physical_table)
+                    if table.physical_table
+                    else 0
+                )
+            else:
+                table.record_count = int(
+                    db.scalar(
+                        select(func.count(DatasetRecord.id)).where(
+                            DatasetRecord.table_id == table.id,
+                            DatasetRecord.is_deleted.is_(False),
+                        )
+                    )
+                    or 0
+                )
+        else:
+            dataset = dataset_by_id.get(table.dataset_id)
+            if dataset is not None:
+                physical_count = (
+                    count_dedicated_records(db.connection(), table.physical_table)
+                    if table.physical_table
+                    else 0
+                )
+                shared_count = int(
+                    db.scalar(
+                        select(func.count(DatasetRecord.id)).where(
+                            DatasetRecord.table_id == table.id,
+                            DatasetRecord.is_deleted.is_(False),
+                        )
+                    )
+                    or 0
+                )
+                table.record_count = max(physical_count, shared_count)
+                if table.is_default and not table.current_run_id:
+                    table.current_run_id = dataset.current_run_id
+        db.commit()
+
+    # Publications, quality checks, catalog aliases.
+    for table in tables:
+        source_publication = db.get(DatasetPublication, table.dataset_id) or (
+            db.get(DatasetPublication, table.legacy_dataset_id)
+            if table.legacy_dataset_id
+            else None
+        )
+        publication = db.get(DatasetTablePublication, table.id)
+        if publication is None and source_publication is not None:
+            publication = DatasetTablePublication(
+                table_id=table.id,
+                dataset_id=table.dataset_id,
+                catalog_id=source_publication.catalog_id,
+                resource_id=(
+                    (
+                        f"data-ingestion:table:{space_id}:"
+                        if space_id
+                        else "data-ingestion:table:"
+                    )
+                    + f"{table.dataset_id}:{table.id}"
+                ),
+                status=source_publication.status,
+                discovery_started=source_publication.discovery_started,
+                last_error=source_publication.last_error,
+                last_published_at=source_publication.last_published_at,
+            )
+            db.add(publication)
+            counts["publications_backfilled"] += 1
+        if publication is not None:
+            table.publication_status = publication.status
+    db.commit()
+
+    for check in db.scalars(
+        select(DataQualityCheck).where(DataQualityCheck.table_id.is_(None))
+    ):
+        target_table_id = table_id_by_dataset.get(check.dataset_id)
+        if target_table_id:
+            check.table_id = target_table_id
+            counts["checks_backfilled"] += 1
+    db.commit()
+
+    # Scan and routing table links.
+    tables_by_dataset: dict[str, list[str]] = {}
+    for table in tables:
+        tables_by_dataset.setdefault(table.dataset_id, []).append(table.id)
+    for job in db.scalars(select(AutoScanJob)):
+        if job.dataset_id and not job.target_table_id:
+            dataset_table_ids = tables_by_dataset.get(job.dataset_id, [])
+            if len(dataset_table_ids) == 1:
+                job.target_table_id = dataset_table_ids[0]
+        if job.target_table_id:
+            counts["scan_links_backfilled"] += 1
+        state = dict(job.scan_state or {})
+        legacy_links = dict(state.get("legacy_dataset_table_ids") or {})
+        for key in ("sheet_dataset_ids", "table_dataset_ids"):
+            for legacy_id in state.get(key) or []:
+                if not isinstance(legacy_id, str):
+                    continue
+                target_table_id = table_id_by_dataset.get(legacy_id)
+                if target_table_id:
+                    legacy_links[legacy_id] = target_table_id
+        if legacy_links:
+            state["legacy_dataset_table_ids"] = legacy_links
+        legacy_routes = state.get("route_dataset_ids") or []
+        if legacy_routes and not state.get("route_targets"):
+            state["route_targets"] = [
+                {
+                    "dataset_id": dataset_id,
+                    "table_id": table_id_by_dataset.get(dataset_id, ""),
+                }
+                for dataset_id in legacy_routes
+                if isinstance(dataset_id, str)
+            ]
+        job.scan_state = state
+    for route in db.scalars(select(DataSourceRoute)):
+        if route.target_dataset_id and not route.target_table_id:
+            dataset_table_ids = tables_by_dataset.get(
+                route.target_dataset_id,
+                [],
+            )
+            if len(dataset_table_ids) == 1:
+                route.target_table_id = dataset_table_ids[0]
+        if route.target_table_id:
+            counts["scan_links_backfilled"] += 1
+    for scan_run in db.scalars(select(AutoScanRun)):
+        if scan_run.table_id:
+            continue
+        job = db.get(AutoScanJob, scan_run.job_id)
+        table = table_by_id.get(job.target_table_id) if job and job.target_table_id else None
+        if table is not None:
+            scan_run.table_id = table.id
+            scan_run.table_name = table.display_name
+            counts["scan_links_backfilled"] += 1
+    for event in db.scalars(select(AutoScanEvent)):
+        if event.table_id:
+            continue
+        scan_run = db.get(AutoScanRun, event.scan_run_id)
+        if scan_run and scan_run.table_id:
+            event.table_id = scan_run.table_id
+            event.table_name = scan_run.table_name
+            event.table_action = event.table_action or "reuse"
+            counts["scan_links_backfilled"] += 1
+    db.commit()
+
+    # Agent batch links.
+    for group in db.scalars(select(AgentBatchGroup)):
+        if group.target_dataset_id and not group.target_table_id:
+            group.target_table_id = table_id_by_dataset.get(group.target_dataset_id)
+        if group.target_table_id:
+            table = table_by_id.get(group.target_table_id)
+            if table is not None:
+                group.target_table_name = group.target_table_name or table.display_name
+                counts["agent_links_backfilled"] += 1
+    for item in db.scalars(select(AgentBatchItem)):
+        if item.target_dataset_id and not item.target_table_id:
+            item.target_table_id = table_id_by_dataset.get(item.target_dataset_id)
+        if item.target_table_id:
+            table = table_by_id.get(item.target_table_id)
+            if table is not None:
+                item.target_table_name = item.target_table_name or table.display_name
+                counts["agent_links_backfilled"] += 1
+    for batch_run in db.scalars(select(AgentBatchRun)):
+        run = db.get(IngestionRun, batch_run.run_id)
+        if run and run.table_id and not batch_run.table_id:
+            batch_run.table_id = run.table_id
+            table = table_by_id.get(run.table_id)
+            if table is not None:
+                batch_run.table_name = table.display_name
+            counts["agent_links_backfilled"] += 1
+    db.commit()
+    return counts
+
+
+def delete_dataset_table(
+    db: Session,
+    table: DatasetTable,
+) -> set[str]:
+    """Delete one table and return stored paths that may now be unreferenced."""
+    runs = list(
+        db.scalars(
+            select(IngestionRun).where(IngestionRun.table_id == table.id)
+        ).all()
+    )
+    run_ids = [run.id for run in runs]
+    paths = {
+        path
+        for run in runs
+        for path in (run.source_path, run.artifact_path)
+        if path
+    }
+    if run_ids:
+        from .models import DataAsset
+
+        for asset in db.scalars(
+            select(DataAsset).where(DataAsset.run_id.in_(run_ids))
+        ):
+            paths.update(
+                path
+                for path in (
+                    asset.stored_path,
+                    asset.thumbnail_path,
+                    asset.preview_path,
+                )
+                if path
+            )
+    db.query(DatasetTablePublication).filter(
+        DatasetTablePublication.table_id == table.id
+    ).delete(synchronize_session=False)
+    db.query(DataQualityCheck).filter(
+        DataQualityCheck.table_id == table.id
+    ).delete(synchronize_session=False)
+    db.query(DatasetRecordSnapshot).filter(
+        DatasetRecordSnapshot.table_id == table.id
+    ).delete(synchronize_session=False)
+    db.query(DatasetRecordRevision).filter(
+        DatasetRecordRevision.table_id == table.id
+    ).delete(synchronize_session=False)
+    db.query(DatasetRecordDedupe).filter(
+        DatasetRecordDedupe.table_id == table.id
+    ).delete(synchronize_session=False)
+    db.query(DatasetRecord).filter(DatasetRecord.table_id == table.id).delete(
+        synchronize_session=False
+    )
+    if run_ids:
+        from .models import DataAsset, StageRun
+
+        db.query(DataAsset).filter(DataAsset.run_id.in_(run_ids)).delete(
+            synchronize_session=False
+        )
+        db.query(StageRun).filter(StageRun.run_id.in_(run_ids)).delete(
+            synchronize_session=False
+        )
+        db.query(AgentBatchRun).filter(AgentBatchRun.run_id.in_(run_ids)).delete(
+            synchronize_session=False
+        )
+        db.query(IngestionRun).filter(IngestionRun.id.in_(run_ids)).delete(
+            synchronize_session=False
+        )
+    physical_table = table.physical_table
+    db.delete(table)
+    db.flush()
+    if physical_table:
+        from .record_storage import drop_dedicated_table
+
+        drop_dedicated_table(db.connection(), physical_table)
+    return paths
+
+
+def table_serializable(table: DatasetTable) -> dict[str, Any]:
+    return {
+        "id": table.id,
+        "dataset_id": table.dataset_id,
+        "display_name": table.display_name,
+        "slug": table.slug,
+        "is_default": table.is_default,
+        "table_type": table.table_type,
+        "schema_signature": table.schema_signature,
+        "field_schema": list(table.field_schema or []),
+        "physical_table": table.physical_table,
+        "storage_mode": table.storage_mode,
+        "partition_mode": table.partition_mode,
+        "upsert_keys": list(table.upsert_keys or []),
+        "record_count": table.record_count,
+        "current_run_id": table.current_run_id,
+        "current_version_number": table.current_version_number,
+        "table_revision": table.table_revision,
+        "source_metadata": table.source_metadata or {},
+        "quality_status": table.quality_status,
+        "publication_status": table.publication_status,
+        "legacy_dataset_id": table.legacy_dataset_id,
+        "created_at": table.created_at,
+        "updated_at": table.updated_at,
+    }
+
+
+def stable_record_id_for_table(
+    *,
+    dataset_id: str,
+    table: DatasetTable | None,
+    fingerprint: str,
+    record_key: str = "",
+) -> str:
+    identity = record_key or fingerprint
+    if (
+        table is not None
+        and not table.is_default
+        and not table.legacy_dataset_id
+    ):
+        scope = f"{dataset_id}:{table.id}:{identity}"
+    else:
+        scope = f"{dataset_id}:{identity}"
+    return hashlib.sha256(scope.encode("utf-8")).hexdigest()[:32]
+
+
+def shared_record_conditions(
+    *,
+    dataset_id: str,
+    table: DatasetTable,
+) -> list[Any]:
+    """Match rows in the shared platform table, including legacy NULL table IDs."""
+    if table.is_default or table.legacy_dataset_id:
+        return [
+            DatasetRecord.dataset_id == dataset_id,
+            or_(
+                DatasetRecord.table_id == table.id,
+                DatasetRecord.table_id.is_(None),
+            ),
+        ]
+    return [DatasetRecord.table_id == table.id]
+
+
+def table_uses_physical_storage(
+    db: Session,
+    table: DatasetTable,
+) -> bool:
+    if not table.physical_table:
+        return False
+    if not table.is_default:
+        return True
+    dataset = db.get(Dataset, table.dataset_id)
+    if dataset is None:
+        return True
+    return (
+        dataset.storage_mode == "dedicated"
+        and bool(dataset.physical_table)
+    ) or dataset.physical_table == table.physical_table
+
+
+class AmbiguousDatasetTableError(ValueError):
+    def __init__(self, candidates: list[DatasetTable]) -> None:
+        super().__init__("当前数据集包含多张字段结构一致的表，请选择目标表")
+        self.candidates = candidates
+
+
+def _table_matches_identity(table: DatasetTable, source_identity: str) -> bool:
+    metadata = table.source_metadata or {}
+    identity = str(metadata.get("source_identity") or "")
+    return bool(identity and identity == source_identity)
+
+
+def _adoptable_empty_default(
+    tables: list[DatasetTable],
+) -> DatasetTable | None:
+    for table in tables:
+        if (
+            table.is_default
+            and int(table.record_count or 0) == 0
+            and not table.field_schema
+        ):
+            return table
+    return None
+
+
+def match_or_create_dataset_table(
+    db: Session,
+    *,
+    dataset: Dataset,
+    inspection: dict[str, Any],
+    filename: str = "",
+    template_code: str = "",
+    source_object: str = "",
+    source_id: str | None = None,
+    sheet_name: str = "",
+    explicit_table_id: str | None = None,
+    ambiguous_policy: str = "error",
+    force_new: bool = False,
+    source_kind_override: str = "",
+) -> tuple[DatasetTable, str, str]:
+    """Resolve an existing table or create one from the inspected schema."""
+    tables = tables_for_dataset(db, dataset.id)
+    if explicit_table_id:
+        explicit = next((item for item in tables if item.id == explicit_table_id), None)
+        if explicit is None:
+            raise ValueError("目标表不存在或不属于当前数据集")
+        if explicit.record_count and explicit.schema_signature:
+            incoming_signature = _inspection_schema_identity(
+                inspection,
+                template_code=template_code,
+                sheet_name=sheet_name,
+                dataset=dataset,
+            )
+            if (
+                incoming_signature[0] != explicit.schema_signature
+                and not explicit.is_default
+            ):
+                raise ValueError(
+                    "目标表字段结构与文件不一致，不能自动合并到已有表"
+                )
+        return explicit, "reuse", "用户指定目标表"
+
+    file_type = str(inspection.get("file_type") or "")
+    table_type, media_kind, extraction_schema = _inspection_table_shape(
+        inspection,
+        template_code=template_code,
+        sheet_name=sheet_name,
+    )
+    columns = [
+        str(item)
+        for item in (inspection.get("columns") or [])
+        if str(item).strip()
+    ]
+    table_upsert_keys = [
+        str(item)
+        for item in (dataset.upsert_keys or [])
+        if str(item) in columns
+    ]
+    preview_rows = [
+        row
+        for row in (inspection.get("rows") or [])
+        if isinstance(row, dict)
+    ]
+    field_schema = infer_table_field_schema(
+        columns,
+        preview_rows,
+        primary_keys=table_upsert_keys,
+        media_kind=media_kind,
+        extraction_schema=extraction_schema,
+    )
+    signature = table_schema_signature(
+        field_schema,
+        table_type=table_type,
+        media_kind=media_kind,
+    )
+
+    normalized_sheet = " ".join(str(sheet_name or "").split())
+    source_kind = (
+        str(source_kind_override or "").strip()
+        or _source_kind(file_type, normalized_sheet)
+    )
+    source_identity = (
+        f"{source_id or ''}\0{source_object or filename}\0{normalized_sheet}"
+    )
+    if force_new:
+        display_name = (
+            normalized_sheet
+            or Path(filename).stem
+            or source_object
+            or f"{table_type} table"
+        )
+        table = create_dataset_table_record(
+            db,
+            dataset=dataset,
+            display_name=display_name,
+            table_type=table_type,
+            field_schema=field_schema,
+            schema_signature=signature,
+            media_kind=media_kind,
+            upsert_keys=table_upsert_keys,
+            source_metadata={
+                "source_kind": source_kind,
+                "source_identity": source_identity,
+                "sheet_name": normalized_sheet,
+                "extraction_schema": extraction_schema,
+                "cleaning_rules": resolve_cleaning_rules(
+                    pipeline_defaults=(
+                        {} if table_type == "tabular" else None
+                    ),
+                    table_metadata=None,
+                ),
+            },
+        )
+        return table, "create", "按字段结构新建表"
+
+    exact_identity = next(
+        (
+            table
+            for table in tables
+            if _table_matches_identity(table, source_identity)
+            and table.schema_signature == signature
+        ),
+        None,
+    )
+    if exact_identity is not None:
+        return exact_identity, "reuse", "复用同一来源且字段结构一致的表"
+
+    if normalized_sheet:
+        named_tables = [
+            table
+            for table in tables
+            if str((table.source_metadata or {}).get("sheet_name") or "")
+            == normalized_sheet
+        ]
+        exact_sheet = next(
+            (
+                table
+                for table in named_tables
+                if table.schema_signature == signature
+                and table.table_type == table_type
+            ),
+            None,
+        )
+        if exact_sheet is not None:
+            metadata = dict(exact_sheet.source_metadata or {})
+            metadata["source_identity"] = source_identity
+            exact_sheet.source_metadata = metadata
+            return exact_sheet, "reuse", "复用同名 Sheet 且字段结构一致的表"
+
+    database_source = source_kind in {"database", "database_table", "api"}
+    candidates = [
+        table
+        for table in tables
+        if table.table_type == table_type
+        and table.schema_signature == signature
+        and not (normalized_sheet and (table.source_metadata or {}).get("sheet_name"))
+        and not (database_source and _table_matches_identity(table, source_identity))
+    ]
+    if database_source:
+        candidates = []
+    if candidates:
+        if len(candidates) > 1:
+            if ambiguous_policy == "first":
+                candidates.sort(
+                    key=lambda item: (
+                        not item.is_default,
+                        item.created_at,
+                        item.id,
+                    )
+                )
+            else:
+                raise AmbiguousDatasetTableError(candidates)
+        return candidates[0], "reuse", "复用字段结构一致的表"
+
+    adoptable = (
+        None
+        if database_source
+        and any(
+            str((item.source_metadata or {}).get("source_identity") or "")
+            for item in tables
+        )
+        else _adoptable_empty_default(tables)
+    )
+    if adoptable is not None and (
+        adoptable.table_type in {table_type, "mixed"}
+        or not adoptable.table_type
+    ):
+        adoptable.display_name = _unique_adopted_name(
+            db,
+            adoptable,
+            normalized_sheet
+            or Path(filename).stem
+            or source_object
+            or table_type,
+        )
+        adoptable.slug = table_slug(adoptable.display_name)
+        adoptable.table_type = table_type
+        adoptable.schema_signature = signature
+        adoptable.field_schema = field_schema
+        # A legacy/default table keeps the dataset-level business key contract
+        # so missing required columns still fail validation as before. New
+        # schema-specific tables only inherit keys that actually exist.
+        adoptable.upsert_keys = list(dataset.upsert_keys or [])
+        adoptable.source_metadata = {
+            **dict(adoptable.source_metadata or {}),
+            "source_kind": source_kind,
+            "source_identity": source_identity,
+            "sheet_name": normalized_sheet,
+            "media_kind": media_kind,
+            "extraction_schema": extraction_schema,
+            "cleaning_rules": resolve_cleaning_rules(),
+        }
+        return adoptable, "reuse", "使用空的默认表"
+
+    display_name = (
+        normalized_sheet
+        or Path(filename).stem
+        or source_object
+        or table_type
+    )
+    table = create_dataset_table_record(
+        db,
+        dataset=dataset,
+        display_name=display_name,
+        table_type=table_type,
+        field_schema=field_schema,
+        schema_signature=signature,
+        media_kind=media_kind,
+        upsert_keys=table_upsert_keys,
+        source_metadata={
+            "source_kind": source_kind,
+            "source_identity": source_identity,
+            "sheet_name": normalized_sheet,
+            "extraction_schema": extraction_schema,
+            "cleaning_rules": resolve_cleaning_rules(),
+            "cleaning_rule_version": cleaning_rule_version(
+                resolve_cleaning_rules()
+            ),
+        },
+    )
+    return table, "create", "字段结构不匹配，已新建表"
+
+
+def preview_dataset_table_match(
+    db: Session,
+    *,
+    dataset: Dataset,
+    inspection: dict[str, Any],
+    filename: str = "",
+    template_code: str = "",
+    source_object: str = "",
+    source_id: str | None = None,
+    sheet_name: str = "",
+    explicit_table_id: str | None = None,
+    source_kind_override: str = "",
+) -> dict[str, Any]:
+    """Describe the table that would be reused or created without mutating data."""
+    tables = tables_for_dataset(db, dataset.id)
+    if explicit_table_id:
+        explicit = next((item for item in tables if item.id == explicit_table_id), None)
+        if explicit is None:
+            return {
+                "table_id": "",
+                "display_name": "",
+                "table_action": "invalid",
+                "reason": "目标表不存在或不属于当前数据集",
+            }
+        return {
+            "table_id": explicit.id,
+            "display_name": explicit.display_name,
+            "table_action": "reuse",
+            "reason": "用户指定目标表",
+        }
+    file_type = str(inspection.get("file_type") or "")
+    table_type, media_kind, extraction_schema = _inspection_table_shape(
+        inspection,
+        template_code=template_code,
+        sheet_name=sheet_name,
+    )
+    fields = infer_table_field_schema(
+        [
+            str(item)
+            for item in (inspection.get("columns") or [])
+            if str(item).strip()
+        ],
+        [
+            row
+            for row in (inspection.get("rows") or [])
+            if isinstance(row, dict)
+        ],
+        primary_keys=list(dataset.upsert_keys or []),
+        media_kind=media_kind,
+        extraction_schema=extraction_schema,
+    )
+    signature = table_schema_signature(
+        fields,
+        table_type=table_type,
+        media_kind=media_kind,
+    )
+    normalized_sheet = " ".join(str(sheet_name or "").split())
+    source_kind = (
+        str(source_kind_override or "").strip()
+        or _source_kind(file_type, normalized_sheet)
+    )
+    source_identity = (
+        f"{source_id or ''}\0{source_object or filename}\0{normalized_sheet}"
+    )
+    exact = next(
+        (
+            table
+            for table in tables
+            if _table_matches_identity(table, source_identity)
+            and table.schema_signature == signature
+        ),
+        None,
+    )
+    if exact is not None:
+        return {
+            "table_id": exact.id,
+            "display_name": exact.display_name,
+            "table_action": "reuse",
+            "reason": "复用同一来源且字段结构一致的表",
+        }
+    if normalized_sheet:
+        exact_sheet = next(
+            (
+                table
+                for table in tables
+                if str((table.source_metadata or {}).get("sheet_name") or "")
+                == normalized_sheet
+                and table.schema_signature == signature
+            ),
+            None,
+        )
+        if exact_sheet is not None:
+            return {
+                "table_id": exact_sheet.id,
+                "display_name": exact_sheet.display_name,
+                "table_action": "reuse",
+                "reason": "复用同名 Sheet 且字段结构一致的表",
+            }
+    database_source = source_kind in {"database", "database_table", "api"}
+    if not database_source:
+        candidate = next(
+            (
+                table
+                for table in tables
+                if table.table_type == table_type
+                and table.schema_signature == signature
+                and not (
+                    normalized_sheet
+                    and (table.source_metadata or {}).get("sheet_name")
+                )
+            ),
+            None,
+        )
+        if candidate is not None:
+            return {
+                "table_id": candidate.id,
+                "display_name": candidate.display_name,
+                "table_action": "reuse",
+                "reason": "复用字段结构一致的表",
+            }
+    adoptable = _adoptable_empty_default(tables)
+    if adoptable is not None and not database_source:
+        base_name = normalize_table_display_name(
+            normalized_sheet
+            or Path(filename).stem
+            or source_object
+            or table_type
+        )
+        return {
+            "table_id": adoptable.id,
+            "display_name": base_name,
+            "table_action": "reuse",
+            "reason": "使用空的默认表",
+        }
+    return {
+        "table_id": "",
+        "display_name": normalize_table_display_name(
+            normalized_sheet
+            or Path(filename).stem
+            or source_object
+            or table_type
+        ),
+        "table_action": "create",
+        "reason": "未匹配到已有表，将按字段结构新建表",
+    }
+
+
+def _unique_adopted_name(
+    db: Session,
+    table: DatasetTable,
+    preferred: str,
+) -> str:
+    name, _ = _next_unique_name_and_slug(
+        db,
+        table.dataset_id,
+        preferred,
+        exclude_table_id=table.id,
+    )
+    return name
+
+
+def _source_kind(file_type: str, sheet_name: str) -> str:
+    if file_type == "excel" and sheet_name:
+        return "excel_sheet"
+    return file_type or "file"
+
+
+def _inspection_table_shape(
+    inspection: dict[str, Any],
+    *,
+    template_code: str,
+    sheet_name: str,
+) -> tuple[str, str, dict[str, Any]]:
+    file_type = str(inspection.get("file_type") or "")
+    media_type = str(inspection.get("media_type") or "")
+    if template_code == "ocr_standard":
+        table_type = "document" if file_type == "pdf" else "image"
+        return (
+            table_type,
+            f"{file_type}:ocr_page:{media_type}".strip(":"),
+            {
+                "record_type": "ocr_page",
+                "source_file_type": file_type,
+            },
+        )
+    if file_type in {"image", "video"}:
+        return (
+            file_type,
+            media_type or file_type,
+            {
+                "record_type": file_type,
+                "media_type": media_type,
+            },
+        )
+    if file_type in {"document", "pdf", "txt"}:
+        return (
+            "document",
+            media_type or file_type,
+            {
+                "record_type": "document",
+                "file_type": file_type,
+            },
+        )
+    if template_code == "structured_standard":
+        return (
+            "tabular",
+            "",
+            {
+                "record_type": "row",
+                "file_type": file_type,
+                "format": str(
+                    (inspection.get("metadata") or {}).get("format") or ""
+                ),
+            },
+        )
+    return (
+        "tabular",
+        "",
+        {
+            "record_type": "row",
+            "file_type": file_type,
+            "excel_sheet": bool(sheet_name),
+        },
+    )
+
+
+def _inspection_schema_identity(
+    inspection: dict[str, Any],
+    *,
+    template_code: str,
+    sheet_name: str,
+    dataset: Dataset,
+) -> tuple[str, list[dict[str, Any]]]:
+    table_type, media_kind, extraction_schema = _inspection_table_shape(
+        inspection,
+        template_code=template_code,
+        sheet_name=sheet_name,
+    )
+    fields = infer_table_field_schema(
+        [
+            str(item)
+            for item in (inspection.get("columns") or [])
+            if str(item).strip()
+        ],
+        [
+            row
+            for row in (inspection.get("rows") or [])
+            if isinstance(row, dict)
+        ],
+        primary_keys=list(dataset.upsert_keys or []),
+        media_kind=media_kind,
+        extraction_schema=extraction_schema,
+    )
+    return (
+        table_schema_signature(
+            fields,
+            table_type=table_type,
+            media_kind=media_kind,
+        ),
+        fields,
+    )

@@ -1,0 +1,403 @@
+# Copyright openbkn.ai
+#
+# Licensed under the OpenBKN License. See LICENSE-OPENBKN.txt in the project root.
+
+from __future__ import annotations
+
+import io
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+from openpyxl import Workbook
+from sqlalchemy import inspect, select
+
+from app.auto_scan import AutoScanScheduler
+from app.database import SessionLocal, init_database
+from app.dataset_service import create_dataset_record
+from app.dataset_table_service import tables_for_dataset
+from app.models import (
+    AutoScanJob,
+    DataSource,
+    Dataset,
+    DatasetTable,
+)
+from app.record_storage import (
+    count_dedicated_records,
+    sample_dedicated_records,
+)
+from app.seed import seed_database
+from app.schemas import SourceRouteSpec
+from app.source_routing import (
+    create_source_routes,
+    resolve_scan_target,
+)
+
+
+def _workbook(path: Path) -> None:
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+    for name in ("Left", "Right"):
+        sheet = workbook.create_sheet(name)
+        sheet.append(["id", "value"])
+        sheet.append([1, name])
+    workbook.save(path)
+    workbook.close()
+
+
+class AutoScanTablesV2Test(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        init_database()
+        db = SessionLocal()
+        try:
+            seed_database(db)
+        finally:
+            db.close()
+
+    def _dataset(self, db, name: str):
+        return create_dataset_record(
+            db,
+            name=f"{name} {uuid4().hex[:10]}",
+            description="",
+            data_type="mixed",
+        )
+
+    def test_local_folder_matches_tables_and_deletes_only_affected_source(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "orders.csv").write_text(
+                "id,name\n1,alpha\n2,beta\n",
+                encoding="utf-8",
+            )
+            (root / "orders_more.csv").write_text(
+                "id,name\n3,gamma\n",
+                encoding="utf-8",
+            )
+            (root / "suppliers.csv").write_text(
+                "id,code\n1,S1\n",
+                encoding="utf-8",
+            )
+            _workbook(root / "book.xlsx")
+            db = SessionLocal()
+            dataset = self._dataset(db, "Local table scan")
+            source = DataSource(
+                name=f"Local source {uuid4().hex[:8]}",
+                source_type="local_dir",
+                config={"path": str(root)},
+            )
+            db.add(source)
+            db.flush()
+            job = AutoScanJob(
+                name=f"Local job {uuid4().hex[:8]}",
+                source_id=source.id,
+                dataset_id=dataset.id,
+                template_code="auto",
+                scan_type="local",
+                path=str(root),
+                file_pattern="*",
+                enabled=True,
+            )
+            db.add(job)
+            db.commit()
+            scheduler = AutoScanScheduler()
+            with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]):
+                scheduler._scan_local(db, job, source, "default")
+            db.expire_all()
+            tables = tables_for_dataset(db, dataset.id)
+            by_name = {table.display_name: table for table in tables}
+            self.assertEqual(
+                {
+                    table.display_name
+                    for table in tables
+                },
+                {"orders", "suppliers", "Left", "Right"},
+            )
+            self.assertEqual(
+                count_dedicated_records(
+                    db.get_bind(),
+                    by_name["orders"].physical_table,
+                ),
+                3,
+            )
+            self.assertEqual(
+                count_dedicated_records(
+                    db.get_bind(),
+                    by_name["suppliers"].physical_table,
+                ),
+                1,
+            )
+            self.assertEqual(
+                db.get(Dataset, dataset.id).record_count,
+                6,
+            )
+            suppliers_version = by_name["suppliers"].current_version_number
+            orders_version_before = by_name["orders"].current_version_number
+            self.assertIn("source_table_maps", job.scan_state)
+            self.assertEqual(
+                len(job.scan_state["table_ids"]),
+                4,
+            )
+
+            (root / "orders.csv").unlink()
+            with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]):
+                scheduler._scan_local(db, job, source, "default")
+                db.expire_all()
+                orders_before_confirm = db.get(
+                    DatasetTable,
+                    by_name["orders"].id,
+                )
+                self.assertEqual(
+                    count_dedicated_records(
+                        db.get_bind(),
+                        orders_before_confirm.physical_table,
+                    ),
+                    3,
+                )
+                scheduler._scan_local(db, job, source, "default")
+            db.expire_all()
+            orders_after = db.get(DatasetTable, by_name["orders"].id)
+            suppliers_after = db.get(DatasetTable, by_name["suppliers"].id)
+            self.assertEqual(
+                count_dedicated_records(
+                    db.get_bind(),
+                    orders_after.physical_table,
+                ),
+                1,
+            )
+            self.assertEqual(
+                orders_after.current_version_number,
+                orders_version_before + 1,
+            )
+            self.assertEqual(
+                suppliers_after.current_version_number,
+                suppliers_version,
+            )
+            self.assertEqual(
+                count_dedicated_records(
+                    db.get_bind(),
+                    suppliers_after.physical_table,
+                ),
+                1,
+            )
+            db.close()
+
+    def test_database_scan_uses_table_state_and_isolates_source_tables(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / "source.db"
+            connection = sqlite3.connect(source_path)
+            try:
+                connection.execute(
+                    "CREATE TABLE customers "
+                    "(id INTEGER PRIMARY KEY, value TEXT, updated_at TEXT)"
+                )
+                connection.execute(
+                    "CREATE TABLE orders "
+                    "(id INTEGER PRIMARY KEY, amount INTEGER, updated_at TEXT)"
+                )
+                connection.executemany(
+                    "INSERT INTO customers VALUES (?, ?, ?)",
+                    [
+                        (1, "a", "2026-01-01"),
+                        (2, "b", "2026-01-01"),
+                    ],
+                )
+                connection.execute(
+                    "INSERT INTO orders VALUES (1, 10, '2026-01-01')"
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            db = SessionLocal()
+            dataset = self._dataset(db, "Database tables")
+            source = DataSource(
+                name=f"Database source {uuid4().hex[:8]}",
+                source_type="mysql",
+                config={
+                    "query_mode": "table",
+                    "table_names": ["customers", "orders"],
+                },
+            )
+            db.add(source)
+            db.flush()
+            job = AutoScanJob(
+                name=f"Database job {uuid4().hex[:8]}",
+                source_id=source.id,
+                dataset_id=dataset.id,
+                template_code="auto",
+                scan_type="database",
+                enabled=True,
+            )
+            db.add(job)
+            db.commit()
+            source_url = f"sqlite+pysqlite:///{source_path.as_posix()}"
+            scheduler = AutoScanScheduler()
+            with patch("app.auto_scan.database_url", return_value=source_url):
+                scheduler._scan_database(db, job, source, "default")
+            db.expire_all()
+            tables = tables_for_dataset(db, dataset.id)
+            self.assertEqual(
+                {table.display_name for table in tables},
+                {"customers", "orders"},
+            )
+            self.assertFalse(job.scan_state.get("table_dataset_ids"))
+            self.assertEqual(len(job.scan_state.get("table_ids") or []), 2)
+            customers = next(
+                table for table in tables
+                if table.display_name == "customers"
+            )
+            orders = next(
+                table for table in tables
+                if table.display_name == "orders"
+            )
+            self.assertEqual(customers.upsert_keys, ["id"])
+            self.assertEqual(orders.upsert_keys, ["id"])
+            self.assertEqual(
+                count_dedicated_records(
+                    db.get_bind(),
+                    customers.physical_table,
+                ),
+                2,
+            )
+            self.assertEqual(
+                count_dedicated_records(
+                    db.get_bind(),
+                    orders.physical_table,
+                ),
+                1,
+            )
+            order_version = orders.current_version_number
+
+            connection = sqlite3.connect(source_path)
+            try:
+                connection.execute(
+                    "DELETE FROM customers WHERE id = 2"
+                )
+                connection.execute(
+                    "UPDATE customers SET value = 'updated' WHERE id = 1"
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            with patch("app.auto_scan.database_url", return_value=source_url):
+                scheduler._scan_database(db, job, source, "default")
+            db.expire_all()
+            customers = db.get(DatasetTable, customers.id)
+            orders = db.get(DatasetTable, orders.id)
+            self.assertEqual(
+                count_dedicated_records(
+                    db.get_bind(),
+                    customers.physical_table,
+                ),
+                1,
+            )
+            self.assertEqual(customers.current_version_number, 2)
+            self.assertEqual(orders.current_version_number, order_version)
+            self.assertEqual(
+                count_dedicated_records(
+                    db.get_bind(),
+                    orders.physical_table,
+                ),
+                1,
+            )
+            current_customers = sample_dedicated_records(
+                db.get_bind(),
+                customers.physical_table,
+                limit=10,
+            )
+            self.assertEqual(
+                current_customers[0]["payload"]["value"],
+                "updated",
+            )
+
+            connection = sqlite3.connect(source_path)
+            try:
+                connection.execute(
+                    "ALTER TABLE orders ADD COLUMN status TEXT"
+                )
+                connection.execute(
+                    "UPDATE orders SET status = 'new' WHERE id = 1"
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            with patch("app.auto_scan.database_url", return_value=source_url):
+                scheduler._scan_database(db, job, source, "default")
+            db.expire_all()
+            order_tables = [
+                table
+                for table in tables_for_dataset(db, dataset.id)
+                if str(
+                    (table.source_metadata or {}).get("source_identity")
+                    or ""
+                ).endswith("\0orders\0")
+            ]
+            self.assertEqual(len(order_tables), 2)
+            self.assertTrue(
+                any(
+                    "status"
+                    in {
+                        field["name"]
+                        for field in table.field_schema
+                    }
+                    for table in order_tables
+                )
+            )
+            db.close()
+
+    def test_route_target_table_is_validated_and_returned(self) -> None:
+        db = SessionLocal()
+        dataset = self._dataset(db, "Route target")
+        tables = tables_for_dataset(db, dataset.id)
+        default_table = tables[0]
+        source = DataSource(
+            name=f"Route source {uuid4().hex[:8]}",
+            source_type="local_dir",
+            config={"path": tempfile.gettempdir()},
+        )
+        db.add(source)
+        db.flush()
+        routes = create_source_routes(
+            db,
+            source=source,
+            routes=[
+                SourceRouteSpec(
+                    match={"file_type": "csv"},
+                    target_dataset_id=dataset.id,
+                    target_table_id=default_table.id,
+                    matching_strategy="fixed",
+                    template_code="tabular_standard",
+                )
+            ],
+        )
+        self.assertEqual(routes[0].target_table_id, default_table.id)
+        self.assertEqual(routes[0].matching_strategy, "fixed")
+        job = AutoScanJob(
+            name="target table job",
+            source_id=source.id,
+            dataset_id=dataset.id,
+            target_table_id=default_table.id,
+            routing_mode="single",
+            template_code="tabular_standard",
+            scan_type="local",
+        )
+        target = resolve_scan_target(
+            db,
+            job=job,
+            file_type="csv",
+            filename="a.csv",
+        )
+        self.assertEqual(target["target_table_id"], default_table.id)
+        self.assertEqual(target["matching_strategy"], "fixed")
+        db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

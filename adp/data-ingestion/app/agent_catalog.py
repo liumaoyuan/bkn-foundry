@@ -79,7 +79,14 @@ MCP_TOOLS = [
     {
         "name": "list_datasets",
         "display_name": "数据集目录",
-        "description": "列出可写入的数据集，避免 Agent 猜测 dataset_id。",
+        "description": "列出可写入的数据集及其表摘要，避免 Agent 猜测 dataset_id。",
+        "read_only": True,
+        "requires_approval": False,
+    },
+    {
+        "name": "list_tables",
+        "display_name": "数据集表列表",
+        "description": "列出指定数据集下的表；多表数据集必须先选择 table_id。",
         "read_only": True,
         "requires_approval": False,
     },
@@ -114,7 +121,14 @@ MCP_TOOLS = [
     {
         "name": "get_dataset_schema",
         "display_name": "数据集结构",
-        "description": "读取规范记录字段名、数据类型和可空性，供下游抽取使用。",
+        "description": "读取单表数据集或指定表的字段结构；多表未指定 table_id 时返回表列表。",
+        "read_only": True,
+        "requires_approval": False,
+    },
+    {
+        "name": "get_table_schema",
+        "display_name": "表结构",
+        "description": "读取指定 DatasetTable 的字段名、数据类型、可空性和主键。",
         "read_only": True,
         "requires_approval": False,
     },
@@ -607,7 +621,13 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
     "storage_info": {"arguments": [], "returns": "数据库落点、对象存储和空间信息"},
     "list_datasets": {
         "arguments": [{"name": "query", "type": "string", "required": False}],
-        "returns": "数据集 ID、名称、类型、记录数和最近入库时间",
+        "returns": "数据集 ID、名称、类型、表摘要、记录数和最近入库时间",
+    },
+    "list_tables": {
+        "arguments": [
+            {"name": "dataset_id", "type": "string", "required": True},
+        ],
+        "returns": "表 ID、表名、类型、字段结构、记录数和当前版本",
     },
     "find_dataset_by_name": {
         "arguments": [
@@ -641,9 +661,18 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
     "get_dataset_schema": {
         "arguments": [
             {"name": "dataset_id", "type": "string", "required": True},
+            {"name": "table_id", "type": "string", "required": False},
             {"name": "sample_size", "type": "integer", "required": False},
         ],
-        "returns": "抽样字段、类型、可空性和样本数",
+        "returns": "抽样字段、类型、可空性和样本数；多表未指定 table_id 时返回 tables",
+    },
+    "get_table_schema": {
+        "arguments": [
+            {"name": "dataset_id", "type": "string", "required": True},
+            {"name": "table_id", "type": "string", "required": True},
+            {"name": "sample_size", "type": "integer", "required": False},
+        ],
+        "returns": "指定表的字段、类型、可空性、主键和样本数",
     },
     "get_dataset_record_changes": {
         "arguments": [
@@ -699,6 +728,7 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
         "arguments": [
             {"name": "file_path", "type": "string", "required": True},
             {"name": "dataset_id", "type": "string", "required": True},
+            {"name": "table_id", "type": "string", "required": False},
             {"name": "template_code", "type": "string", "required": False},
             {"name": "source_id", "type": "string", "required": False},
             {"name": "wait", "type": "boolean", "required": False},
@@ -710,6 +740,7 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
             {"name": "content", "type": "string", "required": True},
             {"name": "filename", "type": "string", "required": True},
             {"name": "dataset_id", "type": "string", "required": True},
+            {"name": "table_id", "type": "string", "required": False},
             {"name": "template_code", "type": "string", "required": False},
             {"name": "wait", "type": "boolean", "required": False},
         ],
@@ -722,6 +753,7 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
     "query_dataset_records": {
         "arguments": [
             {"name": "dataset_id", "type": "string", "required": True},
+            {"name": "table_id", "type": "string", "required": False},
             {"name": "page", "type": "integer", "required": False},
             {"name": "page_size", "type": "integer", "required": False},
             {"name": "query", "type": "string", "required": False},
