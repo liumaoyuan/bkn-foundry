@@ -372,6 +372,46 @@ class TableIngestionV2Test(unittest.TestCase):
         )
         db.close()
 
+    def test_restore_to_smaller_snapshot_updates_table_record_count(self) -> None:
+        db, dataset = self._dataset(
+            name="Restore smaller snapshot",
+            upsert_keys=["id"],
+        )
+        table, run_one = self._ingest(
+            db,
+            dataset,
+            filename="snapshot.csv",
+            content=b"id,value\n1,one\n",
+        )
+        table, run_two = self._ingest(
+            db,
+            dataset,
+            filename="snapshot.csv",
+            content=b"id,value\n1,one\n2,two\n",
+        )
+        self.assertEqual(table.record_count, 2)
+        restored = restore_table_version(
+            db,
+            table=table,
+            target_run=run_one,
+            expected_current_run_id=run_two.id,
+            reason="恢复到一条记录的版本",
+            confirm=True,
+            actor="tester",
+        )
+        self.assertEqual(restored["new_version_number"], 3)
+        db.expire_all()
+        current_table = db.get(DatasetTable, table.id)
+        self.assertEqual(current_table.record_count, 1)
+        self.assertEqual(
+            count_dedicated_records(
+                db.get_bind(),
+                current_table.physical_table,
+            ),
+            1,
+        )
+        db.close()
+
     def test_structured_json_jsonl_xml_yaml_tsv(self) -> None:
         db, dataset = self._dataset(name="Structured formats")
         json_table, json_run = self._ingest(

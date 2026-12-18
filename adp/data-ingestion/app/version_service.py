@@ -269,8 +269,10 @@ def restore_table_version(
             "summary": comparison,
         }
     }
-    locked_table.record_count = len(target_records)
     activate_dataset_version(db, restore_run)
+    # activate_dataset_version refreshes and may re-read the table row, so set
+    # the restored count after activation and before the final commit.
+    locked_table.record_count = len(target_records)
     create_version_snapshot(
         db,
         table=locked_table,
