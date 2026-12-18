@@ -20,6 +20,7 @@ from .graph_projection import (
     outbox_event,
     reconcile,
     sync_status,
+    time_point_projection_payload,
 )
 from .lexicon import normalize_term
 from .models import (
@@ -8635,6 +8636,60 @@ def _queue_assertion(db: Session, assertion: Assertion, *, space_id: str) -> Non
                     if db.get(Predicate, assertion.predicate_id)
                     else ""
                 ),
+            ),
+        )
+    )
+    time_value = assertion.occurred_at or assertion.valid_from
+    if assertion.status == "published" and time_value is not None:
+        _queue_time_point(
+            db,
+            space_id=space_id,
+            graph_id=assertion.graph_id,
+            projection_version=projection_version,
+            value=time_value,
+            granularity=assertion.time_granularity,
+        )
+
+
+def _queue_time_point(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    projection_version: str,
+    value: datetime,
+    granularity: str,
+) -> None:
+    time_id = hashlib.sha256(
+        f"{space_id}:{graph_id}:{value.isoformat()}:{granularity}".encode("utf-8")
+    ).hexdigest()[:16]
+    existing = db.scalar(
+        select(GraphOutbox.id)
+        .where(
+            GraphOutbox.space_id == space_id,
+            GraphOutbox.projection_version == projection_version,
+            GraphOutbox.aggregate_type == "time_point",
+            GraphOutbox.aggregate_id == time_id,
+            GraphOutbox.version == 1,
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        return
+    db.add(
+        outbox_event(
+            space_id=space_id,
+            projection_version=projection_version,
+            aggregate_type="time_point",
+            aggregate_id=time_id,
+            operation="upsert",
+            version=1,
+            payload=time_point_projection_payload(
+                space_id=space_id,
+                graph_id=graph_id,
+                time_id=time_id,
+                value=value,
+                granularity=granularity,
             ),
         )
     )

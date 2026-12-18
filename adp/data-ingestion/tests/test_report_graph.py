@@ -2940,6 +2940,61 @@ class ReportGraphTest(unittest.TestCase):
         self.assertGreater(assertion.version, previous_version)
         self.assertEqual(assertion.status, "published")
 
+    def test_review_publish_queues_time_point_projection(self) -> None:
+        self.ingest()
+        assertion = self.db.scalar(select(Assertion).limit(1))
+        assert assertion is not None
+        timestamp = datetime(2031, 1, 2, 3, 4, tzinfo=UTC)
+        assertion.status = "review"
+        assertion.occurred_at = timestamp
+        assertion.valid_from = timestamp
+        assertion.time_granularity = "second"
+        self.db.commit()
+
+        time_id = sha256(
+            f"{SPACE_ID}:default:{timestamp.isoformat()}:second".encode("utf-8")
+        ).hexdigest()[:16]
+        self.db.query(GraphOutbox).filter(
+            GraphOutbox.space_id == SPACE_ID,
+            GraphOutbox.projection_version == current_projection_version(
+                self.db,
+                space_id=SPACE_ID,
+                graph_id="default",
+            ),
+            GraphOutbox.aggregate_type == "time_point",
+            GraphOutbox.aggregate_id == time_id,
+        ).delete(synchronize_session=False)
+        self.db.commit()
+
+        result = decide_review(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            payload=ReviewRequest(
+                target_type="assertion",
+                target_id=assertion.id,
+                decision="publish",
+                reason="审核发布后应同步时间点投影",
+            ),
+        )
+        self.assertEqual(result["new_status"], "published")
+        queued = list(
+            self.db.scalars(
+                select(GraphOutbox).where(
+                    GraphOutbox.space_id == SPACE_ID,
+                    GraphOutbox.aggregate_type == "time_point",
+                    GraphOutbox.aggregate_id == time_id,
+                )
+            ).all()
+        )
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0].status, "pending")
+        self.assertEqual(queued[0].version, 1)
+        self.assertEqual(
+            queued[0].payload.get("time"),
+            timestamp.isoformat(),
+        )
+
     def test_batch_review_publishes_all_selected_assertions(self) -> None:
         self.ingest()
         assertions = list(self.db.scalars(select(Assertion).limit(2)).all())
