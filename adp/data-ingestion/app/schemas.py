@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ORMModel(BaseModel):
@@ -473,6 +473,26 @@ class RunOut(ORMModel):
     stages: list[StageOut]
     assets: list[DataAssetOut]
 
+    @field_validator(
+        "table_name",
+        "pipeline_signature",
+        "resource_key",
+        "member_key",
+        "extraction_status",
+        "incremental_cursor_before",
+        "incremental_cursor_after",
+        "raw_snapshot_path",
+        "raw_snapshot_sha256",
+        "raw_snapshot_status",
+        "restored_from_run_id",
+        "restore_mode",
+        "error_message",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_legacy_blank_strings(cls, value: Any) -> Any:
+        return "" if value is None else value
+
 
 class RunListItem(ORMModel):
     id: str
@@ -511,6 +531,25 @@ class RunListItem(ORMModel):
     started_at: datetime | None
     finished_at: datetime | None
     created_at: datetime
+
+    @field_validator(
+        "table_name",
+        "pipeline_signature",
+        "resource_key",
+        "member_key",
+        "extraction_status",
+        "incremental_cursor_before",
+        "incremental_cursor_after",
+        "raw_snapshot_path",
+        "raw_snapshot_status",
+        "restored_from_run_id",
+        "restore_mode",
+        "error_message",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_legacy_blank_strings(cls, value: Any) -> Any:
+        return "" if value is None else value
 
 
 class DatasetRecordOut(ORMModel):
