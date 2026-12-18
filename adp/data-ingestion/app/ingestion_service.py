@@ -38,6 +38,7 @@ DATASET_TYPE_LABELS = {
     "tabular": "结构化数据",
     "document": "文档数据",
     "media": "媒体资产",
+    "ocr": "OCR 识别数据",
 }
 
 
@@ -419,15 +420,35 @@ def required_dataset_type(file_type: str) -> str:
     return DATASET_TYPE_BY_FILE_TYPE.get(file_type, "mixed")
 
 
-def dataset_type_is_compatible(dataset: Dataset, file_type: str) -> bool:
+def dataset_type_is_compatible(
+    dataset: Dataset,
+    file_type: str,
+    template_code: str = "",
+) -> bool:
     if dataset.data_type in {"", "mixed"}:
         return True
+    if dataset.data_type == "ocr":
+        return file_type in {"image", "pdf"} and template_code in {
+            "",
+            "ocr_standard",
+        }
     return dataset.data_type == required_dataset_type(file_type)
 
 
-def validate_dataset_file_type(dataset: Dataset, file_type: str) -> None:
-    if dataset_type_is_compatible(dataset, file_type):
+def validate_dataset_file_type(
+    dataset: Dataset,
+    file_type: str,
+    template_code: str = "",
+) -> None:
+    if dataset_type_is_compatible(dataset, file_type, template_code):
         return
+    if dataset.data_type == "ocr":
+        raise IngestionValidationError(
+            400,
+            f"目标数据集“{dataset.name}”的类型为"
+            "OCR 识别数据，只能使用 OCR 识别入库管线处理图片或扫描 PDF；"
+            "请改用混合数据集或选择 OCR 识别入库管线。",
+        )
     required = required_dataset_type(file_type)
     raise IngestionValidationError(
         400,
@@ -473,7 +494,11 @@ def create_ingestion_run(
                 f"文件无法识别：{type(error).__name__}: {error}",
             ) from error
 
-    validate_dataset_file_type(dataset, str(inspection["file_type"]))
+    validate_dataset_file_type(
+        dataset,
+        str(inspection["file_type"]),
+        template_code,
+    )
     template = load_pipeline_template(template_code, enabled_only=True)
     if template is None:
         raise IngestionValidationError(404, "入库管线不存在或已停用")

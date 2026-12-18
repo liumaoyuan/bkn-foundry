@@ -106,7 +106,11 @@ def _normalize_dataset_create_spec(
     requested_type = str(spec.get("data_type") or "").strip().lower()
     requested_type = requested_type or data_type_for_group(data_type_group)
     requested_group = data_type_group_for_dataset(requested_type)
-    if requested_group not in {"mixed_group", data_type_group}:
+    ocr_dataset = requested_type == "ocr" and data_type_group in {
+        "document_group",
+        "media_group",
+    }
+    if requested_group not in {"mixed_group", data_type_group} and not ocr_dataset:
         raise ValueError(
             f"{data_type_group} 不能创建类型为 {requested_type} 的数据集"
         )
@@ -154,6 +158,8 @@ def _dataset_accepts_group(
     data_type: str,
     allow_mixed_data_types: bool,
 ) -> bool:
+    if data_type == "ocr":
+        return data_type_group in {"document_group", "media_group"}
     dataset_group = data_type_group_for_dataset(data_type)
     if dataset_group in {"mixed_group", data_type_group}:
         return (
@@ -435,6 +441,11 @@ def _dataset_type_warning(
         return ""
     dataset = db.get(Dataset, target_dataset_id)
     if dataset is None:
+        return ""
+    if dataset.data_type == "ocr" and data_type_group in {
+        "document_group",
+        "media_group",
+    }:
         return ""
     dataset_group = data_type_group_for_dataset(dataset.data_type)
     if dataset_group in {"mixed_group", data_type_group}:

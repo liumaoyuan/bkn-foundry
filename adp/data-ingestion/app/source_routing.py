@@ -206,12 +206,22 @@ def route_template_details(
     dataset_status = "not_checked"
     dataset_message = ""
     if dataset is not None and file_type and resolved != "auto":
-        file_group = data_type_group_for_file(file_type)
-        dataset_group = data_type_group_for_dataset(dataset.data_type)
-        if dataset_group == "mixed_group":
+        if dataset.data_type == "ocr":
+            if resolved == "ocr_standard" and file_type in {"image", "pdf"}:
+                dataset_status = "compatible"
+            else:
+                dataset_status = "warning"
+                dataset_message = (
+                    f"目标数据集 {dataset.name} 是 OCR 识别数据，"
+                    "只能使用 OCR 识别入库管线处理图片或扫描 PDF"
+                )
+        elif data_type_group_for_dataset(dataset.data_type) == "mixed_group":
             dataset_status = "mixed"
             dataset_message = f"目标数据集 {dataset.name} 接受混合数据类型"
-        elif file_group in {dataset_group, "unknown"}:
+        elif data_type_group_for_file(file_type) in {
+            data_type_group_for_dataset(dataset.data_type),
+            "unknown",
+        }:
             dataset_status = "compatible"
         else:
             dataset_status = "warning"
@@ -283,11 +293,23 @@ def plan_source_routes(
                     f"路由目标表不存在或不属于数据集：{target_table_id}"
                 )
             matching_strategy = "fixed"
-        if (
-            match.get("file_type")
-            and data_type_group_for_file(match["file_type"]) != "unknown"
+        match_file_type = str(match.get("file_type") or "")
+        route_template = str(
+            getattr(route, "template_code", "") or "auto"
+        ).strip() or "auto"
+        if dataset.data_type == "ocr" and match_file_type and (
+            match_file_type not in {"image", "pdf"}
+            or route_template not in {"auto", "ocr_standard"}
+        ):
+            warnings.append(
+                f"{signature} 的 OCR 识别数据集 {dataset.name} "
+                "只能使用 ocr_standard 处理图片或扫描 PDF"
+            )
+        elif (
+            match_file_type
+            and data_type_group_for_file(match_file_type) != "unknown"
             and dataset.data_type
-            and data_type_group_for_file(match["file_type"])
+            and data_type_group_for_file(match_file_type)
             not in {
                 data_type_group_for_dataset(dataset.data_type),
                 "mixed_group",
