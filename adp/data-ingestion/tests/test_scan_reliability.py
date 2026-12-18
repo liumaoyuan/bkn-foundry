@@ -24,6 +24,7 @@ from app.models import (
     Dataset,
     DatasetPublication,
     DatasetRecord,
+    DatasetTable,
     IngestionRun,
 )
 from app.record_storage import (
@@ -80,11 +81,26 @@ class ScanReliabilityTest(unittest.TestCase):
             refreshed = self.db.get(Dataset, dataset.id)
             if refreshed is None:
                 continue
+            tables = list(
+                self.db.scalars(
+                    select(DatasetTable).where(
+                        DatasetTable.dataset_id == refreshed.id
+                    )
+                ).all()
+            )
+            for table in tables:
+                drop_dedicated_table(
+                    self.db.connection(),
+                    table.physical_table,
+                )
             if refreshed.physical_table:
                 drop_dedicated_table(
-                    self.db.get_bind(),
+                    self.db.connection(),
                     refreshed.physical_table,
                 )
+            self.db.query(DatasetTable).filter(
+                DatasetTable.dataset_id == refreshed.id
+            ).delete(synchronize_session=False)
             self.db.delete(refreshed)
         self.db.commit()
         for run_id in self.runs:
@@ -209,7 +225,7 @@ class ScanReliabilityTest(unittest.TestCase):
         )
         self.assertIn("file is locked", job.last_error)
 
-    def test_same_content_at_different_paths_keeps_both_sources(self) -> None:
+    def test_same_content_at_different_paths_is_deduplicated(self) -> None:
         (self.root / "a.csv").write_text("id,value\n1,same\n", encoding="utf-8")
         (self.root / "b.csv").write_text("id,value\n1,same\n", encoding="utf-8")
         dataset = self._dataset("same-content")
@@ -235,13 +251,11 @@ class ScanReliabilityTest(unittest.TestCase):
         )
         self.assertEqual(
             {record["source_object"] for record in records},
-            {
-                str((self.root / "a.csv").resolve()),
-                str((self.root / "b.csv").resolve()),
-            },
+            {str((self.root / "a.csv").resolve())},
         )
         persisted = self.db.get(AutoScanRun, scan_run.id)
-        self.assertEqual(persisted.added_count, 2)
+        self.assertEqual(persisted.added_count, 1)
+        self.assertEqual(persisted.unchanged_count, 1)
         self.assertEqual(
             self.db.get(DatasetPublication, dataset.id).status,
             "pending",
@@ -362,16 +376,20 @@ class ScanReliabilityTest(unittest.TestCase):
         AutoScanScheduler._finish_scan_run(self.db, scan_run)
         self.db.expire_all()
 
-        table_dataset_ids = list((job.scan_state or {}).get("table_dataset_ids") or [])
-        self.assertEqual(len(table_dataset_ids), 2)
-        derived = [self.db.get(Dataset, dataset_id) for dataset_id in table_dataset_ids]
-        self.datasets.extend(item for item in derived if item is not None)
+        table_ids = list((job.scan_state or {}).get("table_ids") or [])
+        self.assertEqual(len(table_ids), 2)
+        self.assertFalse((job.scan_state or {}).get("table_dataset_ids"))
+        tables = [
+            self.db.get(DatasetTable, table_id)
+            for table_id in table_ids
+        ]
+        self.assertTrue(all(item is not None for item in tables))
         self.assertEqual(
-            sorted(item.record_count for item in derived if item),
+            sorted(item.record_count for item in tables if item),
             [1, 2],
         )
         self.assertEqual(
-            sorted(item.source_metadata["table_name"] for item in derived if item),
+            sorted(item.display_name for item in tables if item),
             ["customers", "orders"],
         )
         events = self.db.scalars(
@@ -380,6 +398,13 @@ class ScanReliabilityTest(unittest.TestCase):
         self.assertEqual(
             sorted(event.item_name for event in events if event.change_type == "added"),
             ["customers", "orders"],
+        )
+        self.assertTrue(
+            all(
+                event.table_id
+                for event in events
+                if event.change_type == "added"
+            )
         )
 
     def test_database_connection_failure_never_runs_deletion_reconciliation(
@@ -484,20 +509,16 @@ class ScanReliabilityTest(unittest.TestCase):
         AutoScanScheduler._finish_scan_run(self.db, scan_run)
         self.db.expire_all()
 
-        derived_ids = list((job.scan_state or {}).get("table_dataset_ids") or [])
-        self.datasets.extend(
-            item
-            for dataset_id in derived_ids
-            if (item := self.db.get(Dataset, dataset_id)) is not None
-        )
-        customer_dataset = self.db.scalar(
-            select(Dataset).where(
-                Dataset.id.in_(derived_ids),
-                Dataset.name.contains("customers"),
+        table_ids = list((job.scan_state or {}).get("table_ids") or [])
+        customer_table = self.db.scalar(
+            select(DatasetTable).where(
+                DatasetTable.id.in_(table_ids),
+                DatasetTable.display_name == "customers",
             )
         )
-        self.assertIsNotNone(customer_dataset)
-        self.assertEqual(customer_dataset.record_count, 1)
+        self.assertIsNotNone(customer_table)
+        self.assertEqual(customer_table.record_count, 1)
+        self.assertEqual(self.db.get(Dataset, dataset.id).record_count, 1)
         failed_events = self.db.scalars(
             select(AutoScanEvent).where(
                 AutoScanEvent.scan_run_id == scan_run.id,
@@ -544,11 +565,14 @@ class ScanReliabilityTest(unittest.TestCase):
 
         with patch("app.auto_scan.database_url", return_value=source_url):
             scheduler._scan_database(self.db, job, source, "default")
-        derived_ids = list((job.scan_state or {}).get("table_dataset_ids") or [])
-        derived = [self.db.get(Dataset, dataset_id) for dataset_id in derived_ids]
-        self.datasets.extend(item for item in derived if item is not None)
         orders_dataset = next(
-            item for item in derived if item and "orders" in item.name
+            table
+            for table in self.db.scalars(
+                select(DatasetTable).where(
+                    DatasetTable.dataset_id == dataset.id
+                )
+            )
+            if table.display_name == "orders"
         )
 
         connection = sqlite3.connect(source_path)
@@ -673,10 +697,13 @@ class ScanReliabilityTest(unittest.TestCase):
         ).all()
         self.assertTrue(runs[-1].source_context["incremental"])
         self.assertEqual(runs[-1].fetched_count, 1)
-        self.assertEqual(
-            job.scan_state["table_cursors"]["customers"],
-            "2026-01-02T00:00:00",
+        cursors = job.scan_state["table_cursors"]
+        customer_cursor = next(
+            value
+            for key, value in cursors.items()
+            if key.endswith(":customers")
         )
+        self.assertEqual(customer_cursor, "2026-01-02T00:00:00")
 
 
 if __name__ == "__main__":

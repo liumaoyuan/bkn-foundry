@@ -6,6 +6,7 @@
 package rule
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -64,7 +65,7 @@ func (a *ruleTriggerAccess) Enqueue(ctx context.Context, event *interfaces.RuleT
 	_, span := oteltrace.StartNamedClientSpan(ctx, "EnqueueRuleTrigger")
 	defer span.End()
 
-	identity, err := json.Marshal(event.InstanceIdentity)
+	identity, err := encodeInstancePayload(event)
 	if err != nil {
 		span.SetStatus(codes.Error, "Encode instance identity failed")
 		return err
@@ -128,7 +129,7 @@ LIMIT ? FOR UPDATE SKIP LOCKED`
 			return nil, err
 		}
 		if len(identity) > 0 {
-			if err = json.Unmarshal(identity, &event.InstanceIdentity); err != nil {
+			if err = decodeInstancePayload(identity, event); err != nil {
 				_ = rows.Close()
 				span.SetStatus(codes.Error, "Decode instance identity failed")
 				return nil, err
@@ -183,7 +184,9 @@ func (a *ruleTriggerAccess) Complete(ctx context.Context, id string) error {
 
 	sqlStr, vals, err := sq.Update(RULE_TRIGGER_OUTBOX_TABLE_NAME).
 		SetMap(map[string]any{
-			"f_status":      interfaces.RULE_TRIGGER_STATUS_SUCCEEDED,
+			// Drop the deleted row once both cleanup and rule processing have finished.
+			"f_instance_identity": sq.Expr("CASE WHEN f_event = ? THEN NULL ELSE f_instance_identity END", interfaces.RULE_TRIGGER_EVENT_DELETE),
+			"f_status":           interfaces.RULE_TRIGGER_STATUS_SUCCEEDED,
 			"f_lease_owner": "",
 			"f_lease_until": int64(0),
 			"f_last_error":  "",
@@ -415,4 +418,32 @@ func scanRuleRunLog(row rowScanner) (*interfaces.RuleRunLog, error) {
 		log.Result = json.RawMessage(result)
 	}
 	return log, nil
+}
+
+// Keep the original wire shape for existing create/update events. Delete has a separate
+// event discriminator and stores a snapshot in the same LONGTEXT column.
+type deletedInstancePayload struct {
+	Keys   map[string]any `json:"primary_key_values"`
+	Before map[string]any `json:"before"`
+}
+
+func encodeInstancePayload(e *interfaces.RuleTriggerEvent) ([]byte, error) {
+	if e.Event == interfaces.RULE_TRIGGER_EVENT_DELETE {
+		return json.Marshal(deletedInstancePayload{Keys: e.InstanceIdentity, Before: e.Before})
+	}
+	return json.Marshal(e.InstanceIdentity)
+}
+
+func decodeInstancePayload(data []byte, e *interfaces.RuleTriggerEvent) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if e.Event != interfaces.RULE_TRIGGER_EVENT_DELETE {
+		return decoder.Decode(&e.InstanceIdentity)
+	}
+	var payload deletedInstancePayload
+	if err := decoder.Decode(&payload); err != nil {
+		return err
+	}
+	e.InstanceIdentity, e.Before = payload.Keys, payload.Before
+	return nil
 }

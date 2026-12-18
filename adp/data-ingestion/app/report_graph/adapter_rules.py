@@ -311,6 +311,7 @@ class AdapterRuleDocument(BaseModel):
     description: str = Field(default="", max_length=2000)
     adapter: AdapterName
     application_mode: Literal["extend", "replace"] = "extend"
+    rule_mode: Literal["agent", "no_agent"] | None = None
 
     field_aliases: dict[str, list[str]] = Field(default_factory=dict)
     required_columns: list[str] = Field(default_factory=list, max_length=64)
@@ -749,14 +750,17 @@ def compile_adapter_rule(
                 sort_keys=True,
             )
         )
+    resolved_mode = document.rule_mode or "no_agent"
     metadata = {
         "rule_format": ADAPTER_RULE_FORMAT,
         "schema_version": document.schema_version,
         "kind": "adapter_rule",
         "adapter": document.adapter,
         "applicable_file_types": adapter_applicable_file_types(document),
-        "no_agent_compatible": True,
+        "no_agent_compatible": resolved_mode == "no_agent",
+        "agent_compatible": resolved_mode == "agent" or document.rule_mode is None,
         "application_mode": document.application_mode,
+        "rule_mode": resolved_mode,
     }
     return CompiledAdapterRule(
         document=document,
@@ -800,7 +804,11 @@ def looks_like_adapter_rule(content: bytes | str) -> bool:
 def adapter_rule_example(
     adapter: str = "shooting_bulletin",
     rule_format: str = "yaml",
+    *,
+    mode: str = "no_agent",
 ) -> dict[str, str]:
+    if mode not in {"agent", "no_agent"}:
+        raise ValueError("规则模式必须是 agent 或 no_agent")
     if adapter == "spreadsheet_table":
         example: dict[str, Any] = {
             "schema_version": "1",
@@ -809,6 +817,7 @@ def adapter_rule_example(
             "description": "按列映射生成实体、事件、关系和去重键。",
             "adapter": "spreadsheet_table",
             "application_mode": "extend",
+            "rule_mode": mode,
             "source": {
                 "file_types": ["csv", "xlsx", "xlsm"],
                 "sheet_mode": "selected",
@@ -886,6 +895,7 @@ def adapter_rule_example(
             "description": "扩展舰船分类、活动类型和地点词典。",
             "adapter": "annotated_image",
             "application_mode": "extend",
+            "rule_mode": mode,
             "hull_patterns": [r"(?<![A-Z0-9])(5-\d{4})(?![A-Z0-9])"],
             "ship_classes": {"驱逐": "驱逐舰", "巡防": "巡防舰"},
             "activities": ["靠泊补给", "出港警戒", "航行"],
@@ -908,6 +918,7 @@ def adapter_rule_example(
             "description": "扩展表头别名并声明必需列。",
             "adapter": "shooting_bulletin",
             "application_mode": "extend",
+            "rule_mode": mode,
             "field_aliases": {
                 "announce_no": ["通告代号", "通报代号"],
                 "area": ["限制海域", "警戒区"],
@@ -926,9 +937,19 @@ def adapter_rule_example(
             "filename": f"{filename}.json",
             "content": json.dumps(example, ensure_ascii=False, indent=2),
         }
+    if mode == "agent":
+        comment = (
+            "# Agent 模式适配器规则模板\n"
+            "# 仅用于 Agent 模式的确定性适配器；不会自动生效，需明确选择。\n"
+        )
+    else:
+        comment = (
+            "# 无 Agent 模式适配器规则模板\n"
+            "# 仅用于无 Agent 确定性抽取；不会自动生效，需明确选择。\n"
+        )
     return {
         "filename": f"{filename}.yaml",
-        "content": yaml.safe_dump(example, allow_unicode=True, sort_keys=False),
+        "content": comment + yaml.safe_dump(example, allow_unicode=True, sort_keys=False),
     }
 
 

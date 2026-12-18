@@ -53,7 +53,7 @@ func Test_objectTypeService_DeleteObjectInstance(t *testing.T) {
 			expectTableCapability(vbs)
 			vbs.EXPECT().QueryResourceData(gomock.Any(), "table1", gomock.Any()).
 				DoAndReturn(func(_ context.Context, _ string, params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
-					So(params.OutputFields, ShouldResemble, []string{"ID"})
+					So(params.OutputFields, ShouldResemble, []string{"ID", "kind"})
 					So(params.FilterCondition, ShouldResemble, map[string]any{
 						"field":      "ID",
 						"operation":  "==",

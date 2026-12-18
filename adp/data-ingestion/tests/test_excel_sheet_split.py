@@ -22,18 +22,24 @@ from app.dataset_service import (
     prepare_excel_sheet_runs,
     selected_workbook_sheets,
 )
+from app.dataset_table_service import tables_for_dataset
 from app.models import (
     AutoScanJob,
     DataAsset,
     DataSource,
     Dataset,
+    DatasetTable,
     IngestionRun,
     StageRun,
 )
 from app.auto_scan import AutoScanScheduler
 from app.main import app
 from app.pipeline import run_pipeline
-from app.record_storage import drop_dedicated_table, sample_dedicated_records
+from app.record_storage import (
+    count_dedicated_records,
+    drop_dedicated_table,
+    sample_dedicated_records,
+)
 from app.storage import storage
 
 
@@ -91,39 +97,29 @@ class ExcelSheetSplitTest(unittest.TestCase):
             )
             self.assertEqual(len(plans), 3)
             self.assertEqual(
-                len({plan.dataset.physical_table for plan in plans}),
+                len({plan.table.physical_table for plan in plans}),
                 3,
             )
             self.assertEqual(
                 len({plan.dataset.id for plan in plans}),
-                3,
+                1,
             )
+            self.assertEqual(plans[0].dataset.id, base.id)
             self.assertEqual(
                 len({plan.run.source_path for plan in plans}),
                 1,
                 "sheet runs should share one stored workbook",
             )
-            self.assertTrue(
-                all(plan.dataset.name.startswith(f"{base.name} / ") for plan in plans)
-            )
-            self.assertTrue(
-                all(
-                    plan.dataset.physical_table.startswith("di_excel_")
-                    for plan in plans
-                )
-            )
 
             for plan in plans:
-                datasets.append(plan.dataset)
                 runs.append(plan.run)
                 run_pipeline(plan.run.id, "default")
 
             db.expire_all()
-            for dataset in datasets:
-                refreshed = db.scalar(select(Dataset).where(Dataset.id == dataset.id))
+            for plan in plans:
+                refreshed = db.get(DatasetTable, plan.table.id)
                 self.assertIsNotNone(refreshed)
                 metadata = refreshed.source_metadata or {}
-                self.assertEqual(metadata["kind"], "excel_sheet")
                 expected_rows = int(metadata["sheet_row_count"])
                 self.assertEqual(
                     refreshed.record_count,
@@ -145,7 +141,7 @@ class ExcelSheetSplitTest(unittest.TestCase):
                 )
 
             self.assertEqual(
-                sum(dataset.record_count for dataset in datasets),
+                db.get(Dataset, base.id).record_count,
                 11,
             )
         finally:
@@ -164,17 +160,29 @@ class ExcelSheetSplitTest(unittest.TestCase):
                     synchronize_session=False
                 )
             db.commit()
-            for dataset in [*datasets, base]:
-                refreshed = db.get(Dataset, dataset.id)
-                if refreshed is None:
-                    continue
+            for table in tables_for_dataset(
+                db,
+                base.id,
+                create_default=False,
+            ):
+                drop_dedicated_table(db.connection(), table.physical_table)
+            db.query(DatasetTable).filter(
+                DatasetTable.dataset_id == base.id
+            ).delete(synchronize_session=False)
+            refreshed = db.get(Dataset, base.id)
+            if refreshed is not None:
                 if refreshed.physical_table:
-                    drop_dedicated_table(db.get_bind(), refreshed.physical_table)
+                    drop_dedicated_table(
+                        db.connection(),
+                        refreshed.physical_table,
+                    )
                 db.delete(refreshed)
             db.commit()
             db.close()
 
-    def test_workbooks_with_same_source_label_use_separate_sheet_datasets(self) -> None:
+    def test_workbooks_with_same_source_and_schema_reuse_table_and_skip_duplicate(
+        self,
+    ) -> None:
         suffix = uuid4().hex[:10]
         db = SessionLocal()
         base = create_dataset_record(
@@ -210,14 +218,13 @@ class ExcelSheetSplitTest(unittest.TestCase):
                 source_object="Shared source",
                 sheet_names=["站点清单"],
             )
-            first_dataset = first_plans[0].dataset
-            second_dataset = second_plans[0].dataset
-            self.assertNotEqual(first_dataset.id, second_dataset.id)
-            self.assertNotEqual(
-                first_dataset.source_metadata["workbook_identity"],
-                second_dataset.source_metadata["workbook_identity"],
+            self.assertEqual(first_plans[0].dataset.id, base.id)
+            self.assertEqual(second_plans[0].dataset.id, base.id)
+            self.assertEqual(
+                first_plans[0].table.id,
+                second_plans[0].table.id,
             )
-            datasets.extend([first_dataset, second_dataset])
+            self.assertTrue(second_plans[0].duplicate)
             runs.extend([first_plans[0].run, second_plans[0].run])
         finally:
             for run in runs:
@@ -230,12 +237,22 @@ class ExcelSheetSplitTest(unittest.TestCase):
                     synchronize_session=False
                 )
             db.commit()
-            for dataset in [*datasets, base]:
-                refreshed = db.get(Dataset, dataset.id)
-                if refreshed is None:
-                    continue
+            for table in tables_for_dataset(
+                db,
+                base.id,
+                create_default=False,
+            ):
+                drop_dedicated_table(db.connection(), table.physical_table)
+            db.query(DatasetTable).filter(
+                DatasetTable.dataset_id == base.id
+            ).delete(synchronize_session=False)
+            refreshed = db.get(Dataset, base.id)
+            if refreshed is not None:
                 if refreshed.physical_table:
-                    drop_dedicated_table(db.get_bind(), refreshed.physical_table)
+                    drop_dedicated_table(
+                        db.connection(),
+                        refreshed.physical_table,
+                    )
                 db.delete(refreshed)
             db.commit()
             db.close()
@@ -280,10 +297,15 @@ class ExcelSheetSplitTest(unittest.TestCase):
             items = response.json()["items"]
             self.assertEqual(len(items), 2)
             self.assertEqual(
-                [item["dataset"]["source_metadata"]["sheet_name"] for item in items],
+                [item["table"]["display_name"] for item in items],
                 ["站点清单", "观测记录"],
             )
-            created_dataset_ids = [item["dataset"]["id"] for item in items]
+            self.assertEqual(
+                {item["dataset"]["id"] for item in items},
+                {base.id},
+            )
+            created_dataset_ids = [base.id]
+            created_table_ids = [item["table"]["id"] for item in items]
             created_run_ids = [item["run"]["id"] for item in items]
             deadline = time.monotonic() + 10
             counts: dict[str, int] = {}
@@ -291,8 +313,8 @@ class ExcelSheetSplitTest(unittest.TestCase):
                 db.rollback()
                 runs = [db.get(IngestionRun, run_id) for run_id in created_run_ids]
                 counts = {
-                    dataset_id: db.get(Dataset, dataset_id).record_count
-                    for dataset_id in created_dataset_ids
+                    table_id: db.get(DatasetTable, table_id).record_count
+                    for table_id in created_table_ids
                 }
                 if all(
                     run is not None
@@ -303,8 +325,8 @@ class ExcelSheetSplitTest(unittest.TestCase):
                 time.sleep(0.05)
             self.assertEqual(list(counts.values()), [4, 5])
             physical_tables = {
-                db.get(Dataset, dataset_id).physical_table
-                for dataset_id in created_dataset_ids
+                db.get(DatasetTable, table_id).physical_table
+                for table_id in created_table_ids
             }
             with patch("app.auth.AUTH_ENABLED", False):
                 with TestClient(app) as client:
@@ -317,8 +339,8 @@ class ExcelSheetSplitTest(unittest.TestCase):
             self.assertIsNone(db.get(Dataset, base_id))
             self.assertEqual(
                 db.scalar(
-                    select(func.count(Dataset.id)).where(
-                        Dataset.id.in_(created_dataset_ids)
+                    select(func.count(DatasetTable.id)).where(
+                        DatasetTable.id.in_(created_table_ids)
                     )
                 ),
                 0,
@@ -349,17 +371,21 @@ class ExcelSheetSplitTest(unittest.TestCase):
                     )
                     db.delete(run)
             db.commit()
+            for table_id in locals().get("created_table_ids", []):
+                table = db.get(DatasetTable, table_id)
+                if table is not None:
+                    drop_dedicated_table(db.connection(), table.physical_table)
             for dataset_id in [base_id, *created_dataset_ids]:
                 dataset = db.get(Dataset, dataset_id)
                 if dataset is None:
                     continue
                 if dataset.physical_table:
-                    drop_dedicated_table(db.get_bind(), dataset.physical_table)
+                    drop_dedicated_table(db.connection(), dataset.physical_table)
                 db.delete(dataset)
             db.commit()
             db.close()
 
-    def test_file_source_scan_splits_excel_sheets_automatically(self) -> None:
+    def test_file_source_scan_creates_tables_in_one_dataset(self) -> None:
         suffix = uuid4().hex[:10]
         root = Path(tempfile.mkdtemp(prefix="excel-sheet-source-"))
         shutil.copy2(
@@ -393,27 +419,35 @@ class ExcelSheetSplitTest(unittest.TestCase):
         )
         db.add(job)
         db.commit()
-        created_dataset_ids: list[str] = []
+        created_table_ids: list[str] = []
         created_run_ids: list[str] = []
         try:
             with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]):
                 AutoScanScheduler()._scan_local(db, job, source, "default")
             db.expire_all()
-            created_dataset_ids = [
+            created_table_ids = [
                 str(value)
-                for value in (job.scan_state or {}).get("sheet_dataset_ids", [])
+                for value in (job.scan_state or {}).get("table_ids", [])
                 if isinstance(value, str)
             ]
-            self.assertEqual(len(created_dataset_ids), 3)
-            self.assertEqual(db.get(Dataset, base.id).record_count, 0)
-            derived = [
-                db.get(Dataset, dataset_id) for dataset_id in created_dataset_ids
+            self.assertEqual(len(created_table_ids), 3)
+            self.assertEqual(db.get(Dataset, base.id).record_count, 11)
+            self.assertFalse((job.scan_state or {}).get("sheet_dataset_ids"))
+            tables = [
+                db.get(DatasetTable, table_id)
+                for table_id in created_table_ids
             ]
-            self.assertEqual(sorted(item.record_count for item in derived), [2, 4, 5])
+            self.assertEqual(
+                sorted(item.record_count for item in tables),
+                [2, 4, 5],
+            )
+            self.assertTrue(
+                all(item.dataset_id == base.id for item in tables)
+            )
             created_run_ids = list(
                 db.scalars(
                     select(IngestionRun.id).where(
-                        IngestionRun.dataset_id.in_(created_dataset_ids)
+                        IngestionRun.dataset_id == base.id
                     )
                 ).all()
             )
@@ -434,12 +468,22 @@ class ExcelSheetSplitTest(unittest.TestCase):
                     )
                     db.delete(run)
             db.commit()
-            for dataset_id in [base.id, *created_dataset_ids]:
-                dataset = db.get(Dataset, dataset_id)
-                if dataset is None:
-                    continue
+            for table in tables_for_dataset(
+                db,
+                base.id,
+                create_default=False,
+            ):
+                drop_dedicated_table(db.connection(), table.physical_table)
+            db.query(DatasetTable).filter(
+                DatasetTable.dataset_id == base.id
+            ).delete(synchronize_session=False)
+            dataset = db.get(Dataset, base.id)
+            if dataset is not None:
                 if dataset.physical_table:
-                    drop_dedicated_table(db.get_bind(), dataset.physical_table)
+                    drop_dedicated_table(
+                        db.connection(),
+                        dataset.physical_table,
+                    )
                 db.delete(dataset)
             db.delete(job)
             db.delete(source)

@@ -194,3 +194,9 @@ bknTrace:
     maxRecordBytes: 1048576
     maxAttempts: 3
     retryBackoffMs: 100
+
+# Reuse the data-ingestion service credential for post-delete mount cleanup.
+instanceCleanup:
+  url: http://data-ingestion:8000
+  existingSecret: data-ingestion-secrets
+  tokenKey: internal-token

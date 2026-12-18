@@ -179,8 +179,14 @@ func (r *restHandler) createResource(c *gin.Context, visitor hydra.Visitor) {
 		return
 	}
 
-	if err := validateCreateResourceCategory(ctx, req.Category); err != nil {
-		httpErr := httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InternalError)
+	var categoryErr error
+	if req.AutoCreateTable {
+		categoryErr = validateAutoCreateTableRequest(ctx, &req)
+	} else {
+		categoryErr = validateCreateResourceCategory(ctx, req.Category)
+	}
+	if categoryErr != nil {
+		httpErr := httpErrorOrInternal(ctx, categoryErr, verrors.VegaBackend_Resource_InternalError)
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
 		return
@@ -565,4 +571,35 @@ func readResourceDiscoverStrategy(c *gin.Context) (string, error) {
 		return "", fmt.Errorf("unsupported single-resource discover strategy %q", request.Strategy)
 	}
 	return request.Strategy, nil
+}
+
+// SyncObjectTableByIn accepts a constrained change set from the object service.
+func (r *restHandler) SyncObjectTableByIn(c *gin.Context) {
+	ctx, span := oteltrace.StartServerSpan(c)
+	defer span.End()
+	caller := visitor.GenerateVisitor(c)
+	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)})
+	var change interfaces.ObjectTableSync
+	if err := common.BindPreciseJSON(c.Request.Body, &change); err != nil || change.Version <= 0 || caller.ID == "" {
+		rest.ReplyError(c, rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody))
+		return
+	}
+	if change.Name != nil {
+		if err := validateName(ctx, *change.Name); err != nil {
+			rest.ReplyError(c, httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InvalidParameter))
+			return
+		}
+	}
+	if change.Description != nil {
+		if err := validateDescription(ctx, *change.Description); err != nil {
+			rest.ReplyError(c, httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InvalidParameter))
+			return
+		}
+	}
+	req := &interfaces.ResourceRequest{ID: c.Param("id"), ExpectedUpdateTime: change.Version, ObjectSync: &change}
+	if err := r.rs.Update(ctx, req); err != nil {
+		rest.ReplyError(c, httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InternalError))
+		return
+	}
+	rest.ReplyOK(c, http.StatusOK, gin.H{"id": req.ID})
 }

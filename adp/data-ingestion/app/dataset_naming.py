@@ -26,7 +26,7 @@ def data_type_group_for_file(file_type: str) -> str:
         "media_group",
     }:
         return normalized
-    if normalized in {"csv", "excel"}:
+    if normalized in {"csv", "excel", "structured"}:
         return "tabular_group"
     if normalized in {"txt", "pdf", "document"}:
         return "document_group"

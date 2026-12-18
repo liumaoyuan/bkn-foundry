@@ -11,13 +11,13 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/oteltrace"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/rest"
 
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
-	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/permission"
 )
 
 // DeleteObjectInstance physically deletes one instance selected by its complete
@@ -41,22 +41,7 @@ func (ots *objectTypeService) DeleteObjectInstance(ctx context.Context, knID str
 		branch = interfaces.MAIN_BRANCH
 	}
 
-	if err := permission.ValidateKNChildAuthorizationIDs(ctx, knID, []string{otID}); err != nil {
-		return nil, err
-	}
-	if _, exists, err := ots.CheckObjectTypeExistByID(ctx, knID, branch, otID); err != nil {
-		return nil, err
-	} else if !exists {
-		return nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_ObjectType_ObjectTypeNotFound)
-	}
-	// Deleting an instance is a modification of the object type's data.
-	if err := ots.ps.CheckPermission(ctx,
-		interfaces.KNChildPermissionResource(interfaces.RESOURCE_TYPE_OBJECT_TYPE, knID, otID),
-		[]string{interfaces.OPERATION_TYPE_MODIFY}); err != nil {
-		return nil, err
-	}
-
-	objectType, err := ots.ota.GetObjectTypeByID(ctx, nil, knID, branch, otID)
+	objectType, err := ots.loadWritableObjectType(ctx, knID, branch, otID)
 	if err != nil {
 		return nil, err
 	}
@@ -138,6 +123,12 @@ func (ots *objectTypeService) DeleteObjectInstance(ctx context.Context, knID str
 		addOutputField(instancePropertySourceField(properties[name], name))
 	}
 
+	// The worker cannot look up a deleted row. Only request declared properties.
+	for _, p := range objectType.DataProperties {
+		if p != nil && p.Name != "" {
+			addOutputField(instancePropertySourceField(p, p.Name))
+		}
+	}
 	var filter map[string]any
 	if len(subConditions) == 1 {
 		filter = subConditions[0]
@@ -175,7 +166,7 @@ func (ots *objectTypeService) DeleteObjectInstance(ctx context.Context, knID str
 
 	instance := response.Entries[0]
 	docID, _ := instance["_id"].(string)
-	if capability.ResourceCategory == resourceCategoryDataset && strings.TrimSpace(docID) == "" {
+	if !capability.validWriteTarget(instance, identity, docID) {
 		return nil, invalid("InstanceNotWritable", map[string]any{"objectType": objectTypeName})
 	}
 
@@ -199,6 +190,9 @@ func (ots *objectTypeService) DeleteObjectInstance(ctx context.Context, knID str
 	if err != nil {
 		return nil, err
 	}
+	// Use the start of the delete as the cleanup cutoff. The same key could already
+	// be reused by the time the storage service returns a successful response.
+	deleteStarted := time.Now().UnixMilli()
 	if err := store.Delete(ctx, capability, docID, identity, expectedSource); err != nil {
 		span.RecordError(err)
 		return nil, ots.instanceWriteError(ctx, err, objectTypeName,
@@ -206,7 +200,17 @@ func (ots *objectTypeService) DeleteObjectInstance(ctx context.Context, knID str
 			berrors.BknBackend_ObjectType_InternalError_DeleteInstanceFailed)
 	}
 
+	before := normalizedIdentity(capability, identity)
+	for name, field := range capability.WritableFields {
+		if value, ok := instance[field]; ok {
+			before[name] = value
+		}
+	}
 	return &interfaces.ObjectInstanceDeleteResult{
+		EventWarning:     ots.publishInstance(ctx, interfaces.RuleTriggerEvent{
+			KNID: knID, Branch: branch, ObjectTypeID: otID, Event: interfaces.RULE_TRIGGER_EVENT_DELETE,
+			InstanceIdentity: normalizedIdentity(capability, identity), Before: before, CreateTime: deleteStarted,
+		}),
 		InstanceID:       docID,
 		PrimaryKeyValues: request.PrimaryKeyValues,
 	}, nil

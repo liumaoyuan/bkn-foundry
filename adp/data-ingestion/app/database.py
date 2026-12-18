@@ -7,10 +7,11 @@ from hashlib import sha256
 import json
 import os
 import threading
+import time
 from typing import Any
 
 from fastapi import HTTPException, Request
-from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy import create_engine, event, inspect, select, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session, sessionmaker
@@ -20,6 +21,11 @@ from .config import (
     APP_ENV,
     CONTROL_DATABASE_CONFIG_PATH,
     DATABASE_URL,
+    DATA_INGESTION_DB_MAX_OVERFLOW,
+    DATA_INGESTION_DB_POOL_RECYCLE_SECONDS,
+    DATA_INGESTION_DB_POOL_SIZE,
+    DATA_INGESTION_DB_POOL_TIMEOUT_SECONDS,
+    DATA_INGESTION_DB_TOTAL_CONNECTION_BUDGET,
     ENV_DATABASE_URL,
 )
 from .models import (
@@ -33,6 +39,7 @@ from .models import (
     new_id,
     utc_now,
 )
+from .runtime_metrics import increment, observe_ms
 from .secret_store import decrypt_secret, encrypt_secret
 
 
@@ -69,10 +76,10 @@ def _engine_options(database_url: str) -> dict[str, Any]:
     else:
         options.update(
             {
-                "pool_size": 20,
-                "max_overflow": 40,
-                "pool_timeout": 30,
-                "pool_recycle": 1800,
+                "pool_size": DATA_INGESTION_DB_POOL_SIZE,
+                "max_overflow": DATA_INGESTION_DB_MAX_OVERFLOW,
+                "pool_timeout": DATA_INGESTION_DB_POOL_TIMEOUT_SECONDS,
+                "pool_recycle": DATA_INGESTION_DB_POOL_RECYCLE_SECONDS,
                 "pool_use_lifo": True,
             }
         )
@@ -94,6 +101,102 @@ _control_database_initialized = False
 _control_database_error = ""
 _space_engine_cache: dict[str, Engine] = {}
 _space_session_cache: dict[str, sessionmaker[Session]] = {}
+_engine_connection_limits: dict[int, int] = {}
+_engine_metrics_registered: set[int] = set()
+
+
+def _engine_is_sqlite(value: str) -> bool:
+    return value.strip().lower().startswith("sqlite")
+
+
+def _configured_connection_budget() -> int:
+    with _control_database_lock:
+        return sum(
+            limit
+            for engine_id, limit in _engine_connection_limits.items()
+            if engine_id in {
+                id(value)
+                for value in [engine, *_space_engine_cache.values()]
+                if value is not None
+            }
+        )
+
+
+def _calculate_pool_options(
+    *,
+    desired_pool: int,
+    desired_overflow: int,
+    used: int,
+    budget: int,
+) -> tuple[int, int]:
+    remaining = max(0, int(budget) - int(used))
+    desired_total = max(1, int(desired_pool)) + max(0, int(desired_overflow))
+    allowed_total = min(desired_total, remaining)
+    if allowed_total <= 0:
+        raise RuntimeError(
+            "数据入库数据库连接预算已用尽，不能继续创建新的数据空间连接池"
+        )
+    pool_size = min(max(1, int(desired_pool)), allowed_total)
+    max_overflow = max(0, allowed_total - pool_size)
+    return pool_size, max_overflow
+
+
+def _managed_engine_options(database_url: str) -> dict[str, Any]:
+    options = _engine_options(database_url)
+    if _engine_is_sqlite(database_url):
+        return options
+    desired_pool = int(options["pool_size"])
+    desired_overflow = int(options["max_overflow"])
+    with _control_database_lock:
+        used = _configured_connection_budget()
+    pool_size, max_overflow = _calculate_pool_options(
+        desired_pool=desired_pool,
+        desired_overflow=desired_overflow,
+        used=used,
+        budget=DATA_INGESTION_DB_TOTAL_CONNECTION_BUDGET,
+    )
+    options["pool_size"] = pool_size
+    options["max_overflow"] = max_overflow
+    return options
+
+
+def _create_managed_engine(database_url: str) -> Engine:
+    options = _managed_engine_options(database_url)
+    configured_engine = create_engine(database_url, **options)
+    if id(configured_engine) not in _engine_metrics_registered:
+        @event.listens_for(configured_engine, "checkout")
+        def _on_pool_checkout(_dbapi, connection_record, _proxy) -> None:
+            connection_record.info["pool_checkout_started"] = time.perf_counter()
+            increment("db_pool_checkouts")
+
+        @event.listens_for(configured_engine, "checkin")
+        def _on_pool_checkin(_dbapi, connection_record) -> None:
+            started = connection_record.info.pop(
+                "pool_checkout_started",
+                None,
+            )
+            if started is not None:
+                observe_ms(
+                    "db_pool_hold_ms",
+                    (time.perf_counter() - float(started)) * 1000,
+                )
+
+        _engine_metrics_registered.add(id(configured_engine))
+    if not _engine_is_sqlite(database_url):
+        with _control_database_lock:
+            _engine_connection_limits[id(configured_engine)] = int(
+                options.get("pool_size", 0)
+            ) + int(options.get("max_overflow", 0))
+    return configured_engine
+
+
+def _dispose_managed_engine(configured_engine: Engine | None) -> None:
+    if configured_engine is None:
+        return
+    with _control_database_lock:
+        _engine_connection_limits.pop(id(configured_engine), None)
+        _engine_metrics_registered.discard(id(configured_engine))
+    configured_engine.dispose()
 
 
 def control_database_status() -> ControlDatabaseStatus:
@@ -145,6 +248,10 @@ def database_pool_snapshot() -> dict[str, Any]:
             "checked_out": total_checked_out,
             "pool_size": total_size,
             "overflow": total_overflow,
+            "connection_budget": DATA_INGESTION_DB_TOTAL_CONNECTION_BUDGET,
+            "configured_capacity": _configured_connection_budget(),
+            "pool_size_per_engine": DATA_INGESTION_DB_POOL_SIZE,
+            "max_overflow_per_engine": DATA_INGESTION_DB_MAX_OVERFLOW,
         }
     )
     return result
@@ -162,7 +269,7 @@ def configure_control_database(
 ) -> None:
     """Replace the control database engine without restarting the service."""
     value = validate_database_url(database_url)
-    candidate = create_engine(value, **_engine_options(value))
+    candidate = _create_managed_engine(value)
     with _control_database_lock:
         global engine, _control_database_url
         global _control_database_source, _control_database_initialized
@@ -177,7 +284,7 @@ def configure_control_database(
         if persist:
             persist_control_database_config(value)
         if previous is not None and previous is not candidate:
-            previous.dispose()
+            _dispose_managed_engine(previous)
 
 
 def reset_control_database() -> None:
@@ -198,7 +305,7 @@ def reset_control_database() -> None:
         _space_engine_cache.clear()
         _space_session_cache.clear()
         if previous is not None:
-            previous.dispose()
+            _dispose_managed_engine(previous)
 
 
 def require_control_database() -> Engine:
@@ -336,6 +443,7 @@ def init_database() -> None:
             space_engine = initialize_space_database(space)
             _ensure_dataset_storage_columns(space_engine)
             _ensure_ingestion_columns(space_engine)
+            _ensure_dataset_table_columns(space_engine)
             _ensure_instance_mount_columns(space_engine)
             from .data_source_service import (
                 migrate_plaintext_source_headers,
@@ -353,11 +461,13 @@ def init_database() -> None:
                 repair_informational_report_statuses,
                 repair_legacy_iso_range_assertion_times,
             )
+            from .report_graph.rules import migrate_rule_profile_modes
             from .ingestion_service import backfill_dataset_versions
 
             space_db = session_factory_for_space(space.id)()
             try:
                 migrate_plaintext_source_headers(space_db)
+                migrate_rule_profile_modes(space_db, space_id=space.id)
                 space_db.query(PipelineExecution).filter(
                     PipelineExecution.status == "running"
                 ).update(
@@ -389,6 +499,7 @@ def init_database() -> None:
         except Exception as error:
             _set_space_status(space.id, "error", _safe_error(error))
     _migrate_legacy_platform_metadata()
+    _backfill_instance_mount_table_ids()
     _backfill_instance_mount_content_fingerprints()
     _control_database_error = ""
 
@@ -493,10 +604,7 @@ def connect_space_database(space: DataSpace) -> Engine:
     configured_engine = _space_engine_cache.get(space.id)
     if configured_engine is None:
         database_url = _space_database_url(space)
-        configured_engine = create_engine(
-            database_url,
-            **_engine_options(database_url),
-        )
+        configured_engine = _create_managed_engine(database_url)
         _space_engine_cache[space.id] = configured_engine
     try:
         with configured_engine.connect() as connection:
@@ -518,8 +626,16 @@ def initialize_space_database(space: DataSpace) -> Engine:
         _ensure_agent_approval_columns(configured_engine)
         _ensure_dataset_storage_columns(configured_engine)
         _ensure_ingestion_columns(configured_engine)
+        _ensure_dataset_table_columns(configured_engine)
         _ensure_instance_mount_columns(configured_engine)
         _ensure_instance_mount_content_target_unique(configured_engine)
+        from .dataset_table_service import backfill_dataset_tables
+
+        with Session(configured_engine) as migration_db:
+            backfill_dataset_tables(
+                migration_db,
+                space_id=space.id,
+            )
     except Exception:
         # A failed migration can leave a partially cached engine and make the
         # next request appear healthy even though the schema is still broken.
@@ -720,7 +836,7 @@ def current_space_id(request: Request) -> str:
 def invalidate_space_cache(space_id: str) -> None:
     configured_engine = _space_engine_cache.pop(space_id, None)
     if configured_engine is not None:
-        configured_engine.dispose()
+        _dispose_managed_engine(configured_engine)
     _space_session_cache.pop(space_id, None)
 
 
@@ -1577,6 +1693,7 @@ def _ensure_dataset_storage_columns(target_engine: Engine) -> None:
     existing = set(existing_columns)
     additions = {
         "name_normalized": "VARCHAR(160) NULL",
+        "lifecycle_status": "VARCHAR(24) NOT NULL DEFAULT 'active'",
         "storage_mode": "VARCHAR(24) NOT NULL DEFAULT 'auto'",
         "physical_table": "VARCHAR(80) NOT NULL DEFAULT ''",
         "partition_mode": "VARCHAR(24) NOT NULL DEFAULT ''",
@@ -1698,8 +1815,11 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
     additions = {
         "datasets": {
             "current_run_id": "VARCHAR(32) NOT NULL DEFAULT ''",
+            "lifecycle_status": "VARCHAR(24) NOT NULL DEFAULT 'active'",
         },
         "ingestion_runs": {
+            "table_id": "VARCHAR(32) NULL",
+            "batch_id": "VARCHAR(32) NULL",
             "updated_count": "INTEGER NOT NULL DEFAULT 0",
             "source_object": "VARCHAR(255) NOT NULL DEFAULT ''",
             "source_context": f"{json_type} NULL",
@@ -1708,23 +1828,74 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
             "extraction_status": "VARCHAR(24) NOT NULL DEFAULT ''",
             "quality_metadata": f"{json_type} NULL",
             "dedupe_fingerprint": "VARCHAR(64) NOT NULL DEFAULT ''",
+            "pipeline_signature": "VARCHAR(96) NOT NULL DEFAULT ''",
             "resource_key": "VARCHAR(160) NOT NULL DEFAULT ''",
             "member_key": "VARCHAR(160) NOT NULL DEFAULT ''",
             "version_number": "INTEGER NOT NULL DEFAULT 0",
             "is_current": "BOOLEAN NOT NULL DEFAULT FALSE",
             "activated_at": "DATETIME NULL",
+            "raw_snapshot_path": "TEXT NULL",
+            "raw_snapshot_sha256": "VARCHAR(64) NOT NULL DEFAULT ''",
+            "raw_row_count": "INTEGER NOT NULL DEFAULT 0",
+            "raw_snapshot_status": "VARCHAR(24) NOT NULL DEFAULT ''",
+            "restored_from_run_id": "VARCHAR(32) NOT NULL DEFAULT ''",
+            "restore_mode": "VARCHAR(24) NOT NULL DEFAULT ''",
             "cancel_requested": "BOOLEAN NOT NULL DEFAULT FALSE",
         },
         "dataset_records": {
+            "table_id": "VARCHAR(32) NULL",
             "record_key": "VARCHAR(96) NOT NULL DEFAULT ''",
             "source_id": "VARCHAR(32) NULL",
             "source_object": "VARCHAR(255) NOT NULL DEFAULT ''",
             "source_locator": f"{json_type} NULL",
+            "raw_locator": f"{json_type} NULL",
+            "is_deleted": "BOOLEAN NOT NULL DEFAULT FALSE",
+            "updated_at": "DATETIME NULL",
+        },
+        "data_quality_checks": {
+            "table_id": "VARCHAR(32) NULL",
+        },
+        "auto_scan_jobs": {
+            "target_table_id": "VARCHAR(32) NULL",
+        },
+        "data_source_routes": {
+            "target_table_id": "VARCHAR(32) NULL",
+            "matching_strategy": "VARCHAR(24) NOT NULL DEFAULT 'schema_match'",
+        },
+        "auto_scan_runs": {
+            "table_id": "VARCHAR(32) NOT NULL DEFAULT ''",
+            "table_name": "VARCHAR(160) NOT NULL DEFAULT ''",
+        },
+        "auto_scan_events": {
+            "table_id": "VARCHAR(32) NOT NULL DEFAULT ''",
+            "table_name": "VARCHAR(160) NOT NULL DEFAULT ''",
+            "table_action": "VARCHAR(24) NOT NULL DEFAULT ''",
+        },
+        "agent_batch_groups": {
+            "target_table_id": "VARCHAR(32) NULL",
+            "target_table_name": "VARCHAR(160) NOT NULL DEFAULT ''",
+            "table_intent": f"{json_type} NULL",
+        },
+        "agent_batch_items": {
+            "target_table_id": "VARCHAR(32) NULL",
+            "target_table_name": "VARCHAR(160) NOT NULL DEFAULT ''",
+            "table_intent": f"{json_type} NULL",
+        },
+        "agent_batch_runs": {
+            "table_id": "VARCHAR(32) NULL",
+            "table_name": "VARCHAR(160) NOT NULL DEFAULT ''",
         },
         "data_assets": {
             "thumbnail_path": "TEXT NULL",
             "preview_path": "TEXT NULL",
             "asset_metadata": f"{json_type} NULL",
+        },
+        "stage_runs": {
+            "changed_count": "INTEGER NOT NULL DEFAULT 0",
+            "warning_count": "INTEGER NOT NULL DEFAULT 0",
+            "rejected_count": "INTEGER NOT NULL DEFAULT 0",
+            "rule_version": "VARCHAR(64) NOT NULL DEFAULT ''",
+            "error_message": "TEXT NULL",
         },
     }
     with target_engine.begin() as connection:
@@ -1784,12 +1955,274 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
                 )
 
 
+def _ensure_dataset_table_columns(target_engine: Engine) -> None:
+    """Finish table-level schema compatibility for existing data spaces."""
+    inspector = inspect(target_engine)
+    if not inspector.has_table("datasets"):
+        return
+    dialect = target_engine.dialect.name
+    json_empty = "'{}'" if dialect == "sqlite" else "'{}'"
+    with target_engine.begin() as connection:
+        if inspector.has_table("dataset_records"):
+            columns = {
+                item["name"]
+                for item in inspector.get_columns("dataset_records")
+            }
+            if "raw_locator" in columns:
+                connection.execute(
+                    text(
+                        "UPDATE dataset_records "
+                        f"SET raw_locator = {json_empty} "
+                        "WHERE raw_locator IS NULL"
+                    )
+                )
+            if "is_deleted" in columns:
+                connection.execute(
+                    text(
+                        "UPDATE dataset_records SET is_deleted = FALSE "
+                        "WHERE is_deleted IS NULL"
+                    )
+                )
+            if "updated_at" in columns and "created_at" in columns:
+                connection.execute(
+                    text(
+                        "UPDATE dataset_records SET updated_at = created_at "
+                        "WHERE updated_at IS NULL"
+                    )
+                )
+    _ensure_dataset_record_table_unique(target_engine)
+
+    # Add the indexes referenced by table-level lookups only when missing.
+    index_specs = (
+        ("ingestion_runs", "ix_ingestion_runs_table_id", ("table_id",)),
+        ("ingestion_runs", "ix_ingestion_runs_batch_id", ("batch_id",)),
+        (
+            "ingestion_runs",
+            "ix_ingestion_runs_table_version",
+            ("table_id", "version_number"),
+        ),
+        (
+            "dataset_records",
+            "ix_dataset_records_table_id",
+            ("table_id",),
+        ),
+        (
+            "dataset_records",
+            "ix_dataset_records_table_record_key",
+            ("table_id", "record_key"),
+        ),
+        (
+            "dataset_records",
+            "ix_dataset_records_table_source",
+            ("table_id", "source_id", "source_object"),
+        ),
+        (
+            "data_quality_checks",
+            "ix_data_quality_checks_table_id",
+            ("table_id",),
+        ),
+        (
+            "auto_scan_jobs",
+            "ix_auto_scan_jobs_target_table_id",
+            ("target_table_id",),
+        ),
+        (
+            "data_source_routes",
+            "ix_data_source_routes_target_table_id",
+            ("target_table_id",),
+        ),
+        (
+            "auto_scan_runs",
+            "ix_auto_scan_runs_table_id",
+            ("table_id",),
+        ),
+        (
+            "auto_scan_events",
+            "ix_auto_scan_events_table_id",
+            ("table_id",),
+        ),
+        (
+            "agent_batch_groups",
+            "ix_agent_batch_groups_target_table_id",
+            ("target_table_id",),
+        ),
+        (
+            "agent_batch_items",
+            "ix_agent_batch_items_target_table_id",
+            ("target_table_id",),
+        ),
+        (
+            "agent_batch_runs",
+            "ix_agent_batch_runs_table_id",
+            ("table_id",),
+        ),
+    )
+    for table_name, index_name, columns in index_specs:
+        if not inspector.has_table(table_name):
+            continue
+        existing_columns = {
+            item["name"] for item in inspector.get_columns(table_name)
+        }
+        if not set(columns).issubset(existing_columns):
+            continue
+        existing_indexes = {
+            item["name"]
+            for item in inspect(target_engine).get_indexes(table_name)
+        }
+        if index_name in existing_indexes:
+            continue
+        rendered = ", ".join(columns)
+        with target_engine.begin() as connection:
+            connection.execute(
+                text(
+                    f"CREATE INDEX {index_name} "
+                    f"ON {table_name} ({rendered})"
+                )
+            )
+
+
+def _dataset_record_unique_columns(
+    target_engine: Engine,
+) -> list[tuple[str, tuple[str, ...]]]:
+    inspector = inspect(target_engine)
+    if not inspector.has_table("dataset_records"):
+        return []
+    definitions: list[tuple[str, tuple[str, ...]]] = []
+    for item in inspector.get_unique_constraints("dataset_records"):
+        columns = tuple(item.get("column_names") or ())
+        if columns:
+            definitions.append((str(item.get("name") or ""), columns))
+    for item in inspector.get_indexes("dataset_records"):
+        if not item.get("unique"):
+            continue
+        columns = tuple(item.get("column_names") or ())
+        if columns:
+            definitions.append((str(item.get("name") or ""), columns))
+    return definitions
+
+
+def _rebuild_dataset_records_for_unique_constraint(
+    target_engine: Engine,
+    legacy_table_name: str,
+) -> None:
+    """SQLite cannot drop an inline constraint; rebuild the table in place."""
+    from sqlalchemy.schema import CreateIndex, CreateTable
+
+    from .models import DatasetRecord
+
+    raw_connection = target_engine.raw_connection()
+    cursor = raw_connection.cursor()
+    temp_table = "dataset_records__legacy_unique"
+    try:
+        cursor.execute("PRAGMA foreign_keys = OFF")
+        cursor.execute(
+            f"ALTER TABLE {legacy_table_name} RENAME TO {temp_table}"
+        )
+        ddl = str(
+            CreateTable(DatasetRecord.__table__).compile(
+                dialect=target_engine.dialect
+            )
+        )
+        cursor.execute(ddl)
+        cursor.execute(f"PRAGMA table_info({temp_table})")
+        old_columns = {row[1] for row in cursor.fetchall()}
+        cursor.execute(f"PRAGMA table_info({legacy_table_name})")
+        target_columns = [row[1] for row in cursor.fetchall()]
+        select_expressions = []
+        for name in target_columns:
+            if name in old_columns:
+                select_expressions.append(f'"{name}"')
+            elif name == "table_id":
+                select_expressions.append("NULL")
+            elif name == "raw_locator":
+                select_expressions.append("'{}'")
+            elif name == "is_deleted":
+                select_expressions.append("0")
+            elif name == "updated_at" and "created_at" in old_columns:
+                select_expressions.append('"created_at"')
+        if select_expressions and len(select_expressions) == len(target_columns):
+            column_sql = ", ".join(f'"{name}"' for name in target_columns)
+            cursor.execute(
+                f"INSERT INTO {legacy_table_name} ({column_sql}) "
+                f"SELECT {', '.join(select_expressions)} FROM {temp_table}"
+            )
+        cursor.execute(f"DROP TABLE {temp_table}")
+        for index in DatasetRecord.__table__.indexes:
+            index_sql = str(
+                CreateIndex(index).compile(dialect=target_engine.dialect)
+            )
+            cursor.execute(index_sql)
+        raw_connection.commit()
+    except Exception:
+        raw_connection.rollback()
+        raise
+    finally:
+        try:
+            cursor.execute("PRAGMA foreign_keys = ON")
+        except Exception:
+            pass
+        cursor.close()
+        raw_connection.close()
+
+
+def _ensure_dataset_record_table_unique(target_engine: Engine) -> None:
+    if not inspect(target_engine).has_table("dataset_records"):
+        return
+    target_columns = ("dataset_id", "table_id", "fingerprint")
+    definitions = _dataset_record_unique_columns(target_engine)
+    if any(columns == target_columns for _, columns in definitions):
+        # Remove any legacy two-column constraint that could still block the
+        # same fingerprint in two different tables of one logical dataset.
+        legacy = [
+            name
+            for name, columns in definitions
+            if columns == ("dataset_id", "fingerprint") and name
+        ]
+        if not legacy:
+            return
+    else:
+        legacy = [
+            name
+            for name, columns in definitions
+            if columns == ("dataset_id", "fingerprint") and name
+        ]
+
+    dialect = target_engine.dialect.name
+    if dialect == "sqlite" and legacy:
+        _rebuild_dataset_records_for_unique_constraint(
+            target_engine,
+            "dataset_records",
+        )
+        return
+    with target_engine.begin() as connection:
+        for name in legacy:
+            if dialect in {"mysql", "mariadb"}:
+                connection.execute(
+                    text(f"ALTER TABLE dataset_records DROP INDEX `{name}`")
+                )
+            elif dialect == "postgresql":
+                connection.execute(
+                    text(
+                        f'ALTER TABLE dataset_records DROP CONSTRAINT "{name}"'
+                    )
+                )
+        if not any(
+            columns == target_columns
+            for _, columns in _dataset_record_unique_columns(target_engine)
+        ):
+            connection.execute(
+                text(
+                    "CREATE UNIQUE INDEX uq_dataset_record_table_fingerprint "
+                    "ON dataset_records (dataset_id, table_id, fingerprint)"
+                )
+            )
+
+
 def _ensure_instance_mount_columns(target_engine: Engine) -> None:
     inspector = inspect(target_engine)
     if "instance_mounts" not in inspector.get_table_names():
         return
-    existing = {column["name"] for column in inspector.get_columns("instance_mounts")}
-    columns = {
+    mount_columns = {
         "content_fingerprint": "VARCHAR(96) NOT NULL DEFAULT ''",
         "target_scope": "VARCHAR(24) NOT NULL DEFAULT 'instance'",
         "media_instance_id": "VARCHAR(96) NOT NULL DEFAULT ''",
@@ -1798,21 +2231,59 @@ def _ensure_instance_mount_columns(target_engine: Engine) -> None:
         "media_sync_status": "VARCHAR(24) NOT NULL DEFAULT 'not_applicable'",
         "media_sync_error": "TEXT NULL",
         "media_synced_at": "DATETIME NULL",
+        "table_id": "VARCHAR(32) NOT NULL DEFAULT ''",
+        "table_name": "VARCHAR(160) NOT NULL DEFAULT ''",
     }
     with target_engine.begin() as connection:
-        for column, definition in columns.items():
+        existing = {
+            column["name"] for column in inspector.get_columns("instance_mounts")
+        }
+        for column, definition in mount_columns.items():
             if column not in existing:
                 connection.execute(
                     text(
                         f"ALTER TABLE instance_mounts ADD COLUMN {column} {definition}"
                     )
                 )
+        if inspector.has_table("instance_mount_sources"):
+            source_existing = {
+                column["name"]
+                for column in inspector.get_columns("instance_mount_sources")
+            }
+            for column, definition in {
+                "table_id": "VARCHAR(32) NOT NULL DEFAULT ''",
+                "table_name": "VARCHAR(160) NOT NULL DEFAULT ''",
+            }.items():
+                if column not in source_existing:
+                    connection.execute(
+                        text(
+                            "ALTER TABLE instance_mount_sources "
+                            f"ADD COLUMN {column} {definition}"
+                        )
+                    )
         connection.execute(
             text(
                 "UPDATE instance_mounts SET media_sync_error = '' "
                 "WHERE media_sync_error IS NULL"
             )
         )
+    for table_name, index_name in (
+        ("instance_mounts", "ix_instance_mounts_table_id"),
+        ("instance_mount_sources", "ix_instance_mount_sources_table_id"),
+    ):
+        if not inspector.has_table(table_name):
+            continue
+        indexes = {
+            item["name"] for item in inspect(target_engine).get_indexes(table_name)
+        }
+        if index_name in indexes:
+            continue
+        with target_engine.begin() as connection:
+            connection.execute(
+                text(
+                    f"CREATE INDEX {index_name} ON {table_name} (table_id)"
+                )
+            )
 
 
 def _ensure_instance_mount_content_target_unique(target_engine: Engine) -> None:
@@ -1983,6 +2454,78 @@ def _backfill_instance_mount_content_fingerprints() -> None:
                     source_db.close()
     finally:
         db.close()
+
+
+def _backfill_instance_mount_table_ids() -> None:
+    """Attach table context to legacy mounts without changing stable IDs."""
+    from .models import (
+        DatasetTable,
+        InstanceMount,
+        InstanceMountSource,
+    )
+
+    control_db = SessionLocal()
+    space_databases: dict[str, Session] = {}
+    try:
+        sources = list(
+            control_db.scalars(
+                select(InstanceMountSource).where(
+                    (InstanceMountSource.table_id == "")
+                    | (InstanceMountSource.table_id.is_(None))
+                )
+            )
+        )
+        for source in sources:
+            space_db = space_databases.get(source.source_space_id)
+            if space_db is None:
+                try:
+                    space_db = session_for_space(source.source_space_id)
+                except Exception:
+                    continue
+                space_databases[source.source_space_id] = space_db
+            table = space_db.scalar(
+                select(DatasetTable).where(
+                    DatasetTable.legacy_dataset_id == source.dataset_id
+                )
+            )
+            if table is None:
+                table = space_db.scalar(
+                    select(DatasetTable)
+                    .where(
+                        DatasetTable.dataset_id == source.dataset_id,
+                        DatasetTable.is_default.is_(True),
+                    )
+                    .limit(1)
+                )
+            if table is None:
+                continue
+            source.table_id = table.id
+            source.table_name = table.display_name
+
+        mounts = list(
+            control_db.scalars(
+                select(InstanceMount).where(
+                    (InstanceMount.table_id == "")
+                    | (InstanceMount.table_id.is_(None))
+                )
+            )
+        )
+        for mount in mounts:
+            linked = next(
+                (item for item in mount.sources if item.table_id),
+                None,
+            )
+            if linked is not None:
+                mount.table_id = linked.table_id
+                mount.table_name = linked.table_name
+        control_db.commit()
+    except Exception:
+        control_db.rollback()
+        raise
+    finally:
+        for space_db in space_databases.values():
+            space_db.close()
+        control_db.close()
 
 
 def get_db(request: Request) -> Generator[Session, None, None]:

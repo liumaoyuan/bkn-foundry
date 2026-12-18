@@ -11,6 +11,7 @@ from pathlib import Path
 import threading
 from typing import Any, Callable
 
+from .report_graph.spreadsheet_dsl import header_fingerprint
 from .document_extraction import extract_document_content
 from .config import MAX_TABULAR_ROWS
 from .media_inspection import image_metadata, video_metadata
@@ -64,7 +65,8 @@ def _tabular_capacity_warnings(row_count: int) -> list[str]:
 PIPELINE_BY_TYPE = {
     "csv": "tabular_standard",
     "excel": "tabular_standard",
-    "txt": "report_graph_standard",
+    "structured": "structured_standard",
+    "txt": "document_standard",
     "pdf": "document_standard",
     "document": "document_standard",
     "image": "media_standard",
@@ -78,6 +80,17 @@ def detect_file_type(filename: str, content: bytes) -> tuple[str, str]:
     media_type = guessed_type or "application/octet-stream"
     if suffix == ".csv":
         return "csv", "text/csv"
+    if suffix in {".json", ".jsonl", ".ndjson", ".xml", ".yaml", ".yml", ".tsv"}:
+        media_types = {
+            ".json": "application/json",
+            ".jsonl": "application/x-ndjson",
+            ".ndjson": "application/x-ndjson",
+            ".xml": "application/xml",
+            ".yaml": "application/yaml",
+            ".yml": "application/yaml",
+            ".tsv": "text/tab-separated-values",
+        }
+        return "structured", media_types[suffix]
     if suffix in {".txt", ".md"}:
         return "txt", "text/plain" if suffix == ".txt" else "text/markdown"
     if suffix == ".xls":
@@ -185,6 +198,7 @@ def _parse_csv(
             "row_count": len(parsed_rows),
             "row_limit": MAX_TABULAR_ROWS,
             "column_count": len(parsed["columns"]),
+            "header_fingerprint": header_fingerprint(parsed["columns"]),
             "header_mode": parsed["header_mode"],
             "header_row": parsed["header_row"],
             "data_start_row": parsed["data_start_row"],
@@ -237,6 +251,7 @@ def inspect_csv(
         "row_count": row_count,
         "row_limit": MAX_TABULAR_ROWS,
         "column_count": len(parsed["columns"]),
+        "header_fingerprint": header_fingerprint(parsed["columns"]),
         "header_mode": parsed["header_mode"],
         "header_row": parsed["header_row"],
         "data_start_row": parsed["data_start_row"],
@@ -359,6 +374,7 @@ def inspect_excel(
             "row_count": row_count,
             "row_limit": MAX_TABULAR_ROWS,
             "column_count": len(columns),
+            "header_fingerprint": header_fingerprint(columns),
             "header_mode": parsed["header_mode"],
             "header_row": parsed["header_row"],
             "data_start_row": parsed["data_start_row"],
@@ -405,6 +421,7 @@ def inspect_excel(
         "sheet_count": len(sheet_previews),
         "sheet_names": [sheet["name"] for sheet in sheet_previews],
         "active_sheet": active_preview["name"],
+        "header_fingerprint": active_preview["metadata"]["header_fingerprint"],
         "total_row_count": total_rows,
         "row_limit": MAX_TABULAR_ROWS,
     }
@@ -521,6 +538,12 @@ def inspect_text(content: bytes) -> dict[str, Any]:
     }
 
 
+def inspect_structured(filename: str, content: bytes) -> dict[str, Any]:
+    from .structured_ingestion import inspect_structured_file
+
+    return inspect_structured_file(filename, content)
+
+
 def inspect_file(
     filename: str,
     content: bytes,
@@ -547,6 +570,11 @@ def inspect_file(
         result = inspect_docx(content, cancel_check=cancel_check)
     elif file_type == "txt":
         result = inspect_text(content)
+    elif file_type == "structured":
+        try:
+            result = inspect_structured(filename, content)
+        except Exception as error:
+            raise ValueError(f"结构化数据预览失败：{error}") from error
     elif file_type == "image":
         result = inspect_image(content)
     elif file_type == "video":

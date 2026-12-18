@@ -133,6 +133,72 @@ class SkillUpdate(BaseModel):
     enabled: bool | None = None
 
 
+class DatasetTableOut(ORMModel):
+    id: str
+    dataset_id: str
+    display_name: str
+    slug: str
+    is_default: bool
+    table_type: str
+    schema_signature: str
+    field_schema: list[dict[str, Any]]
+    physical_table: str
+    storage_mode: str
+    partition_mode: str
+    upsert_keys: list[str]
+    record_count: int
+    current_run_id: str
+    current_version_number: int
+    table_revision: int
+    source_metadata: dict[str, Any] | None = None
+    quality_status: str
+    publication_status: str
+    legacy_dataset_id: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class DatasetTableCreate(BaseModel):
+    display_name: str = Field(min_length=1, max_length=160)
+    table_type: str = Field(default="tabular", max_length=24)
+    field_schema: list[dict[str, Any]] = Field(default_factory=list, max_length=2000)
+    upsert_keys: list[str] = Field(default_factory=list, max_length=100)
+    source_metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class DatasetTableUpdate(BaseModel):
+    display_name: str | None = Field(default=None, min_length=1, max_length=160)
+    upsert_keys: list[str] | None = Field(default=None, max_length=100)
+    source_metadata: dict[str, Any] | None = None
+
+
+class DatasetTableMatchPreviewRequest(BaseModel):
+    filename: str = Field(default="", max_length=255)
+    template_code: str = Field(default="", max_length=64)
+    source_object: str = Field(default="", max_length=500)
+    source_id: str | None = None
+    sheet_name: str = Field(default="", max_length=160)
+    explicit_table_id: str = Field(default="", max_length=32)
+    inspection: dict[str, Any] = Field(default_factory=dict)
+
+
+class DatasetExportCreate(BaseModel):
+    table_ids: list[str] = Field(default_factory=list, max_length=500)
+    export_format: str = Field(
+        default="zip",
+        pattern=r"^(csv|xlsx|json|jsonl|zip)$",
+    )
+    include_history: bool = False
+    include_raw: bool = False
+    filters: dict[str, Any] = Field(default_factory=dict)
+
+
+class VersionRestoreRequest(BaseModel):
+    expected_current_run_id: str = ""
+    reason: str = Field(min_length=1, max_length=1000)
+    confirm: bool = False
+
+
 class DatasetOut(ORMModel):
     id: str
     name: str
@@ -148,6 +214,10 @@ class DatasetOut(ORMModel):
     partition_mode: str
     record_count: int
     current_run_id: str = ""
+    lifecycle_status: str = "active"
+    table_count: int = 0
+    default_table_id: str = ""
+    tables: list[DatasetTableOut] = Field(default_factory=list)
 
 
 class DatasetPageOut(BaseModel):
@@ -194,6 +264,11 @@ class SourceRouteSpec(BaseModel):
     match: SourceRouteMatch
     target_dataset_id: str = ""
     target_dataset_ref: str = ""
+    target_table_id: str = ""
+    matching_strategy: str = Field(
+        default="schema_match",
+        pattern=r"^(fixed|schema_match)$",
+    )
     template_code: str = "auto"
     enabled: bool = True
 
@@ -233,6 +308,7 @@ class BatchGroupSpec(BaseModel):
     dataset_ref: str = ""
     target_dataset_id: str = ""
     target_dataset_name: str = ""
+    target_table_id: str = ""
     dataset_action: str = Field(
         default="use_existing",
         pattern=r"^(use_existing|create_dataset|derive_excel_sheet_datasets|skip)$",
@@ -253,6 +329,7 @@ class BatchGroupPatch(BaseModel):
     dataset_ref: str = ""
     target_dataset_id: str = ""
     target_dataset_name: str = ""
+    target_table_id: str = ""
     dataset_action: str | None = Field(
         default=None,
         pattern=r"^(use_existing|create_dataset|derive_excel_sheet_datasets|skip)$",
@@ -325,9 +402,14 @@ class StageOut(ORMModel):
     status: str
     input_count: int
     output_count: int
+    changed_count: int = 0
+    warning_count: int = 0
+    rejected_count: int = 0
     duration_ms: int
+    rule_version: str = ""
     summary: dict[str, Any]
     logs: list[str]
+    error_message: str = ""
     started_at: datetime | None
     finished_at: datetime | None
 
@@ -349,6 +431,9 @@ class DataAssetOut(ORMModel):
 class RunOut(ORMModel):
     id: str
     dataset_id: str
+    table_id: str | None = None
+    table_name: str = ""
+    batch_id: str | None = None
     source_id: str | None
     template_code: str
     status: str
@@ -359,6 +444,7 @@ class RunOut(ORMModel):
     source_context: dict[str, Any] | None
     file_size: int
     fingerprint: str
+    pipeline_signature: str = ""
     resource_key: str = ""
     member_key: str = ""
     version_number: int = 0
@@ -373,6 +459,12 @@ class RunOut(ORMModel):
     quality_metadata: dict[str, Any] | None = None
     incremental_cursor_before: str
     incremental_cursor_after: str
+    raw_snapshot_path: str = ""
+    raw_snapshot_sha256: str = ""
+    raw_row_count: int = 0
+    raw_snapshot_status: str = ""
+    restored_from_run_id: str = ""
+    restore_mode: str = ""
     cancel_requested: bool = False
     error_message: str
     started_at: datetime | None
@@ -385,6 +477,9 @@ class RunOut(ORMModel):
 class RunListItem(ORMModel):
     id: str
     dataset_id: str
+    table_id: str | None = None
+    table_name: str = ""
+    batch_id: str | None = None
     source_id: str | None
     template_code: str
     status: str
@@ -393,6 +488,7 @@ class RunListItem(ORMModel):
     source_object: str
     source_context: dict[str, Any] | None
     file_size: int
+    pipeline_signature: str = ""
     resource_key: str = ""
     member_key: str = ""
     version_number: int = 0
@@ -407,6 +503,10 @@ class RunListItem(ORMModel):
     quality_metadata: dict[str, Any] | None = None
     incremental_cursor_before: str
     incremental_cursor_after: str
+    raw_snapshot_path: str = ""
+    raw_snapshot_status: str = ""
+    restored_from_run_id: str = ""
+    restore_mode: str = ""
     error_message: str
     started_at: datetime | None
     finished_at: datetime | None
@@ -416,6 +516,7 @@ class RunListItem(ORMModel):
 class DatasetRecordOut(ORMModel):
     id: str
     dataset_id: str
+    table_id: str | None = None
     run_id: str
     record_key: str
     data_type: str
@@ -424,8 +525,11 @@ class DatasetRecordOut(ORMModel):
     source_id: str | None
     source_object: str
     source_locator: dict[str, Any] | None
+    raw_locator: dict[str, Any] | None = None
+    is_deleted: bool = False
     stable_record_id: str
     created_at: datetime
+    updated_at: datetime | None = None
 
 
 class DatasetFieldSchema(BaseModel):
@@ -458,6 +562,8 @@ class InstanceMountCreate(BaseModel):
     source_space_name: str = Field(default="", max_length=120)
     dataset_id: str = Field(min_length=1, max_length=32)
     dataset_name: str = Field(default="", max_length=120)
+    table_id: str = Field(default="", max_length=32)
+    table_name: str = Field(default="", max_length=160)
     record_id: str = Field(min_length=1, max_length=32)
     stable_record_id: str = Field(min_length=1, max_length=96)
     content_fingerprint: str = Field(default="", max_length=96)
@@ -494,6 +600,8 @@ class InstanceMountSourceOut(ORMModel):
     source_space_name: str
     dataset_id: str
     dataset_name: str
+    table_id: str = ""
+    table_name: str = ""
     record_id: str
     stable_record_id: str
     content_fingerprint: str
@@ -517,6 +625,8 @@ class InstanceMountOut(ORMModel):
     source_space_name: str
     dataset_id: str
     dataset_name: str
+    table_id: str = ""
+    table_name: str = ""
     record_id: str
     stable_record_id: str
     content_fingerprint: str
@@ -604,6 +714,14 @@ class InstanceDeleteRequest(BaseModel):
     resource_id: str = Field(min_length=1, max_length=96)
     instance_ids: list[str] = Field(min_length=1, max_length=200)
     target_instance_keys: list[dict[str, Any]] = Field(min_length=1, max_length=200)
+
+
+class InstanceCleanupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_kn_id: str = Field(min_length=1, max_length=64)
+    target_object_type_id: str = Field(min_length=1, max_length=64)
+    target_instance_key: dict[str, Any] = Field(min_length=1)
+    deleted_at_ms: int = Field(gt=0, le=253402300799999)
 
 
 class InstanceDeleteOut(BaseModel):
@@ -738,6 +856,7 @@ class AutoScanJobCreate(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     source_id: str
     dataset_id: str | None = None
+    target_table_id: str | None = None
     routing_mode: str = Field(default="single", pattern=r"^(single|routes)$")
     template_code: str = "auto"
     scan_type: str
@@ -756,6 +875,7 @@ class AutoScanJobCreate(BaseModel):
 class AutoScanJobUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=160)
     dataset_id: str | None = None
+    target_table_id: str | None = None
     routing_mode: str | None = Field(
         default=None,
         pattern=r"^(single|routes)$",

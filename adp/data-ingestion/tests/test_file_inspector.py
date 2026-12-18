@@ -24,6 +24,12 @@ class FileInspectorTest(unittest.TestCase):
         self.assertTrue(inspection["columns"])
         self.assertTrue(inspection["rows"])
 
+    def test_txt_is_routed_to_the_standard_document_pipeline(self) -> None:
+        inspection = inspect_file("report.md", "舰艇活动记录".encode("utf-8"))
+
+        self.assertEqual(inspection["file_type"], "txt")
+        self.assertEqual(inspection["recommended_pipeline"], "document_standard")
+
     def test_rejects_tabular_files_above_configured_row_limit(self) -> None:
         with patch("app.file_inspector.MAX_TABULAR_ROWS", 2):
             with self.assertRaisesRegex(ValueError, "超过 2 行限制"):

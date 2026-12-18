@@ -725,6 +725,8 @@ def create_report_run(
     rule_profile_stage = {
         "source": options.rule_source,
         "profile_id": options.rule_profile_id,
+        "rule_mode": options.rule_mode,
+        "table_type": options.table_type,
         "version": options.rule_version,
         "checksum": options.rule_checksum,
         "rule_format": options.rule_format,
@@ -971,6 +973,8 @@ def create_report_run(
                 "extraction_rules": {
                     "source": options.rule_source,
                     "profile_id": options.rule_profile_id,
+                    "rule_mode": options.rule_mode,
+                    "table_type": options.table_type,
                     "version": options.rule_version,
                     "checksum": options.rule_checksum,
                     "rule_format": options.rule_format,

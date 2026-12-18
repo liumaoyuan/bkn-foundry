@@ -1007,3 +1007,14 @@ func (vba *vegaBackendAccess) deleteWithBody(ctx context.Context, httpURL string
 	}
 	return resp.StatusCode, respBody, nil
 }
+
+// SyncObjectResource forwards the actual editor's identity, without admin fallback.
+func (vba *vegaBackendAccess) SyncObjectResource(ctx context.Context, id string, change *interfaces.ObjectResourceChange) (int, error) {
+	headers, err := vba.buildUserHeaders(ctx)
+	if err != nil {
+		return 0, err
+	}
+	endpoint := vba.baseUrl + "/resources/" + url.PathEscape(id) + "/object-sync"
+	status, _, err := vba.httpClient.PostNoUnmarshal(ctx, endpoint, headers, change)
+	return status, err
+}

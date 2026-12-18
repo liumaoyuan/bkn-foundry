@@ -26,6 +26,7 @@ from app.data_asset_batch_service import (
 from app.database import get_db
 from app.models import Base, Dataset, IngestionRun
 from app.report_graph import models as _report_graph_models  # noqa: F401
+from app.report_graph.adapter_rules import adapter_rule_example, compile_adapter_rule
 from app.report_graph.models import (
     ExtractionRun,
     Report,
@@ -37,6 +38,7 @@ from app.report_graph.security import Viewer
 from app.report_graph.service import process_extraction_run
 from app.report_graph.rules import create_rule_profile
 from app.report_graph.structured_rules import (
+    STRUCTURED_RULE_EXAMPLE_YAML,
     compile_structured_rule,
     structured_rule_metadata,
 )
@@ -471,7 +473,10 @@ class DataAssetApiTest(unittest.TestCase):
         ):
             response = self.client().post(
                 "/api/data-assets/report-extraction-batches",
-                data={"graph_id": "graph-main"},
+                data={
+                    "graph_id": "graph-main",
+                    "table_type": "shooting_bulletin",
+                },
                 files=[
                     ("files", ("notice.csv", b"Announce,Unit\n", "text/csv")),
                     (
@@ -499,6 +504,114 @@ class DataAssetApiTest(unittest.TestCase):
         self.assertEqual(body["status"], "accepted")
         self.assertEqual([item["status"] for item in body["items"]], ["accepted"] * 4)
         self.assertEqual(body["items"][2]["filename"], "射击公告原始数据.zip")
+
+    def test_report_batch_supports_per_item_rules_and_table_types(self) -> None:
+        doc_pack = compile_structured_rule(
+            STRUCTURED_RULE_EXAMPLE_YAML,
+            file_name="doc-rule.yaml",
+        )
+        doc_profile = create_rule_profile(
+            self.db,
+            space_id=SPACE_ID,
+            name=doc_pack.name,
+            file_name="doc-rule.yaml",
+            media_type="application/yaml",
+            content=doc_pack.canonical_content,
+            created_by="analyst",
+            metadata_json=structured_rule_metadata(doc_pack),
+        )
+        shooting_example = adapter_rule_example(
+            "shooting_bulletin",
+            "yaml",
+            mode="no_agent",
+        )
+        shooting_compiled = compile_adapter_rule(shooting_example["content"])
+        shooting_profile = create_rule_profile(
+            self.db,
+            space_id=SPACE_ID,
+            name="自定义射击公告规则",
+            file_name=shooting_example["filename"],
+            media_type="application/yaml",
+            content=shooting_compiled.normalized_content,
+            created_by="analyst",
+            metadata_json=shooting_compiled.metadata,
+        )
+        self.db.commit()
+        created = [
+            SimpleNamespace(
+                report=SimpleNamespace(id=f"per-item-report-{index}", graph_id="graph-main"),
+                run=SimpleNamespace(
+                    id=f"per-item-run-{index}",
+                    timezone="Asia/Shanghai",
+                    stage_status={},
+                ),
+                reused=False,
+            )
+            for index in range(1, 4)
+        ]
+        with (
+            patch(
+                "app.data_asset_api.viewer_from_request",
+                return_value=Viewer(subject="analyst", is_admin=True),
+            ),
+            patch(
+                "app.data_asset_api.create_no_agent_report_run",
+                new=AsyncMock(side_effect=created),
+            ) as create_run,
+            patch("app.data_asset_api.submit_tracked_report_extraction"),
+        ):
+            response = self.client().post(
+                "/api/data-assets/report-extraction-batches",
+                data={
+                    "graph_id": "graph-main",
+                    "item_assignments": json.dumps(
+                        [
+                            {
+                                "index": 1,
+                                "rule_profile_id": doc_profile.id,
+                                "table_type": "",
+                            },
+                            {
+                                "index": 2,
+                                "rule_profile_id": shooting_profile.id,
+                                "table_type": "shooting_bulletin",
+                            },
+                        ]
+                    ),
+                },
+                files=[
+                    ("files", ("report.txt", b"test report", "text/plain")),
+                    ("files", ("bulletin.csv", b"test bulletin", "text/csv")),
+                    ("files", ("situation.png", b"\x89PNG", "image/png")),
+                ],
+            )
+
+        self.assertEqual(response.status_code, 202, response.text)
+        body = response.json()
+        self.assertEqual(body["status"], "accepted")
+        self.assertNotIn("rule", body)
+        self.assertEqual(len(body["items"]), 3)
+        self.assertEqual(body["items"][0]["rule"]["profile_id"], doc_profile.id)
+        self.assertEqual(body["items"][0]["rule"]["table_type"], "")
+        self.assertEqual(
+            body["items"][1]["rule"]["profile_id"],
+            shooting_profile.id,
+        )
+        self.assertEqual(
+            body["items"][1]["rule"]["table_type"],
+            "shooting_bulletin",
+        )
+        self.assertEqual(body["items"][2]["rule"]["source"], "default")
+        self.assertEqual(body["items"][2]["rule"]["profile_id"], "")
+
+        calls = create_run.await_args_list
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0].kwargs["rule_profile_id"], doc_profile.id)
+        self.assertEqual(calls[0].kwargs["table_type"], "")
+        self.assertEqual(calls[1].kwargs["rule_profile_id"], shooting_profile.id)
+        self.assertEqual(calls[1].kwargs["table_type"], "shooting_bulletin")
+        self.assertEqual(calls[2].kwargs["rule_profile_id"], "")
+        self.assertEqual(calls[2].kwargs["table_type"], "")
 
     def test_no_agent_batch_rejects_mixed_zip_before_creating_run(self) -> None:
         mixed = _zip_bytes(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import mimetypes
 import re
+import shutil
 import time
 from pathlib import Path
 from typing import Protocol
@@ -28,7 +29,18 @@ class StorageBackend(Protocol):
 
     def save_text(self, kind: str, run_id: str, filename: str, content: str) -> str: ...
 
+    def save_stream(
+        self,
+        kind: str,
+        run_id: str,
+        filename: str,
+        stream,
+        space_id: str = "default",
+    ) -> str: ...
+
     def read_bytes(self, uri: str) -> bytes: ...
+
+    def iter_chunks(self, uri: str, *, chunk_size: int = 1024 * 1024): ...
 
     def exists(self, uri: str) -> bool: ...
 
@@ -79,11 +91,39 @@ class LocalStorage:
             space_id=space_id,
         )
 
+    def save_stream(
+        self,
+        kind: str,
+        run_id: str,
+        filename: str,
+        stream,
+        space_id: str = "default",
+    ) -> str:
+        target = (
+            STORAGE_DIR
+            / self._scope(space_id)
+            / kind
+            / run_id
+            / Path(filename).name
+        )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("wb") as handle:
+            shutil.copyfileobj(stream, handle, length=1024 * 1024)
+        return str(target.resolve())
+
     def read_bytes(self, uri: str) -> bytes:
         path = Path(uri.removeprefix("file://"))
         if not path.is_absolute():
             path = STORAGE_DIR / path
         return path.resolve().read_bytes()
+
+    def iter_chunks(self, uri: str, *, chunk_size: int = 1024 * 1024):
+        path = Path(uri.removeprefix("file://"))
+        if not path.is_absolute():
+            path = STORAGE_DIR / path
+        with path.resolve().open("rb") as handle:
+            while chunk := handle.read(chunk_size):
+                yield chunk
 
     def exists(self, uri: str) -> bool:
         path = Path(uri.removeprefix("file://"))
@@ -201,6 +241,28 @@ class S3Storage:
             space_id=space_id,
         )
 
+    def save_stream(
+        self,
+        kind: str,
+        run_id: str,
+        filename: str,
+        stream,
+        space_id: str = "default",
+    ) -> str:
+        client = self._client()
+        key = self._key(kind, run_id, filename, space_id)
+        media_type = (
+            mimetypes.guess_type(filename)[0]
+            or "application/octet-stream"
+        )
+        client.upload_fileobj(
+            stream,
+            S3_BUCKET,
+            key,
+            ExtraArgs={"ContentType": media_type},
+        )
+        return f"s3://{S3_BUCKET}/{key}"
+
     def read_bytes(self, uri: str) -> bytes:
         if not uri.startswith("s3://"):
             # Existing runs created before object storage was enabled can remain readable.
@@ -208,6 +270,19 @@ class S3Storage:
         bucket, _, key = uri.removeprefix("s3://").partition("/")
         response = self._client().get_object(Bucket=bucket, Key=key)
         return response["Body"].read()
+
+    def iter_chunks(self, uri: str, *, chunk_size: int = 1024 * 1024):
+        if not uri.startswith("s3://"):
+            yield from LocalStorage().iter_chunks(uri, chunk_size=chunk_size)
+            return
+        bucket, _, key = uri.removeprefix("s3://").partition("/")
+        response = self._client().get_object(Bucket=bucket, Key=key)
+        body = response["Body"]
+        try:
+            while chunk := body.read(chunk_size):
+                yield chunk
+        finally:
+            body.close()
 
     def exists(self, uri: str) -> bool:
         if not uri.startswith("s3://"):

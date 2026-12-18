@@ -7,6 +7,7 @@ import threading
 import weakref
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any
 from urllib.parse import quote
@@ -23,7 +24,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.exc import (
     DisconnectionError,
@@ -70,6 +71,16 @@ from .dataset_service import (
     resolve_dataset_reference,
     targetable_dataset_ids,
 )
+from .dataset_table_service import (
+    AmbiguousDatasetTableError,
+    match_or_create_dataset_table,
+    resolve_dataset_table,
+    shared_record_conditions,
+    stable_record_id_for_table,
+    table_uses_physical_storage,
+    table_serializable,
+    tables_for_dataset,
+)
 from .dataset_naming import dataset_slug, normalize_dataset_name
 from .models import (
     AgentBatchItem,
@@ -84,6 +95,12 @@ from .models import (
     Dataset,
     DatasetPublication,
     DatasetRecord,
+    DatasetRecordDedupe,
+    DatasetRecordRevision,
+    DatasetRecordSnapshot,
+    DatasetTable,
+    DatasetTablePublication,
+    IngestionBatch,
     IngestionRun,
     PipelineTemplate,
     SPACE_TABLE_NAMES,
@@ -96,6 +113,7 @@ from .instance_mount_service import (
     mark_dataset_mounts_stale,
     mark_run_mounts_stale,
 )
+from .version_service import write_audit_log
 from .record_storage import (
     backfill_dedicated_record_keys,
     backfill_dedicated_provenance,
@@ -143,8 +161,11 @@ from .auto_scan_api import router as auto_scan_router
 from .bootstrap_api import router as bootstrap_router
 from .capability_api import router as capability_router
 from .data_asset_api import router as data_asset_router
+from .dataset_table_api import router as dataset_table_router
+from .dataset_export_api import router as dataset_export_router
 from .instance_mount_api import router as instance_mount_router
 from .report_graph.router import router as report_graph_router
+from .report_graph.export_router import router as report_graph_export_router
 from .report_graph.security import viewer_from_request
 from .space_api import router as space_router
 from .source_route_api import router as source_route_router
@@ -156,6 +177,7 @@ from .ingestion_service import (
     create_ingestion_run,
     find_duplicate_ingestion_run,
     ingestion_dedupe_fingerprint,
+    refresh_ingestion_batch_status,
     validate_dataset_file_type,
 )
 from .data_source_service import (
@@ -239,11 +261,11 @@ def dataset_sample_payloads(
     sample_size: int,
 ) -> tuple[int, list[SimpleNamespace]]:
     if dataset.physical_table:
-        total = count_dedicated_records(db.get_bind(), dataset.physical_table)
+        total = count_dedicated_records(db.connection(), dataset.physical_table)
         records = [
             SimpleNamespace(payload=item["payload"])
             for item in sample_dedicated_records(
-                db.get_bind(),
+                db.connection(),
                 dataset.physical_table,
                 limit=sample_size,
             )
@@ -268,6 +290,94 @@ def dataset_sample_payloads(
     return total, records
 
 
+def table_sample_payloads(
+    table: DatasetTable,
+    db: Session,
+    *,
+    sample_size: int,
+) -> tuple[int, list[SimpleNamespace]]:
+    table_filter = (
+        ""
+        if table.is_default or table.legacy_dataset_id
+        else table.id
+    )
+    if table_uses_physical_storage(db, table):
+        total = count_dedicated_records(
+            db.connection(),
+            table.physical_table,
+            table_id=table_filter,
+        )
+        records = [
+            SimpleNamespace(payload=item["payload"])
+            for item in sample_dedicated_records(
+                db.connection(),
+                table.physical_table,
+                limit=sample_size,
+                table_id=table_filter,
+            )
+        ]
+        return total, records
+    total = (
+        db.scalar(
+            select(func.count(DatasetRecord.id)).where(
+                *shared_record_conditions(
+                    dataset_id=table.dataset_id,
+                    table=table,
+                ),
+                DatasetRecord.is_deleted.is_(False),
+            )
+        )
+        or 0
+    )
+    records = list(
+        db.scalars(
+            select(DatasetRecord)
+            .where(
+                *shared_record_conditions(
+                    dataset_id=table.dataset_id,
+                    table=table,
+                ),
+                DatasetRecord.is_deleted.is_(False),
+            )
+            .order_by(DatasetRecord.created_at.desc(), DatasetRecord.id.desc())
+            .limit(sample_size)
+        ).all()
+    )
+    return total, [
+        SimpleNamespace(payload=record.payload or {})
+        for record in records
+    ]
+
+
+def table_payload_iterator(
+    table: DatasetTable,
+    db: Session,
+):
+    if table_uses_physical_storage(db, table):
+        table_filter = (
+            ""
+            if table.is_default or table.legacy_dataset_id
+            else table.id
+        )
+        for payload in iter_dedicated_payloads(
+            db.get_bind(),
+            table.physical_table,
+            table_id=table_filter,
+        ):
+            yield SimpleNamespace(payload=payload)
+        return
+    for record in db.scalars(
+        select(DatasetRecord).where(
+            *shared_record_conditions(
+                dataset_id=table.dataset_id,
+                table=table,
+            ),
+            DatasetRecord.is_deleted.is_(False),
+        )
+    ):
+        yield SimpleNamespace(payload=record.payload or {})
+
+
 def serialize_dataset_publication(
     dataset_id: str,
     publication: DatasetPublication | None,
@@ -285,6 +395,75 @@ def serialize_dataset_publication(
             else None
         ),
     }
+
+
+def serialize_table_publication(
+    publication: DatasetTablePublication,
+    table: DatasetTable,
+) -> dict[str, Any]:
+    return {
+        "table_id": table.id,
+        "dataset_id": table.dataset_id,
+        "table_name": table.display_name,
+        "resource_id": publication.resource_id,
+        "status": publication.status,
+        "last_error": publication.last_error,
+        "last_published_at": publication.last_published_at.isoformat()
+        if publication.last_published_at
+        else None,
+        "updated_at": publication.updated_at.isoformat()
+        if publication.updated_at
+        else None,
+    }
+
+
+def _refresh_dataset_publication_aggregate(
+    db: Session,
+    dataset_id: str,
+) -> str:
+    tables = list(
+        db.scalars(
+            select(DatasetTable).where(DatasetTable.dataset_id == dataset_id)
+        ).all()
+    )
+    publications = [
+        db.get(DatasetTablePublication, table.id)
+        for table in tables
+    ]
+    statuses = {
+        publication.status
+        for publication in publications
+        if publication is not None
+    }
+    if "failed" in statuses:
+        status = "failed"
+    elif tables and all(
+        publication is not None and publication.status == "ready"
+        for publication in publications
+    ):
+        status = "ready"
+    elif "discovering" in statuses:
+        status = "discovering"
+    elif "pending" in statuses or "catalog_ready" in statuses:
+        status = "pending"
+    else:
+        status = "not_published"
+    publication = db.get(DatasetPublication, dataset_id)
+    if publication is None:
+        publication = DatasetPublication(dataset_id=dataset_id)
+        db.add(publication)
+    publication.status = status
+    publication.last_error = "；".join(
+        item.last_error
+        for item in publications
+        if item is not None and item.last_error
+    )[:4000]
+    publication.last_published_at = utc_now()
+    for table, item in zip(tables, publications):
+        table.publication_status = (
+            item.status if item is not None else "not_published"
+        )
+    return status
 
 
 async def refresh_dataset_publication(
@@ -352,28 +531,49 @@ def run_full_quality_check(
             dataset = db.get(Dataset, dataset_id)
             if dataset is None:
                 raise LookupError("数据集不存在")
+            table = (
+                db.get(DatasetTable, check.table_id)
+                if check.table_id
+                else None
+            )
+            if table is not None and table.dataset_id != dataset_id:
+                raise LookupError("目标表不属于当前数据集")
             latest_run = db.scalar(
                 select(IngestionRun)
-                .where(IngestionRun.dataset_id == dataset_id)
+                .where(
+                    IngestionRun.dataset_id == dataset_id,
+                    *(
+                        [IngestionRun.table_id == table.id]
+                        if table is not None
+                        else []
+                    ),
+                )
                 .order_by(IngestionRun.created_at.desc())
                 .limit(1)
             )
-            total = (
-                count_dedicated_records(db.get_bind(), dataset.physical_table)
-                if dataset.physical_table
-                else (
-                    db.scalar(
-                        select(func.count(DatasetRecord.id)).where(
-                            DatasetRecord.dataset_id == dataset_id
+            if table is not None:
+                total = int(table.record_count or 0)
+                payload_source = table_payload_iterator(table, db)
+                primary_keys = list(table.upsert_keys or [])
+            else:
+                total = (
+                    count_dedicated_records(db.connection(), dataset.physical_table)
+                    if dataset.physical_table
+                    else (
+                        db.scalar(
+                            select(func.count(DatasetRecord.id)).where(
+                                DatasetRecord.dataset_id == dataset_id
+                            )
                         )
+                        or 0
                     )
-                    or 0
                 )
-            )
+                payload_source = iter_dataset_payloads(dataset, db)
+                primary_keys = list(dataset.upsert_keys or [])
             report = build_quality_report(
-                iter_dataset_payloads(dataset, db),
+                payload_source,
                 total_records=total,
-                primary_key_fields=dataset.upsert_keys or [],
+                primary_key_fields=primary_keys,
                 duplicate_count=latest_run.duplicate_count if latest_run else 0,
                 error_count=latest_run.error_count if latest_run else 0,
                 scope="full",
@@ -382,6 +582,12 @@ def run_full_quality_check(
             check.report = report
             check.status = "completed"
             check.finished_at = utc_now()
+            if table is not None:
+                table.quality_status = (
+                    "passed"
+                    if report.get("status") == "passed"
+                    else "failed"
+                )
         except Exception as error:
             db.rollback()
             check = db.get(DataQualityCheck, check_id)
@@ -398,6 +604,7 @@ def serialize_quality_check(check: DataQualityCheck) -> dict[str, Any]:
     return {
         "id": check.id,
         "dataset_id": check.dataset_id,
+        "table_id": check.table_id or "",
         "status": check.status,
         "scope": check.scope,
         "total_records": check.total_records,
@@ -493,6 +700,12 @@ async def _database_unavailable_response(
     trace_id = str(
         getattr(request.state, "trace_id", "") or request.headers.get("x-trace-id", "")
     )
+    logger.warning(
+        "Database unavailable trace_id=%s error=%s: %s",
+        trace_id,
+        type(_error).__name__,
+        str(_error)[:500],
+    )
     return JSONResponse(
         status_code=503,
         content={
@@ -536,9 +749,12 @@ app.include_router(agent_router)
 app.include_router(agent_batch_router)
 app.include_router(auto_scan_router)
 app.include_router(data_asset_router)
+app.include_router(dataset_table_router)
+app.include_router(dataset_export_router)
 app.include_router(space_router)
 app.include_router(source_route_router)
 app.include_router(report_graph_router)
+app.include_router(report_graph_export_router)
 
 
 def serialize_run(run: IngestionRun) -> dict[str, Any]:
@@ -720,7 +936,10 @@ def datasets(
 ) -> list[Dataset]:
     statement = (
         select(Dataset)
-        .options(selectinload(Dataset.publication))
+        .options(
+            selectinload(Dataset.publication),
+            selectinload(Dataset.tables),
+        )
         .order_by(Dataset.created_at.asc())
     )
     if q:
@@ -781,7 +1000,10 @@ def datasets_page(
         for item in (
             db.scalars(
                 select(Dataset)
-                .options(selectinload(Dataset.publication))
+                .options(
+                    selectinload(Dataset.publication),
+                    selectinload(Dataset.tables),
+                )
                 .where(Dataset.id.in_(page_ids))
             ).all()
             if page_ids
@@ -992,8 +1214,21 @@ def delete_dataset(
     dataset_rows = list(
         db.scalars(select(Dataset).where(Dataset.id.in_(dataset_ids))).all()
     )
+    dataset_table_rows = list(
+        db.scalars(
+            select(DatasetTable).where(
+                or_(
+                    DatasetTable.dataset_id.in_(dataset_ids),
+                    DatasetTable.legacy_dataset_id.in_(dataset_ids),
+                )
+            )
+        ).all()
+    )
+    dataset_table_ids = [table.id for table in dataset_table_rows]
     physical_tables = {
         item.physical_table for item in dataset_rows if item.physical_table
+    } | {
+        item.physical_table for item in dataset_table_rows if item.physical_table
     }
     active = db.scalar(
         select(IngestionRun.id).where(
@@ -1067,6 +1302,19 @@ def delete_dataset(
         db.query(DataQualityCheck).filter(
             DataQualityCheck.dataset_id.in_(dataset_ids)
         ).delete(synchronize_session=False)
+        if dataset_table_ids:
+            db.query(DatasetTablePublication).filter(
+                DatasetTablePublication.table_id.in_(dataset_table_ids)
+            ).delete(synchronize_session=False)
+            db.query(DatasetRecordSnapshot).filter(
+                DatasetRecordSnapshot.table_id.in_(dataset_table_ids)
+            ).delete(synchronize_session=False)
+            db.query(DatasetRecordRevision).filter(
+                DatasetRecordRevision.table_id.in_(dataset_table_ids)
+            ).delete(synchronize_session=False)
+            db.query(DatasetRecordDedupe).filter(
+                DatasetRecordDedupe.table_id.in_(dataset_table_ids)
+            ).delete(synchronize_session=False)
         if run_ids:
             db.query(AgentBatchRun).filter(AgentBatchRun.run_id.in_(run_ids)).delete(
                 synchronize_session=False
@@ -1087,6 +1335,12 @@ def delete_dataset(
             db.query(IngestionRun).filter(IngestionRun.id.in_(run_ids)).delete(
                 synchronize_session=False
             )
+        db.query(IngestionBatch).filter(
+            IngestionBatch.dataset_id.in_(dataset_ids)
+        ).delete(synchronize_session=False)
+        db.query(DatasetTable).filter(
+            DatasetTable.id.in_(dataset_table_ids)
+        ).delete(synchronize_session=False)
         db.query(Dataset).filter(Dataset.id.in_(dataset_ids)).delete(
             synchronize_session=False
         )
@@ -1155,13 +1409,37 @@ def dataset_schema(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     dataset = db.get(Dataset, dataset_id)
-    if dataset is None:
+    table, tables, error = resolve_dataset_table(
+        db,
+        dataset_id=dataset_id,
+        allow_default=False,
+    )
+    if dataset is None and not tables:
         raise HTTPException(status_code=404, detail="数据集不存在")
-    total, records = dataset_sample_payloads(dataset, db, sample_size=sample_size)
+    if table is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": error,
+                "tables": [
+                    {
+                        "id": item.id,
+                        "display_name": item.display_name,
+                        "table_type": item.table_type,
+                    }
+                    for item in tables
+                ],
+            },
+        )
+    total, records = table_sample_payloads(
+        table,
+        db,
+        sample_size=sample_size,
+    )
     return infer_dataset_schema(
         records,
         total_records=total,
-        primary_key_fields=dataset.upsert_keys or [],
+        primary_key_fields=table.upsert_keys or [],
     )
 
 
@@ -1214,6 +1492,56 @@ def create_full_quality_check(
         dataset_id,
         current_space_id(request),
         task_key=f"quality:{dataset_id}",
+        priority=10,
+    )
+    return serialize_quality_check(check)
+
+
+@app.post(
+    "/api/datasets/{dataset_id}/tables/{table_id}/quality-checks",
+    status_code=202,
+)
+def create_table_quality_check(
+    dataset_id: str,
+    table_id: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    dataset = db.get(Dataset, dataset_id)
+    table = db.get(DatasetTable, table_id)
+    if dataset is None or table is None or table.dataset_id != dataset.id:
+        raise HTTPException(status_code=404, detail="目标表不存在或不属于当前数据集")
+    check = DataQualityCheck(
+        dataset_id=dataset_id,
+        table_id=table_id,
+        scope="full",
+        status="queued",
+    )
+    db.add(check)
+    db.flush()
+    write_audit_log(
+        db,
+        dataset_id=dataset_id,
+        table_id=table_id,
+        action="table_quality_check",
+        actor=(
+            str(getattr(getattr(request.state, "caller", None), "subject", "") or "")
+            or "system:data-ingestion"
+        ),
+        object_type="dataset_table",
+        object_id=table_id,
+        details={"check_id": check.id},
+    )
+    db.commit()
+    db.refresh(check)
+    background_tasks.add_task(
+        submit_pipeline_task,
+        run_full_quality_check,
+        check.id,
+        dataset_id,
+        current_space_id(request),
+        task_key=f"quality:{table_id}",
         priority=10,
     )
     return serialize_quality_check(check)
@@ -1409,6 +1737,107 @@ async def publish_dataset(
         raise HTTPException(status_code=502, detail=message) from error
 
 
+@app.post("/api/datasets/{dataset_id}/tables/{table_id}/publish")
+async def publish_dataset_table(
+    dataset_id: str,
+    table_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    dataset = db.get(Dataset, dataset_id)
+    table = db.get(DatasetTable, table_id)
+    if dataset is None or table is None or table.dataset_id != dataset_id:
+        raise HTTPException(status_code=404, detail="目标表不存在或不属于当前数据集")
+    space = resolve_data_space(current_space_id(request))
+    authorization = request.headers.get("authorization", "")
+    access_token = (
+        authorization[7:].strip() if authorization.startswith("Bearer ") else ""
+    )
+    publication = db.get(DatasetTablePublication, table_id)
+    if publication is None:
+        publication = DatasetTablePublication(
+            table_id=table_id,
+            dataset_id=dataset_id,
+        )
+        db.add(publication)
+    publication.resource_id = (
+        f"data-ingestion:table:{space.id}:{dataset_id}:{table_id}"
+    )
+    actor = (
+        str(getattr(getattr(request.state, "caller", None), "subject", "") or "")
+        or "system:data-ingestion"
+    )
+    try:
+        result = await sync_catalog_serialized(
+            space,
+            access_token=access_token,
+            resource_name=table.physical_table,
+        )
+        publication.catalog_id = str(result.get("catalog_id") or "")
+        publication.discovery_started = bool(result.get("discovery_started"))
+        publication.status = (
+            "ready"
+            if result.get("resource_id")
+            else "discovering"
+            if publication.discovery_started
+            else "catalog_ready"
+        )
+        publication.last_error = ""
+        publication.last_published_at = utc_now()
+        table.publication_status = publication.status
+        db.flush()
+        _refresh_dataset_publication_aggregate(db, dataset_id)
+        write_audit_log(
+            db,
+            dataset_id=dataset_id,
+            table_id=table_id,
+            action="table_publish",
+            actor=actor,
+            object_type="dataset_table",
+            object_id=table_id,
+            details={
+                "status": publication.status,
+                "catalog_id": publication.catalog_id,
+                "resource_id": publication.resource_id,
+            },
+        )
+        db.commit()
+        db.refresh(publication)
+        return serialize_table_publication(publication, table)
+    except Exception as error:
+        db.rollback()
+        publication = db.get(DatasetTablePublication, table_id)
+        if publication is None:
+            publication = DatasetTablePublication(
+                table_id=table_id,
+                dataset_id=dataset_id,
+                resource_id=(
+                    f"data-ingestion:table:{space.id}:{dataset_id}:{table_id}"
+                ),
+            )
+            db.add(publication)
+        publication.status = "failed"
+        publication.last_error = f"{type(error).__name__}: {error}"
+        publication.last_published_at = utc_now()
+        table = db.get(DatasetTable, table_id)
+        if table is not None:
+            table.publication_status = "failed"
+        db.flush()
+        _refresh_dataset_publication_aggregate(db, dataset_id)
+        write_audit_log(
+            db,
+            dataset_id=dataset_id,
+            table_id=table_id,
+            action="table_publish_failed",
+            actor=actor,
+            object_type="dataset_table",
+            object_id=table_id,
+            details={"error": publication.last_error[:1000]},
+        )
+        db.commit()
+        raise HTTPException(status_code=502, detail=publication.last_error) from error
+
+
 @app.get("/api/datasets/{dataset_id}/contract")
 async def dataset_contract(
     dataset_id: str,
@@ -1417,51 +1846,88 @@ async def dataset_contract(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     dataset = db.get(Dataset, dataset_id)
+    table, tables, error = resolve_dataset_table(
+        db,
+        dataset_id=dataset_id,
+        allow_default=False,
+    )
+    if dataset is None and not tables:
+        raise HTTPException(status_code=404, detail="数据集不存在")
+    if table is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": error,
+                "tables": [
+                    {
+                        "id": item.id,
+                        "display_name": item.display_name,
+                        "table_type": item.table_type,
+                    }
+                    for item in tables
+                ],
+            },
+        )
+    if dataset is None and table is not None:
+        dataset = db.get(Dataset, table.dataset_id)
     if dataset is None:
         raise HTTPException(status_code=404, detail="数据集不存在")
 
     def build_contract():
-        total, records = dataset_sample_payloads(
-            dataset,
+        total, records = table_sample_payloads(
+            table,
             db,
             sample_size=sample_size,
         )
         contract_schema = infer_dataset_schema(
             records,
             total_records=total,
-            primary_key_fields=dataset.upsert_keys or [],
+            primary_key_fields=table.upsert_keys or [],
         )
         latest_run = db.scalar(
             select(IngestionRun)
-            .where(IngestionRun.dataset_id == dataset_id)
+            .where(IngestionRun.table_id == table.id)
             .order_by(IngestionRun.created_at.desc())
             .limit(1)
         )
         contract_quality = build_quality_report(
             records,
             total_records=total,
-            primary_key_fields=dataset.upsert_keys or [],
+            primary_key_fields=table.upsert_keys or [],
             duplicate_count=latest_run.duplicate_count if latest_run else 0,
             error_count=latest_run.error_count if latest_run else 0,
         )
         return contract_schema, contract_quality
 
     schema, quality = await run_upload_parse(build_contract)
-    publication = db.get(DatasetPublication, dataset_id)
-    publication = await refresh_dataset_publication(
-        request,
-        dataset,
-        publication,
-        db,
-    )
+    publication = db.get(DatasetTablePublication, table.id)
+    table_publication = {
+        "dataset_id": dataset_id,
+        "table_id": table.id,
+        "catalog_id": publication.catalog_id if publication else "",
+        "resource_id": (
+            publication.resource_id
+            if publication
+            else (
+                "data-ingestion:table:"
+                f"{str(getattr(request.state, 'data_space_id', '') or 'default')}:"
+                f"{dataset_id}:{table.id}"
+            )
+        ),
+        "status": publication.status if publication else "not_published",
+        "last_error": publication.last_error if publication else "",
+        "last_published_at": (
+            publication.last_published_at
+            if publication
+            else None
+        ),
+    }
     return {
         "dataset": DatasetOut.model_validate(dataset).model_dump(mode="json"),
+        "table": table_serializable(table),
         "schema": schema,
         "quality": quality,
-        "publication": serialize_dataset_publication(
-            dataset_id,
-            publication,
-        ),
+        "publication": table_publication,
     }
 
 
@@ -1858,6 +2324,7 @@ def delete_run(
     artifact_path = run.artifact_path
     dataset_id = run.dataset_id
     dataset = db.get(Dataset, dataset_id)
+    table = db.get(DatasetTable, run.table_id) if run.table_id else None
     asset_paths = {
         path
         for stored_path, thumbnail_path, preview_path in db.execute(
@@ -1877,10 +2344,28 @@ def delete_run(
         db.query(StageRun).filter(StageRun.run_id == run_id).delete(
             synchronize_session=False
         )
-        if dataset is not None and dataset.physical_table:
+        db.query(DatasetRecordSnapshot).filter(
+            DatasetRecordSnapshot.run_id == run_id
+        ).delete(synchronize_session=False)
+        db.query(DatasetRecordRevision).filter(
+            DatasetRecordRevision.run_id == run_id
+        ).delete(synchronize_session=False)
+        db.query(DatasetRecordDedupe).filter(
+            DatasetRecordDedupe.run_id == run_id
+        ).delete(synchronize_session=False)
+        physical_table = ""
+        if table is not None and table_uses_physical_storage(db, table):
+            physical_table = table.physical_table
+        elif (
+            dataset is not None
+            and dataset.physical_table
+            and dataset.storage_mode == "dedicated"
+        ):
+            physical_table = dataset.physical_table
+        if physical_table:
             delete_dedicated_run(
                 db.get_bind(),
-                dataset.physical_table,
+                physical_table,
                 run_id,
             )
         else:
@@ -1897,18 +2382,52 @@ def delete_run(
                 .limit(1)
             )
         )
-        if dataset is not None:
-            dataset.record_count = (
-                count_dedicated_records(db.get_bind(), dataset.physical_table)
-                if dataset.physical_table
+        if table is not None:
+            table.record_count = (
+                count_dedicated_records(
+                    db.get_bind(),
+                    table.physical_table,
+                    table_id=(
+                        ""
+                        if table.is_default or table.legacy_dataset_id
+                        else table.id
+                    ),
+                )
+                if table_uses_physical_storage(db, table)
                 else (
                     db.scalar(
                         select(func.count(DatasetRecord.id)).where(
-                            DatasetRecord.dataset_id == dataset_id
+                            *shared_record_conditions(
+                                dataset_id=dataset_id,
+                                table=table,
+                            ),
+                            DatasetRecord.is_deleted.is_(False),
                         )
                     )
                     or 0
                 )
+            )
+            if table.current_run_id == run_id:
+                latest = db.scalar(
+                    select(IngestionRun)
+                    .where(
+                        IngestionRun.table_id == table.id,
+                        IngestionRun.status == "success",
+                    )
+                    .order_by(IngestionRun.created_at.desc())
+                    .limit(1)
+                )
+                table.current_run_id = latest.id if latest else ""
+                table.current_version_number = (
+                    latest.version_number if latest else 0
+                )
+        if dataset is not None:
+            dataset.record_count = int(
+                db.scalar(
+                    select(func.coalesce(func.sum(DatasetTable.record_count), 0))
+                    .where(DatasetTable.dataset_id == dataset.id)
+                )
+                or 0
             )
         db.commit()
         mount_db = SessionLocal()
@@ -1917,6 +2436,7 @@ def delete_run(
                 mount_db,
                 source_space_id=current_space_id(request),
                 run_id=run_id,
+                table_id=table.id if table is not None else "",
                 actor=getattr(
                     getattr(request.state, "caller", None),
                     "subject",
@@ -1981,11 +2501,11 @@ async def create_run(
     resource_key: Annotated[str, Form()] = "",
     member_key: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
+    table_id: Annotated[str | None, Form()] = None,
 ) -> dict[str, Any]:
     viewer = viewer_from_request(request)
     filename = safe_upload_filename(file.filename or "", "unnamed")
     content = await read_upload_bytes(file)
-    source = db.get(DataSource, source_id) if source_id else None
     try:
         parsed_plan = json.loads(parse_plan) if parse_plan.strip() else None
         if parsed_plan is not None and not isinstance(parsed_plan, dict):
@@ -2000,9 +2520,6 @@ async def create_run(
         content,
         parse_plans=resolved_plan.as_dict(),
     )
-    target_dataset = lock_dataset_for_write(db, dataset_id)
-    if target_dataset is None:
-        raise HTTPException(status_code=404, detail="目标数据集不存在")
     try:
         inspection = await run_upload_parse(
             inspect_file,
@@ -2014,6 +2531,15 @@ async def create_run(
                 else None
             ),
         )
+    except Exception as error:
+        raise HTTPException(
+            status_code=422,
+            detail=f"文件无法识别：{type(error).__name__}: {error}",
+        ) from error
+    target_dataset = lock_dataset_for_write(db, dataset_id)
+    if target_dataset is None:
+        raise HTTPException(status_code=404, detail="目标数据集不存在")
+    try:
         validate_dataset_file_type(
             target_dataset,
             str(inspection["file_type"]),
@@ -2023,21 +2549,105 @@ async def create_run(
             status_code=error.status_code,
             detail=str(error),
         ) from error
-    except Exception as error:
+    sheet_name = str(resolved_plan.sheet_name or "").strip()
+    effective_inspection = inspection
+    if inspection.get("file_type") == "excel":
+        sheets = [
+            item
+            for item in (inspection.get("sheets") or [])
+            if isinstance(item, dict)
+        ]
+        visible_sheets = [
+            item
+            for item in sheets
+            if str(item.get("state") or "visible") == "visible"
+        ]
+        if not sheet_name and len(visible_sheets) == 1:
+            sheet_name = str(visible_sheets[0].get("name") or "")
+        elif not sheet_name and len(visible_sheets) > 1:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "工作簿包含多个工作表，请按 Sheet 分别写入数据集下的表",
+                    "sheets": [item.get("name") for item in visible_sheets],
+                    "endpoint": "/api/runs/excel-sheets",
+                },
+            )
+        selected_sheet = next(
+            (
+                item
+                for item in sheets
+                if str(item.get("name") or "") == sheet_name
+            ),
+            None,
+        )
+        if selected_sheet is None:
+            raise HTTPException(status_code=400, detail="指定的工作表不存在")
+        effective_inspection = {
+            **inspection,
+            "columns": list(selected_sheet.get("columns") or []),
+            "rows": list(selected_sheet.get("rows") or []),
+            "metadata": (
+                selected_sheet.get("metadata")
+                if isinstance(selected_sheet.get("metadata"), dict)
+                else {}
+            ),
+            "sheet_name": sheet_name,
+        }
+    source = db.get(DataSource, source_id) if source_id else None
+    source_object = (
+        filename
+        if source is None
+        or str(source.source_type or "").strip().lower() in {"upload", "local_dir", "local"}
+        else source.name
+    )
+    try:
+        target_table, table_action, table_match_reason = (
+            match_or_create_dataset_table(
+                db,
+                dataset=target_dataset,
+                inspection=effective_inspection,
+                filename=filename,
+                template_code=template_code,
+                source_object=source_object,
+                source_id=source_id,
+                sheet_name=sheet_name,
+                explicit_table_id=table_id or None,
+                ambiguous_policy="error",
+            )
+        )
+    except AmbiguousDatasetTableError as error:
         raise HTTPException(
-            status_code=422,
-            detail=f"文件无法识别：{type(error).__name__}: {error}",
+            status_code=409,
+            detail={
+                "message": str(error),
+                "tables": [
+                    {
+                        "id": item.id,
+                        "display_name": item.display_name,
+                        "table_type": item.table_type,
+                    }
+                    for item in error.candidates
+                ],
+            },
         ) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
     duplicate = find_duplicate_ingestion_run(
         db,
         dataset_id=dataset_id,
         fingerprint=content_fingerprint(content),
+        table_id=target_table.id,
+        template_code=template_code,
         dedupe_fingerprint=dedupe_fingerprint,
     )
     if duplicate is not None:
         return {
             **serialize_run(duplicate),
             "duplicate": True,
+            "table": table_serializable(target_table),
+            "table_action": "skip",
+            "table_match_reason": "同一目标表和处理管线完全重复",
         }
 
     try:
@@ -2046,25 +2656,31 @@ async def create_run(
             filename=filename,
             content=content,
             dataset_id=dataset_id,
+            table_id=target_table.id,
             template_code=template_code,
             source_id=source_id,
             space_id=current_space_id(request),
-            source_object=source.name if source is not None else filename,
+            source_object=source_object,
             resource_key=resource_key,
             member_key=member_key,
             source_context={
                 "kind": "file",
                 "filename": filename,
+                "table_id": target_table.id,
+                "table_name": target_table.display_name,
+                "table_action": table_action,
+                "table_match_reason": table_match_reason,
                 "resource_key": resource_key,
                 "member_key": member_key,
                 "owner_subject": viewer.subject,
                 "owner_is_admin": viewer.is_admin,
                 **resolved_plan.as_dict(),
+                "sheet_name": sheet_name or resolved_plan.sheet_name or "",
                 "parse_plan": resolved_plan.as_dict(),
-                "sheet_title": inspection.get("sheet_title", ""),
-                "preamble_text": inspection.get("preamble_text", []),
+                "sheet_title": effective_inspection.get("sheet_title", ""),
+                "preamble_text": effective_inspection.get("preamble_text", []),
             },
-            inspection_override=inspection,
+            inspection_override=effective_inspection,
             dedupe_fingerprint=dedupe_fingerprint,
         )
     except IngestionValidationError as error:
@@ -2086,7 +2702,12 @@ async def create_run(
         run.finished_at = utc_now()
         db.commit()
         raise HTTPException(status_code=429, detail=str(error)) from error
-    return serialize_run(run)
+    return {
+        **serialize_run(run),
+        "table": table_serializable(target_table),
+        "table_action": table_action,
+        "table_match_reason": table_match_reason,
+    }
 
 
 @app.post("/api/runs/excel-sheets")
@@ -2200,6 +2821,13 @@ async def create_excel_sheet_runs(
         "items": [
             {
                 "dataset": DatasetOut.model_validate(plan.dataset),
+                "table": (
+                    table_serializable(plan.table)
+                    if plan.table is not None
+                    else None
+                ),
+                "table_action": plan.table_action,
+                "table_match_reason": plan.table_match_reason,
                 "run": {
                     **serialize_run(plan.run),
                     "duplicate": plan.duplicate,
@@ -2245,6 +2873,8 @@ def retry_run(
     content = storage.read_bytes(previous.source_path)
     new_run = IngestionRun(
         dataset_id=previous.dataset_id,
+        table_id=previous.table_id,
+        batch_id=previous.batch_id,
         source_id=previous.source_id,
         template_code=previous.template_code,
         status="queued",
@@ -2256,6 +2886,7 @@ def retry_run(
         file_size=previous.file_size,
         fingerprint=content_fingerprint(content),
         dedupe_fingerprint=previous.dedupe_fingerprint or content_fingerprint(content),
+        pipeline_signature=previous.pipeline_signature or previous.template_code,
         incremental_cursor_before=previous.incremental_cursor_before,
         incremental_cursor_after="",
     )
@@ -2311,6 +2942,7 @@ def cancel_run(
                 stage.status = "cancelled"
                 stage.finished_at = utc_now()
                 stage.summary = {"error": "入库任务在开始执行前已取消"}
+    refresh_ingestion_batch_status(db, run.batch_id)
     db.commit()
     db.refresh(run)
     return serialize_run(run)
@@ -2326,37 +2958,80 @@ def dataset_records(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     dataset = db.get(Dataset, dataset_id)
-    if dataset is None:
+    table, tables, error = resolve_dataset_table(
+        db,
+        dataset_id=dataset_id,
+        allow_default=False,
+    )
+    if dataset is None and not tables:
         raise HTTPException(status_code=404, detail="数据集不存在")
-    if dataset.physical_table:
+    if table is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": error,
+                "tables": [
+                    {
+                        "id": item.id,
+                        "display_name": item.display_name,
+                        "table_type": item.table_type,
+                    }
+                    for item in tables
+                ],
+            },
+        )
+    table_filter = (
+        ""
+        if table.is_default or table.legacy_dataset_id
+        else table.id
+    )
+    effective_dataset_id = (
+        dataset.id if dataset is not None else table.dataset_id
+    )
+    if table_uses_physical_storage(db, table):
         total, items = page_dedicated_records(
             db.get_bind(),
-            dataset.physical_table,
+            table.physical_table,
             page=page,
             page_size=page_size,
             query=q or "",
             run_id=run_id or "",
+            table_id=table_filter,
         )
         return {
             "total": total,
             "page": page,
             "page_size": page_size,
+            "dataset_id": dataset_id,
+            "table_id": table.id,
+            "table_name": table.display_name,
             "items": [
                 {
                     **item,
-                    "dataset_id": dataset_id,
-                    "stable_record_id": stable_record_id(
-                        dataset_id,
-                        str(item["fingerprint"]),
-                        str(item.get("record_key") or ""),
+                    "dataset_id": effective_dataset_id,
+                    "table_id": table.id,
+                    "table_name": table.display_name,
+                    "stable_record_id": stable_record_id_for_table(
+                        dataset_id=effective_dataset_id,
+                        table=table,
+                        fingerprint=str(item["fingerprint"]),
+                        record_key=str(item.get("record_key") or ""),
                     ),
                 }
                 for item in items
             ],
         }
-    statement = select(DatasetRecord).where(DatasetRecord.dataset_id == dataset_id)
+    shared_conditions = shared_record_conditions(
+        dataset_id=effective_dataset_id,
+        table=table,
+    )
+    statement = select(DatasetRecord).where(
+        *shared_conditions,
+        DatasetRecord.is_deleted.is_(False),
+    )
     count_statement = select(func.count(DatasetRecord.id)).where(
-        DatasetRecord.dataset_id == dataset_id
+        *shared_conditions,
+        DatasetRecord.is_deleted.is_(False),
     )
     if q:
         like = f"%{q}%"
@@ -2377,6 +3052,9 @@ def dataset_records(
         "total": total,
         "page": page,
         "page_size": page_size,
+        "dataset_id": dataset_id,
+        "table_id": table.id,
+        "table_name": table.display_name,
         "items": [
             DatasetRecordOut.model_validate(item).model_dump(mode="json")
             for item in records
@@ -2392,17 +3070,73 @@ def download_source_asset(run_id: str, db: Session = Depends(get_db)) -> Respons
     if not storage.exists(run.source_path):
         raise HTTPException(status_code=404, detail="原始文件已丢失")
     try:
-        content = storage.read_bytes(run.source_path)
+        chunks = storage.iter_chunks(run.source_path)
+        first_chunk = next(chunks, b"")
     except Exception as error:
         raise HTTPException(status_code=404, detail="原始文件已丢失") from error
-    if not content:
+    if not first_chunk:
         raise HTTPException(status_code=404, detail="原始文件已丢失")
+
+    def stream_asset():
+        yield first_chunk
+        yield from chunks
+
     encoded = quote(run.original_name)
-    return Response(
-        content=content,
+    return StreamingResponse(
+        stream_asset(),
         media_type=run.media_type or "application/octet-stream",
         headers={
             "Content-Disposition": f"attachment; filename*=UTF-8''{encoded}",
+        },
+    )
+
+
+@app.get("/api/runs/{run_id}/cleaning/rejected")
+def download_cleaning_rejected(
+    run_id: str,
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    run = db.get(IngestionRun, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="入库任务不存在")
+    artifact = ""
+    for stage in run.stages:
+        summary = stage.summary if isinstance(stage.summary, dict) else {}
+        value = str(summary.get("rejected_artifact_path") or "").strip()
+        if value:
+            artifact = value
+            break
+    if not artifact:
+        cleaning = (
+            (run.quality_metadata or {}).get("cleaning")
+            if isinstance(run.quality_metadata, dict)
+            else None
+        )
+        if isinstance(cleaning, dict):
+            artifact = str(cleaning.get("rejected_artifact_path") or "").strip()
+    if not artifact or not storage.exists(artifact):
+        raise HTTPException(status_code=404, detail="拒绝行明细不存在")
+    try:
+        chunks = storage.iter_chunks(artifact)
+        first_chunk = next(chunks, b"")
+    except Exception as error:
+        raise HTTPException(status_code=404, detail="拒绝行明细已丢失") from error
+    if not first_chunk:
+        raise HTTPException(status_code=404, detail="拒绝行明细为空")
+
+    def stream_rejected():
+        yield first_chunk
+        yield from chunks
+
+    original = Path(run.original_name or f"{run.id}.csv").stem or run.id
+    filename = f"{original}-cleaning-rejected.jsonl"
+    return StreamingResponse(
+        stream_rejected(),
+        media_type="application/x-ndjson",
+        headers={
+            "Content-Disposition": (
+                f"attachment; filename*=UTF-8''{quote(filename)}"
+            ),
         },
     )
 

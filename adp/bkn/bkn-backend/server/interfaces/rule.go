@@ -166,6 +166,7 @@ type RuleAction struct {
 // subject is derived from the first condition leaf and persisted as an anchor. The first matching
 // branch wins; branches are evaluated in order.
 type RuleBranch struct {
+	TriggerEvent string         `json:"trigger_event,omitempty" mapstructure:"trigger_event"`
 	ObjectTypeID string         `json:"object_type_id" mapstructure:"object_type_id"`
 	Condition    *RuleCondition `json:"condition" mapstructure:"condition"`
 	Action       *RuleAction    `json:"action" mapstructure:"action"`
@@ -334,6 +335,8 @@ const RULE_EXECUTE_TRIGGER_TYPE = "rule"
 // RuleExecuteRequest is the body of a real rule execution. It accepts neither trace nor source
 // options: every matched instance is executed and its outcome is returned in full.
 type RuleExecuteRequest struct {
+	// Only a trusted outbox worker may supply a deleted row.
+	DeletedSnapshot    map[string]any   `json:"-" mapstructure:"-"`
 	Branch             string           `json:"branch,omitempty"`
 	ObjectTypeID       string           `json:"object_type_id,omitempty"`
 	InstanceIdentities []map[string]any `json:"instance_identities"`

@@ -186,6 +186,8 @@ class ReportIngestOptions(BaseModel):
     ] = "rules"
     rule_profile_id: str = Field(default="", max_length=32)
     rule_source: Literal["user", "default"] = "default"
+    rule_mode: Literal["agent", "no_agent", ""] = ""
+    table_type: Literal["shooting_bulletin", "spreadsheet_table", ""] = ""
     rule_version: str = Field(
         default="report-graph-default-rules-v5",
         max_length=160,
@@ -207,6 +209,34 @@ class AdapterRuleDraftRequest(BaseModel):
     rule_profile_id: str = Field(min_length=1, max_length=32)
     adapter: Literal["shooting_bulletin", "annotated_image", "spreadsheet_table"]
     name: str = Field(default="", max_length=120)
+    rule_mode: Literal["agent", "no_agent"] = "agent"
+
+
+class RuleCopyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_mode: Literal["agent", "no_agent"]
+
+
+class SpreadsheetMappingDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(default="通用军事表格映射规则", max_length=120)
+    pattern: Literal[
+        "activity_record",
+        "entity_list",
+        "relation_table",
+        "cross_table",
+    ] = "activity_record"
+    file_types: list[Literal["csv", "xlsx", "xlsm"]] = Field(
+        default_factory=lambda: ["csv", "xlsx", "xlsm"],
+        min_length=1,
+        max_length=3,
+    )
+    sheets: list[str] = Field(default_factory=list, max_length=100)
+    header_row: int = Field(default=1, ge=1, le=10000)
+    headers: list[str] = Field(min_length=1, max_length=500)
+    mapping: dict[str, Any] = Field(default_factory=dict)
 
 
 class ReviewRequest(BaseModel):
@@ -428,6 +458,27 @@ class RebuildRequest(BaseModel):
 
     projection_version: str = Field(min_length=1, max_length=64)
     activate: bool = True
+
+
+class ReportExportCreate(BaseModel):
+    report_ids: list[str] = Field(default_factory=list, max_length=5000)
+    graph_id: str = ""
+    version_mode: str = Field(default="current", pattern=r"^(current|selected|all)$")
+    version_ids: list[str] = Field(default_factory=list, max_length=5000)
+    format: str = Field(
+        default="zip",
+        pattern=r"^(json|jsonl|xlsx|csv_zip|zip)$",
+    )
+    issued_after: str = ""
+    issued_before: str = ""
+    review_status: str = ""
+    entity_types: list[str] = Field(default_factory=list, max_length=200)
+    relation_types: list[str] = Field(default_factory=list, max_length=200)
+    confidence_min: float | None = Field(default=None, ge=0, le=1)
+    include_source: bool = True
+    include_text: bool = True
+    include_evidence: bool = True
+    include_review: bool = False
 
 
 class EvaluationRunRequest(BaseModel):

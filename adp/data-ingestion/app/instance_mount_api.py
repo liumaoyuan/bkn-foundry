@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 import io
 import json
 import mimetypes
@@ -14,6 +15,7 @@ from sqlalchemy import select
 from .auth import CallerIdentity
 from .config import (
     BKN_GATEWAY_URL,
+    VEGA_INTERNAL_URL,
     INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED,
     MEDIA_EVIDENCE_SYNC_ENABLED,
 )
@@ -45,12 +47,14 @@ from .ingestion_service import media_validation_failed
 from .media_evidence_service import (
     MediaEvidenceSyncResult,
     delete_media_evidence,
+    remove_deleted_instance_media,
     media_relation_type_id,
     sync_media_evidence,
 )
 from .models import DataAsset, Dataset, IngestionRun, InstanceMount, utc_now
 from .schemas import (
     InstanceDeleteOut,
+    InstanceCleanupRequest,
     InstanceDeleteRequest,
     InstanceMountCreate,
     InstanceMountBatchCreate,
@@ -231,6 +235,7 @@ def mount_instance(
             dataset,
             record_id=payload.record_id,
             stable_record_id_value=payload.stable_record_id,
+            table_id=payload.table_id,
         )
         if source is None:
             raise HTTPException(
@@ -277,6 +282,8 @@ def mount_instance(
             update={
                 "source_space_name": space.name,
                 "dataset_name": dataset.name,
+                "table_id": source.table_id,
+                "table_name": source.table_name,
                 "record_id": source.record_id,
                 "stable_record_id": source.stable_record_id,
                 "content_fingerprint": source.content_fingerprint,
@@ -321,6 +328,7 @@ def mount_instance(
 def mounts_by_record(
     source_space_id: str = Query(min_length=1),
     dataset_id: str = Query(min_length=1),
+    table_id: str = "",
     record_id: str = "",
     stable_record_id: str = "",
     include_unhealthy: bool = False,
@@ -333,6 +341,7 @@ def mounts_by_record(
             db,
             source_space_id=source_space_id,
             dataset_id=dataset_id,
+            table_id=table_id,
             record_id=record_id,
             stable_record_id=stable_record_id,
             include_unhealthy=include_unhealthy,
@@ -345,6 +354,7 @@ def mounts_by_record(
 def page_mounts_by_record(
     source_space_id: str = Query(min_length=1),
     dataset_id: str = Query(min_length=1),
+    table_id: str = "",
     record_id: str = Query(min_length=1),
     stable_record_id: str = "",
     include_unhealthy: bool = False,
@@ -357,6 +367,7 @@ def page_mounts_by_record(
             db,
             source_space_id=source_space_id,
             dataset_id=dataset_id,
+            table_id=table_id,
             record_id=record_id,
             stable_record_id=stable_record_id,
             include_unhealthy=include_unhealthy,
@@ -559,6 +570,7 @@ def reconcile_mounts(
                             dataset,
                             record_id=source_link.record_id,
                             stable_record_id_value=source_link.stable_record_id,
+                            table_id=source_link.table_id,
                         )
                         if dataset is not None
                         else None
@@ -593,6 +605,8 @@ def reconcile_mounts(
                         "data_space_name", source_link.source_space_name
                     ),
                     "dataset_name": dataset.name,
+                    "table_id": source.table_id,
+                    "table_name": source.table_name,
                     "run_id": source.run_id,
                     "source_kind": source.data_type,
                     "source_title": _source_title(source, dataset),
@@ -703,6 +717,51 @@ def reconcile_mounts(
         db.close()
         for space_db in space_sessions.values():
             space_db.close()
+
+
+@router.post("/instances/cleanup", include_in_schema=False)
+def cleanup_deleted_instance(payload: InstanceCleanupRequest, request: Request) -> dict[str, int]:
+    """Consume a confirmed BKN deletion, never delete the business instance again."""
+    if not getattr(request.state, "internal_service_call", False):
+        raise HTTPException(status_code=403, detail="Internal service only")
+    actor = request.headers.get("x-data-ingestion-actor-subject", "").strip()
+    account_type = request.headers.get("x-data-ingestion-actor-type", "").strip()
+    if not actor or not account_type:
+        raise HTTPException(status_code=400, detail="Missing original actor")
+    try:
+        identity = instance_identity_uk(payload.target_instance_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # A retry must not remove a new mount created after the primary key was reused.
+    cutoff = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=payload.deleted_at_ms)
+    removed = 0
+    with SessionLocal() as db, httpx.Client(
+        base_url=VEGA_INTERNAL_URL,
+        headers={"x-account-id": actor, "x-account-type": account_type},
+        timeout=httpx.Timeout(10, connect=3),
+        follow_redirects=False,
+    ) as client:
+        mounts = db.scalars(
+            select(InstanceMount).where(
+                InstanceMount.target_kn_id == payload.target_kn_id,
+                InstanceMount.target_object_type_id == payload.target_object_type_id,
+                InstanceMount.target_scope == "instance",
+                InstanceMount.target_instance_uk == identity,
+                InstanceMount.status != "removed",
+                InstanceMount.updated_at <= cutoff,
+            ).with_for_update()
+        ).all()
+        for mount in mounts:
+            try:
+                remove_deleted_instance_media(mount, client)
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail="Media cleanup failed") from exc
+            mount.status = "removed"
+            mount.verified_by = actor
+            mount.updated_at = utc_now()
+            removed += 1
+        db.commit()
+    return {"mounts_removed": removed}
 
 
 @router.post("/instances/delete", response_model=InstanceDeleteOut)
@@ -896,6 +955,7 @@ def mount_instances_batch(
                     dataset,
                     record_id=item.record_id,
                     stable_record_id_value=item.stable_record_id,
+                    table_id=item.table_id,
                 )
                 if source is None:
                     results[index].error = "数据记录不存在、已失效或不属于该数据集"
@@ -909,6 +969,8 @@ def mount_instances_batch(
                     update={
                         "source_space_name": space.name,
                         "dataset_name": dataset.name,
+                        "table_id": source.table_id,
+                        "table_name": source.table_name,
                         "record_id": source.record_id,
                         "stable_record_id": source.stable_record_id,
                         "content_fingerprint": source.content_fingerprint,

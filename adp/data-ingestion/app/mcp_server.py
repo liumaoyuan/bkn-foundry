@@ -167,6 +167,16 @@ def list_datasets(query: str = "") -> list[dict[str, Any]]:
 
 
 @mcp.tool()
+def list_tables(dataset_id: str) -> list[dict[str, Any]]:
+    """列出指定数据集下的表；多表数据集应先用本工具确认 table_id。"""
+    return _request(
+        "GET",
+        f"/api/datasets/{dataset_id}/tables",
+        timeout=20,
+    )
+
+
+@mcp.tool()
 def find_dataset_by_name(dataset_ref: str) -> dict[str, Any]:
     """按数据集 ID、精确名称或规范化名称查找，不会自动选择多个候选。"""
     return _request(
@@ -228,14 +238,51 @@ def create_dataset(
 @mcp.tool()
 def get_dataset_schema(
     dataset_id: str,
+    table_id: str = "",
     sample_size: int = 100,
 ) -> dict[str, Any]:
     """读取指定数据集抽样推断出的字段结构，供下游功能对接。"""
+    if table_id:
+        return _request(
+            "GET",
+            f"/api/datasets/{dataset_id}/tables/{table_id}/schema",
+            params={"sample_size": max(1, min(500, sample_size))},
+            timeout=30,
+        )
+    tables = list_tables(dataset_id)
+    if len(tables) == 1:
+        return _request(
+            "GET",
+            f"/api/datasets/{dataset_id}/tables/{tables[0]['id']}/schema",
+            params={"sample_size": max(1, min(500, sample_size))},
+            timeout=30,
+        )
+    if len(tables) > 1:
+        return {
+            "dataset_id": dataset_id,
+            "requires_table_selection": True,
+            "message": "当前数据集包含多张表，请选择 table_id 后重试",
+            "tables": tables,
+        }
     return _request(
         "GET",
         f"/api/datasets/{dataset_id}/schema",
         params={"sample_size": max(1, min(500, sample_size))},
         timeout=30,
+    )
+
+
+@mcp.tool()
+def get_table_schema(
+    dataset_id: str,
+    table_id: str,
+    sample_size: int = 100,
+) -> dict[str, Any]:
+    """读取指定表的字段结构。"""
+    return get_dataset_schema(
+        dataset_id,
+        table_id=table_id,
+        sample_size=sample_size,
     )
 
 
@@ -368,6 +415,7 @@ def cancel_batch(plan_id: str) -> dict[str, Any]:
 def ingest_local_file(
     file_path: str,
     dataset_id: str,
+    table_id: str = "",
     template_code: str = "auto",
     source_id: str | None = None,
     resource_key: str = "",
@@ -391,6 +439,8 @@ def ingest_local_file(
     }
     if source_id:
         data["source_id"] = source_id
+    if table_id:
+        data["table_id"] = table_id
     if resource_key:
         data["resource_key"] = resource_key
     if member_key:
@@ -431,6 +481,7 @@ def ingest_text(
     content: str,
     filename: str,
     dataset_id: str,
+    table_id: str = "",
     template_code: str = "auto",
     wait: bool = False,
 ) -> dict[str, Any]:
@@ -447,6 +498,12 @@ def ingest_text(
     resolved_template = (
         inspection["recommended_pipeline"] if template_code == "auto" else template_code
     )
+    data = {
+        "dataset_id": dataset_id,
+        "template_code": resolved_template,
+    }
+    if table_id:
+        data["table_id"] = table_id
     run = _request(
         "POST",
         "/api/runs",
@@ -457,10 +514,7 @@ def ingest_text(
                 inspection["media_type"] or "text/plain",
             )
         },
-        data={
-            "dataset_id": dataset_id,
-            "template_code": resolved_template,
-        },
+        data=data,
         timeout=300,
     )
     if not wait:
@@ -477,11 +531,42 @@ def get_ingestion_run(run_id: str) -> dict[str, Any]:
 @mcp.tool()
 def query_dataset_records(
     dataset_id: str,
+    table_id: str = "",
     page: int = 1,
     page_size: int = 20,
     query: str = "",
 ) -> dict[str, Any]:
     """分页读取指定数据集的规范记录，可搜索 JSON 内容。"""
+    if table_id:
+        return _request(
+            "GET",
+            f"/api/datasets/{dataset_id}/tables/{table_id}/records",
+            params={
+                "page": max(1, page),
+                "page_size": max(1, min(200, page_size)),
+                "q": query or None,
+            },
+            timeout=30,
+        )
+    tables = list_tables(dataset_id)
+    if len(tables) > 1:
+        return {
+            "dataset_id": dataset_id,
+            "requires_table_selection": True,
+            "message": "当前数据集包含多张表，请传 table_id 后查询",
+            "tables": tables,
+        }
+    if len(tables) == 1:
+        return _request(
+            "GET",
+            f"/api/datasets/{dataset_id}/tables/{tables[0]['id']}/records",
+            params={
+                "page": max(1, page),
+                "page_size": max(1, min(200, page_size)),
+                "q": query or None,
+            },
+            timeout=30,
+        )
     return _request(
         "GET",
         f"/api/datasets/{dataset_id}/records",
@@ -924,8 +1009,13 @@ def report_graph_capabilities() -> dict[str, Any]:
 
 @mcp.tool()
 def report_graph_rules() -> dict[str, Any]:
-    """读取平台默认方案和用户规则版本，供本次抽取明确选择。"""
-    return _request("GET", "/api/report-graph/rules", timeout=20)
+    """读取 Agent 模式的默认方案和 Agent 用户规则版本，供本次抽取明确选择。"""
+    return _request(
+        "GET",
+        "/api/report-graph/rules",
+        params={"mode": "agent"},
+        timeout=20,
+    )
 
 
 @mcp.tool()
@@ -933,10 +1023,18 @@ def upload_report_rule_file(
     file_path: str,
     name: str = "",
 ) -> dict[str, Any]:
-    """保存用户规则文件；上传不会自动应用，抽取时需显式传 rule_profile_id。"""
+    """保存 Agent 模式用户规则；上传不会自动应用，抽取时需显式传 rule_profile_id。"""
     path = _allowed_path(file_path)
-    if path.suffix.lower() not in {".txt", ".md", ".docx", ".pdf"}:
-        raise ValueError("抽取规则只接受 TXT、MD、DOCX 或 PDF")
+    if path.suffix.lower() not in {
+        ".txt",
+        ".md",
+        ".docx",
+        ".pdf",
+        ".yaml",
+        ".yml",
+        ".json",
+    }:
+        raise ValueError("Agent 抽取规则只接受 TXT、MD、DOCX、PDF、YAML 或 JSON")
     return _request(
         "POST",
         "/api/report-graph/rules",
@@ -949,6 +1047,7 @@ def upload_report_rule_file(
         },
         data={
             "name": name,
+            "rule_mode": "agent",
         },
         timeout=120,
     )
@@ -1005,12 +1104,15 @@ def ingest_report_file(
     model_id: str = "",
     model_name: str = "",
     rule_profile_id: str = "",
+    table_type: str = "",
     wait: bool = False,
 ) -> dict[str, Any]:
     """
     把允许目录中的普通报文、射击公告 CSV/Excel/ZIP 或带标注图片提交到
     report_graph_standard。
     目标图谱库由用户在页面确认，并通过当前 Agent 会话内部传递。
+    表格文件（CSV/XLSX/XLSM 或表格 ZIP）必须传用户明确选择的 table_type：
+    shooting_bulletin 或 spreadsheet_table；不得自动判断，也不得缺省走射击公告。
     extraction_mode=auto 时使用本次明确选择的规则；未选择时使用平台默认规则和平台默认 LLM，
     未指定用户规则时，模型不可用或失败可回退到内置规则；
     指定用户规则时不得回退，必须返回失败；extraction_mode=model 时强制使用模型。
@@ -1064,6 +1166,7 @@ def ingest_report_file(
             "model_id": model_id,
             "model_name": model_name,
             "rule_profile_id": rule_profile_id,
+            "table_type": table_type,
             "wait": str(wait).lower(),
         },
         timeout=900 if wait else 120,

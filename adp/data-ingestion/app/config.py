@@ -156,6 +156,9 @@ HYDRA_ADMIN_URL = os.getenv(
     "http://bkn-safe-hydra-admin:4445",
 ).rstrip("/")
 BKN_SAFE_URL = os.getenv("BKN_SAFE_URL", "http://bkn-safe:3000").rstrip("/")
+VEGA_INTERNAL_URL = os.getenv(
+    "VEGA_INTERNAL_URL", "http://vega-backend-svc:13014"
+).rstrip("/")
 BKN_GATEWAY_URL = os.getenv("BKN_GATEWAY_URL", "http://gateway").rstrip("/")
 AUTHZ_RESOURCE_TYPE = os.getenv("DATA_INGESTION_AUTHZ_RESOURCE_TYPE", "data_ingestion")
 AUTHZ_RESOURCE_ID = os.getenv("DATA_INGESTION_AUTHZ_RESOURCE_ID", "platform")
@@ -226,6 +229,54 @@ INGESTION_PIPELINE_WORKERS = max(
     1,
     min(16, int(os.getenv("INGESTION_PIPELINE_WORKERS", "6"))),
 )
+INGESTION_TOTAL_CONCURRENCY = max(
+    1,
+    min(32, int(os.getenv("INGESTION_TOTAL_CONCURRENCY", "10"))),
+)
+DATABASE_SOURCE_CONCURRENCY = max(
+    1,
+    min(8, int(os.getenv("DATABASE_SOURCE_CONCURRENCY", "3"))),
+)
+FILESYSTEM_SOURCE_CONCURRENCY = max(
+    1,
+    min(16, int(os.getenv("FILESYSTEM_SOURCE_CONCURRENCY", "6"))),
+)
+API_SOURCE_CONCURRENCY = max(
+    1,
+    min(16, int(os.getenv("API_SOURCE_CONCURRENCY", "4"))),
+)
+DATA_INGESTION_DB_POOL_SIZE = max(
+    1,
+    min(32, int(os.getenv("DATA_INGESTION_DB_POOL_SIZE", "8"))),
+)
+DATA_INGESTION_DB_MAX_OVERFLOW = max(
+    0,
+    min(32, int(os.getenv("DATA_INGESTION_DB_MAX_OVERFLOW", "8"))),
+)
+DATA_INGESTION_DB_TOTAL_CONNECTION_BUDGET = max(
+    2,
+    int(os.getenv("DATA_INGESTION_DB_TOTAL_CONNECTION_BUDGET", "64")),
+)
+DATA_INGESTION_DB_POOL_TIMEOUT_SECONDS = max(
+    1,
+    int(os.getenv("DATA_INGESTION_DB_POOL_TIMEOUT_SECONDS", "30")),
+)
+DATA_INGESTION_DB_POOL_RECYCLE_SECONDS = max(
+    60,
+    int(os.getenv("DATA_INGESTION_DB_POOL_RECYCLE_SECONDS", "1800")),
+)
+DATABASE_SOURCE_BATCH_SIZE = max(
+    100,
+    min(20000, int(os.getenv("DATABASE_SOURCE_BATCH_SIZE", "1000"))),
+)
+DATABASE_SOURCE_MAX_ROWS = max(
+    1,
+    int(os.getenv("DATABASE_SOURCE_MAX_ROWS", "500000")),
+)
+DATABASE_SOURCE_QUERY_TIMEOUT_SECONDS = max(
+    5,
+    int(os.getenv("DATABASE_SOURCE_QUERY_TIMEOUT_SECONDS", "300")),
+)
 REPORT_EXTRACTION_TASK_WORKERS = max(
     1,
     min(16, int(os.getenv("REPORT_EXTRACTION_TASK_WORKERS", "6"))),
@@ -280,7 +331,7 @@ DB_PRESSURE_THREADS_RUNNING = max(
 )
 DB_PRESSURE_CONNECTIONS = max(
     1,
-    int(os.getenv("DB_PRESSURE_CONNECTIONS", "100")),
+    int(os.getenv("DB_PRESSURE_CONNECTIONS", "140")),
 )
 BACKPRESSURE_SECONDS = max(
     1,

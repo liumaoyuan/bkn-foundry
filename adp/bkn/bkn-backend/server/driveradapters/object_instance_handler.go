@@ -10,9 +10,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
-	"strings"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/hydra"
@@ -49,31 +49,18 @@ func (r *restHandler) UpdateObjectInstanceProperties(c *gin.Context, visitor hyd
 
 	knID := c.Param("kn_id")
 	otID := c.Param("ot_id")
-	branch := c.DefaultQuery("branch", interfaces.MAIN_BRANCH)
-
-	raw, readErr := c.GetRawData()
-	if readErr != nil || len(raw) == 0 {
-		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ObjectType_InvalidParameter).
-			WithErrorDetails(commonValidationDetail(ctx, "RequestBindingFailed", nil))
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
 
 	var request interfaces.ObjectInstancePropertyUpdateRequest
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	if err := decoder.Decode(&request); err != nil {
+	if !decodeObjectInstanceBody(ctx, c, &request) {
 		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ObjectType_InvalidParameter).
 			WithErrorDetails(commonValidationDetail(ctx, "RequestBindingFailed", nil))
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
 		return
 	}
-	if strings.TrimSpace(request.Branch) == "" {
-		request.Branch = branch
-	}
-	branch = request.Branch
+
+	branch := instanceBranch(c, request.Branch)
+	request.Branch = branch
 
 	span.SetAttributes(
 		attr.Key("kn_id").String(knID),
@@ -81,29 +68,17 @@ func (r *restHandler) UpdateObjectInstanceProperties(c *gin.Context, visitor hyd
 		attr.Key("branch").String(branch),
 	)
 
-	_, exist, err := r.kns.CheckKNExistByID(ctx, knID, branch)
-	if err != nil {
-		httpErr := err.(*rest.HTTPError)
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-	if !exist {
-		httpErr := rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_KnowledgeNetwork_NotFound)
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
+	if !checkKNExists(ctx, c, span, r.kns, knID, branch) {
 		return
 	}
 
 	result, err := r.ots.UpdateObjectInstanceProperties(ctx, knID, branch, otID, &request)
 	if err != nil {
-		httpErr := err.(*rest.HTTPError)
+		httpErr := instanceHTTPError(ctx, err)
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
 		return
 	}
-	r.enqueueInstanceTrigger(ctx, knID, branch, otID,
-		interfaces.RULE_TRIGGER_EVENT_UPDATE, result.PrimaryKeyValues)
 
 	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
 	logger.Debug("Handler UpdateObjectInstanceProperties Success")
@@ -131,7 +106,6 @@ func (r *restHandler) CreateObjectInstance(c *gin.Context, visitor hydra.Visitor
 
 	knID := c.Param("kn_id")
 	otID := c.Param("ot_id")
-	branch := c.DefaultQuery("branch", interfaces.MAIN_BRANCH)
 
 	var request interfaces.ObjectInstanceCreateRequest
 	if !decodeObjectInstanceBody(ctx, c, &request) {
@@ -141,10 +115,8 @@ func (r *restHandler) CreateObjectInstance(c *gin.Context, visitor hydra.Visitor
 		rest.ReplyError(c, httpErr)
 		return
 	}
-	if strings.TrimSpace(request.Branch) == "" {
-		request.Branch = branch
-	}
-	branch = request.Branch
+	branch := instanceBranch(c, request.Branch)
+	request.Branch = branch
 
 	span.SetAttributes(
 		attr.Key("kn_id").String(knID),
@@ -158,13 +130,11 @@ func (r *restHandler) CreateObjectInstance(c *gin.Context, visitor hydra.Visitor
 
 	result, err := r.ots.CreateObjectInstance(ctx, knID, branch, otID, &request)
 	if err != nil {
-		httpErr := err.(*rest.HTTPError)
+		httpErr := instanceHTTPError(ctx, err)
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
 		return
 	}
-	r.enqueueInstanceTrigger(ctx, knID, branch, otID,
-		interfaces.RULE_TRIGGER_EVENT_CREATE, result.PrimaryKeyValues)
 
 	oteltrace.AddHttpAttrs4Ok(span, http.StatusCreated)
 	logger.Debug("Handler CreateObjectInstance Success")
@@ -192,7 +162,6 @@ func (r *restHandler) DeleteObjectInstance(c *gin.Context, visitor hydra.Visitor
 
 	knID := c.Param("kn_id")
 	otID := c.Param("ot_id")
-	branch := c.DefaultQuery("branch", interfaces.MAIN_BRANCH)
 
 	var request interfaces.ObjectInstanceDeleteRequest
 	if !decodeObjectInstanceBody(ctx, c, &request) {
@@ -202,10 +171,8 @@ func (r *restHandler) DeleteObjectInstance(c *gin.Context, visitor hydra.Visitor
 		rest.ReplyError(c, httpErr)
 		return
 	}
-	if strings.TrimSpace(request.Branch) == "" {
-		request.Branch = branch
-	}
-	branch = request.Branch
+	branch := instanceBranch(c, request.Branch)
+	request.Branch = branch
 
 	span.SetAttributes(
 		attr.Key("kn_id").String(knID),
@@ -219,7 +186,7 @@ func (r *restHandler) DeleteObjectInstance(c *gin.Context, visitor hydra.Visitor
 
 	result, err := r.ots.DeleteObjectInstance(ctx, knID, branch, otID, &request)
 	if err != nil {
-		httpErr := err.(*rest.HTTPError)
+		httpErr := instanceHTTPError(ctx, err)
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
 		return
@@ -228,22 +195,6 @@ func (r *restHandler) DeleteObjectInstance(c *gin.Context, visitor hydra.Visitor
 	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
 	logger.Debug("Handler DeleteObjectInstance Success")
 	rest.ReplyOK(c, http.StatusOK, result)
-}
-
-// enqueueInstanceTrigger records one instance write in the rule trigger outbox. Rule evaluation is
-// asynchronous and must never fail or delay the write itself, so a failure is only logged.
-func (r *restHandler) enqueueInstanceTrigger(ctx context.Context, knID string, branch string,
-	otID string, event string, identity map[string]any) {
-	if r.ruleTriggers == nil || len(identity) == 0 {
-		return
-	}
-	// The write already succeeded; a client disconnect must not drop the trigger.
-	enqueueCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if err := r.ruleTriggers.EnqueueInstanceTrigger(enqueueCtx, knID, branch, otID, event, identity); err != nil {
-		logger.Warnf("Failed to enqueue rule trigger %s for object type %s in kn %s: %v",
-			event, otID, knID, err)
-	}
 }
 
 // decodeObjectInstanceBody decodes an instance write body with json.Number so large
@@ -256,7 +207,8 @@ func decodeObjectInstanceBody(ctx context.Context, c *gin.Context, request any) 
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
-	return decoder.Decode(request) == nil
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(request) == nil && decoder.Decode(new(any)) == io.EOF
 }
 
 // checkKNExists replies with 404 when the knowledge network does not exist and reports
@@ -265,7 +217,7 @@ func checkKNExists(ctx context.Context, c *gin.Context, span trace.Span,
 	kns interfaces.KNService, knID string, branch string) bool {
 	_, exist, err := kns.CheckKNExistByID(ctx, knID, branch)
 	if err != nil {
-		httpErr := err.(*rest.HTTPError)
+		httpErr := instanceHTTPError(ctx, err)
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
 		return false
@@ -277,4 +229,12 @@ func checkKNExists(ctx context.Context, c *gin.Context, span trace.Span,
 		return false
 	}
 	return true
+}
+
+func instanceHTTPError(ctx context.Context, err error) *rest.HTTPError {
+	var httpErr *rest.HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr
+	}
+	return rest.NewHTTPError(ctx, http.StatusInternalServerError, berrors.BknBackend_ObjectType_InternalError)
 }

@@ -5,6 +5,7 @@ import io
 import json
 import logging
 import shutil
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -22,16 +23,27 @@ from .document_extraction import extract_document_content
 from .errors import IngestionCancelled
 from .file_inspector import (
     READ_ONLY_EXCEL_THRESHOLD_BYTES,
+    decode_text,
     inspect_file,
     read_csv_rows,
 )
-from .ingestion_service import activate_dataset_version
+from .ingestion_service import (
+    activate_dataset_version,
+    refresh_ingestion_batch_status,
+)
+from .cleaning import (
+    clean_extracted_text,
+    clean_records,
+    resolve_cleaning_rules,
+)
 from .tabular_plan import SheetParsePlan, parse_tabular_rows
 from .database import load_pipeline_template
 from .models import (
     DataAsset,
     Dataset,
     DatasetRecord,
+    DatasetRecordRevision,
+    DatasetTable,
     IngestionRun,
     PipelineTemplate,
     StageRun,
@@ -45,6 +57,16 @@ from .record_storage import (
     prepare_dataset_storage,
     scope_record_key,
     upsert_dedicated_records,
+)
+from .dataset_table_service import (
+    ensure_default_dataset_table,
+    table_uses_physical_storage,
+)
+from .structured_ingestion import parse_structured_file
+from .table_record_service import (
+    create_version_snapshot,
+    delete_stale_source_records,
+    write_table_records,
 )
 from .seed import TEMPLATES
 from .storage import storage
@@ -177,6 +199,10 @@ def record_source_locator(
             locator["sheet_name"] = payload["__sheet_name"]
         if payload.get("__sheet_index") is not None:
             locator["sheet_index"] = payload["__sheet_index"]
+        if payload.get("page_number") is not None:
+            locator["page_number"] = payload["page_number"]
+        if payload.get("page_count") is not None:
+            locator["page_count"] = payload["page_count"]
         return locator
     return {"kind": "record", "row_number": index + 1}
 
@@ -189,6 +215,45 @@ def _bounded_json(value: Any, limit: int = 12000) -> str:
     if len(rendered) <= limit:
         return rendered
     return rendered[:limit] + "..."
+
+
+def _save_raw_rows_snapshot(
+    rows: list[dict[str, Any]],
+    *,
+    run_id: str,
+    space_id: str,
+) -> tuple[str, str]:
+    """Write database/API raw rows incrementally instead of one giant string."""
+    with tempfile.SpooledTemporaryFile(
+        max_size=8 * 1024 * 1024,
+        mode="w+b",
+    ) as staged:
+        digest = hashlib.sha256()
+        writer = io.TextIOWrapper(staged, encoding="utf-8", newline="")
+        for index, row in enumerate(rows):
+            if index:
+                writer.write("\n")
+            encoded = json.dumps(
+                row,
+                ensure_ascii=False,
+                default=str,
+                separators=(",", ":"),
+            )
+            writer.write(encoded)
+            if index:
+                digest.update(b"\n")
+            digest.update(encoded.encode("utf-8"))
+        writer.flush()
+        writer.detach()
+        staged.seek(0)
+        path = storage.save_stream(
+            "raw-snapshots",
+            run_id,
+            "raw.jsonl",
+            staged,
+            space_id=space_id,
+        )
+    return path, digest.hexdigest()
 
 
 def _excel_with_selected_sheets(
@@ -251,22 +316,42 @@ def set_stage(
     status: str,
     input_count: int | None = None,
     output_count: int | None = None,
+    changed_count: int | None = None,
+    warning_count: int | None = None,
+    rejected_count: int | None = None,
+    rule_version: str | None = None,
     summary: dict[str, Any] | None = None,
     logs: list[str] | None = None,
+    error_message: str | None = None,
+    commit: bool = True,
 ) -> None:
     now = utc_now()
     stage.status = status
     if status == "running":
         stage.started_at = stage.started_at or now
+    elif status in {"success", "warning", "failed", "skipped", "cancelled"}:
+        stage.started_at = stage.started_at or now
     if input_count is not None:
         stage.input_count = input_count
     if output_count is not None:
         stage.output_count = output_count
+    if changed_count is not None:
+        stage.changed_count = changed_count
+    if warning_count is not None:
+        stage.warning_count = warning_count
+    if rejected_count is not None:
+        stage.rejected_count = rejected_count
+    if rule_version is not None:
+        stage.rule_version = rule_version
+    if error_message is not None:
+        stage.error_message = error_message
+    elif status == "failed" and isinstance(summary, dict):
+        stage.error_message = str(summary.get("error") or "")
     if summary is not None:
         stage.summary = summary
     if logs is not None:
         stage.logs = logs
-    if status in {"success", "failed", "skipped", "cancelled"}:
+    if status in {"success", "warning", "failed", "skipped", "cancelled"}:
         stage.finished_at = now
         if stage.started_at:
             stage.duration_ms = max(
@@ -286,7 +371,8 @@ def set_stage(
                 status,
                 stage.duration_ms,
             )
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def parse_plan_map(
@@ -421,6 +507,27 @@ def extract_rows(
         workbook.close()
         return rows, metadata, ""
 
+    if file_type == "structured":
+        rows, metadata = parse_structured_file(
+            str(source_context.get("filename") or ""),
+            content,
+            source_context=source_context,
+            cancel_check=cancel_check,
+        )
+        return rows, metadata, ""
+
+    if file_type == "txt":
+        text = decode_text(content)
+        return (
+            [],
+            {
+                "character_count": len(text),
+                "line_count": len(text.splitlines()),
+                "excerpt": text[:1200],
+            },
+            text,
+        )
+
     if file_type in {"pdf", "document"}:
         extracted = extract_document_content(
             file_type,
@@ -466,7 +573,7 @@ def _run_configured_pipeline(
     input_path.write_bytes(content)
     dataset = db.get(Dataset, run.dataset_id)
     before_count = (
-        count_dedicated_records(db.get_bind(), dataset.physical_table)
+        count_dedicated_records(db.connection(), dataset.physical_table)
         if dataset is not None and dataset.physical_table
         else (
             db.scalar(
@@ -548,7 +655,7 @@ def _run_configured_pipeline(
     db.expire_all()
     dataset = db.get(Dataset, run.dataset_id)
     after_count = (
-        count_dedicated_records(db.get_bind(), dataset.physical_table)
+        count_dedicated_records(db.connection(), dataset.physical_table)
         if dataset is not None and dataset.physical_table
         else (
             db.scalar(
@@ -672,6 +779,577 @@ def _media_derivatives(
     return result
 
 
+def _persist_table_payloads(
+    db,
+    *,
+    run: IngestionRun,
+    dataset: Dataset | None,
+    target_table: DatasetTable | None,
+    payload_batches,
+    source_context: dict[str, Any],
+    stages: dict[str, StageRun],
+    upsert_keys: list[str],
+    space_id: str,
+) -> tuple[int, int, int, list[dict[str, Any]], set[str]]:
+    """Persist prepared records with table-level dedupe, revisions, and progress."""
+    from .task_executors import db_write_slot
+    from .table_record_service import write_table_records
+
+    if target_table is None:
+        raise ValueError("目标表不存在，无法写入")
+    fingerprint_scope = str(source_context.get("dedupe_scope") or "")
+    dedupe_stage = stages.get("dedupe")
+    persist_stage = stages.get("persist")
+    if dedupe_stage:
+        set_stage(
+            db,
+            dedupe_stage,
+            status="running",
+            input_count=0,
+            summary={"phase": "deduplicating"},
+        )
+    if persist_stage:
+        set_stage(
+            db,
+            persist_stage,
+            status="running",
+            input_count=0,
+            summary={"phase": "writing", "processed": 0},
+        )
+    inserted = 0
+    updated = 0
+    duplicates = 0
+    processed = 0
+    outcomes: list[dict[str, Any]] = []
+    snapshot_fingerprints: set[str] = set()
+    physical_storage = table_uses_physical_storage(db, target_table)
+
+    for start_index, payloads in payload_batches:
+        _raise_if_cancelled(db, run)
+        if upsert_keys:
+            for item in payloads:
+                record_key = business_record_key(
+                    upsert_keys,
+                    item["payload"],
+                )
+                if not record_key:
+                    raise ValueError(
+                        "配置的业务主键字段在数据中不存在或为空："
+                        + ", ".join(upsert_keys)
+                    )
+                if fingerprint_scope:
+                    record_key = scope_record_key(
+                        record_key,
+                        fingerprint_scope,
+                    )
+                item["record_key"] = record_key
+
+        now = utc_now()
+        records: list[dict[str, Any]] = []
+        for offset, item in enumerate(payloads):
+            absolute_index = start_index + offset
+            record_id = f"{run.id[:20]}{absolute_index:012x}"[:32]
+            source_locator = record_source_locator(
+                run,
+                dataset,
+                item["payload"],
+                absolute_index,
+            )
+            raw_locator = {
+                "raw_artifact_path": (
+                    run.raw_snapshot_path
+                    or run.source_path
+                    or ""
+                ),
+                "raw_row_index": absolute_index,
+                "raw_row_number": absolute_index + 1,
+                "raw_payload": item.get("raw_payload", item["payload"]),
+            }
+            records.append(
+                {
+                    "id": record_id,
+                    "run_id": run.id,
+                    "fingerprint": item["fingerprint"],
+                    "record_key": item.get("record_key", ""),
+                    "data_type": item["data_type"],
+                    "asset_path": (
+                        run.source_path
+                        if item["data_type"]
+                        in {"document", "image", "video", "ocr_page"}
+                        else ""
+                    ),
+                    "source_id": run.source_id,
+                    "source_object": (
+                        run.source_object or run.original_name
+                    ),
+                    "source_locator": source_locator,
+                    "raw_locator": raw_locator,
+                    "row_index": absolute_index,
+                    "payload": item["payload"],
+                    "created_at": now,
+                }
+            )
+
+        batch_inserted = 0
+        batch_updated = 0
+        batch_duplicates = 0
+        if physical_storage:
+            with db_write_slot():
+                result = write_table_records(
+                    db,
+                    table=target_table,
+                    run=run,
+                    records=records,
+                    upsert_keys=upsert_keys,
+                )
+            batch_inserted = result.inserted
+            batch_updated = result.updated
+            batch_duplicates = result.duplicates
+            outcomes.extend(result.outcomes)
+        else:
+            with db_write_slot():
+                (
+                    batch_inserted,
+                    batch_updated,
+                    batch_duplicates,
+                ) = persist_shared_records(
+                    db,
+                    run.dataset_id,
+                    [
+                        {
+                            **record,
+                            "table_id": target_table.id,
+                        }
+                        for record in records
+                    ],
+                    table_id=target_table.id,
+                )
+            for index, record in enumerate(records):
+                if index < batch_inserted:
+                    result_name = "inserted"
+                elif index < batch_inserted + batch_updated:
+                    result_name = "updated"
+                else:
+                    result_name = "duplicate"
+                outcomes.append(
+                    {
+                        "fingerprint": record["fingerprint"],
+                        "record_key": record["record_key"],
+                        "record_id": record["id"],
+                        "dedupe_result": result_name,
+                        "after_payload": record["payload"],
+                    }
+                )
+
+        inserted += batch_inserted
+        updated += batch_updated
+        duplicates += batch_duplicates
+        processed += len(payloads)
+        snapshot_fingerprints.update(
+            str(item["fingerprint"]) for item in payloads
+        )
+        run.inserted_count = inserted
+        run.updated_count = updated
+        run.duplicate_count = duplicates
+        run.fetched_count = processed
+        stage_summary = {
+            "phase": "writing",
+            "total": processed,
+            "processed": processed,
+            "batch_size": INGESTION_INSERT_BATCH_SIZE,
+            "inserted": inserted,
+            "updated": updated,
+            "duplicates": duplicates,
+        }
+        if dedupe_stage:
+            with db_write_slot():
+                set_stage(
+                    db,
+                    dedupe_stage,
+                    status="running",
+                    input_count=processed,
+                    output_count=inserted + updated,
+                    changed_count=inserted + updated,
+                    summary=stage_summary,
+                    logs=[
+                        f"已识别新增 {inserted}、更新 {updated}、重复 {duplicates} 条。"
+                    ],
+                )
+        if persist_stage:
+            with db_write_slot():
+                set_stage(
+                    db,
+                    persist_stage,
+                    status="running",
+                    input_count=processed,
+                    output_count=inserted + updated,
+                    changed_count=inserted + updated,
+                    summary=stage_summary,
+                    logs=[
+                        f"已处理 {processed} 条记录。",
+                    ],
+                )
+        if not dedupe_stage and not persist_stage:
+            with db_write_slot():
+                db.commit()
+        # Progress commits release the row lock; reacquire before the next
+        # batch so all table writes keep the dataset-first lock order.
+        lock_dataset_for_write(db, run.dataset_id)
+
+    if dedupe_stage:
+        set_stage(
+            db,
+            dedupe_stage,
+            status="success",
+            input_count=processed,
+            output_count=inserted + updated,
+            changed_count=inserted + updated,
+            summary={
+                "inserted": inserted,
+                "updated": updated,
+                "duplicates": duplicates,
+                "unique_fingerprints": len(snapshot_fingerprints),
+            },
+            logs=[
+                f"新增 {inserted} 条，更新 {updated} 条，跳过重复 {duplicates} 条。"
+            ],
+            commit=False,
+        )
+    if persist_stage:
+        set_stage(
+            db,
+            persist_stage,
+            status="success",
+            input_count=processed,
+            output_count=inserted + updated,
+            changed_count=inserted + updated,
+            summary={
+                "total": processed,
+                "processed": processed,
+                "batch_size": INGESTION_INSERT_BATCH_SIZE,
+                "inserted": inserted,
+                "updated": updated,
+                "duplicates": duplicates,
+                "target_table": target_table.display_name,
+                "table_id": target_table.id,
+            },
+            logs=[
+                f"新增 {inserted} 条记录。",
+                f"更新 {updated} 条记录。",
+                f"跳过重复记录 {duplicates} 条。",
+            ],
+            commit=False,
+        )
+    return (
+        inserted,
+        updated,
+        duplicates,
+        outcomes,
+        snapshot_fingerprints,
+    )
+
+
+def _table_current_count(
+    db,
+    *,
+    dataset: Dataset | None,
+    table: DatasetTable,
+) -> int:
+    from .dataset_table_service import shared_record_conditions
+
+    if table_uses_physical_storage(db, table):
+        return count_dedicated_records(db.connection(), table.physical_table)
+    return int(
+        db.scalar(
+            select(func.count(DatasetRecord.id)).where(
+                *shared_record_conditions(
+                    dataset_id=table.dataset_id,
+                    table=table,
+                ),
+                DatasetRecord.is_deleted.is_(False),
+            )
+        )
+        or 0
+    )
+
+
+def _finalize_versioned_run(
+    db,
+    *,
+    run: IngestionRun,
+    dataset: Dataset | None,
+    target_table: DatasetTable,
+    inserted: int,
+    updated: int,
+    duplicates: int,
+    outcomes: list[dict[str, Any]],
+    stages: dict[str, StageRun],
+    content_changed: bool,
+) -> int:
+    total_records = _table_current_count(
+        db,
+        dataset=dataset,
+        table=target_table,
+    )
+    target_table.record_count = total_records
+    if dataset is not None:
+        db.flush()
+        dataset.record_count = int(
+            db.scalar(
+                select(func.coalesce(func.sum(DatasetTable.record_count), 0))
+                .where(DatasetTable.dataset_id == dataset.id)
+            )
+            or 0
+        )
+        dataset.last_ingested_at = utc_now()
+    run.inserted_count = inserted
+    run.updated_count = updated
+    run.duplicate_count = duplicates
+    run.error_count = 0
+    run.status = "success"
+    run.finished_at = utc_now()
+    if content_changed:
+        activate_dataset_version(db, run, content_changed=True)
+        create_version_snapshot(
+            db,
+            table=target_table,
+            run=run,
+            outcomes=outcomes,
+        )
+    else:
+        activate_dataset_version(db, run, content_changed=False)
+    refresh_ingestion_batch_status(db, run.batch_id)
+    verify_stage = stages.get("verify")
+    if verify_stage:
+        set_stage(
+            db,
+            verify_stage,
+            status="success",
+            input_count=inserted + updated + duplicates,
+            output_count=total_records,
+            changed_count=inserted + updated,
+            summary={
+                "table_total": total_records,
+                "dataset_total": dataset.record_count if dataset else total_records,
+                "batch_inserted": inserted,
+                "batch_updated": updated,
+                "batch_duplicates": duplicates,
+                "content_changed": content_changed,
+                "version_number": run.version_number,
+            },
+            logs=["数据库数量核验通过，数据集目录已更新。"],
+        )
+    db.commit()
+    db.refresh(run)
+    return total_records
+
+
+def _run_ocr_pipeline(
+    db,
+    *,
+    run: IngestionRun,
+    content: bytes,
+    source_context: dict[str, Any],
+    stages: dict[str, StageRun],
+    target_table: DatasetTable,
+    space_id: str,
+) -> None:
+    from .ocr_ingestion import ocr_content
+    from .task_executors import pause_db_slots
+
+    if run.file_type not in {"image", "pdf"}:
+        raise ValueError("OCR 识别入库仅支持图片和 PDF")
+    if run.file_type == "image" and not str(
+        run.media_type or ""
+    ).startswith("image/"):
+        raise ValueError("当前文件不是有效图片")
+    if run.file_type == "pdf" and run.media_type != "application/pdf":
+        raise ValueError("当前文件不是有效 PDF")
+
+    active = stages.get("ocr")
+    if active:
+        set_stage(
+            db,
+            active,
+            status="running",
+            input_count=1,
+            summary={"phase": "ocr"},
+        )
+    with pause_db_slots():
+        pages, metadata = ocr_content(
+            filename=run.original_name,
+            file_type=run.file_type,
+            content=content,
+            media_type=run.media_type,
+            sha256=run.fingerprint,
+            source_uri=run.source_path,
+            force_all_pages=bool(source_context.get("ocr_all_pages")),
+        )
+    failed_pages = [
+        page["page_number"]
+        for page in pages
+        if page.get("ocr_status") == "failed"
+    ]
+    warning_pages = [
+        page["page_number"]
+        for page in pages
+        if page.get("ocr_status") != "success"
+    ]
+    if not pages or len(failed_pages) == len(pages):
+        if active:
+            set_stage(
+                db,
+                active,
+                status="failed",
+                input_count=1,
+                output_count=0,
+                rejected_count=len(failed_pages),
+                summary={"ocr": metadata.get("ocr") or {}, "failed_pages": failed_pages},
+                logs=["OCR 识别失败，未产生可用页面。"],
+                error_message="OCR 识别失败，未产生可用页面",
+            )
+        raise ValueError("OCR 识别失败，未产生可用页面")
+    if active:
+        set_stage(
+            db,
+            active,
+            status="warning" if warning_pages else "success",
+            input_count=1,
+            output_count=len(pages),
+            warning_count=len(warning_pages),
+            summary={
+                "page_count": len(pages),
+                "warning_pages": warning_pages,
+                "failed_pages": failed_pages,
+                "ocr": metadata.get("ocr") or {},
+            },
+            logs=[
+                f"OCR 处理 {len(pages)} 页，告警/失败页 {len(warning_pages)} 页。"
+            ],
+        )
+
+    raw_text = "\n\n".join(
+        f"--- page {page['page_number']} ---\n{page.get('ocr_raw_text') or page.get('recognized_text') or ''}"
+        for page in pages
+    )
+    raw_artifact = storage.save_text(
+        "artifacts",
+        run.id,
+        "ocr-raw.txt",
+        raw_text,
+        space_id=space_id,
+    )
+    run.artifact_path = raw_artifact
+    run.raw_snapshot_path = run.source_path
+    run.raw_snapshot_sha256 = run.fingerprint
+    run.raw_row_count = len(pages)
+    run.raw_snapshot_status = "complete"
+    db.commit()
+
+    for key, output_count in (
+        ("raw_save", len(pages)),
+        ("text_clean", len(pages)),
+        ("layout_clean", len(pages)),
+    ):
+        stage = stages.get(key)
+        if stage:
+            set_stage(
+                db,
+                stage,
+                status="success",
+                input_count=len(pages),
+                output_count=output_count,
+                summary={
+                    "page_count": len(pages),
+                    "artifact_path": raw_artifact,
+                },
+                logs=["OCR 原始结果和页面边界已保留。"],
+            )
+    confidence_stage = stages.get("confidence_validate")
+    if confidence_stage:
+        set_stage(
+            db,
+            confidence_stage,
+            status="warning" if warning_pages else "success",
+            input_count=len(pages),
+            output_count=len(pages) - len(failed_pages),
+            warning_count=len(warning_pages),
+            rejected_count=len(failed_pages),
+            summary={
+                "warning_pages": warning_pages,
+                "failed_pages": failed_pages,
+                "empty_text_pages": [
+                    page["page_number"]
+                    for page in pages
+                    if not str(page.get("recognized_text") or "").strip()
+                ],
+            },
+            logs=["空文本、失败页和低置信度页面已标记告警。"],
+        )
+
+    extraction_status = (
+        "warning"
+        if warning_pages or metadata.get("extraction_status") == "warning"
+        else "success"
+    )
+    run.extraction_status = extraction_status
+    run.quality_metadata = {
+        **dict(run.quality_metadata or {}),
+        "extraction_status": extraction_status,
+        "ocr": metadata.get("ocr") or {},
+        "warnings": list(metadata.get("warnings") or []),
+        "warning_pages": warning_pages,
+        "failed_pages": failed_pages,
+    }
+    db.commit()
+
+    for page in pages:
+        page["source_uri"] = run.source_path
+        page["run_id"] = run.id
+        page["table_id"] = target_table.id
+    payloads = [
+        {
+            "data_type": "ocr_page",
+            "fingerprint": payload_fingerprint(
+                "ocr_page",
+                {
+                    key: value
+                    for key, value in page.items()
+                    if key not in {"run_id", "table_id", "source_uri"}
+                },
+                source_object=run.fingerprint,
+            ),
+            "payload": page,
+        }
+        for page in pages
+    ]
+    inserted, updated, duplicates, outcomes, _ = _persist_table_payloads(
+        db,
+        run=run,
+        dataset=db.get(Dataset, run.dataset_id),
+        target_table=target_table,
+        payload_batches=[(0, payloads)],
+        source_context=source_context,
+        stages=stages,
+        upsert_keys=[],
+        space_id=space_id,
+    )
+    _finalize_versioned_run(
+        db,
+        run=run,
+        dataset=db.get(Dataset, run.dataset_id),
+        target_table=target_table,
+        inserted=inserted,
+        updated=updated,
+        duplicates=duplicates,
+        outcomes=outcomes,
+        stages=stages,
+        content_changed=bool(inserted or updated),
+    )
+    observe_throughput("ingestion_files", 1)
+    observe_throughput("ingestion_rows", inserted)
+
+
 def _run_report_graph_pipeline(
     db,
     run: IngestionRun,
@@ -714,6 +1392,7 @@ def _run_report_graph_pipeline(
             model_version="rules-report-extractor-v7",
             rule_profile_id=rule_selection.rule_profile_id,
             rule_source=rule_selection.source,
+            rule_mode=rule_selection.rule_mode,
             rule_version=rule_selection.version,
             rule_checksum=rule_selection.checksum,
             rule_format=rule_selection.rule_format,
@@ -785,6 +1464,7 @@ def _run_report_graph_pipeline(
         dataset.record_count += run.inserted_count
         dataset.last_ingested_at = utc_now()
     activate_dataset_version(db, run)
+    refresh_ingestion_batch_status(db, run.batch_id)
     asset_exists = db.scalar(
         select(DataAsset.id).where(
             DataAsset.run_id == run.id,
@@ -815,9 +1495,9 @@ def run_pipeline(
     run_id: str,
     space_id: str,
 ) -> set[str] | None:
-    from .task_executors import db_work_slot
+    from .task_executors import db_work_slot, ingestion_total_slot
 
-    with db_work_slot():
+    with ingestion_total_slot(), db_work_slot():
         return _run_pipeline(run_id, space_id)
 
 
@@ -831,6 +1511,9 @@ def _run_pipeline(
     active_stage: StageRun | None = None
     snapshot_fingerprints: set[str] | None = None
     committed_count = 0
+    pre_run_records: list[dict[str, Any]] | None = None
+    physical_write_target_id = ""
+    physical_write_touched = False
     try:
         run = db.get(IngestionRun, run_id)
         if run is None:
@@ -938,6 +1621,7 @@ def _run_pipeline(
             run.status = "success"
             run.finished_at = utc_now()
             activate_dataset_version(db, run)
+            refresh_ingestion_batch_status(db, run.batch_id)
             with db_write_slot():
                 db.commit()
             observe_throughput("ingestion_files", 1)
@@ -972,6 +1656,17 @@ def _run_pipeline(
                 summary={"sha256": run.fingerprint},
                 logs=["使用 SHA-256 生成内容指纹，用于去重和追溯。"],
             )
+
+        dataset_row = db.get(Dataset, run.dataset_id)
+        target_table = (
+            db.get(DatasetTable, run.table_id)
+            if run.table_id
+            else None
+        )
+        if target_table is None and dataset_row is not None:
+            target_table = ensure_default_dataset_table(db, dataset_row)
+            run.table_id = target_table.id
+            db.flush()
 
         active_stage = stages.get("validate")
         if active_stage:
@@ -1039,6 +1734,20 @@ def _run_pipeline(
                 logs=validation_logs,
             )
 
+        if run.template_code == "ocr_standard":
+            if target_table is None:
+                raise ValueError("OCR 入库缺少目标表")
+            _run_ocr_pipeline(
+                db,
+                run=run,
+                content=content,
+                source_context=source_context,
+                stages=stages,
+                target_table=target_table,
+                space_id=space_id,
+            )
+            return None
+
         active_stage = stages.get("extract")
         if active_stage:
             set_stage(
@@ -1052,7 +1761,10 @@ def _run_pipeline(
             rows, metadata, extracted_text = extract_rows(
                 file_type,
                 content,
-                source_context=source_context,
+                source_context={
+                    **source_context,
+                    "filename": run.original_name,
+                },
                 include_sheet_markers=not selected_sheet_names,
                 cancel_check=lambda: _raise_if_cancelled(db, run),
             )
@@ -1090,6 +1802,25 @@ def _run_pipeline(
             )
         )
         run.fetched_count = extracted_count
+        source_kind = str(source_context.get("kind") or "file")
+        if source_kind in {"database", "api"} and rows:
+            (
+                run.raw_snapshot_path,
+                run.raw_snapshot_sha256,
+            ) = _save_raw_rows_snapshot(
+                rows,
+                run_id=run.id,
+                space_id=space_id,
+            )
+            run.raw_row_count = len(rows)
+            run.raw_snapshot_status = "complete"
+        elif run.source_path:
+            run.raw_snapshot_path = run.source_path
+            run.raw_snapshot_sha256 = run.fingerprint
+            run.raw_row_count = extracted_count
+            run.raw_snapshot_status = "complete"
+        else:
+            run.raw_snapshot_status = "unavailable"
         artifact_path = ""
         if extracted_text:
             artifact_path = storage.save_text(
@@ -1115,9 +1846,15 @@ def _run_pipeline(
             set_stage(
                 db,
                 active_stage,
-                status="success",
+                status=(
+                    "warning"
+                    if int(metadata.get("rejected_count") or 0) > 0
+                    else "success"
+                ),
                 input_count=1,
                 output_count=extracted_count,
+                warning_count=int(metadata.get("rejected_count") or 0),
+                rejected_count=int(metadata.get("rejected_count") or 0),
                 summary={
                     "metadata": metadata,
                     "preview": rows[:5] if rows else extracted_text[:800],
@@ -1125,6 +1862,29 @@ def _run_pipeline(
                 },
                 logs=extraction_logs,
             )
+        if run.template_code == "structured_standard":
+            for key, log in (
+                ("record_path", "已完成记录路径或 XML 节点定位。"),
+                ("field_map", "已完成字段映射配置。"),
+                ("nested_clean", "已完成嵌套字段和数组处理。"),
+            ):
+                stage = stages.get(key)
+                if stage:
+                    set_stage(
+                        db,
+                        stage,
+                        status="success",
+                        input_count=extracted_count,
+                        output_count=len(rows),
+                        summary={
+                            "record_path": metadata.get("record_path") or "",
+                            "format": metadata.get("format") or "",
+                            "nested_fields": list(
+                                metadata.get("nested_fields") or []
+                            )[:100],
+                        },
+                        logs=[log],
+                    )
 
         with pause_db_slots():
             derivative_paths = _media_derivatives(
@@ -1143,66 +1903,162 @@ def _run_pipeline(
         }
         db.commit()
 
-        active_stage = stages.get("normalize")
-        if active_stage:
-            set_stage(
-                db,
-                active_stage,
-                status="running",
-                input_count=extracted_count,
-                summary={"phase": "normalizing"},
-            )
         extracted_row_count = len(rows)
-        normalized_count = 0
-        with pause_db_slots():
-            for index, row in enumerate(rows):
-                if index % 1000 == 0:
-                    _raise_if_cancelled(db, run)
-                cleaned = {}
-                for key, value in row.items():
-                    cleaned_key = " ".join(str(key).split())
-                    cleaned_value = value
-                    if isinstance(value, str):
-                        cleaned_value = " ".join(value.split())
-                        if cleaned_value == "":
-                            cleaned_value = None
-                    cleaned[cleaned_key] = cleaned_value
-                if any(value is not None for value in cleaned.values()):
-                    rows[normalized_count] = cleaned
-                    normalized_count += 1
-            del rows[normalized_count:]
-            normalized_rows = rows
-            normalized_text = "\n".join(
-                " ".join(paragraph.split())
-                for paragraph in extracted_text.split("\n")
-                if paragraph.strip()
+        cleaning_config = resolve_cleaning_rules(
+            table_metadata=(
+                target_table.source_metadata
+                if target_table is not None
+                else {}
+            ),
+            run_context=source_context,
+        )
+        cleaning_result = None
+        cleaned_raw_rows: list[dict[str, Any]] = []
+        cleaning_rejected_artifact = ""
+        if file_type in {"csv", "excel", "structured"}:
+            with pause_db_slots():
+                cleaning_result = clean_records(
+                    rows,
+                    config=cleaning_config,
+                    raw_rows=rows,
+                )
+            normalized_rows = cleaning_result.rows
+            cleaned_raw_rows = cleaning_result.raw_rows
+            normalized_text = ""
+            if cleaning_result.rejected_rows:
+                cleaning_rejected_artifact = storage.save_text(
+                    "artifacts",
+                    run.id,
+                    "cleaning-rejected.jsonl",
+                    "\n".join(
+                        json.dumps(item, ensure_ascii=False, default=str)
+                        for item in cleaning_result.rejected_rows
+                    ),
+                    space_id=space_id,
+                )
+            stage_keys = (
+                ["normalize", "empty_clean", "text_clean", "type_convert", "row_validate"]
+                if run.template_code == "tabular_standard"
+                else [
+                    "field_normalize",
+                    "text_clean",
+                    "type_convert",
+                    "row_validate",
+                ]
             )
-        if active_stage:
-            set_stage(
-                db,
-                active_stage,
-                status="success",
-                input_count=extracted_count,
-                output_count=(
-                    len(normalized_rows)
-                    if normalized_rows
-                    else (
-                        1 if normalized_text or file_type in {"image", "video"} else 0
+            for index, key in enumerate(stage_keys):
+                stage = stages.get(key)
+                if stage is None:
+                    continue
+                stage_status = "success"
+                if key == "row_validate" and cleaning_result.rejected_rows:
+                    stage_status = "warning"
+                stage_summary = {
+                    "cleaning": cleaning_result.stats,
+                    "rule_version": cleaning_result.rule_version,
+                    "preview": normalized_rows[:5],
+                }
+                if key == "row_validate":
+                    stage_summary["rejected_preview"] = (
+                        cleaning_result.rejected_rows[:20]
                     )
-                ),
-                summary={
-                    "removed_empty_rows": max(
-                        0,
-                        extracted_row_count - len(normalized_rows),
+                    stage_summary["rejected_artifact_path"] = (
+                        cleaning_rejected_artifact
+                    )
+                set_stage(
+                    db,
+                    stage,
+                    status=stage_status,
+                    input_count=extracted_row_count,
+                    output_count=len(normalized_rows),
+                    changed_count=(
+                        int(cleaning_result.stats["changed_fields"])
+                        if not index
+                        else 0
                     ),
-                    "preview": (
-                        normalized_rows[:5]
-                        if normalized_rows
-                        else normalized_text[:800]
+                    warning_count=int(
+                        cleaning_result.stats["warning_count"]
                     ),
+                    rejected_count=int(
+                        cleaning_result.stats["rejected_count"]
+                    ),
+                    rule_version=cleaning_result.rule_version,
+                    summary=stage_summary,
+                    logs=[
+                        f"规则版本 {cleaning_result.rule_version}："
+                        f"成功 {len(normalized_rows)} 行，"
+                        f"拒绝 {int(cleaning_result.stats['rejected_count'])} 行。"
+                    ],
+                    error_message=(
+                        "所有记录均未通过行级校验"
+                        if key == "row_validate"
+                        and extracted_row_count > 0
+                        and not normalized_rows
+                        else ""
+                    ),
+                )
+            if (
+                extracted_row_count > 0
+                and not normalized_rows
+                and int(cleaning_result.stats["rejected_count"]) > 0
+            ):
+                raise ValueError("所有记录均未通过清洗与行级校验")
+            if cleaning_result.stats["rejected_count"]:
+                run.extraction_status = "warning"
+            run.quality_metadata = {
+                **dict(run.quality_metadata or {}),
+                "cleaning": {
+                    **cleaning_result.stats,
+                    "config": cleaning_result.config,
+                    "change_samples": cleaning_result.change_samples,
+                    "rejected_preview": cleaning_result.rejected_rows[:200],
+                    "rejected_artifact_path": cleaning_rejected_artifact,
                 },
-                logs=["完成空白行移除、字段名规整与空白字符清洗。"],
-            )
+            }
+        elif file_type in {"document", "pdf", "txt"}:
+            with pause_db_slots():
+                normalized_text, text_stats = clean_extracted_text(
+                    extracted_text
+                )
+            normalized_rows = []
+            active_stage = stages.get("normalize")
+            if active_stage:
+                set_stage(
+                    db,
+                    active_stage,
+                    status="success",
+                    input_count=max(1, extracted_count),
+                    output_count=1 if normalized_text else 0,
+                    changed_count=int(text_stats["removed_characters"]),
+                    summary={
+                        "text_cleaning": text_stats,
+                        "preview": normalized_text[:800],
+                    },
+                    logs=[
+                        "已完成正文空白、空段落和表格 Markdown 规整。"
+                    ],
+                )
+            run.quality_metadata = {
+                **dict(run.quality_metadata or {}),
+                "cleaning": {"text_cleaning": text_stats},
+            }
+        else:
+            normalized_rows = []
+            normalized_text = ""
+            active_stage = stages.get("normalize")
+            if active_stage:
+                set_stage(
+                    db,
+                    active_stage,
+                    status="success",
+                    input_count=max(1, extracted_count),
+                    output_count=1,
+                    summary={
+                        "content_cleaning": False,
+                        "note": "媒体管线仅校验资产和整理元数据，不执行内容清洗。",
+                    },
+                    logs=["媒体资产已完成元数据整理，原文件字节保持不变。"],
+                )
 
         active_stage = stages.get("persist")
         _raise_if_cancelled(db, run)
@@ -1239,8 +2095,13 @@ def _run_pipeline(
                                     source_object=fingerprint_scope,
                                 ),
                                 "payload": row,
+                                "raw_payload": (
+                                    cleaned_raw_rows[start_index + offset]
+                                    if start_index + offset < len(cleaned_raw_rows)
+                                    else row
+                                ),
                             }
-                            for row in batch_rows
+                            for offset, row in enumerate(batch_rows)
                         ],
                     )
                 return
@@ -1270,6 +2131,18 @@ def _run_pipeline(
                 )
 
         snapshot_fingerprints = set()
+        dedupe_stage = stages.get("dedupe")
+        if dedupe_stage:
+            set_stage(
+                db,
+                dedupe_stage,
+                status="running",
+                input_count=total_payload_count,
+                summary={
+                    "phase": "deduplicating",
+                    "processed": 0,
+                },
+            )
         _raise_if_cancelled(db, run)
         if active_stage:
             set_stage(
@@ -1286,18 +2159,44 @@ def _run_pipeline(
             )
         with pause_db_slots(), timed_metric("ingestion_dataset_lock_wait_ms"):
             dataset = lock_dataset_for_write(db, run.dataset_id)
-        upsert_keys = list(dataset.upsert_keys or []) if dataset is not None else []
-        with db_write_slot():
-            dedicated_table = (
-                prepare_dataset_storage(
-                    db,
-                    dataset,
-                    incoming_count=total_payload_count,
-                    at=run.started_at or utc_now(),
-                )
-                if dataset is not None
-                else ""
+        target_table = (
+            db.scalar(
+                select(DatasetTable)
+                .where(DatasetTable.id == run.table_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
+            if run.table_id
+            else None
+        )
+        if target_table is None and dataset is not None:
+            target_table = ensure_default_dataset_table(db, dataset)
+            run.table_id = target_table.id
+        upsert_keys = (
+            list(target_table.upsert_keys or [])
+            if target_table is not None
+            else list(dataset.upsert_keys or [])
+            if dataset is not None
+            else []
+        )
+        outcomes: list[dict[str, Any]] = []
+        physical_storage = bool(
+            target_table is not None
+            and table_uses_physical_storage(db, target_table)
+        )
+        if physical_storage and target_table is not None:
+            from .record_storage import ensure_record_table
+            from .table_record_service import current_table_records
+
+            dedicated_table = ensure_record_table(
+                db.connection(),
+                target_table.physical_table,
+                at=run.started_at or utc_now(),
+            )
+            pre_run_records = current_table_records(db, target_table)
+            physical_write_target_id = target_table.id
+        else:
+            dedicated_table = ""
         processed = 0
         for start_index, payloads in iter_payload_batches():
             _raise_if_cancelled(db, run)
@@ -1321,53 +2220,67 @@ def _run_pipeline(
             batch_inserted = 0
             batch_updated = 0
             batch_duplicates = 0
-            if dedicated_table:
+            if dedicated_table and target_table is not None:
                 now = utc_now()
-                dedicated_records = [
-                    {
-                        "id": f"{run.id[:20]}{start_index + offset:012x}"[:32],
-                        "run_id": run.id,
-                        "fingerprint": item["fingerprint"],
-                        "record_key": item.get("record_key", ""),
-                        "data_type": item["data_type"],
-                        "asset_path": (
-                            run.source_path
-                            if item["data_type"] in {"document", "image", "video"}
-                            else ""
-                        ),
-                        "source_id": run.source_id,
-                        "source_object": run.source_object or run.original_name,
-                        "source_locator": record_source_locator(
-                            run,
-                            dataset,
-                            item["payload"],
-                            start_index + offset,
-                        ),
-                        "row_index": start_index + offset,
-                        "payload": item["payload"],
-                        "created_at": now,
-                    }
-                    for offset, item in enumerate(payloads)
-                ]
-                if upsert_keys:
-                    with db_write_slot():
-                        (
-                            batch_inserted,
-                            batch_updated,
-                            batch_duplicates,
-                        ) = upsert_dedicated_records(
-                            db.get_bind(),
-                            dedicated_table,
-                            dedicated_records,
-                        )
-                else:
-                    with db_write_slot():
-                        batch_inserted = insert_dedicated_records(
-                            db.get_bind(),
-                            dedicated_table,
-                            dedicated_records,
-                        )
-                    batch_duplicates = max(0, len(payloads) - batch_inserted)
+                dedicated_records: list[dict[str, Any]] = []
+                for offset, item in enumerate(payloads):
+                    absolute_index = start_index + offset
+                    source_locator = record_source_locator(
+                        run,
+                        dataset,
+                        item["payload"],
+                        absolute_index,
+                    )
+                    dedicated_records.append(
+                        {
+                            "id": f"{run.id[:20]}{absolute_index:012x}"[:32],
+                            "table_id": target_table.id,
+                            "run_id": run.id,
+                            "fingerprint": item["fingerprint"],
+                            "record_key": item.get("record_key", ""),
+                            "data_type": item["data_type"],
+                            "asset_path": (
+                                run.source_path
+                                if item["data_type"]
+                                in {"document", "image", "video", "ocr_page"}
+                                else ""
+                            ),
+                            "source_id": run.source_id,
+                            "source_object": (
+                                run.source_object or run.original_name
+                            ),
+                            "source_locator": source_locator,
+                            "raw_locator": {
+                                "raw_artifact_path": (
+                                    run.raw_snapshot_path
+                                    or run.source_path
+                                    or ""
+                                ),
+                                "raw_row_index": absolute_index,
+                                "raw_row_number": absolute_index + 1,
+                                "raw_payload": item.get(
+                                    "raw_payload",
+                                    item["payload"],
+                                ),
+                            },
+                            "row_index": absolute_index,
+                            "payload": item["payload"],
+                            "created_at": now,
+                        }
+                    )
+                with db_write_slot():
+                    write_result = write_table_records(
+                        db,
+                        table=target_table,
+                        run=run,
+                        records=dedicated_records,
+                        upsert_keys=upsert_keys,
+                    )
+                physical_write_touched = True
+                batch_inserted = write_result.inserted
+                batch_updated = write_result.updated
+                batch_duplicates = write_result.duplicates
+                outcomes.extend(write_result.outcomes)
             else:
                 with db_write_slot():
                     (
@@ -1379,6 +2292,9 @@ def _run_pipeline(
                         run.dataset_id,
                         [
                             {
+                                "table_id": (
+                                    target_table.id if target_table else None
+                                ),
                                 "run_id": run.id,
                                 "fingerprint": item["fingerprint"],
                                 "record_key": item.get("record_key", ""),
@@ -1397,9 +2313,39 @@ def _run_pipeline(
                                     item["payload"],
                                     start_index + offset,
                                 ),
+                                "raw_locator": {
+                                    "raw_artifact_path": (
+                                        run.raw_snapshot_path
+                                        or run.source_path
+                                        or ""
+                                    ),
+                                    "raw_row_index": start_index + offset,
+                                    "raw_row_number": start_index + offset + 1,
+                                    "raw_payload": item.get(
+                                        "raw_payload",
+                                        item["payload"],
+                                    ),
+                                },
                             }
                             for offset, item in enumerate(payloads)
                         ],
+                        table_id=target_table.id if target_table else "",
+                    )
+                for index, record in enumerate(payloads):
+                    if index < batch_inserted:
+                        outcome_result = "inserted"
+                    elif index < batch_inserted + batch_updated:
+                        outcome_result = "updated"
+                    else:
+                        outcome_result = "duplicate"
+                    outcomes.append(
+                        {
+                            "fingerprint": record["fingerprint"],
+                            "record_key": record.get("record_key", ""),
+                            "record_id": f"{run.id[:20]}{start_index + index:012x}"[:32],
+                            "dedupe_result": outcome_result,
+                            "after_payload": record["payload"],
+                        }
                     )
             inserted += batch_inserted
             updated += batch_updated
@@ -1436,6 +2382,25 @@ def _run_pipeline(
                             f"已处理 {processed}/{total_payload_count} 条记录",
                         ],
                     )
+                if dedupe_stage:
+                    with db_write_slot():
+                        set_stage(
+                            db,
+                            dedupe_stage,
+                            status="running",
+                            input_count=processed,
+                            output_count=inserted + updated,
+                            changed_count=inserted + updated,
+                            summary={
+                                "processed": processed,
+                                "inserted": inserted,
+                                "updated": updated,
+                                "duplicates": duplicates,
+                            },
+                            logs=[
+                                f"已识别新增 {inserted}、更新 {updated}、重复 {duplicates} 条。"
+                            ],
+                        )
             else:
                 with db_write_slot():
                     db.commit()
@@ -1468,6 +2433,13 @@ def _run_pipeline(
         run.duplicate_count = duplicates
         run.fetched_count = processed
         db.commit()
+        # Reacquire the dataset row lock after the mid-pipeline commit so the
+        # verify/version transaction keeps the same lock order as uploads
+        # (dataset -> ingestion_runs) and cannot deadlock with run creation.
+        dataset = lock_dataset_for_write(db, run.dataset_id) or db.get(
+            Dataset,
+            run.dataset_id,
+        )
         if active_stage:
             set_stage(
                 db,
@@ -1493,7 +2465,81 @@ def _run_pipeline(
                     f"更新 {updated} 条记录。",
                     f"跳过重复记录 {duplicates} 条。",
                 ],
+                commit=False,
             )
+        if dedupe_stage:
+            set_stage(
+                db,
+                dedupe_stage,
+                status="success",
+                input_count=total_payload_count,
+                output_count=inserted + updated,
+                changed_count=inserted + updated,
+                summary={
+                    "total": total_payload_count,
+                    "processed": processed,
+                    "inserted": inserted,
+                    "updated": updated,
+                    "duplicates": duplicates,
+                    "unique_fingerprints": len(snapshot_fingerprints),
+                },
+                logs=[
+                    f"新增 {inserted} 条，更新 {updated} 条，跳过重复 {duplicates} 条。"
+                ],
+                commit=False,
+            )
+
+        deleted_count = 0
+        if (
+            target_table is not None
+            and source_context.get("replace_source_object")
+        ):
+            deleted_records = delete_stale_source_records(
+                db,
+                table=target_table,
+                source_id=run.source_id,
+                source_object=(
+                    run.source_object or run.original_name
+                ),
+                keep_fingerprints=set(snapshot_fingerprints or set()),
+            )
+            deleted_count = len(deleted_records)
+            for record in deleted_records:
+                outcomes.append(
+                    {
+                        "fingerprint": record.get("fingerprint", ""),
+                        "record_key": record.get("record_key", ""),
+                        "record_id": record.get("id", ""),
+                        "dedupe_result": "deleted",
+                        "change_type": "deleted",
+                        "before": record,
+                        "after": {},
+                    }
+                )
+                db.add(
+                    DatasetRecordRevision(
+                        dataset_id=target_table.dataset_id,
+                        table_id=target_table.id,
+                        record_id=str(record.get("id") or ""),
+                        run_id=run.id,
+                        revision_number=target_table.table_revision + 1,
+                        change_type="deleted",
+                        before_fingerprint=str(
+                            record.get("fingerprint") or ""
+                        ),
+                        after_fingerprint="",
+                        before_payload=record.get("payload") or {},
+                        after_payload={},
+                        before_source_locator=(
+                            record.get("source_locator") or {}
+                        ),
+                        after_source_locator={},
+                    )
+                )
+            run.quality_metadata = {
+                **dict(run.quality_metadata or {}),
+                "deleted_count": deleted_count,
+            }
 
         active_stage = stages.get("verify")
         if active_stage:
@@ -1503,12 +2549,17 @@ def _run_pipeline(
                 status="running",
                 input_count=total_payload_count,
                 summary={"phase": "verifying"},
+                commit=False,
             )
         dataset = db.get(Dataset, run.dataset_id)
         total_records = (
-            count_dedicated_records(db.get_bind(), dedicated_table)
-            if dedicated_table
-            else (
+            _table_current_count(
+                db,
+                dataset=dataset,
+                table=target_table,
+            )
+            if target_table is not None
+            else int(
                 db.scalar(
                     select(func.count(DatasetRecord.id)).where(
                         DatasetRecord.dataset_id == run.dataset_id
@@ -1517,9 +2568,33 @@ def _run_pipeline(
                 or 0
             )
         )
+        if target_table is not None:
+            target_table.record_count = total_records
         if dataset:
-            dataset.record_count = total_records
+            db.flush()
+            dataset.record_count = int(
+                db.scalar(
+                    select(func.coalesce(func.sum(DatasetTable.record_count), 0))
+                    .where(DatasetTable.dataset_id == dataset.id)
+                )
+                or total_records
+            )
             dataset.last_ingested_at = utc_now()
+        content_changed = bool(inserted or updated or deleted_count)
+        run.status = "success"
+        run.finished_at = utc_now()
+        run.error_count = 0
+        if target_table is not None and content_changed:
+            activate_dataset_version(db, run, content_changed=True)
+            create_version_snapshot(
+                db,
+                table=target_table,
+                run=run,
+                outcomes=outcomes,
+            )
+        elif target_table is not None:
+            activate_dataset_version(db, run, content_changed=False)
+        refresh_ingestion_batch_status(db, run.batch_id)
         if active_stage:
             set_stage(
                 db,
@@ -1527,18 +2602,38 @@ def _run_pipeline(
                 status="success",
                 input_count=total_payload_count,
                 output_count=total_records,
+                changed_count=inserted + updated,
+                warning_count=(
+                    int(cleaning_result.stats["warning_count"])
+                    if cleaning_result is not None
+                    else int((run.quality_metadata or {}).get("warning_count") or 0)
+                ),
+                rejected_count=(
+                    int(cleaning_result.stats["rejected_count"])
+                    if cleaning_result is not None
+                    else int((run.quality_metadata or {}).get("rejected_count") or 0)
+                ),
+                rule_version=(
+                    cleaning_result.rule_version
+                    if cleaning_result is not None
+                    else ""
+                ),
                 summary={
                     "dataset_total": total_records,
                     "batch_inserted": inserted,
                     "batch_updated": updated,
                     "batch_duplicates": duplicates,
+                    "batch_deleted": deleted_count,
+                    "content_changed": content_changed,
+                    "version_number": run.version_number,
+                    "table_id": target_table.id if target_table else "",
+                    "table_name": (
+                        target_table.display_name if target_table else ""
+                    ),
                 },
                 logs=["数据库数量核验通过，数据集目录已更新。"],
+                commit=False,
             )
-        run.status = "success"
-        run.finished_at = utc_now()
-        run.error_count = 0
-        activate_dataset_version(db, run)
         with db_write_slot():
             db.commit()
         observe_throughput("ingestion_files", 1)
@@ -1546,14 +2641,36 @@ def _run_pipeline(
         return snapshot_fingerprints
     except IngestionCancelled:
         db.rollback()
+        cancelled_committed_count = committed_count
+        if physical_write_touched and physical_write_target_id:
+            from .table_record_service import (
+                restore_table_rows_without_version,
+            )
+
+            cancelled_table = db.get(DatasetTable, physical_write_target_id)
+            if cancelled_table is not None:
+                db.query(DatasetRecordRevision).filter(
+                    DatasetRecordRevision.run_id == run_id
+                ).delete(synchronize_session=False)
+                restore_table_rows_without_version(
+                    db,
+                    table=cancelled_table,
+                    records=pre_run_records or [],
+                )
+                cancelled_committed_count = 0
         run = db.get(IngestionRun, run_id)
         if run:
             run.status = "cancelled"
             run.cancel_requested = True
             run.finished_at = utc_now()
+            if physical_write_touched:
+                run.inserted_count = 0
+                run.updated_count = 0
+                run.duplicate_count = 0
             run.error_message = (
-                f"入库任务已取消；已提交 {committed_count} 条记录，可重试继续。"
+                f"入库任务已取消；已提交 {cancelled_committed_count} 条记录，可重试继续。"
             )
+            refresh_ingestion_batch_status(db, run.batch_id)
             db.commit()
         if active_stage:
             stage = db.get(StageRun, active_stage.id)
@@ -1564,23 +2681,59 @@ def _run_pipeline(
                     status="cancelled",
                     summary={
                         "error": run.error_message,
-                        "committed_records": committed_count,
+                        "committed_records": cancelled_committed_count,
                     },
                     logs=["用户取消了正在执行或排队中的入库任务。"],
                 )
     except Exception as error:
         logger.exception("Ingestion run failed: %s", run_id)
         db.rollback()
+        rollback_committed_count = committed_count
+        if physical_write_touched and physical_write_target_id:
+            from .table_record_service import (
+                restore_table_rows_without_version,
+            )
+
+            failed_table = db.get(DatasetTable, physical_write_target_id)
+            if failed_table is not None:
+                db.query(DatasetRecordRevision).filter(
+                    DatasetRecordRevision.run_id == run_id
+                ).delete(synchronize_session=False)
+                restore_table_rows_without_version(
+                    db,
+                    table=failed_table,
+                    records=pre_run_records or [],
+                )
+                parent_dataset = db.get(Dataset, failed_table.dataset_id)
+                if parent_dataset is not None:
+                    db.flush()
+                    parent_dataset.record_count = int(
+                        db.scalar(
+                            select(
+                                func.coalesce(func.sum(DatasetTable.record_count), 0)
+                            ).where(
+                                DatasetTable.dataset_id
+                                == parent_dataset.id
+                            )
+                        )
+                        or 0
+                    )
+                rollback_committed_count = 0
         run = db.get(IngestionRun, run_id)
         if run:
             run.status = "failed"
             run.finished_at = utc_now()
+            if physical_write_touched:
+                run.inserted_count = 0
+                run.updated_count = 0
+                run.duplicate_count = 0
             run.error_message = (
                 f"{type(error).__name__}: {error}；"
-                f"已提交 {committed_count} 条记录，可重试继续；"
+                f"已提交 {rollback_committed_count} 条记录，可重试继续；"
                 "已提交记录会通过去重跳过。"
             )
             run.error_count = max(1, run.error_count)
+            refresh_ingestion_batch_status(db, run.batch_id)
             db.commit()
         if active_stage:
             stage = db.get(StageRun, active_stage.id)
@@ -1591,9 +2744,10 @@ def _run_pipeline(
                     status="failed",
                     summary={
                         "error": f"{type(error).__name__}: {error}",
-                        "committed_records": committed_count,
+                        "committed_records": rollback_committed_count,
                         "requires_file_split": "行限制" in str(error),
                     },
+                    error_message=f"{type(error).__name__}: {error}",
                     logs=[str(error)],
                 )
     finally:

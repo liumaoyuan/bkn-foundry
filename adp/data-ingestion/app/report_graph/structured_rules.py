@@ -42,10 +42,13 @@ MAX_PATTERN_LENGTH = max(
 )
 
 STRUCTURED_RULE_EXAMPLE_YAML = """\
+# 无 Agent 普通文档结构化规则模板
+# 该模板只供无 Agent 模式使用；保存后不会自动生效，需在本次导入中明确选择。
 schema_version: "1"
 name: 舰艇与港口示例规则
 description: 演示实体词、正则、关系和事件规则；上传前请按实际业务修改。
 application_mode: extend
+rule_mode: no_agent
 entity_rules:
   - id: example-ship
     entity_type: Equipment
@@ -232,6 +235,7 @@ class StructuredRuleDocument(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(default="", max_length=2000)
     application_mode: Literal["extend", "replace"] = "extend"
+    rule_mode: Literal["agent", "no_agent"] | None = None
     exclusion_patterns: list[str] = Field(
         default_factory=list, max_length=MAX_PATTERNS_PER_RULE
     )
@@ -445,14 +449,22 @@ def structured_rule_metadata(pack: StructuredRulePack) -> dict[str, Any]:
         "rule_format": STRUCTURED_RULE_FORMAT,
         "schema_version": pack.schema_version,
         "application_mode": pack.application_mode,
+        "rule_mode": "no_agent",
         "no_agent_compatible": True,
+        "no_agent_only": True,
         "entity_rule_count": len(pack.entity_rules),
         "relation_rule_count": len(pack.relation_rules),
         "event_rule_count": len(pack.event_rules),
     }
 
 
-def structured_rule_example(rule_format: str = "yaml") -> dict[str, str]:
+def structured_rule_example(
+    rule_format: str = "yaml",
+    *,
+    mode: str = "no_agent",
+) -> dict[str, str]:
+    if mode != "no_agent":
+        raise ValueError("普通文档结构化规则模板只适用于无 Agent 模式")
     if rule_format == "yaml":
         return {
             "filename": "report-extraction-rules.example.yaml",

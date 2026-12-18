@@ -192,6 +192,50 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
         self.assertEqual(captured["data"]["wait"], "true")
         self.assertEqual(captured["timeout"], 900)
 
+    def test_report_mcp_tools_enforce_agent_rules_and_explicit_table_type(self) -> None:
+        captured: list[dict[str, object]] = []
+
+        def request(method, path, **kwargs):
+            captured.append(
+                {
+                    "method": method,
+                    "path": path,
+                    "params": kwargs.get("params"),
+                    "data": kwargs.get("data"),
+                }
+            )
+            return {"status": "success"}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            csv_file = root / "table.csv"
+            csv_file.write_text("Announce,Unit\n实弹射击,海军\n", encoding="utf-8")
+            rule_file = root / "agent-rule.yaml"
+            rule_file.write_text(
+                'schema_version: "1"\nkind: agent_rule\nname: 测试规则\n'
+                "rule_mode: agent\ninstructions: 保留证据。\n",
+                encoding="utf-8",
+            )
+            with (
+                patch.object(mcp_server, "_request", side_effect=request),
+                patch.object(
+                    mcp_server,
+                    "_allowed_path",
+                    side_effect=lambda value: Path(value),
+                ),
+            ):
+                mcp_server.report_graph_rules()
+                mcp_server.upload_report_rule_file(str(rule_file), "Agent 规则")
+                mcp_server.ingest_report_file(
+                    str(csv_file),
+                    table_type="shooting_bulletin",
+                )
+
+        self.assertEqual(captured[0]["path"], "/api/report-graph/rules")
+        self.assertEqual(captured[0]["params"], {"mode": "agent"})
+        self.assertEqual(captured[1]["data"]["rule_mode"], "agent")
+        self.assertEqual(captured[2]["data"]["table_type"], "shooting_bulletin")
+
     def test_report_ingest_accepts_deterministic_import_formats(self) -> None:
         captured: list[str] = []
 

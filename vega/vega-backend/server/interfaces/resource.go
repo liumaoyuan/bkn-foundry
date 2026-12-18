@@ -288,4 +288,31 @@ type ResourceRequest struct {
 	LogicDefinition any    `json:"logic_definition,omitempty"` // Definition shape depends on logic_type
 
 	ExpectedUpdateTime int64 `json:"expected_update_time,omitempty"`
+
+	// AutoCreateTable asks the service to create a physical table for a table
+	// resource before persisting the resource metadata. Only valid on create.
+	AutoCreateTable bool             `json:"auto_create_table,omitempty"`
+	ObjectOwner     *ObjectOwner     `json:"object_owner,omitempty"`
+	ObjectSync      *ObjectTableSync `json:"-"`
+}
+
+type ObjectOwner struct {
+	Network string `json:"kn_id"`
+	Object  string `json:"object_type_id"`
+}
+
+// ObjectTableSync is accepted only on the internal BKN route.
+type ObjectTableSync struct {
+	ObjectOwner
+	Version     int64               `json:"expected_update_time"`
+	Name        *string             `json:"name,omitempty"`
+	Description *string             `json:"description,omitempty"`
+	Fields      []ObjectFieldChange `json:"fields"`
+}
+type ObjectFieldChange struct {
+	Name        string  `json:"name"`
+	Type        string  `json:"type"`
+	DisplayName *string `json:"display_name,omitempty"`
+	Description *string `json:"description,omitempty"`
+	Add         bool    `json:"add,omitempty"`
 }

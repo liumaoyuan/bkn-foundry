@@ -1009,6 +1009,16 @@ func (r *restHandler) GetObjectTypes(c *gin.Context, visitor hydra.Visitor, filt
 		}
 	}
 
+	if c.Query("include_resource_usage") == "true" && len(result) == 1 && result[0].DataSource != nil {
+		if checker, ok := r.ots.(interface {
+			ResourceShared(context.Context, *interfaces.ObjectType) (bool, error)
+		}); ok {
+			shared, usageErr := checker.ResourceShared(ctx, result[0])
+			if usageErr == nil {
+				result[0].ResourceShared = &shared
+			}
+		}
+	}
 	httpResult := map[string]any{"entries": result}
 
 	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)

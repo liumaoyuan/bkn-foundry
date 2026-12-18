@@ -79,7 +79,14 @@ MCP_TOOLS = [
     {
         "name": "list_datasets",
         "display_name": "数据集目录",
-        "description": "列出可写入的数据集，避免 Agent 猜测 dataset_id。",
+        "description": "列出可写入的数据集及其表摘要，避免 Agent 猜测 dataset_id。",
+        "read_only": True,
+        "requires_approval": False,
+    },
+    {
+        "name": "list_tables",
+        "display_name": "数据集表列表",
+        "description": "列出指定数据集下的表；多表数据集必须先选择 table_id。",
         "read_only": True,
         "requires_approval": False,
     },
@@ -114,7 +121,14 @@ MCP_TOOLS = [
     {
         "name": "get_dataset_schema",
         "display_name": "数据集结构",
-        "description": "读取规范记录字段名、数据类型和可空性，供下游抽取使用。",
+        "description": "读取单表数据集或指定表的字段结构；多表未指定 table_id 时返回表列表。",
+        "read_only": True,
+        "requires_approval": False,
+    },
+    {
+        "name": "get_table_schema",
+        "display_name": "表结构",
+        "description": "读取指定 DatasetTable 的字段名、数据类型、可空性和主键。",
         "read_only": True,
         "requires_approval": False,
     },
@@ -390,7 +404,10 @@ REPORT_GRAPH_MCP_TOOLS = [
     {
         "name": "upload_report_rule_file",
         "display_name": "上传抽取规则",
-        "description": "把用户指定的 TXT、MD、DOCX 或 PDF 规则文件保存为可版本化抽取方案。",
+        "description": (
+            "把用户指定的 TXT、MD、DOCX、PDF、YAML 或 JSON Agent 规则文件"
+            "保存为可版本化方案；不会保存到无 Agent 规则库。"
+        ),
         "read_only": False,
         "requires_approval": True,
     },
@@ -412,8 +429,8 @@ REPORT_GRAPH_MCP_TOOLS = [
         "name": "ingest_report_file",
         "display_name": "导入报文并抽取",
         "description": (
-            "把允许目录中的普通报文、射击公告 CSV/Excel/ZIP "
-            "或带标注图片提交到报文图谱管线。"
+            "把允许目录中的普通报文、图片，或已由用户明确选择类型的"
+            "射击公告/通用军事表格 CSV/Excel/ZIP 提交到报文图谱管线。"
         ),
         "read_only": False,
         "requires_approval": True,
@@ -522,6 +539,12 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
             {"name": "rule_profile_id", "type": "string", "required": False},
             {"name": "model_id", "type": "string", "required": False},
             {"name": "model_name", "type": "string", "required": False},
+            {
+                "name": "table_type",
+                "type": "string",
+                "required": False,
+                "description": "表格文件必填：shooting_bulletin 或 spreadsheet_table",
+            },
             {"name": "wait", "type": "boolean", "required": False},
         ],
         "returns": "报文任务 ID、运行 ID 和本次生效规则版本；默认提交后立即返回",
@@ -598,7 +621,13 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
     "storage_info": {"arguments": [], "returns": "数据库落点、对象存储和空间信息"},
     "list_datasets": {
         "arguments": [{"name": "query", "type": "string", "required": False}],
-        "returns": "数据集 ID、名称、类型、记录数和最近入库时间",
+        "returns": "数据集 ID、名称、类型、表摘要、记录数和最近入库时间",
+    },
+    "list_tables": {
+        "arguments": [
+            {"name": "dataset_id", "type": "string", "required": True},
+        ],
+        "returns": "表 ID、表名、类型、字段结构、记录数和当前版本",
     },
     "find_dataset_by_name": {
         "arguments": [
@@ -632,9 +661,18 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
     "get_dataset_schema": {
         "arguments": [
             {"name": "dataset_id", "type": "string", "required": True},
+            {"name": "table_id", "type": "string", "required": False},
             {"name": "sample_size", "type": "integer", "required": False},
         ],
-        "returns": "抽样字段、类型、可空性和样本数",
+        "returns": "抽样字段、类型、可空性和样本数；多表未指定 table_id 时返回 tables",
+    },
+    "get_table_schema": {
+        "arguments": [
+            {"name": "dataset_id", "type": "string", "required": True},
+            {"name": "table_id", "type": "string", "required": True},
+            {"name": "sample_size", "type": "integer", "required": False},
+        ],
+        "returns": "指定表的字段、类型、可空性、主键和样本数",
     },
     "get_dataset_record_changes": {
         "arguments": [
@@ -690,6 +728,7 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
         "arguments": [
             {"name": "file_path", "type": "string", "required": True},
             {"name": "dataset_id", "type": "string", "required": True},
+            {"name": "table_id", "type": "string", "required": False},
             {"name": "template_code", "type": "string", "required": False},
             {"name": "source_id", "type": "string", "required": False},
             {"name": "wait", "type": "boolean", "required": False},
@@ -701,6 +740,7 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
             {"name": "content", "type": "string", "required": True},
             {"name": "filename", "type": "string", "required": True},
             {"name": "dataset_id", "type": "string", "required": True},
+            {"name": "table_id", "type": "string", "required": False},
             {"name": "template_code", "type": "string", "required": False},
             {"name": "wait", "type": "boolean", "required": False},
         ],
@@ -713,6 +753,7 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
     "query_dataset_records": {
         "arguments": [
             {"name": "dataset_id", "type": "string", "required": True},
+            {"name": "table_id", "type": "string", "required": False},
             {"name": "page", "type": "integer", "required": False},
             {"name": "page_size", "type": "integer", "required": False},
             {"name": "query", "type": "string", "required": False},
@@ -941,7 +982,8 @@ def _report_graph_agent_manifest() -> dict[str, Any]:
             "检查用户规则版本和平台默认抽取方案",
             "检查报文附件或文件路径",
             "读取报文图谱能力与现有报文任务",
-            "提交 report_graph_standard；仅在用户明确指定时传 rule_profile_id，否则使用默认规则",
+            "表格文件必须先由用户明确选择射击公告或通用军事表格，再调用 ingest_report_file 传 table_type",
+            "提交 report_graph_standard；仅在用户明确指定时传 rule_profile_id，否则使用 Agent 默认规则",
             "查询抽取状态和原文证据",
             "审核实体、关系事实和事件",
             "检查 Outbox 与图投影同步",

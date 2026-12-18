@@ -17,6 +17,7 @@ import (
 
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/permission"
 )
 
 const (
@@ -70,7 +71,7 @@ func (ots *objectTypeService) instanceCapability(ctx context.Context, knID, bran
 	objectType *interfaces.ObjectType) (*InstanceCapability, error) {
 
 	key := instanceCapabilityKey(knID, branch, objectType.OTID)
-	if capability, ok := ots.cachedInstanceCapability(key); ok {
+	if capability, ok := ots.cachedInstanceCapability(key); ok && capability.matchesModel(objectType) {
 		return capability, nil
 	}
 
@@ -175,6 +176,17 @@ func (ots *objectTypeService) buildInstanceCapability(ctx context.Context,
 		return nil, invalid("InstancePrimaryKeyUnsupported", map[string]any{"objectType": objectTypeName})
 	}
 
+	columns := map[string]string{}
+	for _, c := range resource.SchemaDefinition {
+		if c == nil {
+			continue
+		}
+		columns[c.Name] = c.Name
+		if c.OriginalName != "" {
+			columns[c.OriginalName] = c.Name
+		}
+	}
+	seenFields := map[string]bool{}
 	properties := make(map[string]*interfaces.DataProperty, len(objectType.DataProperties))
 	fieldTypes := make(map[string]string, len(objectType.DataProperties))
 	writable := make(map[string]string, len(objectType.DataProperties))
@@ -182,12 +194,20 @@ func (ots *objectTypeService) buildInstanceCapability(ctx context.Context,
 		if property == nil || strings.TrimSpace(property.Name) == "" {
 			continue
 		}
+		field := instancePropertySourceField(property, property.Name)
+		if seenFields[field] || properties[property.Name] != nil || (len(columns) > 0 && columns[field] != field) {
+			return nil, invalid("InstancePropertyNotFound", map[string]any{"objectType": objectTypeName, "property": property.Name})
+		}
+		seenFields[field] = true
 		properties[property.Name] = property
 		fieldTypes[property.Name] = property.Type
 	}
 	primaryKeys := make(map[string]struct{}, len(objectType.PrimaryKeys))
 	identitySourceFields := make([]string, 0, len(objectType.PrimaryKeys))
 	for _, primaryKey := range objectType.PrimaryKeys {
+		if _, duplicate := primaryKeys[primaryKey]; duplicate || properties[primaryKey] == nil {
+			return nil, invalid("InstancePrimaryKeyUnsupported", map[string]any{"objectType": objectTypeName})
+		}
 		primaryKeys[primaryKey] = struct{}{}
 		identitySourceFields = append(identitySourceFields,
 			instancePropertySourceField(properties[primaryKey], primaryKey))
@@ -205,13 +225,30 @@ func (ots *objectTypeService) buildInstanceCapability(ctx context.Context,
 			map[string]any{"objectType": objectTypeName, "resource": dataSource.ID})
 	}
 
+	if category == resourceCategoryTable {
+		keys := map[string]bool{}
+		for _, raw := range primaryKeyFields {
+			name := raw
+			if columns[raw] != "" {
+				name = columns[raw]
+			}
+			keys[strings.ToLower(name)] = true
+		}
+		valid := len(keys) == len(identitySourceFields)
+		for _, name := range identitySourceFields {
+			valid = valid && keys[strings.ToLower(name)]
+		}
+		if !valid {
+			return nil, invalid("InstancePrimaryKeyUnsupported", map[string]any{"objectType": objectTypeName})
+		}
+	}
 	return &InstanceCapability{
 		ObjectTypeID:         objectType.OTID,
 		DataSource:           dataSource,
 		ResourceCategory:     category,
 		CanRead:              true,
 		CanCreate:            true,
-		CanUpdate:            true,
+		CanUpdate:            len(writable) > 0,
 		CanDelete:            true,
 		IdentityFields:       append([]string(nil), objectType.PrimaryKeys...),
 		IdentitySourceFields: identitySourceFields,
@@ -266,4 +303,92 @@ func uniqueNonEmptyStrings(names []string) []string {
 		result = append(result, name)
 	}
 	return result
+}
+
+func (ots *objectTypeService) loadWritableObjectType(ctx context.Context, knID, branch, otID string) (*interfaces.ObjectType, error) {
+	if err := permission.ValidateKNChildAuthorizationIDs(ctx, knID, []string{otID}); err != nil {
+		return nil, err
+	}
+	_, exists, err := ots.CheckObjectTypeExistByID(ctx, knID, branch, otID)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_ObjectType_ObjectTypeNotFound)
+	}
+	if err := ots.ps.CheckPermission(ctx,
+		interfaces.KNChildPermissionResource(interfaces.RESOURCE_TYPE_OBJECT_TYPE, knID, otID),
+		[]string{interfaces.OPERATION_TYPE_MODIFY}); err != nil {
+		return nil, err
+	}
+
+	objectType, err := ots.ota.GetObjectTypeByID(ctx, nil, knID, branch, otID)
+	if err != nil {
+		return nil, err
+	}
+
+	if objectType == nil {
+		return nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_ObjectType_ObjectTypeNotFound)
+	}
+	return objectType, nil
+}
+
+func (ots *objectTypeService) GetInstanceEditorSchema(ctx context.Context, knID, branch, otID string) (*interfaces.InstanceEditorSchema, error) {
+	ot, err := ots.loadWritableObjectType(ctx, knID, branch, otID)
+	if err != nil {
+		return nil, err
+	}
+	cap, err := ots.buildInstanceCapability(ctx, ot)
+	if err != nil {
+		return nil, err
+	}
+	schema := &interfaces.InstanceEditorSchema{ObjectTypeID: otID, ObjectTypeName: ot.OTName, PrimaryKeys: cap.IdentityFields,
+		CanCreate: cap.CanCreate, CanUpdate: cap.CanUpdate, CanDelete: cap.CanDelete}
+	for _, p := range ot.DataProperties {
+		if p == nil || strings.TrimSpace(p.Name) == "" {
+			continue
+		}
+		_, editable := cap.WritableFields[p.Name]
+		schema.Fields = append(schema.Fields, interfaces.InstanceEditorField{Name: p.Name, DisplayName: p.DisplayName, Type: p.Type, PrimaryKey: !editable, Required: !editable, Editable: editable})
+	}
+	return schema, nil
+}
+
+// Never reuse stale resource bindings after a concurrent object model update.
+func (c *InstanceCapability) matchesModel(ot *interfaces.ObjectType) bool {
+	if ot.DataSource == nil || ot.DataSource.ID != c.DataSource.ID || ot.DataSource.Type != c.DataSource.Type || len(ot.DataProperties) != len(c.FieldTypes) || len(ot.PrimaryKeys) != len(c.IdentityFields) {
+		return false
+	}
+	fields := make(map[string]string, len(c.FieldTypes))
+	for i, name := range ot.PrimaryKeys {
+		if c.IdentityFields[i] != name {
+			return false
+		}
+		fields[name] = c.IdentitySourceFields[i]
+	}
+	for k, v := range c.WritableFields {
+		fields[k] = v
+	}
+	for _, p := range ot.DataProperties {
+		if p == nil || fields[p.Name] != instancePropertySourceField(p, p.Name) || c.FieldTypes[p.Name] != p.Type {
+			return false
+		}
+		delete(fields, p.Name)
+	}
+	return len(fields) == 0
+}
+
+// Vega treats commas in document IDs as separators on deletion. A single-instance
+// write must never select multiple documents or a row with a different primary key.
+func (c *InstanceCapability) validWriteTarget(row, identity map[string]any, docID string) bool {
+	if c.ResourceCategory == resourceCategoryDataset &&
+		(strings.TrimSpace(docID) == "" || strings.Contains(docID, ",")) {
+		return false
+	}
+	for i, field := range c.IdentitySourceFields {
+		if value, present := row[field]; present && !instanceValuesEqual(c.FieldTypes[c.IdentityFields[i]], value, identity[field]) {
+			return false
+		}
+	}
+	return true
 }

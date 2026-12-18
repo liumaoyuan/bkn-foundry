@@ -59,6 +59,9 @@ func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID stri
 		return nil, err
 	}
 
+	if request.DeletedSnapshot != nil {
+		return rs.executeDeleteRule(ctx, knID, branch, ruleID, request)
+	}
 	// Evaluation is shared with the trial run, so the instances that execute are exactly the
 	// instances the trial run matched. Nothing is written here.
 	evaluation, identities, err := rs.runEvaluation(ctx, knID, branch, ruleID, runRequest)

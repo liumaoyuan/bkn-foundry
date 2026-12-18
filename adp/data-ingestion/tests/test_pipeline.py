@@ -20,3 +20,14 @@ class PipelineTest(unittest.TestCase):
             rows,
             [{"name": "alice", "value": "1"}, {"name": "bob", "value": "2"}],
         )
+
+    def test_extract_txt_preserves_document_text(self) -> None:
+        rows, metadata, text = extract_rows(
+            "txt",
+            "第一段正文\n\n第二段正文".encode("utf-8"),
+        )
+
+        self.assertEqual(rows, [])
+        self.assertEqual(text, "第一段正文\n\n第二段正文")
+        self.assertEqual(metadata["character_count"], len(text))
+        self.assertEqual(metadata["line_count"], 3)

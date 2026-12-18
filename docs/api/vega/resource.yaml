@@ -156,8 +156,14 @@ paths:
 
         - `id` 字段可选；后端在不指定时生成。
         - `category` 必须为支持的取值之一。**仅 `dataset` 与 `logical_view` 允许通过本 API 创建**；
-          其他类别（`table` / `file` / `fileset` / `api` / `metric` / `topic` / `index`）由 discover 任务产出，
+          `table` 仅在 `auto_create_table=true` 时允许通过本 API 创建；
+          其他类别（`file` / `fileset` / `api` / `metric` / `topic` / `index`）由 discover 任务产出，
           直接调用本接口创建会返回 400 `VegaBackend.Resource.CategoryNotCreatable`。
+        - `auto_create_table=true` 仅支持 `category=table`，且要求非空 `schema` 与非空
+          `schema_definition`。服务端在目标 catalog 对应的数据库/模式中按 `schema_definition`
+          创建系统命名的物理表，生成资源 ID 与 `source_identifier` 后再登记资源；若登记失败会补偿删除
+          本次创建的物理表。目标连接器必须支持建表（MariaDB/MySQL、PostgreSQL），否则返回 400
+          `VegaBackend.Resource.TableCreate.Unsupported`。不指定 `id` 时使用后端生成的 UUIDv7。
         - `name` 在 catalog 内唯一；冲突返回 409 `VegaBackend.Resource.NameExists`。
         - `category=logical_view` 仅在 EE 专业版及以上授权可创建，且必须提交
           `logic_type=derived` 与对应的
@@ -343,6 +349,53 @@ paths:
           $ref: "#/components/responses/InternalServerError"
         "501":
           $ref: "#/components/responses/NotImplemented"
+  /resources/{id}/object-sync:
+    post:
+      servers:
+        - url: /api/vega-backend/in/v1
+      summary: 同步对象类专属资源（仅供 BKN 内部调用）
+      description: |
+        使用原调用者身份校验资源修改和目录资源管理权限。仅更新资源和字段元数据、追加允许为空的列。
+        表名、已有列名、已有类型和主键保持不变。跨服务保存失败后，应重新读取资源再重试。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kn_id, object_type_id, expected_update_time]
+              properties:
+                kn_id: { type: string }
+                object_type_id: { type: string }
+                expected_update_time: { type: integer, format: int64 }
+                name: { type: string }
+                description: { type: string }
+                fields:
+                  type: array
+                  items:
+                    type: object
+                    required: [name, type]
+                    properties:
+                      name: { type: string }
+                      type: { type: string }
+                      display_name: { type: string }
+                      description: { type: string }
+                      add: { type: boolean, default: false }
+      responses:
+        "200":
+          description: 同步完成，返回资源 ID
+        "400":
+          description: 归属校验失败或字段变更不受支持
+        "403":
+          description: 缺少资源或目录权限
+        "409":
+          description: 资源版本冲突或存在运行中的构建任务
   /resources/{id}/discover:
     parameters:
       - name: id
@@ -777,6 +830,7 @@ components:
         source_metadata:
           description: |
             源端配置（JSON）。物理资源由 connector 提供；derived 逻辑视图由服务端生成，
+            对象类自动建表时，bkn_owner_kn_id 和 bkn_owner_object_type_id 分别记录所属知识网络和对象类。
             SQL 表的 source_metadata 保存完整 TableMeta 原始元数据，database/schema/name 为未引用、保留大小写的原始名称组件；
             description 是源端描述，新写入不额外保存 original_description 或 original_name。
             旧源元数据允许读取 original_name、original_description 恢复缺失字段，刷新成功后保存为完整新格式。
@@ -917,16 +971,35 @@ components:
             - deprecated
             - stale
         schema:
-          description: 所属 schema，由发现流程写入
+          description: 所属 schema；自动创建物理表时必填，作为目标数据库/模式
           type: string
+        object_owner:
+          description: 仅在自动建表且由服务端生成资源 ID 时使用。服务端记录知识网络与对象类的归属信息。
+          type: object
+          required: [kn_id, object_type_id]
+          properties:
+            kn_id:
+              type: string
+            object_type_id:
+              type: string
+        auto_create_table:
+          description: |
+            仅创建 `category=table` 资源时生效；为 true 时服务端先创建与 `schema_definition`
+            对应的物理表，再登记资源，物理表名和 `source_identifier` 由服务端生成。
+            PUT 时忽略此字段。
+          type: boolean
+          default: false
         source_identifier:
           description: |
             物理资源由发现流程写入，SQL 表保存连接器生成的源方言表引用；
-            API 不允许创建物理表资源。PUT 时忽略此字段。
+            普通 API 不允许创建物理表资源；`auto_create_table=true` 时由服务端生成并覆盖。
+            PUT 时忽略此字段。
           type: string
         source_metadata:
           description: |
             物理资源的源元数据由发现流程维护，API 不允许创建物理表资源。
+            `auto_create_table=true` 时可在 `source_metadata.primary_keys` 中声明资源主键，
+            服务端会据此创建物理表主键约束（连接器不支持该字段类型时仅保留资源主键元数据）。
             请求中的值不参与 derived 逻辑视图写入；PUT 时由内部流程维护。
           type: object
           additionalProperties: true

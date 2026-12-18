@@ -45,6 +45,7 @@ var (
 )
 
 type objectTypeService struct {
+	events     interfaces.RuleTriggerAccess
 	appSetting *common.AppSetting
 	db         *sql.DB
 	aoa        interfaces.AgentOperatorAccess
@@ -97,6 +98,7 @@ func NewObjectTypeService(appSetting *common.AppSetting) interfaces.ObjectTypeSe
 		otService = &objectTypeService{
 			appSetting: appSetting,
 			db:         logics.DB,
+			events:     logics.RTrigA,
 			aoa:        logics.AOA,
 			cga:        logics.CGA,
 			mfs:        model_factory.NewModelFactoryService(appSetting, logics.MFA),
@@ -1163,12 +1165,17 @@ func (ots *objectTypeService) updateObjectType(ctx context.Context, tx *sql.Tx,
 	if err != nil {
 		return err
 	}
+	var before *interfaces.ObjectType
+	confirmation := objectType.ResourceSync
+	objectType.ResourceSync = nil
+	objectType.ResourceShared = nil
 	if keepStoredDeclarations {
 		stored, err := ots.ota.GetObjectTypeByID(ctx, tx, objectType.KNID, objectType.Branch, objectType.OTID)
 		if err != nil {
 			return rest.NewHTTPError(ctx, http.StatusInternalServerError, berrors.BknBackend_ObjectType_InternalError_GetObjectTypeByIDFailed).
 				WithErrorDetails(err.Error())
 		}
+		before = stored
 		keepUndeclared(objectType, stored)
 	}
 
@@ -1227,6 +1234,12 @@ func (ots *objectTypeService) updateObjectType(ctx context.Context, tx *sql.Tx,
 				}
 			}
 		}()
+	}
+
+	if confirmation != nil {
+		if err = ots.confirmResourceSync(ctx, tx, before, objectType, confirmation); err != nil {
+			return err
+		}
 	}
 
 	// Update model information.
