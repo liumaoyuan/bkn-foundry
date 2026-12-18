@@ -67,6 +67,7 @@ from .dataset_service import (
     create_dataset_record,
     dataset_name_conflict,
     dataset_is_targetable,
+    hidden_catalog_dataset_ids,
     prepare_excel_sheet_runs,
     resolve_dataset_reference,
     targetable_dataset_ids,
@@ -74,6 +75,7 @@ from .dataset_service import (
 from .dataset_table_service import (
     AmbiguousDatasetTableError,
     match_or_create_dataset_table,
+    recalculate_dataset_record_count,
     resolve_dataset_table,
     shared_record_conditions,
     stable_record_id_for_table,
@@ -421,10 +423,10 @@ def _refresh_dataset_publication_aggregate(
     db: Session,
     dataset_id: str,
 ) -> str:
-    tables = list(
-        db.scalars(
-            select(DatasetTable).where(DatasetTable.dataset_id == dataset_id)
-        ).all()
+    tables = tables_for_dataset(
+        db,
+        dataset_id,
+        create_default=False,
     )
     publications = [
         db.get(DatasetTablePublication, table.id)
@@ -528,24 +530,33 @@ def run_full_quality_check(
         check.started_at = utc_now()
         db.commit()
         try:
-            dataset = db.get(Dataset, dataset_id)
+            table = None
+            if check.table_id:
+                table, _tables, error = resolve_dataset_table(
+                    db,
+                    dataset_id=dataset_id,
+                    table_id=check.table_id,
+                    create_default=False,
+                )
+                if table is None:
+                    raise LookupError(error or "目标表不存在")
+                dataset = db.get(Dataset, table.dataset_id) or db.get(
+                    Dataset,
+                    dataset_id,
+                )
+            else:
+                dataset = db.get(Dataset, dataset_id)
             if dataset is None:
                 raise LookupError("数据集不存在")
-            table = (
-                db.get(DatasetTable, check.table_id)
-                if check.table_id
-                else None
-            )
-            if table is not None and table.dataset_id != dataset_id:
-                raise LookupError("目标表不属于当前数据集")
             latest_run = db.scalar(
                 select(IngestionRun)
                 .where(
-                    IngestionRun.dataset_id == dataset_id,
                     *(
-                        [IngestionRun.table_id == table.id]
+                        [
+                            IngestionRun.table_id == table.id,
+                        ]
                         if table is not None
-                        else []
+                        else [IngestionRun.dataset_id == dataset_id]
                     ),
                 )
                 .order_by(IngestionRun.created_at.desc())
@@ -882,16 +893,11 @@ def overview(db: Session = Depends(get_db)) -> dict[str, Any]:
             Dataset.record_count,
         )
     ).all()
-    all_dataset_ids = {
-        str(dataset_id) for dataset_id, _metadata, _count in dataset_rows
-    }
+    hidden_ids = hidden_catalog_dataset_ids(db)
     visible_records = [
         int(record_count or 0)
-        for dataset_id, metadata, record_count in dataset_rows
-        if not (
-            (metadata or {}).get("kind") == "excel_sheet"
-            and (metadata or {}).get("base_dataset_id") not in all_dataset_ids
-        )
+        for dataset_id, _metadata, record_count in dataset_rows
+        if str(dataset_id) not in hidden_ids
     ]
     dataset_count = len(visible_records)
     # record_count is maintained by the ingestion write path. Summing it avoids
@@ -948,9 +954,9 @@ def datasets(
             or_(Dataset.name.like(like), Dataset.description.like(like))
         )
     rows = list(db.scalars(statement).all())
-    dataset_ids = set(db.scalars(select(Dataset.id)).all())
+    hidden_ids = hidden_catalog_dataset_ids(db)
     visible = [
-        dataset for dataset in rows if not is_orphan_excel_sheet(dataset, dataset_ids)
+        dataset for dataset in rows if str(dataset.id) not in hidden_ids
     ]
     if not targetable:
         return visible
@@ -978,14 +984,11 @@ def datasets_page(
             or_(Dataset.name.like(like), Dataset.description.like(like))
         )
     rows = db.execute(statement).all()
-    all_dataset_ids = set(db.scalars(select(Dataset.id)).all())
+    hidden_ids = hidden_catalog_dataset_ids(db)
     visible_ids = [
         str(dataset_id)
-        for dataset_id, metadata in rows
-        if not (
-            (metadata or {}).get("kind") == "excel_sheet"
-            and (metadata or {}).get("base_dataset_id") not in all_dataset_ids
-        )
+        for dataset_id, _metadata in rows
+        if str(dataset_id) not in hidden_ids
     ]
     if targetable:
         allowed_ids = targetable_dataset_ids(db)
@@ -1509,9 +1512,21 @@ def create_table_quality_check(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     dataset = db.get(Dataset, dataset_id)
-    table = db.get(DatasetTable, table_id)
-    if dataset is None or table is None or table.dataset_id != dataset.id:
+    table, _tables, _error = resolve_dataset_table(
+        db,
+        dataset_id=dataset_id,
+        table_id=table_id,
+        create_default=False,
+    )
+    canonical_dataset = (
+        db.get(Dataset, table.dataset_id)
+        if table is not None
+        else None
+    )
+    if table is None or (dataset is None and canonical_dataset is None):
         raise HTTPException(status_code=404, detail="目标表不存在或不属于当前数据集")
+    if dataset is None:
+        dataset = canonical_dataset
     check = DataQualityCheck(
         dataset_id=dataset_id,
         table_id=table_id,
@@ -1745,9 +1760,21 @@ async def publish_dataset_table(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     dataset = db.get(Dataset, dataset_id)
-    table = db.get(DatasetTable, table_id)
-    if dataset is None or table is None or table.dataset_id != dataset_id:
+    table, _tables, _error = resolve_dataset_table(
+        db,
+        dataset_id=dataset_id,
+        table_id=table_id,
+        create_default=False,
+    )
+    canonical_dataset = (
+        db.get(Dataset, table.dataset_id)
+        if table is not None
+        else None
+    )
+    if table is None or (dataset is None and canonical_dataset is None):
         raise HTTPException(status_code=404, detail="目标表不存在或不属于当前数据集")
+    if dataset is None:
+        dataset = canonical_dataset
     space = resolve_data_space(current_space_id(request))
     authorization = request.headers.get("authorization", "")
     access_token = (
@@ -2422,12 +2449,10 @@ def delete_run(
                     latest.version_number if latest else 0
                 )
         if dataset is not None:
-            dataset.record_count = int(
-                db.scalar(
-                    select(func.coalesce(func.sum(DatasetTable.record_count), 0))
-                    .where(DatasetTable.dataset_id == dataset.id)
-                )
-                or 0
+            recalculate_dataset_record_count(
+                db,
+                dataset,
+                create_default=False,
             )
         db.commit()
         mount_db = SessionLocal()

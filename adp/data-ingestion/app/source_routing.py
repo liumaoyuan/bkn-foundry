@@ -443,8 +443,19 @@ def resolve_scan_target(
             raise ValueError("扫描任务目标数据集不存在")
         target_table_id = str(getattr(job, "target_table_id", "") or "")
         if target_table_id and hasattr(db, "get"):
-            table = db.get(DatasetTable, target_table_id)
-            if table is None or table.dataset_id != dataset.id:
+            table = next(
+                (
+                    item
+                    for item in tables_for_dataset(
+                        db,
+                        dataset.id,
+                        create_default=False,
+                    )
+                    if item.id == target_table_id
+                ),
+                None,
+            )
+            if table is None:
                 raise ValueError("扫描任务固定目标表不存在或不属于当前数据集")
         template_code = (
             job.template_code
@@ -487,8 +498,19 @@ def resolve_scan_target(
         job.last_error = "；".join(warnings)
     target_table_id = str(route.target_table_id or "")
     if target_table_id:
-        table = db.get(DatasetTable, target_table_id)
-        if table is None or table.dataset_id != route.target_dataset_id:
+        table = next(
+            (
+                item
+                for item in tables_for_dataset(
+                    db,
+                    route.target_dataset_id,
+                    create_default=False,
+                )
+                if item.id == target_table_id
+            ),
+            None,
+        )
+        if table is None:
             raise ValueError("路由目标表不存在或不属于目标数据集")
     return {
         "dataset_id": route.target_dataset_id,

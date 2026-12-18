@@ -64,6 +64,7 @@ from .record_storage import (
 )
 from .dataset_table_service import (
     ensure_default_dataset_table,
+    recalculate_dataset_record_count,
     shared_record_conditions,
     table_uses_physical_storage,
     tables_for_dataset,
@@ -1443,13 +1444,10 @@ def _finalize_versioned_run(
     )
     target_table.record_count = total_records
     if dataset is not None:
-        db.flush()
-        dataset.record_count = int(
-            db.scalar(
-                select(func.coalesce(func.sum(DatasetTable.record_count), 0))
-                .where(DatasetTable.dataset_id == dataset.id)
-            )
-            or 0
+        recalculate_dataset_record_count(
+            db,
+            dataset,
+            create_default=False,
         )
         dataset.last_ingested_at = utc_now()
     run.inserted_count = inserted
@@ -2936,14 +2934,12 @@ def _run_pipeline(
         if target_table is not None:
             target_table.record_count = total_records
         if dataset:
-            db.flush()
-            dataset.record_count = int(
-                db.scalar(
-                    select(func.coalesce(func.sum(DatasetTable.record_count), 0))
-                    .where(DatasetTable.dataset_id == dataset.id)
-                )
-                or total_records
+            table_total = recalculate_dataset_record_count(
+                db,
+                dataset,
+                create_default=False,
             )
+            dataset.record_count = table_total or total_records
             dataset.last_ingested_at = utc_now()
         content_changed = bool(inserted or updated or deleted_count)
         run.status = "success"
@@ -3071,17 +3067,10 @@ def _run_pipeline(
                 )
                 parent_dataset = db.get(Dataset, failed_table.dataset_id)
                 if parent_dataset is not None:
-                    db.flush()
-                    parent_dataset.record_count = int(
-                        db.scalar(
-                            select(
-                                func.coalesce(func.sum(DatasetTable.record_count), 0)
-                            ).where(
-                                DatasetTable.dataset_id
-                                == parent_dataset.id
-                            )
-                        )
-                        or 0
+                    recalculate_dataset_record_count(
+                        db,
+                        parent_dataset,
+                        create_default=False,
                     )
                 rollback_committed_count = 0
         run = db.get(IngestionRun, run_id)

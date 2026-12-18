@@ -117,6 +117,25 @@ def targetable_dataset_ids(db: Session) -> set[str]:
     return dataset_ids - invalid_ids
 
 
+def legacy_alias_dataset_ids(db: Session) -> set[str]:
+    """Return legacy dataset IDs that are represented as compatibility tables."""
+    return {
+        str(dataset_id)
+        for dataset_id in db.scalars(
+            select(DatasetTable.legacy_dataset_id).where(
+                DatasetTable.legacy_dataset_id.is_not(None)
+            )
+        ).all()
+        if dataset_id
+    }
+
+
+def hidden_catalog_dataset_ids(db: Session) -> set[str]:
+    """Datasets that should be folded into a parent or hidden as orphans."""
+    all_ids = set(db.scalars(select(Dataset.id)).all())
+    return (all_ids - targetable_dataset_ids(db)) | legacy_alias_dataset_ids(db)
+
+
 def dataset_is_targetable(dataset: Dataset, allowed_ids: set[str]) -> bool:
     return dataset.id in allowed_ids
 

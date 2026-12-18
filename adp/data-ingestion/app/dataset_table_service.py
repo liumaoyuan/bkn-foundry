@@ -557,6 +557,25 @@ def tables_for_dataset(
     return tables
 
 
+def recalculate_dataset_record_count(
+    db: Session,
+    dataset: Dataset,
+    *,
+    create_default: bool = False,
+) -> int:
+    """Refresh a dataset aggregate from all of its current canonical tables."""
+    db.flush()
+    dataset.record_count = sum(
+        int(table.record_count or 0)
+        for table in tables_for_dataset(
+            db,
+            dataset.id,
+            create_default=create_default,
+        )
+    )
+    return dataset.record_count
+
+
 def resolve_dataset_table(
     db: Session,
     *,
@@ -831,6 +850,22 @@ def backfill_dataset_tables(
                 if table.is_default and not table.current_run_id:
                     table.current_run_id = dataset.current_run_id
         db.commit()
+
+    # Keep the parent aggregate aligned with its default, regular and legacy
+    # compatibility tables after the table counts above have been rebuilt.
+    record_count_by_dataset: dict[str, int] = {}
+    for table in tables:
+        record_count_by_dataset[table.dataset_id] = (
+            record_count_by_dataset.get(table.dataset_id, 0)
+            + int(table.record_count or 0)
+        )
+        if table.legacy_dataset_id:
+            record_count_by_dataset[table.legacy_dataset_id] = int(
+                table.record_count or 0
+            )
+    for dataset in datasets:
+        dataset.record_count = record_count_by_dataset.get(dataset.id, 0)
+    db.commit()
 
     # Publications, quality checks, catalog aliases.
     for table in tables:

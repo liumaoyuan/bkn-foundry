@@ -13,6 +13,7 @@ from .database import load_pipeline_template
 from .file_inspector import inspect_file
 from .models import (
     Dataset,
+    DatasetRecord,
     DatasetTable,
     IngestionBatch,
     IngestionRun,
@@ -502,8 +503,15 @@ def create_ingestion_run(
     if template_code == "report_graph_standard":
         target_table = None
     elif table_id:
-        target_table = db.get(DatasetTable, table_id)
-        if target_table is None or target_table.dataset_id != dataset_id:
+        from .dataset_table_service import resolve_dataset_table
+
+        target_table, _tables, _error = resolve_dataset_table(
+            db,
+            dataset_id=dataset_id,
+            table_id=table_id,
+            create_default=False,
+        )
+        if target_table is None:
             raise IngestionValidationError(
                 400,
                 "目标表不存在或不属于当前数据集",

@@ -14,12 +14,13 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .database import current_space_id, get_db
+from .dataset_table_service import resolve_dataset_table, tables_for_dataset
 from .dataset_export_service import (
     cleanup_expired_dataset_exports,
     run_dataset_export_task,
     serialize_dataset_export,
 )
-from .models import Dataset, DatasetExportTask, DatasetTable, utc_now
+from .models import Dataset, DatasetExportTask, utc_now
 from .schemas import DatasetExportCreate
 from .version_service import write_audit_log
 
@@ -50,14 +51,14 @@ def _create_export(
     dataset = _require_dataset(db, dataset_id)
     table_ids = list(dict.fromkeys(item.strip() for item in payload.table_ids if item.strip()))
     if table_ids:
-        existing = set(
-            db.scalars(
-                select(DatasetTable.id).where(
-                    DatasetTable.dataset_id == dataset.id,
-                    DatasetTable.id.in_(table_ids),
-                )
-            ).all()
-        )
+        existing = {
+            table.id
+            for table in tables_for_dataset(
+                db,
+                dataset.id,
+                create_default=False,
+            )
+        }
         invalid = [item for item in table_ids if item not in existing]
         if invalid:
             raise HTTPException(
@@ -131,8 +132,13 @@ def create_table_export(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    table = db.get(DatasetTable, table_id)
-    if table is None or table.dataset_id != dataset_id:
+    table, _tables, _error = resolve_dataset_table(
+        db,
+        dataset_id=dataset_id,
+        table_id=table_id,
+        create_default=False,
+    )
+    if table is None:
         raise HTTPException(status_code=404, detail="目标表不存在或不属于当前数据集")
     cleanup_expired_dataset_exports(db)
     task = _create_export(

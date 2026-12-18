@@ -5,7 +5,6 @@ import csv
 import fnmatch
 import hashlib
 import io
-import json
 import logging
 import posixpath
 import stat
@@ -57,8 +56,8 @@ from .dataset_service import (
     prepare_excel_sheet_runs,
 )
 from .dataset_table_service import (
-    ensure_default_dataset_table,
     match_or_create_dataset_table,
+    recalculate_dataset_record_count,
     shared_record_conditions,
     table_uses_physical_storage,
     tables_for_dataset,
@@ -2820,8 +2819,19 @@ class AutoScanScheduler:
         table_action = "reuse"
         table_match_reason = ""
         if table_id:
-            resolved_table = db.get(DatasetTable, table_id)
-            if resolved_table is None or resolved_table.dataset_id != dataset.id:
+            resolved_table = next(
+                (
+                    table
+                    for table in tables_for_dataset(
+                        db,
+                        dataset.id,
+                        create_default=False,
+                    )
+                    if table.id == table_id
+                ),
+                None,
+            )
+            if resolved_table is None:
                 raise ValueError("扫描目标表不存在或不属于目标数据集")
             if matching_strategy != "fixed":
                 resolved_table, table_action, table_match_reason = (
@@ -3328,13 +3338,10 @@ class AutoScanScheduler:
 
     @staticmethod
     def _refresh_dataset_record_count(db, dataset: Dataset) -> None:
-        db.flush()
-        dataset.record_count = int(
-            db.scalar(
-                select(func.coalesce(func.sum(DatasetTable.record_count), 0))
-                .where(DatasetTable.dataset_id == dataset.id)
-            )
-            or 0
+        recalculate_dataset_record_count(
+            db,
+            dataset,
+            create_default=False,
         )
 
     @staticmethod

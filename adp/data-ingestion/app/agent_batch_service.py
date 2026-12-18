@@ -47,7 +47,6 @@ from .models import (
     AgentSession,
     DataSource,
     Dataset,
-    DatasetTable,
     IngestionRun,
     new_id,
     utc_now,
@@ -339,8 +338,19 @@ def _resolve_target(
             resolved_table_id = ""
             resolved_table_name = ""
             if target_table_id:
-                table = db.get(DatasetTable, target_table_id)
-                if table is None or table.dataset_id != dataset.id:
+                table = next(
+                    (
+                        item
+                        for item in tables_for_dataset(
+                            db,
+                            dataset.id,
+                            create_default=False,
+                        )
+                        if item.id == target_table_id
+                    ),
+                    None,
+                )
+                if table is None:
                     raise ValueError("目标表不存在或不属于目标数据集")
                 resolved_table_id = table.id
                 resolved_table_name = table.display_name
