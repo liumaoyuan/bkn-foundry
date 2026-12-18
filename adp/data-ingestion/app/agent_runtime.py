@@ -284,6 +284,9 @@ def _bounded_tool_result(name: str, value: Any) -> Any:
         return {
             "id": value.get("id"),
             "dataset_id": value.get("dataset_id"),
+            "table_id": value.get("table_id"),
+            "table_name": value.get("table_name"),
+            "batch_id": value.get("batch_id"),
             "template_code": value.get("template_code"),
             "status": value.get("status"),
             "original_name": value.get("original_name"),

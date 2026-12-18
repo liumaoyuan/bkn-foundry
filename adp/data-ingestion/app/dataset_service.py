@@ -26,7 +26,17 @@ from .ingestion_service import (
     ingestion_dedupe_fingerprint,
     validate_dataset_file_type,
 )
-from .models import Dataset, IngestionRun
+from .models import (
+    Dataset,
+    DatasetTable,
+    IngestionBatch,
+    IngestionRun,
+    utc_now,
+)
+from .dataset_table_service import (
+    ensure_default_dataset_table,
+    match_or_create_dataset_table,
+)
 from .record_storage import (
     drop_dedicated_table,
     ensure_dataset_table,
@@ -250,6 +260,8 @@ def create_dataset_record(
                 else ""
             )
             db.add(dataset)
+            db.flush()
+            ensure_default_dataset_table(db, dataset, commit=False)
             db.commit()
             db.refresh(dataset)
             return dataset
@@ -476,6 +488,9 @@ class ExcelSheetRun:
     dataset: Dataset
     run: IngestionRun
     duplicate: bool
+    table: DatasetTable | None = None
+    table_action: str = "reuse"
+    table_match_reason: str = ""
 
 
 def selected_workbook_sheets(
@@ -529,6 +544,7 @@ def prepare_excel_sheet_runs(
     source_context: dict[str, Any] | None = None,
     inspection: dict[str, Any] | None = None,
     sheet_plans: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None,
+    replace_source_object: bool = True,
 ) -> list[ExcelSheetRun]:
     current_base = db.get(Dataset, base_dataset.id)
     if current_base is None:
@@ -549,13 +565,34 @@ def prepare_excel_sheet_runs(
         raise ValueError("没有选择可入库的工作表")
     fingerprint = content_fingerprint(content)
     plans: list[ExcelSheetRun] = []
-    shared_source_path = ""
+    shared_source_path = storage.save_bytes(
+        "raw",
+        f"excel-{fingerprint[:24]}",
+        Path(filename).name,
+        content,
+        space_id=space_id,
+    )
+    batch = IngestionBatch(
+        dataset_id=base_dataset.id,
+        original_name=Path(filename).name,
+        file_sha256=fingerprint,
+        file_size=len(content),
+        source="upload",
+        resource_key=resource_key.strip()[:160],
+        member_key=member_key.strip()[:160],
+        raw_snapshot_path=shared_source_path,
+        raw_snapshot_sha256=fingerprint,
+        raw_snapshot_format="excel",
+        status="queued",
+    )
+    db.add(batch)
+    db.flush()
     workbook_sheet_count = len(
         workbook_sheets(filename, content, inspection=inspection)
     )
     base_metadata = dict(base_dataset.source_metadata or {})
-    if base_metadata.get("dataset_role") != "template":
-        base_metadata["dataset_role"] = "template"
+    if base_metadata.get("dataset_role") != "container":
+        base_metadata["dataset_role"] = "container"
         base_dataset.source_metadata = base_metadata
         db.commit()
     legacy_workbook_identity = source_object or filename
@@ -581,20 +618,33 @@ def prepare_excel_sheet_runs(
                 else None,
                 sheet_name=sheet_name,
             )
-            dataset = ensure_excel_sheet_dataset(
+            sheet_inspection = {
+                **inspection,
+                "columns": list(sheet.get("columns") or []),
+                "rows": list(sheet.get("rows") or []),
+                "metadata": metadata,
+                "sheet_name": sheet_name,
+            }
+            dataset = base_dataset
+            table, table_action, table_reason = match_or_create_dataset_table(
                 db,
-                base_dataset=base_dataset,
-                workbook_name=filename,
-                workbook_identity=workbook_identity,
-                legacy_workbook_identity=legacy_workbook_identity,
+                dataset=dataset,
+                inspection=sheet_inspection,
+                filename=filename,
+                template_code=template_code,
+                source_object=source_object or filename,
+                source_id=source_id,
                 sheet_name=sheet_name,
-                sheet_index=int(sheet.get("index") or 0),
-                sheet_row_count=int(metadata.get("row_count") or 0),
-                sheet_column_count=int(metadata.get("column_count") or 0),
+                ambiguous_policy="first",
             )
-            sheet_metadata = dict(dataset.source_metadata or {})
+            sheet_metadata = dict(table.source_metadata or {})
             sheet_metadata.update(
                 {
+                    "workbook_identity": workbook_identity,
+                    "sheet_name": sheet_name,
+                    "sheet_index": int(sheet.get("index") or 0),
+                    "sheet_row_count": int(metadata.get("row_count") or 0),
+                    "sheet_column_count": int(metadata.get("column_count") or 0),
                     "sheet_title": metadata.get("sheet_title") or "",
                     "preamble_text": metadata.get("preamble_text") or [],
                     "header_mode": parse_plan.header_mode,
@@ -603,7 +653,7 @@ def prepare_excel_sheet_runs(
                     "parse_plan": parse_plan.as_dict(),
                 }
             )
-            dataset.source_metadata = sheet_metadata
+            table.source_metadata = sheet_metadata
             dataset = lock_dataset_for_write(db, dataset.id) or dataset
             dedupe_fingerprint = ingestion_dedupe_fingerprint(
                 content,
@@ -614,9 +664,11 @@ def prepare_excel_sheet_runs(
                 db,
                 dataset_id=dataset.id,
                 fingerprint=fingerprint,
+                table_id=table.id,
+                template_code=template_code,
                 dedupe_fingerprint=dedupe_fingerprint,
                 source_id=source_id,
-                source_object=source_object or f"{filename} / {sheet_name}",
+                source_object=source_object or filename,
             )
             if duplicate is not None:
                 plans.append(
@@ -624,12 +676,20 @@ def prepare_excel_sheet_runs(
                         dataset=dataset,
                         run=duplicate,
                         duplicate=True,
+                        table=table,
+                        table_action="skip",
+                        table_match_reason="同一 Sheet、表和处理管线完全重复",
                     )
                 )
                 continue
             context = {
                 **(source_context or {}),
-                "sheet_mode": "split",
+                "sheet_mode": "table",
+                "replace_source_object": bool(replace_source_object),
+                "table_id": table.id,
+                "table_name": table.display_name,
+                "table_action": table_action,
+                "table_match_reason": table_reason,
                 "sheet_name": sheet_name,
                 "sheet_index": int(sheet.get("index") or 0),
                 "sheet_names": [sheet_name],
@@ -647,28 +707,20 @@ def prepare_excel_sheet_runs(
                     sheet_name: parse_plan.as_dict(),
                 },
             }
-            if not shared_source_path:
-                shared_source_path = storage.save_bytes(
-                    "raw",
-                    f"excel-{fingerprint[:24]}",
-                    Path(filename).name,
-                    content,
-                    space_id=space_id,
-                )
             run = create_ingestion_run(
                 db,
                 filename=filename,
                 content=content,
                 dataset_id=dataset.id,
+                table_id=table.id,
+                batch_id=batch.id,
                 template_code=template_code,
                 source_id=source_id,
                 space_id=space_id,
-                source_object=source_object or f"{filename} / {sheet_name}",
+                source_object=source_object or filename,
                 resource_key=resource_key,
                 member_key=(
-                    f"{member_key}/{sheet_name}"
-                    if member_key
-                    else f"sheet:{sheet_name}"
+                    f"{member_key}/{sheet_name}" if member_key else ""
                 ),
                 source_context=context,
                 inspection_override=inspection,
@@ -680,6 +732,9 @@ def prepare_excel_sheet_runs(
                     dataset=dataset,
                     run=run,
                     duplicate=False,
+                    table=table,
+                    table_action=table_action,
+                    table_match_reason=table_reason,
                 )
             )
     except Exception as error:
@@ -694,4 +749,8 @@ def prepare_excel_sheet_runs(
             plan.run.error_count = max(1, plan.run.error_count)
         db.commit()
         raise
+    if plans and all(plan.duplicate for plan in plans):
+        batch.status = "duplicate_skipped"
+        batch.completed_at = utc_now()
+        db.commit()
     return plans

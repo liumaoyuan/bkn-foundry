@@ -23,6 +23,7 @@ from .config import (
     INGESTION_TASK_MAX_PENDING,
     INGESTION_TASK_MAX_PENDING_PER_DATASET,
     INGESTION_PIPELINE_WORKERS,
+    INGESTION_TOTAL_CONCURRENCY,
     INGESTION_UPLOAD_WORKERS,
     LLM_CALL_CONCURRENCY,
     OCR_CONCURRENCY,
@@ -36,6 +37,7 @@ from .runtime_metrics import (
     gauge_metric,
     increment,
     mark_pressure,
+    metrics_snapshot,
     observe_ms,
     pressure_active,
     set_gauge,
@@ -61,10 +63,12 @@ _DB_WORK_SLOTS = BoundedSemaphore(DB_WORK_CONCURRENCY)
 _DB_WRITE_SLOTS = BoundedSemaphore(DB_WRITE_CONCURRENCY)
 _LLM_CALL_SLOTS = BoundedSemaphore(LLM_CALL_CONCURRENCY)
 _OCR_SLOTS = BoundedSemaphore(OCR_CONCURRENCY)
+_INGESTION_TOTAL_SLOTS = BoundedSemaphore(INGESTION_TOTAL_CONCURRENCY)
 _DB_WORK_STATE = local()
 _DB_WRITE_STATE = local()
 _LLM_CALL_STATE = local()
 _OCR_STATE = local()
+_INGESTION_TOTAL_STATE = local()
 _DATASET_WRITE_LOCKS: dict[str, Lock] = {}
 _DATASET_WRITE_LOCKS_GUARD = Lock()
 
@@ -163,6 +167,12 @@ _OCR_SLOT = _BoundedSlot(
     thread_state=_OCR_STATE,
     gauge_name="ocr_active",
 )
+_INGESTION_TOTAL_SLOT = _BoundedSlot(
+    name="ingestion_total_slot",
+    semaphore=_INGESTION_TOTAL_SLOTS,
+    thread_state=_INGESTION_TOTAL_STATE,
+    gauge_name="ingestion_total_active",
+)
 
 
 @contextmanager
@@ -194,6 +204,14 @@ def ocr_call_slot() -> Iterator[None]:
     """Bound CPU/memory-heavy OCR work."""
     _OCR_SLOT.semaphore = _OCR_SLOTS
     with _OCR_SLOT.slot():
+        yield
+
+
+@contextmanager
+def ingestion_total_slot() -> Iterator[None]:
+    """Share one total pipeline gate across uploads, Agent batches and scans."""
+    _INGESTION_TOTAL_SLOT.semaphore = _INGESTION_TOTAL_SLOTS
+    with _INGESTION_TOTAL_SLOT.slot():
         yield
 
 
@@ -599,7 +617,15 @@ def task_runtime_snapshot() -> dict[str, Any]:
             "db_write_concurrency": DB_WRITE_CONCURRENCY,
             "llm_call_concurrency": LLM_CALL_CONCURRENCY,
             "ocr_concurrency": OCR_CONCURRENCY,
+            "ingestion_total_concurrency": INGESTION_TOTAL_CONCURRENCY,
         },
         "report_scheduler": _REPORT_SCHEDULER.snapshot(),
         "ingestion_scheduler": _PIPELINE_SCHEDULER.snapshot(),
+        "ingestion_total": {
+            "active": metrics_snapshot()["gauges"].get(
+                "ingestion_total_active",
+                0,
+            ),
+            "limit": INGESTION_TOTAL_CONCURRENCY,
+        },
     }

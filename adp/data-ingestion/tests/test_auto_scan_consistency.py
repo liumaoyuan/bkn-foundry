@@ -9,11 +9,12 @@ import tempfile
 import unittest
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from fastapi import BackgroundTasks, FastAPI
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from starlette.requests import Request
 from starlette.testclient import TestClient
 
@@ -24,6 +25,7 @@ from app.auto_scan_api import (
     run_job_now as run_scan_job_now,
 )
 from app.database import SessionLocal, get_db, init_database
+from app.dataset_table_service import tables_for_dataset
 from app.models import (
     AutoScanEvent,
     AutoScanJob,
@@ -31,6 +33,7 @@ from app.models import (
     DataSource,
     Dataset,
     DatasetRecord,
+    DatasetTable,
 )
 from app.record_storage import (
     count_dedicated_records,
@@ -64,11 +67,19 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
         self.db.flush()
 
     def tearDown(self) -> None:
-        if self.dataset.physical_table:
+        tables = tables_for_dataset(
+            self.db,
+            self.dataset.id,
+            create_default=False,
+        )
+        for table in tables:
             drop_dedicated_table(
-                self.db.get_bind(),
-                self.dataset.physical_table,
+                self.db.connection(),
+                table.physical_table,
             )
+        self.db.query(DatasetTable).filter(
+            DatasetTable.dataset_id == self.dataset.id
+        ).delete(synchronize_session=False)
         self.db.query(DatasetRecord).filter(
             DatasetRecord.dataset_id == self.dataset.id
         ).delete(synchronize_session=False)
@@ -87,12 +98,38 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
 
     def _records(self) -> list[DatasetRecord]:
         self.db.expire_all()
-        return list(
+        records = list(
             self.db.query(DatasetRecord)
             .filter(DatasetRecord.dataset_id == self.dataset.id)
             .order_by(DatasetRecord.created_at, DatasetRecord.id)
             .all()
         )
+        for table in tables_for_dataset(
+            self.db,
+            self.dataset.id,
+            create_default=False,
+        ):
+            if not table.physical_table or not inspect(
+                self.db.get_bind()
+            ).has_table(table.physical_table):
+                continue
+            for item in sample_dedicated_records(
+                self.db.get_bind(),
+                table.physical_table,
+                limit=1000,
+            ):
+                records.append(
+                    SimpleNamespace(
+                        id=item["id"],
+                        dataset_id=self.dataset.id,
+                        run_id=item["run_id"],
+                        fingerprint=item["fingerprint"],
+                        record_key=item["record_key"],
+                        payload=item["payload"],
+                        source_object=item["source_object"],
+                    )
+                )
+        return records
 
     def test_local_file_changes_replace_old_snapshot_and_deleted_file_is_pruned(
         self,
@@ -736,7 +773,15 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
         with patch("app.auto_scan.database_url", return_value=source_url):
             scheduler._scan_database(self.db, job, source, "default")
             self.db.refresh(self.dataset)
-            self.assertEqual(self.dataset.upsert_keys, ["id"])
+            self.assertTrue(
+                any(
+                    table.upsert_keys == ["id"]
+                    for table in tables_for_dataset(
+                        self.db,
+                        self.dataset.id,
+                    )
+                )
+            )
             first = self._records()
             self.assertEqual(len(first), 2)
             first_run_ids = {row.run_id for row in first}

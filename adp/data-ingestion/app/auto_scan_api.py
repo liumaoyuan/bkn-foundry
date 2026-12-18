@@ -16,6 +16,7 @@ from .models import (
     DataSource,
     DataSourceRoute,
     Dataset,
+    DatasetTable,
     utc_now,
 )
 from .schemas import (
@@ -39,6 +40,10 @@ def serialize_job(job: AutoScanJob) -> dict[str, Any]:
         "source_type": job.source.source_type if job.source else "",
         "dataset_id": job.dataset_id,
         "dataset_name": job.dataset.name if job.dataset else "",
+        "target_table_id": job.target_table_id or "",
+        "target_table_name": (
+            job.target_table.display_name if job.target_table else ""
+        ),
         "routing_mode": job.routing_mode,
         "template_code": job.template_code,
         "scan_type": job.scan_type,
@@ -78,6 +83,8 @@ def serialize_scan_run(
         "id": scan_run.id,
         "job_id": scan_run.job_id,
         "source_id": scan_run.source_id,
+        "table_id": scan_run.table_id or "",
+        "table_name": scan_run.table_name or "",
         "scope": scan_run.scope,
         "status": scan_run.status,
         "discovered_count": scan_run.discovered_count,
@@ -115,6 +122,9 @@ def serialize_scan_event(event: AutoScanEvent) -> dict[str, Any]:
         "change_type": event.change_type,
         "status": event.status,
         "ingestion_run_id": event.ingestion_run_id,
+        "table_id": event.table_id or "",
+        "table_name": event.table_name or "",
+        "table_action": event.table_action or "",
         "message": event.message,
         "details": event.details,
         "created_at": event.created_at.isoformat(),
@@ -128,6 +138,7 @@ def load_job(db: Session, job_id: str) -> AutoScanJob:
         .options(
             selectinload(AutoScanJob.source),
             selectinload(AutoScanJob.dataset),
+            selectinload(AutoScanJob.target_table),
         )
     )
     if job is None:
@@ -265,6 +276,13 @@ def create_job(
             )
         if db.get(Dataset, payload.dataset_id) is None:
             raise HTTPException(status_code=404, detail="目标数据集不存在")
+        if payload.target_table_id:
+            table = db.get(DatasetTable, payload.target_table_id)
+            if table is None or table.dataset_id != payload.dataset_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="固定目标表不存在或不属于目标数据集",
+                )
     elif not db.scalar(
         select(DataSourceRoute.id)
         .where(
@@ -279,6 +297,9 @@ def create_job(
         name=name,
         source_id=payload.source_id,
         dataset_id=payload.dataset_id or None,
+        target_table_id=(
+            payload.target_table_id if payload.routing_mode == "single" else None
+        ),
         routing_mode=payload.routing_mode,
         template_code=payload.template_code,
         scan_type=payload.scan_type,
@@ -321,6 +342,8 @@ def update_job(
     for key, value in values.items():
         if key == "dataset_id" and value == "":
             value = None
+        if key == "target_table_id" and value == "":
+            value = None
         setattr(job, key, value)
     if job.source is None:
         raise HTTPException(status_code=404, detail="数据源不存在")
@@ -333,6 +356,13 @@ def update_job(
             )
         if db.get(Dataset, job.dataset_id) is None:
             raise HTTPException(status_code=404, detail="目标数据集不存在")
+        if job.target_table_id:
+            table = db.get(DatasetTable, job.target_table_id)
+            if table is None or table.dataset_id != job.dataset_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="固定目标表不存在或不属于目标数据集",
+                )
     elif not db.scalar(
         select(DataSourceRoute.id)
         .where(

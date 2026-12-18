@@ -167,6 +167,16 @@ def list_datasets(query: str = "") -> list[dict[str, Any]]:
 
 
 @mcp.tool()
+def list_tables(dataset_id: str) -> list[dict[str, Any]]:
+    """列出指定数据集下的表；多表数据集应先用本工具确认 table_id。"""
+    return _request(
+        "GET",
+        f"/api/datasets/{dataset_id}/tables",
+        timeout=20,
+    )
+
+
+@mcp.tool()
 def find_dataset_by_name(dataset_ref: str) -> dict[str, Any]:
     """按数据集 ID、精确名称或规范化名称查找，不会自动选择多个候选。"""
     return _request(
@@ -228,14 +238,51 @@ def create_dataset(
 @mcp.tool()
 def get_dataset_schema(
     dataset_id: str,
+    table_id: str = "",
     sample_size: int = 100,
 ) -> dict[str, Any]:
     """读取指定数据集抽样推断出的字段结构，供下游功能对接。"""
+    if table_id:
+        return _request(
+            "GET",
+            f"/api/datasets/{dataset_id}/tables/{table_id}/schema",
+            params={"sample_size": max(1, min(500, sample_size))},
+            timeout=30,
+        )
+    tables = list_tables(dataset_id)
+    if len(tables) == 1:
+        return _request(
+            "GET",
+            f"/api/datasets/{dataset_id}/tables/{tables[0]['id']}/schema",
+            params={"sample_size": max(1, min(500, sample_size))},
+            timeout=30,
+        )
+    if len(tables) > 1:
+        return {
+            "dataset_id": dataset_id,
+            "requires_table_selection": True,
+            "message": "当前数据集包含多张表，请选择 table_id 后重试",
+            "tables": tables,
+        }
     return _request(
         "GET",
         f"/api/datasets/{dataset_id}/schema",
         params={"sample_size": max(1, min(500, sample_size))},
         timeout=30,
+    )
+
+
+@mcp.tool()
+def get_table_schema(
+    dataset_id: str,
+    table_id: str,
+    sample_size: int = 100,
+) -> dict[str, Any]:
+    """读取指定表的字段结构。"""
+    return get_dataset_schema(
+        dataset_id,
+        table_id=table_id,
+        sample_size=sample_size,
     )
 
 
@@ -368,6 +415,7 @@ def cancel_batch(plan_id: str) -> dict[str, Any]:
 def ingest_local_file(
     file_path: str,
     dataset_id: str,
+    table_id: str = "",
     template_code: str = "auto",
     source_id: str | None = None,
     resource_key: str = "",
@@ -391,6 +439,8 @@ def ingest_local_file(
     }
     if source_id:
         data["source_id"] = source_id
+    if table_id:
+        data["table_id"] = table_id
     if resource_key:
         data["resource_key"] = resource_key
     if member_key:
@@ -431,6 +481,7 @@ def ingest_text(
     content: str,
     filename: str,
     dataset_id: str,
+    table_id: str = "",
     template_code: str = "auto",
     wait: bool = False,
 ) -> dict[str, Any]:
@@ -447,6 +498,12 @@ def ingest_text(
     resolved_template = (
         inspection["recommended_pipeline"] if template_code == "auto" else template_code
     )
+    data = {
+        "dataset_id": dataset_id,
+        "template_code": resolved_template,
+    }
+    if table_id:
+        data["table_id"] = table_id
     run = _request(
         "POST",
         "/api/runs",
@@ -457,10 +514,7 @@ def ingest_text(
                 inspection["media_type"] or "text/plain",
             )
         },
-        data={
-            "dataset_id": dataset_id,
-            "template_code": resolved_template,
-        },
+        data=data,
         timeout=300,
     )
     if not wait:
@@ -477,11 +531,42 @@ def get_ingestion_run(run_id: str) -> dict[str, Any]:
 @mcp.tool()
 def query_dataset_records(
     dataset_id: str,
+    table_id: str = "",
     page: int = 1,
     page_size: int = 20,
     query: str = "",
 ) -> dict[str, Any]:
     """分页读取指定数据集的规范记录，可搜索 JSON 内容。"""
+    if table_id:
+        return _request(
+            "GET",
+            f"/api/datasets/{dataset_id}/tables/{table_id}/records",
+            params={
+                "page": max(1, page),
+                "page_size": max(1, min(200, page_size)),
+                "q": query or None,
+            },
+            timeout=30,
+        )
+    tables = list_tables(dataset_id)
+    if len(tables) > 1:
+        return {
+            "dataset_id": dataset_id,
+            "requires_table_selection": True,
+            "message": "当前数据集包含多张表，请传 table_id 后查询",
+            "tables": tables,
+        }
+    if len(tables) == 1:
+        return _request(
+            "GET",
+            f"/api/datasets/{dataset_id}/tables/{tables[0]['id']}/records",
+            params={
+                "page": max(1, page),
+                "page_size": max(1, min(200, page_size)),
+                "q": query or None,
+            },
+            timeout=30,
+        )
     return _request(
         "GET",
         f"/api/datasets/{dataset_id}/records",

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+import hashlib
+import json
 import logging
 import mimetypes
 from pathlib import Path
@@ -95,6 +97,7 @@ from .models import (
     ExtractionRuleProfile,
     ExtractionRun,
     GraphOutbox,
+    GraphProjectionSyncHistory,
     GraphProjectionVersion,
     Predicate,
     Report,
@@ -131,6 +134,7 @@ from .repository import (
     list_reports,
     list_terms,
     merge_entities,
+    projection_history,
     reconcile_projection,
     report_acls,
     report_assertions_page,
@@ -407,12 +411,76 @@ def _sync_projection_now(
     graph_id: str = "default",
     access_token: str,
     limit: int = 1000,
+    trigger: str = "auto",
+    run_ids: tuple[str, ...] = (),
+    batch_key: str = "",
+    history_id: str = "",
+    worker_id: str = "report-graph:auto-sync",
+    max_attempts: int | None = None,
 ) -> OutboxProcessResult:
     projection_version = current_projection_version(
         db,
         space_id=space_id,
         graph_id=graph_id,
     )
+    history = (
+        db.get(GraphProjectionSyncHistory, history_id)
+        if history_id
+        else None
+    )
+    if history is None and batch_key:
+        history = db.scalar(
+            select(GraphProjectionSyncHistory)
+            .where(
+                GraphProjectionSyncHistory.space_id == space_id,
+                GraphProjectionSyncHistory.graph_id == graph_id,
+                GraphProjectionSyncHistory.batch_key == batch_key,
+            )
+            .order_by(GraphProjectionSyncHistory.created_at.desc())
+            .limit(1)
+        )
+    if history is None:
+        history = GraphProjectionSyncHistory(
+            space_id=space_id,
+            graph_id=graph_id,
+            projection_version=projection_version,
+            trigger=trigger,
+            batch_key=batch_key,
+            run_ids=list(run_ids),
+            status="running",
+            started_at=utc_now(),
+        )
+        db.add(history)
+    else:
+        history.projection_version = projection_version
+        history.trigger = trigger or history.trigger
+        history.run_ids = list(run_ids) or list(history.run_ids or [])
+        history.status = "running"
+        history.started_at = utc_now()
+        history.finished_at = None
+        history.error_message = ""
+        history.reason = ""
+    db.flush()
+
+    def finish_history(result: OutboxProcessResult) -> OutboxProcessResult:
+        history.processed = result.processed
+        history.succeeded = result.succeeded
+        history.skipped = result.skipped
+        history.failed = result.failed
+        history.dead_lettered = result.dead_lettered
+        history.deferred = result.deferred
+        history.reason = result.reason or ""
+        history.status = (
+            "failed"
+            if result.failed or result.dead_lettered
+            else "partial"
+            if result.deferred
+            else "completed"
+        )
+        history.finished_at = utc_now()
+        db.commit()
+        return result
+
     if not access_token.strip():
         has_deferred = db.scalar(
             select(GraphOutbox.id)
@@ -425,25 +493,31 @@ def _sync_projection_now(
             .limit(1)
         )
         invalidate_graph_query_cache(space_id, graph_id or "default")
-        return OutboxProcessResult(
-            processed=0,
-            succeeded=0,
-            skipped=0,
-            failed=0,
-            dead_lettered=0,
-            deferred=1 if has_deferred else 0,
-            reason="graph_projection_auth_required",
+        return finish_history(
+            OutboxProcessResult(
+                processed=0,
+                succeeded=0,
+                skipped=0,
+                failed=0,
+                dead_lettered=0,
+                deferred=1 if has_deferred else 0,
+                reason="graph_projection_auth_required",
+            )
         )
+    process_kwargs: dict[str, Any] = {}
+    if max_attempts is not None:
+        process_kwargs["max_attempts"] = max_attempts
     result = _process_outbox(
         db,
         _adapter(db, space_id, graph_id, access_token),
         space_id=space_id,
         projection_version=projection_version,
         limit=limit,
-        worker_id="report-graph:auto-sync",
+        worker_id=worker_id,
+        **process_kwargs,
     )
     invalidate_graph_query_cache(space_id, graph_id or "default")
-    return result
+    return finish_history(result)
 
 
 def _graph_cache_value(value: Any) -> Any:
@@ -543,11 +617,21 @@ def _run_coalesced_graph_sync(
 ) -> None:
     db = session_for_space(space_id)
     try:
+        batch_key = hashlib.sha256(
+            json.dumps(
+                sorted(run_ids),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
         sync_result = _sync_projection_now(
             db,
             space_id=space_id,
             graph_id=graph_id or "default",
             access_token=access_token,
+            trigger="extract",
+            run_ids=run_ids,
+            batch_key=batch_key,
         )
         for run_id in run_ids:
             run = db.get(ExtractionRun, run_id)
@@ -606,6 +690,7 @@ def _review_sync_payload(
             space_id=space_id,
             graph_id=graph_id,
             access_token=_request_access_token(request),
+            trigger="review",
         )
         return dict(result.__dict__)
     except Exception as error:
@@ -2042,6 +2127,7 @@ async def ingest_report(
             space_id=current_space_id(request),
             graph_id=created.report.graph_id,
             access_token=access_token,
+            trigger="ingest",
         )
         return {
             "report_id": created.report.id,
@@ -2075,6 +2161,7 @@ async def ingest_report(
                 space_id=current_space_id(request),
                 graph_id=wait_result.report.graph_id,
                 access_token=access_token,
+                trigger="extract",
             )
             return wait_result, wait_sync
 
@@ -2295,6 +2382,7 @@ async def retry_run(
                 space_id=current_space_id(request),
                 graph_id=retry_result.report.graph_id,
                 access_token=_request_access_token(request),
+                trigger="retry",
             )
             return retry_result, retry_sync
 
@@ -2566,6 +2654,7 @@ def remove_report(
             space_id=space_id,
             graph_id=target_report.graph_id,
             access_token=_request_access_token(request),
+            trigger="delete",
         )
         result["sync"] = sync_result.__dict__
     except Exception as error:
@@ -2639,6 +2728,7 @@ def report_timeline(
 def report_source(
     report_id: str,
     request: Request,
+    version_id: Annotated[str | None, Query()] = None,
     db: Session = Depends(get_db),
 ) -> Response:
     _report_in_current_graph(request, db, report_id)
@@ -2656,7 +2746,12 @@ def report_source(
             viewer,
         ):
             raise HTTPException(status_code=403, detail="无权导出该报文")
-        version = db.get(ReportVersion, report.current_version_id)
+        version = db.get(
+            ReportVersion,
+            version_id or report.current_version_id,
+        )
+        if version is not None and version.report_id != report.id:
+            raise LookupError("报文版本不存在")
         if version is None or not version.source_uri:
             raise LookupError("原始报文不存在")
         content = storage.read_bytes(version.source_uri)
@@ -2676,6 +2771,7 @@ def report_source(
 def report_source_text(
     report_id: str,
     request: Request,
+    version_id: Annotated[str | None, Query()] = None,
     chunk_start: Annotated[int | None, Query(ge=0)] = None,
     chunk_limit: Annotated[int | None, Query(ge=1, le=200)] = None,
     char_offset: Annotated[int, Query(ge=0)] = 0,
@@ -2693,12 +2789,18 @@ def report_source_text(
             report_id=report_id,
             viewer=viewer_from_request(request),
         )
-        version = db.get(ReportVersion, report.current_version_id)
+        version = db.get(
+            ReportVersion,
+            version_id or report.current_version_id,
+        )
+        if version is None or version.report_id != report.id:
+            raise LookupError("报文版本不存在")
+        resolved_version_id = version.id
         total_chunks = int(
             db.scalar(
                 select(func.count(ReportChunk.id)).where(
                     ReportChunk.report_id == report.id,
-                    ReportChunk.report_version_id == report.current_version_id,
+                    ReportChunk.report_version_id == resolved_version_id,
                 )
             )
             or 0
@@ -2713,7 +2815,7 @@ def report_source_text(
                 select(ReportChunk)
                 .where(
                     ReportChunk.report_id == report.id,
-                    ReportChunk.report_version_id == report.current_version_id,
+                    ReportChunk.report_version_id == resolved_version_id,
                 )
                 .order_by(ReportChunk.chunk_index.asc())
                 .offset(resolved_start)
@@ -3001,6 +3103,7 @@ def review_entity_alignment(
             space_id=current_space_id(request),
             graph_id=current_graph_id(request),
             access_token=_request_access_token(request),
+            trigger="entity_review",
         )
         return {**result, "sync": sync_result.__dict__}
     except Exception as error:
@@ -3409,6 +3512,7 @@ def replace_event(
             space_id=current_space_id(request),
             graph_id=current_graph_id(request),
             access_token=_request_access_token(request),
+            trigger="event_replace",
         )
         return {**result, "sync": sync_result.__dict__}
     except Exception as error:
@@ -3454,6 +3558,7 @@ def review_event_alignment(
             space_id=current_space_id(request),
             graph_id=current_graph_id(request),
             access_token=_request_access_token(request),
+            trigger="event_review",
         )
         return {**result, "sync": sync_result.__dict__}
     except Exception as error:
@@ -3699,6 +3804,33 @@ def sync(
     )
 
 
+@router.get("/sync/history")
+def sync_history(
+    request: Request,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    kind: str = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    space_id = current_space_id(request)
+    graph_id = current_graph_id(request)
+    cutoff = utc_now() - timedelta(days=90)
+    db.query(GraphProjectionSyncHistory).filter(
+        GraphProjectionSyncHistory.space_id == space_id,
+        GraphProjectionSyncHistory.graph_id == graph_id,
+        GraphProjectionSyncHistory.created_at < cutoff,
+    ).delete(synchronize_session=False)
+    db.commit()
+    return projection_history(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        page=page,
+        page_size=page_size,
+        kind=kind,
+    )
+
+
 @router.get("/sync/dead-letters")
 def dead_letters(
     request: Request,
@@ -3741,17 +3873,25 @@ def process_sync(
         .execution_options(synchronize_session=False)
     )
     db.commit()
-    result = _process_outbox(
+    retry_history = db.scalar(
+        select(GraphProjectionSyncHistory)
+        .where(
+            GraphProjectionSyncHistory.space_id == space_id,
+            GraphProjectionSyncHistory.graph_id == graph_id,
+            GraphProjectionSyncHistory.trigger == "manual",
+            GraphProjectionSyncHistory.status.in_(("failed", "partial")),
+        )
+        .order_by(GraphProjectionSyncHistory.created_at.desc())
+        .limit(1)
+    )
+    result = _sync_projection_now(
         db,
-        _adapter(
-            db,
-            space_id,
-            graph_id,
-            _request_access_token(request),
-        ),
         space_id=space_id,
-        projection_version=projection_version,
+        graph_id=graph_id,
+        access_token=_request_access_token(request),
         limit=payload.limit,
+        trigger="manual",
+        history_id=retry_history.id if retry_history is not None else "",
         worker_id=payload.worker_id,
         max_attempts=payload.max_attempts,
     )

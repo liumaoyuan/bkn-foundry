@@ -43,6 +43,7 @@ from .models import (
     FactRevision,
     GraphDeadLetter,
     GraphOutbox,
+    GraphProjectionSyncHistory,
     GraphProjectionVersion,
     GraphSyncState,
     HardCase,
@@ -9173,6 +9174,13 @@ def sync_overview(
         space_id=space_id,
         projection_version=projection_version,
     )
+    history = projection_history(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        page=1,
+        page_size=20,
+    )
     return {
         **status.__dict__,
         "active_projection_version": projection_version,
@@ -9198,6 +9206,148 @@ def sync_overview(
                 .limit(20)
             ).all()
         ],
+        "projection_history": history["items"],
+    }
+
+
+def projection_history(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str = "default",
+    page: int = 1,
+    page_size: int = 20,
+    kind: str = "",
+) -> dict[str, Any]:
+    """Return ordinary sync batches and full rebuilds in one time-ordered list."""
+    normalized_kind = kind.strip().lower()
+    include_sync = normalized_kind in {"", "sync"}
+    include_rebuild = normalized_kind in {"", "rebuild", "projection"}
+    sync_filters = [
+        GraphProjectionSyncHistory.space_id == space_id,
+        GraphProjectionSyncHistory.graph_id == graph_id,
+    ]
+    rebuild_filters = [
+        GraphProjectionVersion.space_id == space_id,
+        GraphProjectionVersion.graph_id == graph_id,
+    ]
+    sync_total = (
+        int(
+            db.scalar(
+                select(func.count(GraphProjectionSyncHistory.id)).where(
+                    *sync_filters
+                )
+            )
+            or 0
+        )
+        if include_sync
+        else 0
+    )
+    rebuild_total = (
+        int(
+            db.scalar(
+                select(func.count(GraphProjectionVersion.id)).where(
+                    *rebuild_filters
+                )
+            )
+            or 0
+        )
+        if include_rebuild
+        else 0
+    )
+    needed = page * page_size
+    combined: list[dict[str, Any]] = []
+    if include_sync:
+        sync_rows = list(
+            db.scalars(
+                select(GraphProjectionSyncHistory)
+                .where(*sync_filters)
+                .order_by(
+                    GraphProjectionSyncHistory.created_at.desc(),
+                    GraphProjectionSyncHistory.id.desc(),
+                )
+                .limit(needed)
+            ).all()
+        )
+        combined.extend(
+            {
+                "kind": "sync",
+                "id": item.id,
+                "graph_id": item.graph_id,
+                "projection_version": item.projection_version,
+                "trigger": item.trigger,
+                "batch_key": item.batch_key,
+                "run_ids": list(item.run_ids or []),
+                "status": item.status,
+                "processed": item.processed,
+                "succeeded": item.succeeded,
+                "skipped": item.skipped,
+                "failed": item.failed,
+                "dead_lettered": item.dead_lettered,
+                "deferred": item.deferred,
+                "reason": item.reason,
+                "error": item.error_message,
+                "created_at": _dt(item.created_at),
+                "started_at": _dt(item.started_at),
+                "finished_at": _dt(item.finished_at),
+                "can_activate": False,
+                "can_rollback": False,
+            }
+            for item in sync_rows
+        )
+    if include_rebuild:
+        rebuild_rows = list(
+            db.scalars(
+                select(GraphProjectionVersion)
+                .where(*rebuild_filters)
+                .order_by(
+                    GraphProjectionVersion.started_at.desc(),
+                    GraphProjectionVersion.id.desc(),
+                )
+                .limit(needed)
+            ).all()
+        )
+        combined.extend(
+            {
+                "kind": "rebuild",
+                "id": item.id,
+                "graph_id": item.graph_id,
+                "projection_version": item.version,
+                "trigger": "full_rebuild",
+                "batch_key": "",
+                "run_ids": [],
+                "status": item.status,
+                "processed": int((item.summary or {}).get("record_count") or 0),
+                "succeeded": int((item.summary or {}).get("record_count") or 0),
+                "skipped": 0,
+                "failed": 0,
+                "dead_lettered": 0,
+                "deferred": 0,
+                "reason": "",
+                "error": item.error,
+                "resource_id": item.resource_id,
+                "summary": item.summary or {},
+                "created_at": _dt(item.started_at),
+                "started_at": _dt(item.started_at),
+                "finished_at": _dt(item.finished_at),
+                "can_activate": item.status in {"ready", "inactive", "rolled_back"},
+                "can_rollback": item.status in {"ready", "inactive", "rolled_back"},
+            }
+            for item in rebuild_rows
+        )
+    combined.sort(
+        key=lambda item: str(item.get("created_at") or ""),
+        reverse=True,
+    )
+    offset = (page - 1) * page_size
+    return {
+        "items": combined[offset : offset + page_size],
+        "total": sync_total + rebuild_total,
+        "page": page,
+        "page_size": page_size,
+        "sync_total": sync_total,
+        "rebuild_total": rebuild_total,
+        "retention_days": 90,
     }
 
 
