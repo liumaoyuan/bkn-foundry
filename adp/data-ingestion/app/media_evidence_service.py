@@ -540,14 +540,27 @@ def _write_media_document(
     return document_id
 
 
+def remove_deleted_instance_media(mount: InstanceMount, client: httpx.Client) -> None:
+    if mount.media_instance_id:
+        _delete_document(
+            client,
+            media_resource_id(mount.target_kn_id),
+            mount.media_instance_id,
+            internal=True,
+        )
+
+
 def _delete_document(
     client: httpx.Client,
     resource_id: str,
     document_id: str,
+    *,
+    internal: bool = False,
 ) -> None:
+    prefix = "/api/vega-backend/in/v1" if internal else "/api/vega-backend/v1"
     response = client.request(
         "POST",
-        f"/api/vega-backend/v1/resources/{quote(resource_id, safe='')}/data",
+        f"{prefix}/resources/{quote(resource_id, safe='')}/data",
         headers={"x-http-method-override": "DELETE"},
         json={
             "filter_condition": {

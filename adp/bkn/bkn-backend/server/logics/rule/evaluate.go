@@ -12,7 +12,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -25,6 +24,7 @@ import (
 	cond "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common/condition"
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics"
 )
 
 // ruleInstanceResult is one evaluated object instance and its conclusion.
@@ -139,6 +139,10 @@ func (rs *ruleService) runEvaluation(ctx context.Context, knID string, branch st
 		return nil, nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_Rule_RuleNotFound)
 	}
 	rule := rules[0]
+	if isDeleteRule(rule) {
+		return nil, nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidParameterDetail(ctx, "BranchInvalid", nil))
+	}
 	if rule.Status != interfaces.RULE_STATUS_ENABLED {
 		return nil, nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_RuleNotEnabled).
 			WithErrorDetails(ruleInvalidParameterDetail(ctx, "RuleNotEnabled", nil))
@@ -821,51 +825,13 @@ func normalizeRulePrimaryKeyValues(ctx context.Context, objectType *interfaces.O
 func normalizeRulePrimaryKeyValue(propertyType string, value any) (any, error) {
 	switch strings.ToLower(strings.TrimSpace(propertyType)) {
 	case "integer", "int", "long", "bigint", "unsigned integer", "unsigned_integer":
-		return normalizeRuleInteger(value)
+		return logics.NormalizeInstanceInteger(value)
 	case "float", "double", "decimal", "number":
 		return normalizeRuleFloat(value)
 	case "boolean", "bool":
 		return normalizeRuleBool(value)
 	default:
 		return normalizeRuleString(value)
-	}
-}
-
-func normalizeRuleInteger(value any) (any, error) {
-	switch typed := value.(type) {
-	case json.Number:
-		if parsed, err := typed.Int64(); err == nil {
-			return parsed, nil
-		}
-		parsed, err := typed.Float64()
-		if err != nil || parsed != math.Trunc(parsed) {
-			return nil, fmt.Errorf("value is not an integer")
-		}
-		return int64(parsed), nil
-	case float64:
-		if typed != math.Trunc(typed) {
-			return nil, fmt.Errorf("value is not an integer")
-		}
-		return int64(typed), nil
-	case float32:
-		if float64(typed) != math.Trunc(float64(typed)) {
-			return nil, fmt.Errorf("value is not an integer")
-		}
-		return int64(typed), nil
-	case int:
-		return int64(typed), nil
-	case int32:
-		return int64(typed), nil
-	case int64:
-		return typed, nil
-	case string:
-		parsed, err := strconv.ParseInt(strings.TrimSpace(typed), 10, 64)
-		if err != nil {
-			return nil, err
-		}
-		return parsed, nil
-	default:
-		return nil, fmt.Errorf("unsupported integer value type %T", value)
 	}
 }
 

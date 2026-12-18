@@ -606,6 +606,14 @@ class InstanceDeleteRequest(BaseModel):
     target_instance_keys: list[dict[str, Any]] = Field(min_length=1, max_length=200)
 
 
+class InstanceCleanupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_kn_id: str = Field(min_length=1, max_length=64)
+    target_object_type_id: str = Field(min_length=1, max_length=64)
+    target_instance_key: dict[str, Any] = Field(min_length=1)
+    deleted_at_ms: int = Field(gt=0, le=253402300799999)
+
+
 class InstanceDeleteOut(BaseModel):
     deleted: int
     mounts_removed: int

@@ -656,6 +656,16 @@ components:
         - condition
         - action
       properties:
+        trigger_event:
+          type: string
+          enum: [delete]
+          description: >-
+            Omit for ordinary create/update and manual rules. Use delete on all branches
+            for a deletion-only rule. Conditions use the pre-delete subject snapshot.
+            Supported conditions are scalar constant comparisons (==, !=, numeric ordering),
+            exist/not_exist, null/not_null and groups using and/or. No related subjects or
+            update_property actions are allowed. Automatic rule writes do not enqueue
+            additional create/update events.
         object_type_id:
           type: string
           description: >-

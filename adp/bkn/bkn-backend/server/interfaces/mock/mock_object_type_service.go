@@ -177,6 +177,21 @@ func (mr *MockObjectTypeServiceMockRecorder) GetAllObjectTypesByKnID(ctx, knID, 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAllObjectTypesByKnID", reflect.TypeOf((*MockObjectTypeService)(nil).GetAllObjectTypesByKnID), ctx, knID, branch)
 }
 
+// GetInstanceEditorSchema mocks base method.
+func (m *MockObjectTypeService) GetInstanceEditorSchema(ctx context.Context, knID, branch, otID string) (*interfaces.InstanceEditorSchema, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetInstanceEditorSchema", ctx, knID, branch, otID)
+	ret0, _ := ret[0].(*interfaces.InstanceEditorSchema)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetInstanceEditorSchema indicates an expected call of GetInstanceEditorSchema.
+func (mr *MockObjectTypeServiceMockRecorder) GetInstanceEditorSchema(ctx, knID, branch, otID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetInstanceEditorSchema", reflect.TypeOf((*MockObjectTypeService)(nil).GetInstanceEditorSchema), ctx, knID, branch, otID)
+}
+
 // GetObjectTypeByID mocks base method.
 func (m *MockObjectTypeService) GetObjectTypeByID(ctx context.Context, tx *sql.Tx, knID, branch, otID string) (*interfaces.ObjectType, error) {
 	m.ctrl.T.Helper()

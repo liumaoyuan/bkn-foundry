@@ -18,7 +18,6 @@ import (
 
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
-	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/permission"
 )
 
 // CreateObjectInstance writes a new document into the dataset behind an object type. The document
@@ -41,22 +40,7 @@ func (ots *objectTypeService) CreateObjectInstance(ctx context.Context, knID str
 		branch = interfaces.MAIN_BRANCH
 	}
 
-	if err := permission.ValidateKNChildAuthorizationIDs(ctx, knID, []string{otID}); err != nil {
-		return nil, err
-	}
-	if _, exists, err := ots.CheckObjectTypeExistByID(ctx, knID, branch, otID); err != nil {
-		return nil, err
-	} else if !exists {
-		return nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_ObjectType_ObjectTypeNotFound)
-	}
-	// Creating an instance is a modification of the object type's data.
-	if err := ots.ps.CheckPermission(ctx,
-		interfaces.KNChildPermissionResource(interfaces.RESOURCE_TYPE_OBJECT_TYPE, knID, otID),
-		[]string{interfaces.OPERATION_TYPE_MODIFY}); err != nil {
-		return nil, err
-	}
-
-	objectType, err := ots.ota.GetObjectTypeByID(ctx, nil, knID, branch, otID)
+	objectType, err := ots.loadWritableObjectType(ctx, knID, branch, otID)
 	if err != nil {
 		return nil, err
 	}
@@ -200,6 +184,10 @@ func (ots *objectTypeService) CreateObjectInstance(ctx context.Context, knID str
 	}
 
 	return &interfaces.ObjectInstanceCreateResult{
+		EventWarning:     ots.publishInstance(ctx, interfaces.RuleTriggerEvent{
+			KNID: knID, Branch: branch, ObjectTypeID: otID, Event: interfaces.RULE_TRIGGER_EVENT_CREATE,
+			InstanceIdentity: primaryKeyValues,
+		}),
 		InstanceID:       docID,
 		PrimaryKeyValues: primaryKeyValues,
 		Properties:       normalizedValues,

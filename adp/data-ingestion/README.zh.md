@@ -53,6 +53,19 @@ python scripts/catalog_reliability_audit.py dry-run \
 不传 `--apply` 时只输出待处理资源，不执行修改。该脚本不会删除 MySQL 用户表，扫描不完整时也不会
 判定资源失效。
 
+## 对象实例删除后的内部清理
+
+BKN 在知识网络的 `main` 分支删除实例后，由事件处理器调用
+`POST /api/instance-mounts/instances/cleanup`。此接口仅供服务间调用，不经公开网关。
+两端需配置相同的 `DATA_INGESTION_INTERNAL_TOKEN`。BKN 通过
+`DATA_INGESTION_INTERNAL_URL` 访问本服务，本服务通过 `VEGA_INTERNAL_URL` 访问 Vega。
+
+请求头包含 `X-Data-Ingestion-Internal-Token`、`X-Data-Ingestion-Actor-Subject`
+和 `X-Data-Ingestion-Actor-Type`。请求体包含 `target_kn_id`、`target_object_type_id`、
+完整主键对象 `target_instance_key` 和删除开始时间 `deleted_at_ms`（Unix 毫秒）。
+仅处理该时间之前或同时更新的匹配挂载及其派生媒体。成功时返回 `mounts_removed` 数量。
+失败时可重试同一请求，无需再次删除业务实例。
+
 ## 本地运行
 
 ```bash

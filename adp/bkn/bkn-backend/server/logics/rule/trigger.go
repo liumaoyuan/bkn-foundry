@@ -8,7 +8,6 @@ package rule
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -75,29 +74,8 @@ func ruleTriggerServiceInstance(appSetting *common.AppSetting) *ruleTriggerServi
 // write succeeds even when the rule engine is unavailable.
 func (ts *ruleTriggerService) EnqueueInstanceTrigger(ctx context.Context, knID string, branch string,
 	objectTypeID string, event string, identity map[string]any) error {
-	if ts.rta == nil || len(identity) == 0 {
-		return nil
-	}
-	if event != interfaces.RULE_TRIGGER_EVENT_CREATE && event != interfaces.RULE_TRIGGER_EVENT_UPDATE {
-		return errors.New("unsupported instance trigger event")
-	}
-	id, err := uuid.NewV7()
-	if err != nil {
-		return err
-	}
-	now := time.Now().UnixMilli()
-	return ts.rta.Enqueue(ctx, &interfaces.RuleTriggerEvent{
-		ID:               id.String(),
-		KNID:             knID,
-		Branch:           branch,
-		ObjectTypeID:     objectTypeID,
-		Event:            event,
-		InstanceIdentity: identity,
-		Account:          ruleAccountInfo(ctx),
-		Status:           interfaces.RULE_TRIGGER_STATUS_PENDING,
-		NextRetryAt:      now,
-		CreateTime:       now,
-		UpdateTime:       now,
+	return logics.EnqueueInstanceChange(ctx, ts.rta, interfaces.RuleTriggerEvent{
+		KNID: knID, Branch: branch, ObjectTypeID: objectTypeID, Event: event, InstanceIdentity: identity,
 	})
 }
 
@@ -138,10 +116,17 @@ func (ts *ruleTriggerService) ProcessInstanceTrigger(ctx context.Context,
 	if event == nil || ts.ra == nil || ts.rta == nil || ts.rules == nil {
 		return nil
 	}
-	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, event.Account)
+	ctx = context.WithValue(logics.WithAutomaticRule(ctx), interfaces.ACCOUNT_INFO_KEY, event.Account)
 	ctx, cancel := context.WithTimeout(ctx, ruleTriggerExecutionTimeout)
 	defer cancel()
 
+	var cleanupErr error
+	if event.Event == interfaces.RULE_TRIGGER_EVENT_DELETE {
+		// Mounts have no branch dimension. Never target main's links from a different branch.
+		if event.Branch == interfaces.MAIN_BRANCH {
+			cleanupErr = cleanupDeletedInstance(ctx, event)
+		}
+	}
 	rules, err := ts.ra.ListRules(ctx, interfaces.RuleDefinitionsQueryParams{
 		KNID:   event.KNID,
 		Branch: event.Branch,
@@ -154,7 +139,7 @@ func (ts *ruleTriggerService) ProcessInstanceTrigger(ctx context.Context,
 
 	for _, rule := range rules {
 		branchIndex := ruleBranchIndexForObjectType(rule, event.ObjectTypeID)
-		if branchIndex < 0 {
+		if branchIndex < 0 || isDeleteRule(rule) != (event.Event == interfaces.RULE_TRIGGER_EVENT_DELETE) {
 			continue
 		}
 		runLog, err := ts.createRunningRunLog(ctx, event, rule, branchIndex)
@@ -167,6 +152,9 @@ func (ts *ruleTriggerService) ProcessInstanceTrigger(ctx context.Context,
 			continue
 		}
 		ts.executeAndUpdateRunLog(ctx, event, branchIndex, runLog)
+	}
+	if cleanupErr != nil {
+		return cleanupErr
 	}
 	span.SetStatus(codes.Ok, "")
 	return nil
@@ -214,11 +202,15 @@ func (ts *ruleTriggerService) createRunningRunLog(ctx context.Context,
 // writes are best effort: the execution already happened, so a write failure must not retry it.
 func (ts *ruleTriggerService) executeAndUpdateRunLog(ctx context.Context,
 	event *interfaces.RuleTriggerEvent, branchIndex int, runLog *interfaces.RuleRunLog) {
-	result, err := ts.rules.ExecuteRule(ctx, event.KNID, runLog.RuleID, interfaces.RuleExecuteRequest{
+	request := interfaces.RuleExecuteRequest{
 		Branch:             event.Branch,
 		ObjectTypeID:       event.ObjectTypeID,
 		InstanceIdentities: []map[string]any{event.InstanceIdentity},
-	})
+	}
+	if event.Event == interfaces.RULE_TRIGGER_EVENT_DELETE {
+		request.DeletedSnapshot = event.Before
+	}
+	result, err := ts.rules.ExecuteRule(ctx, event.KNID, runLog.RuleID, request)
 	runLog.UpdateTime = time.Now().UnixMilli()
 	if err != nil {
 		runLog.Status = interfaces.RULE_RUN_LOG_STATUS_ERROR

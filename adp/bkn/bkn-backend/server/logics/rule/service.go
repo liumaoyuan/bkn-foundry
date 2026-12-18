@@ -163,6 +163,12 @@ func applyRuleDefaults(ctx context.Context, rule *interfaces.RuleDefinition) err
 			return err
 		}
 		normalizeRuleAction(branch.Action)
+		if branch.TriggerEvent != rule.Branches[0].TriggerEvent || (branch.TriggerEvent != "" && branch.TriggerEvent != interfaces.RULE_TRIGGER_EVENT_DELETE) {
+			return invalid("BranchInvalid", nil)
+		}
+		if isDeleteRule(rule) && (!validSnapshotCondition(branch.Condition) || branch.Action.Kind == interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY) {
+			return invalid("BranchInvalid", nil)
+		}
 	}
 
 	if rule.Level == "" {
