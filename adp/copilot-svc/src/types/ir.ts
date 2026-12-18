@@ -27,6 +27,8 @@ export type IrObjectType = {
   id: string;
   name: string;
   description?: string;
+  /** 对象在智能构建预览、平台列表和实例图中的统一颜色。 */
+  color?: string;
   tags?: string[];
   properties: IrProperty[];
   primaryKey?: string;
@@ -228,6 +230,7 @@ export function normalizeIr(input: unknown, options: NormalizeOptions = {}): Nor
       id,
       name,
       description: asString(raw.description) || undefined,
+      color: asString(raw.color).trim() || undefined,
       tags: asArray(raw.tags).map((tag) => asString(tag)).filter(Boolean),
       properties,
       primaryKey: propertyIds.has(primaryKey) ? primaryKey : "id",

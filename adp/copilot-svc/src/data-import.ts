@@ -48,6 +48,22 @@ export type DataDataset = {
   recordCount: number;
   targetTable: string;
   lastIngestedAt?: string;
+  defaultTableId?: string;
+  tables?: DataDatasetTable[];
+};
+
+export type DataDatasetTable = {
+  id: string;
+  datasetId: string;
+  displayName: string;
+  slug: string;
+  isDefault: boolean;
+  tableType: string;
+  schemaSignature: string;
+  fieldSchema: Array<Record<string, unknown>>;
+  recordCount: number;
+  currentVersionNumber: number;
+  tableRevision: number;
 };
 
 export type ImportFieldProfile = {
@@ -260,17 +276,80 @@ export async function listDataDatasets(
 ): Promise<DataDataset[]> {
   const url = `${DATA_BASE}/api/datasets?space_id=${encodeURIComponent(spaceId)}`;
   const raw = await getJson<Array<Record<string, unknown>>>(url, token, 30000);
-  return (Array.isArray(raw) ? raw : []).map((item) => ({
-    id: String(item.id ?? ""),
-    name: String(item.name ?? ""),
+  return (Array.isArray(raw) ? raw : []).map(mapDataDataset);
+}
+
+export function mapDataDataset(
+  item: Record<string, unknown>,
+): DataDataset {
+  const id = String(item.id ?? "");
+  const name = String(item.name ?? "");
+  const recordCount = Number(item.record_count ?? 0);
+  const targetTable = String(item.target_table ?? "");
+  const rawTables = Array.isArray(item.tables)
+    ? item.tables
+        .filter(
+          (table): table is Record<string, unknown> =>
+            typeof table === "object" && table !== null,
+        )
+        .map((table) => ({
+          id: String(table.id ?? ""),
+          datasetId: String(table.dataset_id ?? id),
+          displayName: String(table.display_name ?? table.name ?? table.id ?? ""),
+          slug: String(table.slug ?? table.id ?? ""),
+          isDefault: Boolean(table.is_default ?? table.isDefault),
+          tableType: String(table.table_type ?? table.tableType ?? "table"),
+          schemaSignature: String(
+            table.schema_signature ?? table.schemaSignature ?? "",
+          ),
+          fieldSchema: Array.isArray(table.field_schema)
+            ? (table.field_schema as Array<Record<string, unknown>>)
+            : Array.isArray(table.fieldSchema)
+              ? (table.fieldSchema as Array<Record<string, unknown>>)
+              : [],
+          recordCount: Number(table.record_count ?? table.recordCount ?? 0),
+          currentVersionNumber: Number(
+            table.current_version_number ?? table.currentVersionNumber ?? 1,
+          ),
+          tableRevision: Number(table.table_revision ?? table.tableRevision ?? 1),
+        }))
+        .filter((table) => table.id)
+    : [];
+  const tables: DataDatasetTable[] = rawTables.length
+    ? rawTables
+    : [
+        {
+          id,
+          datasetId: id,
+          displayName: name,
+          slug: targetTable || id,
+          isDefault: true,
+          tableType: "table",
+          schemaSignature: "",
+          fieldSchema: [],
+          recordCount,
+          currentVersionNumber: 1,
+          tableRevision: 1,
+        },
+      ];
+  const defaultTableId =
+    String(item.default_table_id ?? item.defaultTableId ?? "") ||
+    tables.find((table) => table.isDefault)?.id ||
+    tables[0]?.id ||
+    "";
+  return {
+    id,
+    name,
     dataType: String(item.data_type ?? ""),
     description: String(item.description ?? ""),
-    recordCount: Number(item.record_count ?? 0),
-    targetTable: String(item.target_table ?? ""),
+    recordCount,
+    targetTable,
     lastIngestedAt: item.last_ingested_at
       ? String(item.last_ingested_at)
       : undefined,
-  }));
+    defaultTableId,
+    tables,
+  };
 }
 
 function normalizeRecord(
@@ -1050,6 +1129,22 @@ export async function suggestMapping(
   return suggestMappingByProfile(token, networkId, profile);
 }
 
+export function selectSuggestedMappingCandidates<
+  T extends { score: number; matchesPrimaryKey: boolean },
+>(candidates: readonly T[], limit = 3): T[] {
+  const ranked = [...candidates].sort((left, right) => {
+    const leftScore = left.score + (left.matchesPrimaryKey ? 1 : 0);
+    const rightScore = right.score + (right.matchesPrimaryKey ? 1 : 0);
+    return rightScore - leftScore;
+  });
+  const top = ranked[0];
+  if (!top) return [];
+  const threshold = Math.max(3, Math.ceil(top.score * 0.75));
+  return ranked
+    .filter((candidate, index) => index === 0 || candidate.score >= threshold)
+    .slice(0, limit);
+}
+
 export async function suggestMappingByProfile(
   token: string,
   networkId: string,
@@ -1098,6 +1193,7 @@ export async function suggestMappingByProfile(
     objectType: (typeof detailed)[number];
     fields: FieldMapping[];
     score: number;
+    matchesPrimaryKey: boolean;
   };
   const candidates: Candidate[] = [];
   for (const candidate of detailed) {
@@ -1141,11 +1237,15 @@ export async function suggestMappingByProfile(
       Boolean(candidate.primaryKey) &&
       fields.some((field) => field.propertyName === candidate.primaryKey);
     if (fields.length >= 3 || (fields.length >= 2 && matchesPrimaryKey)) {
-      candidates.push({ objectType: candidate, fields, score: fields.length });
+      candidates.push({
+        objectType: candidate,
+        fields,
+        score: fields.length,
+        matchesPrimaryKey,
+      });
     }
   }
-  candidates.sort((left, right) => right.score - left.score);
-  const picked = candidates.slice(0, 3);
+  const picked = selectSuggestedMappingCandidates(candidates);
 
   if (picked.length === 0) {
     if (options.allowFallback === false) {
@@ -1637,7 +1737,19 @@ function normalizedLinkValue(value: unknown): string {
 }
 
 function linkColumnFamily(column: string): string {
-  if (/id|编号|代码|序号/i.test(column)) return "identity";
+  const raw = column.trim();
+  const lower = raw.toLowerCase();
+  if (
+    /(^id$)|(_id$)|(_no$)|(_code$)|(_key$)|(?:ID|Id)$/.test(raw) ||
+    /编号|编码|代码|序号|号码|号$/.test(raw)
+  ) {
+    return "identity";
+  }
+  if (
+    /(^id$)|(_id$)|(_no$)|(_code$)|(_key$)/.test(lower)
+  ) {
+    return "identity";
+  }
   if (/当前单位|单位|组织|隶属|上级|舰队|指挥部/.test(column)) {
     return "organization";
   }
@@ -1714,7 +1826,7 @@ function bestSheetLinkCandidate(
     for (const rightColumn of rightColumns) {
       const sameName = leftColumn === rightColumn;
       const rightFamily = linkColumnFamily(rightColumn);
-      if (!sameName && (!leftFamily || leftFamily !== rightFamily)) continue;
+      if (!leftFamily || leftFamily !== rightFamily) continue;
       const matchRate = columnMatchRate(leftValues, columnValues(rightRows, rightColumn));
       const threshold = sameName ? 0.4 : 0.6;
       if (matchRate < threshold) continue;

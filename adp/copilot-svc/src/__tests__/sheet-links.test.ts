@@ -101,4 +101,43 @@ describe("detectSheetLinks", () => {
 
     expect(links).toEqual([]);
   });
+
+  it("does not connect unrelated datasets only because they share status", () => {
+    const links = detectSheetLinks([
+      {
+        datasetId: "orders",
+        label: "订单",
+        rows: [{ order_id: "NORD001", status: "已支付" }],
+      },
+      {
+        datasetId: "warehouses",
+        label: "仓库",
+        rows: [{ warehouse_id: "NWH001", status: "已支付" }],
+      },
+    ]);
+
+    expect(links).toEqual([]);
+  });
+
+  it("recognizes business number columns such as order_no as identity links", () => {
+    const links = detectSheetLinks([
+      {
+        datasetId: "orders",
+        label: "订单",
+        rows: [{ order_no: "NSO20261213001" }],
+      },
+      {
+        datasetId: "shipments",
+        label: "物流运单",
+        rows: [{ order_no: "NSO20261213001" }],
+      },
+    ]);
+
+    expect(links[0]).toMatchObject({
+      column: "order_no",
+      leftColumn: "order_no",
+      rightColumn: "order_no",
+      matchRate: 1,
+    });
+  });
 });

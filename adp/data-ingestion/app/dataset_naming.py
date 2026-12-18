@@ -65,7 +65,7 @@ def dataset_slug(name: str, *, fallback: str = "dataset") -> str:
             (normalized or fallback).encode("utf-8")
         ).hexdigest()[:10]
         token = f"{fallback}-{digest}"
-    elif not normalized.isascii():
+    elif normalized != token:
         suffix = "-" + hashlib.sha256(
             normalized.encode("utf-8")
         ).hexdigest()[:8]

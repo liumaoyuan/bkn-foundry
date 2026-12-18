@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { extname } from "node:path";
+import { basename, extname } from "node:path";
 import { unzipSync } from "fflate";
 
 /** 输入体检发现的问题（不静默截断/不静默丢内容，返回给前端提示用户）。 */
@@ -474,24 +474,28 @@ export async function extractRecords(
 export async function extractTables(fileName: string, buffer: Buffer): Promise<ExtractedTable[]> {
   const extension = extname(fileName).toLowerCase();
   if (!TABLE_EXTENSIONS.has(extension)) return [];
+  const isDelimited = extension === ".csv" || extension === ".tsv";
+  const delimitedTableName = basename(fileName, extension).trim();
 
   const { read, utils } = await import("xlsx");
   const workbook = read(buffer, { type: "buffer" });
   const tables: ExtractedTable[] = [];
 
   for (const sheetName of workbook.SheetNames) {
+    const tableName =
+      isDelimited && delimitedTableName ? delimitedTableName : sheetName;
     const sheet = workbook.Sheets[sheetName];
     const matrix = utils.sheet_to_json<unknown[]>(sheet, { header: 1, blankrows: false, defval: "" });
     if (matrix.length === 0) continue;
 
     const merged = (sheet as unknown as { "!merges"?: SheetMerge[] })["!merges"];
-    const info = buildHeaderInfo(matrix, merged, sheetName);
+    const info = buildHeaderInfo(matrix, merged, tableName);
     if (info.headers.length === 0) continue;
 
     const dataRows = matrix.slice(info.headerRowCount, info.headerRowCount + SAMPLE_ROWS);
     const samples = dataRows.map((row) => info.columns.map((column) => cellText((row ?? [])[column])));
     tables.push({
-      name: sheetName,
+      name: tableName,
       headers: info.headers,
       rows: Math.max(0, matrix.length - info.headerRowCount),
       samples,

@@ -587,6 +587,27 @@ export async function copilotRoutes(app: FastifyInstance) {
     }
   });
 
+  app.get("/data/datasets/:datasetId/tables", async (request, reply) => {
+    const token = readToken(
+      request as unknown as { headers: Record<string, unknown> },
+    );
+    if (!token)
+      return reply
+        .code(401)
+        .send({ ok: false, error: "需要登录平台后才能读取数据集" });
+    const params = request.params as { datasetId?: string };
+    const spaceId = readSpaceId(request);
+    try {
+      const datasets = await listDataDatasets(token, spaceId);
+      const dataset = datasets.find((item) => item.id === params.datasetId);
+      if (!dataset)
+        return reply.code(404).send({ ok: false, error: "数据集不存在" });
+      return { ok: true, tables: dataset.tables ?? [] };
+    } catch (error) {
+      return reply.code(502).send({ ok: false, error: dataImportError(error) });
+    }
+  });
+
   app.post("/data/preview", async (request, reply) => {
     const token = readToken(
       request as unknown as { headers: Record<string, unknown> },
@@ -1752,6 +1773,7 @@ export async function copilotRoutes(app: FastifyInstance) {
 
       const mergedSchema = mergeSchemas(sqlSchemas);
       const schemaMode = mergedSchema.tables.length > 0;
+      const hasTabularInput = tables.length > 0;
       const streamMasked = schemaMode ? maskSchemaSamples(mergedSchema) : null;
       const schemaBaseline = schemaMode
         ? buildSchemaBaseline(
@@ -1868,6 +1890,7 @@ export async function copilotRoutes(app: FastifyInstance) {
               error: event.error,
             });
           },
+          { tabular: hasTabularInput },
         );
         if (staged.ok) {
           raw = staged.raw;
@@ -1888,7 +1911,13 @@ export async function copilotRoutes(app: FastifyInstance) {
             label: "回退为单轮抽取",
             labelKey: "copilotStepFallback",
           });
-          const result = await extractIrWithPlatform(token, modelName, settings.platformModel, sourceText);
+          const result = await extractIrWithPlatform(
+            token,
+            modelName,
+            settings.platformModel,
+            sourceText,
+            { tabular: hasTabularInput },
+          );
           if ("raw" in result) {
             raw = result.raw;
             mode = "llm";
@@ -1936,7 +1965,9 @@ export async function copilotRoutes(app: FastifyInstance) {
           }
         }
         if (!chunked) {
-          const result = schemaMode ? await extractIrFromSchema(sourceText) : await extractIrWithLlm(sourceText);
+          const result = schemaMode
+            ? await extractIrFromSchema(sourceText)
+            : await extractIrWithLlm(sourceText, { tabular: hasTabularInput });
           if ("raw" in result) {
             raw = result.raw;
             mode = "llm";
@@ -1979,7 +2010,9 @@ export async function copilotRoutes(app: FastifyInstance) {
           raw = fallbackChunked.raw;
           mode = "llm";
         } else {
-          const single = await extractIrWithLlm(sourceText);
+          const single = await extractIrWithLlm(sourceText, {
+            tabular: hasTabularInput,
+          });
           if ("raw" in single) {
             raw = single.raw;
             mode = "llm";
@@ -2243,6 +2276,7 @@ export async function copilotRoutes(app: FastifyInstance) {
 
     const mergedSchema = mergeSchemas(sqlSchemas);
     const schemaMode = mergedSchema.tables.length > 0;
+    const hasTabularInput = tables.length > 0;
     const maskedSchema = schemaMode ? maskSchemaSamples(mergedSchema) : null;
     const schemaBaseline = schemaMode
       ? buildSchemaBaseline(
@@ -2341,6 +2375,8 @@ export async function copilotRoutes(app: FastifyInstance) {
           modelName,
           analysisSettings.platformModel,
           sourceText,
+          undefined,
+          { tabular: hasTabularInput },
         );
         if (staged.ok) {
           raw = staged.raw;
@@ -2356,6 +2392,7 @@ export async function copilotRoutes(app: FastifyInstance) {
           modelName,
           analysisSettings.platformModel,
           sourceText,
+          { tabular: hasTabularInput },
         );
         if ("raw" in result) {
           raw = result.raw;
@@ -2399,7 +2436,9 @@ export async function copilotRoutes(app: FastifyInstance) {
         }
       }
       if (!chunked) {
-        const result = await extractIrWithLlm(sourceText);
+        const result = await extractIrWithLlm(sourceText, {
+          tabular: hasTabularInput,
+        });
         if ("raw" in result) {
           raw = result.raw;
           mode = "llm";

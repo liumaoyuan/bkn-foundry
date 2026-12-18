@@ -10,6 +10,53 @@ const PROPERTY_TYPE_MAP: Record<IrPropertyType, string> = {
   datetime: "datetime",
 };
 
+const COPILOT_OBJECT_COLORS = [
+  "#3b82f6",
+  "#10b981",
+  "#f59e0b",
+  "#ec4899",
+  "#8b5cf6",
+  "#06b6d4",
+  "#f97316",
+  "#64748b",
+  "#ef4444",
+  "#84cc16",
+  "#6366f1",
+  "#b45309",
+] as const;
+
+function hslToHex(hue: number, saturation: number, lightness: number) {
+  const sat = saturation / 100;
+  const light = lightness / 100;
+  const chroma = (1 - Math.abs(2 * light - 1)) * sat;
+  const segment = hue / 60;
+  const second = chroma * (1 - Math.abs((segment % 2) - 1));
+  const [red, green, blue] =
+    segment < 1
+      ? [chroma, second, 0]
+      : segment < 2
+        ? [second, chroma, 0]
+        : segment < 3
+          ? [0, chroma, second]
+          : segment < 4
+            ? [0, second, chroma]
+            : segment < 5
+              ? [second, 0, chroma]
+              : [chroma, 0, second];
+  const offset = light - chroma / 2;
+  return `#${[red, green, blue]
+    .map((value) =>
+      Math.round((value + offset) * 255)
+        .toString(16)
+        .padStart(2, "0"),
+    )
+    .join("")}`;
+}
+
+function copilotObjectColor(index: number) {
+  return COPILOT_OBJECT_COLORS[index] ?? hslToHex((index * 137.508) % 360, 68, 48);
+}
+
 export type KnPayloadActionType = {
   id: string;
   name: string;
@@ -51,6 +98,7 @@ export type KnImportPayload = {
 export type KnPayloadObjectType = {
   id: string;
   name: string;
+  color: string;
   comment: string;
   tags: string[];
   data_properties: KnPayloadDataProperty[];
@@ -105,12 +153,16 @@ function toObjectType(
   objectType: IrObjectType,
   includeMappedField: boolean,
   resourceBindings: Record<string, { id: string; name?: string }> = {},
+  index = 0,
 ): KnPayloadObjectType {
   const properties = objectType.properties ?? [];
   const primaryKey = objectType.primaryKey ?? "id";
   return {
     id: objectType.id,
     name: objectType.name,
+    color: /^#[0-9a-f]{6}$/i.test(objectType.color?.trim() ?? "")
+      ? objectType.color!.trim()
+      : copilotObjectColor(index),
     comment: objectType.description ?? "",
     tags: objectType.tags ?? [],
     data_properties: properties.map((property) => ({
@@ -184,8 +236,8 @@ export function compileIrToKnPayload(ir: OntologyIr, options: KnPayloadOptions =
     branch: "main",
     comment: ir.description ?? "",
     tags: [],
-    object_types: ir.objectTypes.map((objectType) => {
-      const payload = toObjectType(objectType, includeMappedField);
+    object_types: ir.objectTypes.map((objectType, index) => {
+      const payload = toObjectType(objectType, includeMappedField, resourceBindings, index);
       const resource = resourceBindings[objectType.id];
       if (resource?.id) {
         payload.data_source = { type: "resource", id: resource.id, ...(resource.name ? { name: resource.name } : {}) };

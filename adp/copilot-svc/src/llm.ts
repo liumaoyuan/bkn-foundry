@@ -93,14 +93,28 @@ const EXTRACT_SYSTEM_PROMPT = `你是本体建模助手。根据用户提供的�
   ]
 }
 要求：
-1. 对象 3-12 个；每个对象 3-10 个属性（必须含 id）。
-2. 对象粒度：只输出可以直接落地的**业务对象类型**（业务名词，2-6 个字，如「设备」「维修工单」「雷达车」）；不要输出抽象基类或元模型层（如「空间实体」「装备实体」「规则条件」「输入参数」「处理模型」），文档里的分类层级、继承关系不要变成对象。
-2.1 属性边界：文档里描述某个对象「包含 / 具有 / 记录」的字段（姓名、军衔、学历、经历、状态、时间、数量、编号、位置等）一律写成该对象的属性，不要拆成独立对象。判断标准：有独立业务标识、需要被单独维护并在多处引用的才是对象；只是挂在某个对象下描述其特征的，都是属性。
-2.2 名词后缀：以「记录 / 信息 / 明细 / 历史 / 日志 / 档案」结尾的名词默认作为父对象的一组属性或一段描述，不要单独建对象（例如「海军军官的学历」「经历」应作为军官的属性；只有当文档明确给出它自己的编号、状态流转和生命周期时，才升级为对象）。
+1. 对象 3-12 个；每个对象 3-10 个属性。系统会自动生成实例标识，输入材料没有通用 id 字段时不要虚构 id 属性。
+2. 对象粒度：只输出可以直接落地的**业务对象类型**（业务名词，2-6 个字，如「客户」「订单」「设备」）；不要输出抽象基类或元模型层（如「业务实体」「基础对象」「规则条件」「输入参数」「处理模型」），文档里的分类层级、继承关系不要变成对象。
+2.1 属性边界：文档里描述某个对象「包含 / 具有 / 记录」的字段（等级、联系方式、历史信息、状态、时间、数量、编号、位置等）一律写成该对象的属性，不要拆成独立对象。判断标准：有独立业务标识、需要被单独维护并在多处引用的才是对象；只是挂在某个对象下描述其特征的，都是属性。
+2.2 名词后缀：以「记录 / 信息 / 明细 / 历史 / 日志 / 档案」结尾的名词默认作为父对象的一组属性或一段描述，不要单独建对象（例如「客户的历史联系信息」应作为客户属性；只有当文档明确给出它自己的编号、状态流转和生命周期时，才升级为对象）。
 3. 关系只连接已定义对象，且必须给出 source 与 target（对象 id）。
 4. 关系命名规范：必须是**动词短语**（2-6 个汉字，如「包含部件」「发生故障」「指派人员」「部署于」），方向为主语→动词→宾语（source 是动作发出方，target 是动作承受方）；同一对对象不要输出多条同义关系；不要用「关联」「对应」这类无信息量的词除非确实描述不清。
 5. 行动类型（actionTypes）2-5 个：必须是业务上真的会执行的动作（如「创建工单」「派工」「标记故障已处理」），boundObject 填已定义对象 id；actionType 只能 add/modify/delete；高风险或需审批的动作设 riskLevel=high 且 requiresApproval=true；能从文档里找到触发条件的，填 trigger.field/operation/value。
 6. 风险类型（riskTypes）1-3 个：描述这类业务最容易出的风险（如「工单超期未关闭」），policies 写 2-4 条可执行的管控策略（审批、阈值、升级、审计），不要写空泛口号。`;
+
+const TABULAR_EXTRACT_RULES = `
+
+数据表补充要求：
+- 每张独立数据表通常对应一个业务对象；带有独立业务编号的明细表（如订单行）也必须单独建模，不得并入主表。
+- 每个对象只保留自己的字段，不得把其他对象的字段并入主表。
+- 主键使用该对象自己的业务编号，不要把关联对象的外键当主键。
+- 输入数据表没有通用 id 列时不要虚构 id 属性。`;
+
+export function buildExtractSystemPrompt(
+  options: { tabular?: boolean } = {},
+): string {
+  return `${EXTRACT_SYSTEM_PROMPT}${options.tabular ? TABULAR_EXTRACT_RULES : ""}${compatNote()}`;
+}
 
 const CHAT_SYSTEM_PROMPT = `你是「九格多源本体构建系统」里的本体建模助手，正在与用户对话式修改一个「知识网络本体草案」。
 
@@ -112,7 +126,7 @@ const CHAT_SYSTEM_PROMPT = `你是「九格多源本体构建系统」里的本�
    - 新增对象：{"op":"add_object","name":"装备","description":"...","properties":[{"name":"id","displayName":"编号","type":"string"}]}
    - 删除对象：{"op":"remove_object","id":"equipment"} 或 {"op":"remove_object","name":"装备"}
    - 对象改名：{"op":"rename_object","id":"equipment","newName":"武器装备"}
-   - 新增关系：{"op":"add_relation","source":"装备","target":"导弹阵地","name":"部署于"}
+   - 新增关系：{"op":"add_relation","source":"客户","target":"订单","name":"提交订单"}
    - 删除关系：{"op":"remove_relation","name":"部署于"} 或 {"op":"remove_relation","id":"equipment_missile_site"}
    - 新增行动：{"op":"add_action","name":"创建工单","actionType":"add","boundObject":"维修工单","description":"故障确认后创建工单","riskLevel":"medium","requiresApproval":false}
    - 修改行动：{"op":"update_action","name":"派工","actionType":"modify","riskLevel":"high","requiresApproval":true}
@@ -436,7 +450,7 @@ const SCHEMA_SYSTEM_PROMPT = `你是本体建模助手。用户只提供数据�
   "riskTypes": [
     { "id": "英文小写下划线", "name": "中文风险名（如「工单超时未关闭」）", "description": "一句话说明", "policies": ["可执行的管控策略，2-4 条"] }
   ],
-  "questions": ["需要用户确认的问题，最多 5 条"]
+  "questions": ["面向业务人员、可直接判断的确认问题，最多 5 条"]
 }
 
 规则：
@@ -445,7 +459,7 @@ const SCHEMA_SYSTEM_PROMPT = `你是本体建模助手。用户只提供数据�
 3. 外键关系直接转成关系类型：子表 → 父表，关系名用动词短语（如「属于」「包含」「指派给」），mapping 写清楚源属性→目标属性（列名对应的属性 name）。
 4. 只输出真正的业务实体表；纯关联表（只有两个外键、没有其他业务列）不要单独建对象，而是用它表达多对多关系。
 5. 置信度：有注释、命名清晰用 high；仅靠命名推断用 medium；表名语义不明或结构异常用 low。
-6. questions 最多 5 条，只问真正影响建模的问题（如「t_wo 是工单还是出库单？」）。
+6. questions 最多 5 条，必须使用业务人员能理解的中文，不出现数据库表名、字段英文名，也不使用“主键、外键、码表、关联表、枚举、降级”等技术术语。只问真正影响建模、且用户能直接判断的问题，例如「“快递员”应该单独作为一个业务对象，还是只作为运单上的一个信息？」「每条记录应该用哪个业务编号来区分？」
 7. sourceTable / mappedField 必须是输入里真实存在的表名/列名，不要编造。
 8. 行动类型（1-4 个）：从状态类列（status/state/状态）、时间戳（*_at/*_time）和常见业务动作推断，如「创建工单」「处理告警」「关闭工单」；actionType 只能是 add/modify/delete，boundObject 必须是已生成的对象 id。
 9. 风险类型（1-3 个）：从等级类列（level/severity/priority/级别/严重程度）、超时/逾期语义推断，如「高等级告警未及时处理」「工单超期未关闭」；policies 写 2-4 条可执行策略，不写空泛口号。若结构里完全没有状态/等级/时间语义，可以不输出这两个数组。`;
@@ -485,6 +499,7 @@ export async function extractIrFromSchema(
 /** 调用 OpenAI 兼容接口抽取 IR，失败返回 error。 */
 export async function extractIrWithLlm(
   text: string,
+  options: { tabular?: boolean } = {},
 ): Promise<{ raw: unknown } | { error: string }> {
   const config = readLlmConfig();
   if (!config) {
@@ -496,7 +511,7 @@ export async function extractIrWithLlm(
     {
       temperature: 0.2,
       messages: [
-        { role: "system", content: `${EXTRACT_SYSTEM_PROMPT}${compatNote()}` },
+        { role: "system", content: buildExtractSystemPrompt(options) },
         { role: "user", content: clipInput(text, 60_000) },
       ],
     },
@@ -596,13 +611,14 @@ export async function extractIrWithPlatform(
   model: string,
   modelId: string | undefined,
   text: string,
+  options: { tabular?: boolean } = {},
 ): Promise<{ raw: unknown } | { error: string }> {
   try {
     const content = await chatViaPlatform(
       token,
       model,
       [
-        { role: "system", content: EXTRACT_SYSTEM_PROMPT },
+        { role: "system", content: buildExtractSystemPrompt(options) },
         { role: "user", content: text.slice(0, 60_000) },
       ],
       { modelId },
