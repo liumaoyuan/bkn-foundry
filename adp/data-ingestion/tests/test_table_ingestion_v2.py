@@ -750,6 +750,164 @@ class TableIngestionV2Test(unittest.TestCase):
         )
         db.close()
 
+    def test_cleaning_uses_semantic_reference_without_fk_on_natural_key(
+        self,
+    ) -> None:
+        db, dataset = self._dataset(name="Semantic cleaning reference")
+        self._ingest(
+            db,
+            dataset,
+            filename="customers.csv",
+            content=b"customer_id,customer_name\nC1,Alice\n",
+        )
+        orders, order_run = self._ingest(
+            db,
+            dataset,
+            filename="orders.csv",
+            content=(
+                b"order_id,order_no,customer_id,order_amount,status,created_at\n"
+                b"O1,SO1,C1,10.00,\xe5\xb7\xb2\xe6\x94\xaf\xe4\xbb\x98,"
+                b"2026-12-01 10:00:00\n"
+                b"O2,SO2,C1,20.00,\xe5\xb7\xb2\xe7\xad\xbe\xe6\x94\xb6,"
+                b"2026-12-01 11:00:00\n"
+            ),
+        )
+        self.assertEqual(order_run.status, "success")
+        summary_lines = [
+            "order_no,customer_id,customer_name,order_amount,status,created_at"
+        ]
+        for index in range(10):
+            summary_lines.append(
+                f"SO{index + 10},C1,Alice,{index + 30}.00,"
+                "已支付,2026-12-02 10:00:00"
+            )
+        summary_lines.extend(
+            [
+                "SO20,C404,Unknown,10.00,已支付,2026-12-02 10:00:00",
+                "SO21,C1,Alice,10.00,派送中,2026-12-02 10:00:00",
+                "SO22,C1,Alice,不是数字,已支付,2026-12-02 10:00:00",
+                "SO23,C1,Alice,10.00,已支付,2026-13-40 08:00:00",
+                "SO10,C1,Alice,999.00,已支付,2026-12-02 10:00:00",
+            ]
+        )
+        summary, summary_run = self._ingest(
+            db,
+            dataset,
+            filename="order_summary.csv",
+            content=("\n".join(summary_lines) + "\n").encode("utf-8"),
+        )
+
+        self.assertNotEqual(summary.id, orders.id)
+        self.assertEqual(summary_run.status, "success")
+        cleaning = summary_run.quality_metadata["cleaning"]
+        self.assertEqual(cleaning["rejected_count"], 5)
+        self.assertEqual(summary_run.inserted_count, 10)
+        profile = cleaning["reference_profile"]
+        self.assertEqual(profile["foreign_key_fields"], ["customer_id"])
+        self.assertIn(orders.id, profile["semantic_reference_table_ids"])
+        codes = {
+            error["code"]
+            for rejected in cleaning["rejected_preview"]
+            for error in rejected["errors"]
+        }
+        self.assertTrue(
+            {
+                "foreign_key_violation",
+                "enum_value_invalid",
+                "type_conversion_failed",
+                "unique_key_conflict",
+            }.issubset(codes)
+        )
+        db.close()
+
+    def test_exception_table_does_not_inherit_order_status_enum(self) -> None:
+        db, dataset = self._dataset(name="Exception enum domain")
+        self._ingest(
+            db,
+            dataset,
+            filename="customers.csv",
+            content=b"customer_id,customer_name\nC1,Alice\n",
+        )
+        self._ingest(
+            db,
+            dataset,
+            filename="orders.csv",
+            content=(
+                b"order_id,order_no,customer_id,order_amount,status,created_at\n"
+                b"O1,SO1,C1,10.00,\xe5\xb7\xb2\xe6\x94\xaf\xe4\xbb\x98,"
+                b"2026-12-01 10:00:00\n"
+                b"O2,SO2,C1,20.00,\xe5\xb7\xb2\xe6\x94\xaf\xe4\xbb\x98,"
+                b"2026-12-01 11:00:00\n"
+            ),
+        )
+        _, exception_run = self._ingest(
+            db,
+            dataset,
+            filename="exceptions.csv",
+            content=(
+                b"exception_id,order_no,exception_type,status,owner,"
+                b"created_at,resolved_at\n"
+                b"EX1,SO1,\xe7\x89\xa9\xe6\xb5\x81,\xe6\x89\xa7\xe8\xa1\x8c"
+                b"\xe4\xb8\xad,Wang,2026-12-01 12:00:00,\n"
+                b"EX2,SO2,\xe5\x9c\xb0\xe5\x9d\x80,\xe6\x96\xb0\xe5\xbb\xba,"
+                b"Li,2026-12-01 12:10:00,\n"
+            ),
+        )
+
+        self.assertEqual(exception_run.status, "success")
+        cleaning = exception_run.quality_metadata["cleaning"]
+        self.assertEqual(cleaning["rejected_count"], 0)
+        self.assertEqual(exception_run.inserted_count, 2)
+        self.assertEqual(
+            cleaning["reference_profile"]["semantic_reference_table_ids"],
+            [],
+        )
+        db.close()
+
+    def test_excel_sheet_reuses_table_without_scoped_duplicates(self) -> None:
+        db, dataset = self._dataset(name="Excel cross-file dedupe")
+        existing, existing_run = self._ingest(
+            db,
+            dataset,
+            filename="customer.csv",
+            content=(
+                b"customer_id,customer_name,level,status\n"
+                b"C1,Alice,normal,active\n"
+            ),
+        )
+        content = _workbook_bytes(
+            {
+                "客户档案": [
+                    ["customer_id", "customer_name", "level", "status"],
+                    ["C1", "Alice", "normal", "active"],
+                    ["C1", "Alice", "normal", "active"],
+                    ["C2", "Bob", "vip", "active"],
+                ]
+            }
+        )
+        plans = prepare_excel_sheet_runs(
+            db,
+            base_dataset=dataset,
+            filename="customers.xlsx",
+            content=content,
+            template_code="tabular_standard",
+            source_id=None,
+            space_id="default",
+        )
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0].table.id, existing.id)
+        run_pipeline(plans[0].run.id, "default")
+        db.expire_all()
+
+        refreshed = db.get(DatasetTable, existing.id)
+        sheet_run = db.get(IngestionRun, plans[0].run.id)
+        self.assertEqual(existing_run.status, "success")
+        self.assertEqual(sheet_run.status, "success")
+        self.assertEqual(sheet_run.inserted_count, 1)
+        self.assertEqual(sheet_run.duplicate_count, 2)
+        self.assertEqual(refreshed.record_count, 2)
+        db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

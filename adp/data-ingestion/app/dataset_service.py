@@ -602,11 +602,6 @@ def prepare_excel_sheet_runs(
     try:
         for sheet in sheets:
             sheet_name = str(sheet.get("name") or "")
-            sheet_source_object = (
-                f"{source_object} / {sheet_name}"
-                if source_object
-                else f"{filename} / {sheet_name}"
-            )
             metadata = (
                 sheet.get("metadata")
                 if isinstance(sheet.get("metadata"), dict)
@@ -696,7 +691,6 @@ def prepare_excel_sheet_runs(
                 "workbook_name": filename,
                 "base_dataset_id": base_dataset.id,
                 "workbook_sheet_count": workbook_sheet_count,
-                "dedupe_scope": sheet_source_object,
                 "header_mode": parse_plan.header_mode,
                 "header_row": parse_plan.header_row,
                 "data_start_row": parse_plan.data_start_row,

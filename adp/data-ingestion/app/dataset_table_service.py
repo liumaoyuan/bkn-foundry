@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -106,20 +107,58 @@ def _scalar_type(value: Any) -> str:
         return "integer"
     if isinstance(value, float):
         return "number"
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return "array"
     if isinstance(value, dict):
         return "object"
-    text = str(value).strip()
+    text = unicodedata.normalize("NFKC", str(value)).strip()
     if not text:
         return "null"
     lowered = text.casefold()
     if lowered in {"true", "false", "yes", "no", "y", "n", "是", "否"}:
         return "boolean"
-    if re.fullmatch(r"[+-]?\d+", text):
+    numeric_text = (
+        text.replace(",", "")
+        .replace(" ", "")
+        .replace("\u00a0", "")
+    )
+    for symbol in "¥￥$€£元":
+        numeric_text = numeric_text.replace(symbol, "")
+    if numeric_text.startswith("(") and numeric_text.endswith(")"):
+        numeric_text = numeric_text[1:-1]
+    if re.fullmatch(r"[+-]?\d+", numeric_text):
         return "integer"
-    if re.fullmatch(r"[+-]?(?:\d+\.\d*|\d*\.\d+)", text):
+    if re.fullmatch(r"[+-]?(?:\d+\.\d*|\d*\.\d+)", numeric_text):
         return "number"
+    iso_candidate = text.replace("Z", "+00:00")
+    try:
+        datetime.fromisoformat(iso_candidate)
+        return (
+            "datetime"
+            if re.search(r"[ T]\d{2}:\d{2}", text)
+            else "date"
+        )
+    except ValueError:
+        pass
+    for pattern in (
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%Y.%m.%d %H:%M:%S",
+        "%Y.%m.%d %H:%M",
+        "%Y年%m月%d日 %H:%M:%S",
+        "%Y年%m月%d日 %H:%M",
+    ):
+        try:
+            datetime.strptime(text, pattern)
+            return "datetime"
+        except ValueError:
+            continue
+    for pattern in ("%Y/%m/%d", "%Y.%m.%d", "%Y年%m月%d日"):
+        try:
+            datetime.strptime(text, pattern)
+            return "date"
+        except ValueError:
+            continue
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}[ T].+", text):
         return "datetime"
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
@@ -127,7 +166,11 @@ def _scalar_type(value: Any) -> str:
     return "string"
 
 
-def _summarize_types(values: list[str]) -> str:
+def _summarize_types(
+    values: list[str],
+    *,
+    allow_majority: bool = False,
+) -> str:
     concrete = {value for value in values if value != "null"}
     if not concrete:
         return "string"
@@ -135,7 +178,53 @@ def _summarize_types(values: list[str]) -> str:
         return "number"
     if len(concrete) == 1:
         return next(iter(concrete))
+    if allow_majority:
+        counts = Counter(value for value in values if value != "null")
+        total = sum(counts.values())
+        if total:
+            numeric_count = counts["integer"] + counts["number"]
+            if numeric_count / total >= 0.8:
+                return "number" if counts["number"] else "integer"
+            temporal_count = counts["date"] + counts["datetime"]
+            if temporal_count / total >= 0.8:
+                return "datetime" if counts["datetime"] else "date"
+            dominant, count = counts.most_common(1)[0]
+            if (
+                dominant not in {"array", "object", "string"}
+                and count / total >= 0.8
+            ):
+                return dominant
     return "string"
+
+
+def _looks_like_identifier(name: str) -> bool:
+    text = str(name or "")
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
+    text = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", text)
+    normalized = unicodedata.normalize("NFKC", text).strip().casefold()
+    normalized = re.sub(
+        r"[^0-9a-z\u4e00-\u9fff]+",
+        "_",
+        normalized,
+    ).strip("_")
+    return (
+        normalized
+        in {
+            "id",
+            "sku",
+            "mmsi",
+            "imo",
+            "phone",
+            "mobile",
+            "tel",
+            "email",
+        }
+        or normalized.endswith(("_id", "_no", "_code", "_key", "_number"))
+        or any(
+            token in normalized
+            for token in ("编号", "单号", "编码", "主键", "证件号")
+        )
+    )
 
 
 def infer_table_field_schema(
@@ -168,7 +257,10 @@ def infer_table_field_schema(
         fields.append(
             {
                 "name": name,
-                "data_type": _summarize_types(observed),
+                "data_type": _summarize_types(
+                    observed,
+                    allow_majority=not _looks_like_identifier(name),
+                ),
                 "nullable": any(value is None or value == "" for value in values)
                 if values
                 else True,

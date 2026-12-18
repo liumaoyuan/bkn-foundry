@@ -4,6 +4,8 @@ import hashlib
 import io
 import json
 import logging
+import math
+import re
 import shutil
 import tempfile
 from datetime import UTC, datetime
@@ -34,6 +36,7 @@ from .ingestion_service import (
 from .cleaning import (
     clean_extracted_text,
     clean_records,
+    infer_cleaning_rules,
     resolve_cleaning_rules,
 )
 from .tabular_plan import SheetParsePlan, parse_tabular_rows
@@ -51,6 +54,7 @@ from .models import (
 from .record_storage import (
     business_record_key,
     count_dedicated_records,
+    iter_dedicated_payloads,
     insert_dedicated_records,
     lock_dataset_for_write,
     persist_shared_records,
@@ -60,7 +64,9 @@ from .record_storage import (
 )
 from .dataset_table_service import (
     ensure_default_dataset_table,
+    shared_record_conditions,
     table_uses_physical_storage,
+    tables_for_dataset,
 )
 from .structured_ingestion import parse_structured_file
 from .table_record_service import (
@@ -81,6 +87,7 @@ from .runtime_metrics import (
 
 logger = logging.getLogger(__name__)
 STAGE_BY_TEMPLATE = {item["code"]: item["steps"] for item in TEMPLATES}
+CLEANING_REFERENCE_ROW_LIMIT = 10_000
 
 
 def _raise_if_cancelled(db, run: IngestionRun) -> None:
@@ -96,6 +103,349 @@ def utc_now() -> datetime:
 
 def sha256_bytes(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def _normalized_reference_name(value: str) -> str:
+    text = str(value or "").strip().casefold()
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "_", text).strip("_")
+
+
+def _canonical_reference_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return str(int(value))
+    if value is None:
+        return ""
+    return str(value).strip().casefold()
+
+
+def _table_reference_payloads(
+    db,
+    table: DatasetTable,
+    *,
+    limit: int = CLEANING_REFERENCE_ROW_LIMIT,
+) -> list[dict[str, Any]]:
+    if table.record_count <= 0 or limit <= 0:
+        return []
+    if table_uses_physical_storage(db, table) and table.physical_table:
+        try:
+            payloads: list[dict[str, Any]] = []
+            table_filter = (
+                ""
+                if table.is_default or table.legacy_dataset_id
+                else table.id
+            )
+            for payload in iter_dedicated_payloads(
+                db.get_bind(),
+                table.physical_table,
+                table_id=table_filter,
+            ):
+                if len(payloads) >= limit:
+                    break
+                if isinstance(payload, dict):
+                    payloads.append(payload)
+            return payloads
+        except Exception:
+            logger.warning(
+                "Unable to load physical cleaning references for table %s",
+                table.id,
+                exc_info=True,
+            )
+            return []
+    rows = db.scalars(
+        select(DatasetRecord)
+        .where(
+            *shared_record_conditions(
+                dataset_id=table.dataset_id,
+                table=table,
+            ),
+            DatasetRecord.is_deleted.is_(False),
+        )
+        .limit(limit)
+    ).all()
+    return [
+        dict(row.payload or {})
+        for row in rows
+        if isinstance(row.payload, dict)
+    ]
+
+
+def _prepare_cleaning_rules(
+    db,
+    *,
+    dataset: Dataset | None,
+    target_table: DatasetTable | None,
+    rows: list[dict[str, Any]],
+    base_config: dict[str, Any],
+) -> tuple[
+    dict[str, Any],
+    dict[str, set[str]],
+    dict[str, Any],
+    list[dict[str, Any]],
+]:
+    table_id = target_table.id if target_table is not None else ""
+    dataset_id = (
+        target_table.dataset_id
+        if target_table is not None
+        else dataset.id
+        if dataset is not None
+        else ""
+    )
+    payload_cache: dict[str, list[dict[str, Any]]] = {}
+
+    def payloads_for(table: DatasetTable) -> list[dict[str, Any]]:
+        if table.id not in payload_cache:
+            payload_cache[table.id] = _table_reference_payloads(db, table)
+        return payload_cache[table.id]
+
+    target_reference_rows = (
+        payloads_for(target_table)
+        if target_table is not None
+        else []
+    )
+    primary_keys = [
+        str(item).strip()
+        for item in (
+            target_table.upsert_keys
+            if target_table is not None
+            else dataset.upsert_keys
+            if dataset is not None
+            else []
+        )
+        if str(item).strip()
+    ]
+    config = infer_cleaning_rules(
+        rows,
+        config=base_config,
+        field_schema=(
+            list(target_table.field_schema or [])
+            if target_table is not None
+            else []
+        ),
+        primary_key_fields=primary_keys,
+        reference_rows=target_reference_rows,
+    )
+    explicit_foreign_keys = {
+        str(field): dict(rule)
+        for field, rule in (config.get("foreign_keys") or {}).items()
+        if isinstance(rule, dict)
+    }
+    foreign_keys = dict(explicit_foreign_keys)
+    reference_values: dict[str, set[str]] = {}
+    tables = (
+        tables_for_dataset(db, dataset_id, create_default=False)
+        if dataset_id
+        else []
+    )
+    table_names = {
+        table.id: {
+            _normalized_reference_name(table.display_name),
+            _normalized_reference_name(table.slug),
+        }
+        for table in tables
+    }
+    unique_single_fields = {
+        str(fields[0])
+        for fields in (config.get("unique_keys") or [])
+        if isinstance(fields, (list, tuple)) and len(fields) == 1
+    }
+    target_columns = {
+        str(key).strip().casefold()
+        for row in rows
+        if isinstance(row, dict)
+        for key in row
+        if str(key).strip() and not str(key).startswith("__")
+    }
+    semantic_candidates: list[tuple[int, DatasetTable]] = []
+    for field in unique_single_fields:
+        match = re.fullmatch(r"(.+)_(?:id|no|code)", field.casefold())
+        if match is None:
+            continue
+        stem = match.group(1).rstrip("s")
+        reference_table = next(
+            (
+                table
+                for table in tables
+                if table.id != table_id
+                and any(
+                    name.rstrip("s") == stem
+                    for name in table_names.get(table.id, set())
+                )
+            ),
+            None,
+        )
+        if reference_table is None:
+            continue
+        available_columns = {
+            str(item.get("name") or "").casefold()
+            for item in (reference_table.field_schema or [])
+            if isinstance(item, dict)
+        }
+        if field.casefold() not in available_columns:
+            continue
+        overlap = len(target_columns & available_columns)
+        if (
+            overlap < 3
+            or overlap / max(1, len(target_columns)) < 0.6
+        ):
+            continue
+        semantic_candidates.append((overlap, reference_table))
+    semantic_reference_table: DatasetTable | None = None
+    semantic_reference_rows: list[dict[str, Any]] = []
+    if semantic_candidates:
+        semantic_candidates.sort(
+            key=lambda item: (
+                -item[0],
+                item[1].display_name,
+                item[1].id,
+            )
+        )
+        semantic_reference_table = semantic_candidates[0][1]
+        semantic_reference_rows = payloads_for(semantic_reference_table)
+    if semantic_reference_rows:
+        config = infer_cleaning_rules(
+            rows,
+            config=base_config,
+            field_schema=(
+                list(target_table.field_schema or [])
+                if target_table is not None
+                else []
+            ),
+            primary_key_fields=primary_keys,
+            reference_rows=[
+                *target_reference_rows,
+                *semantic_reference_rows,
+            ],
+        )
+    unresolved: list[str] = []
+
+    def resolve_foreign_key(field: str, rule: dict[str, Any]) -> None:
+        table_name = _normalized_reference_name(
+            str(rule.get("table") or "")
+        )
+        reference_table = next(
+            (
+                table
+                for table in tables
+                if table.id != table_id
+                and (
+                    table_name in table_names.get(table.id, set())
+                    or table_name.rstrip("s")
+                    in {
+                        name.rstrip("s")
+                        for name in table_names.get(table.id, set())
+                    }
+                )
+            ),
+            None,
+        )
+        if reference_table is None:
+            unresolved.append(field)
+            return
+        reference_column = str(rule.get("column") or field).strip()
+        available_columns = {
+            str(item.get("name") or "").casefold()
+            for item in (reference_table.field_schema or [])
+            if isinstance(item, dict)
+        }
+        if reference_column.casefold() not in available_columns:
+            candidates = [
+                reference_column,
+                field,
+                f"{table_name}_id",
+                "id",
+            ]
+            reference_column = next(
+                (
+                    candidate
+                    for candidate in candidates
+                    if candidate.casefold() in available_columns
+                ),
+                "",
+            )
+        if not reference_column:
+            unresolved.append(field)
+            return
+        values = {
+            _canonical_reference_value(payload.get(reference_column))
+            for payload in payloads_for(reference_table)
+            if payload.get(reference_column) not in (None, "")
+        }
+        if not values:
+            unresolved.append(field)
+            return
+        foreign_keys[field] = {
+            "table": reference_table.display_name,
+            "column": reference_column,
+        }
+        reference_values[field] = values
+
+    for field, rule in explicit_foreign_keys.items():
+        resolve_foreign_key(field, rule)
+
+    auto_inference_rows = max(
+        1,
+        int(base_config.get("min_inference_rows") or 3),
+    )
+    if len(rows) >= auto_inference_rows:
+        for field in {
+            str(key)
+            for row in rows
+            if isinstance(row, dict)
+            for key in row
+        }:
+            if (
+                field in foreign_keys
+                or field in unique_single_fields
+                or field.startswith("__")
+            ):
+                continue
+            match = re.fullmatch(r"(.+)_(?:id|no|code)", field.casefold())
+            if match is None:
+                continue
+            stem = match.group(1).rstrip("s")
+            reference_table = next(
+                (
+                    table
+                    for table in tables
+                    if table.id != table_id
+                    and any(
+                        name.rstrip("s") == stem
+                        for name in table_names.get(table.id, set())
+                    )
+                ),
+                None,
+            )
+            if reference_table is None:
+                continue
+            resolve_foreign_key(
+                field,
+                {"table": reference_table.display_name, "column": field},
+            )
+
+    config["foreign_keys"] = foreign_keys
+    summary = {
+        "primary_key_fields": primary_keys,
+        "reference_table_ids": sorted(payload_cache),
+        "reference_row_counts": {
+            key: len(value) for key, value in payload_cache.items()
+        },
+        "enum_reference_fields": sorted(
+            (config.get("enum_values") or {}).keys()
+        ),
+        "foreign_key_fields": sorted(reference_values),
+        "unresolved_foreign_keys": sorted(set(unresolved)),
+        "unique_reference_row_count": len(target_reference_rows),
+        "semantic_reference_table_ids": (
+            [semantic_reference_table.id]
+            if semantic_reference_rows and semantic_reference_table is not None
+            else []
+        ),
+    }
+    return config, reference_values, summary, target_reference_rows
 
 
 def payload_fingerprint(
@@ -1904,23 +2254,37 @@ def _run_pipeline(
         db.commit()
 
         extracted_row_count = len(rows)
-        cleaning_config = resolve_cleaning_rules(
-            table_metadata=(
-                target_table.source_metadata
-                if target_table is not None
-                else {}
-            ),
-            run_context=source_context,
-        )
         cleaning_result = None
         cleaned_raw_rows: list[dict[str, Any]] = []
         cleaning_rejected_artifact = ""
         if file_type in {"csv", "excel", "structured"}:
+            base_cleaning_config = resolve_cleaning_rules(
+                table_metadata=(
+                    target_table.source_metadata
+                    if target_table is not None
+                    else {}
+                ),
+                run_context=source_context,
+            )
+            (
+                cleaning_config,
+                cleaning_reference_values,
+                cleaning_reference_summary,
+                cleaning_reference_rows,
+            ) = _prepare_cleaning_rules(
+                db,
+                dataset=dataset_row,
+                target_table=target_table,
+                rows=rows,
+                base_config=base_cleaning_config,
+            )
             with pause_db_slots():
                 cleaning_result = clean_records(
                     rows,
                     config=cleaning_config,
                     raw_rows=rows,
+                    reference_values=cleaning_reference_values,
+                    reference_rows=cleaning_reference_rows,
                 )
             normalized_rows = cleaning_result.rows
             cleaned_raw_rows = cleaning_result.raw_rows
@@ -2010,6 +2374,7 @@ def _run_pipeline(
                 "cleaning": {
                     **cleaning_result.stats,
                     "config": cleaning_result.config,
+                    "reference_profile": cleaning_reference_summary,
                     "change_samples": cleaning_result.change_samples,
                     "rejected_preview": cleaning_result.rejected_rows[:200],
                     "rejected_artifact_path": cleaning_rejected_artifact,
