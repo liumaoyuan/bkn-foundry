@@ -15,7 +15,8 @@ from .data_source_service import resolved_source_config
 from .database import load_pipeline_template
 from .dataset_naming import data_type_group_for_dataset, data_type_group_for_file
 from .dataset_service import resolve_dataset_reference
-from .models import DataSource, DataSourceRoute, Dataset
+from .dataset_table_service import tables_for_dataset
+from .models import DataSource, DataSourceRoute, Dataset, DatasetTable
 from .source_connectors import inspect_database_catalog, load_sftp_private_key
 
 
@@ -27,6 +28,7 @@ FILE_TYPES = {
     "document",
     "image",
     "video",
+    "structured",
     "tabular_group",
     "document_group",
     "media_group",
@@ -38,6 +40,7 @@ FILE_TYPE_LABELS = {
     "document": "DOCX",
     "image": "图片",
     "video": "视频",
+    "structured": "结构化数据",
 }
 AUTO_TEMPLATE_BY_FILE_TYPE = {
     "csv": "tabular_standard",
@@ -46,16 +49,21 @@ AUTO_TEMPLATE_BY_FILE_TYPE = {
     "document": "document_standard",
     "image": "media_standard",
     "video": "media_standard",
+    "structured": "structured_standard",
 }
 STANDARD_TEMPLATE_SUPPORT = {
     "tabular_standard": {"csv", "excel"},
     "document_standard": {"pdf", "document"},
     "media_standard": {"image", "video"},
+    "structured_standard": {"structured"},
+    "ocr_standard": {"image", "pdf"},
 }
 STANDARD_TEMPLATE_NAMES = {
     "tabular_standard": "结构化表格入库",
     "document_standard": "文档正文与表格入库",
     "media_standard": "影像资产入库",
+    "structured_standard": "结构化数据入库",
+    "ocr_standard": "OCR 识别入库",
 }
 
 
@@ -250,6 +258,31 @@ def plan_source_routes(
         if resolved["status"] != "resolved":
             raise ValueError(f"路由目标数据集不存在：{reference}")
         dataset: Dataset = resolved["dataset"]
+        target_table_id = str(
+            getattr(route, "target_table_id", "") or ""
+        ).strip()
+        matching_strategy = str(
+            getattr(route, "matching_strategy", "") or "schema_match"
+        ).strip()
+        if matching_strategy not in {"fixed", "schema_match"}:
+            raise ValueError("路由表匹配策略只支持 fixed 或 schema_match")
+        if matching_strategy == "fixed" and not target_table_id:
+            raise ValueError("fixed 匹配策略必须指定目标表")
+        target_table: DatasetTable | None = None
+        if target_table_id:
+            target_table = next(
+                (
+                    item
+                    for item in tables_for_dataset(db, dataset.id)
+                    if item.id == target_table_id
+                ),
+                None,
+            )
+            if target_table is None:
+                raise ValueError(
+                    f"路由目标表不存在或不属于数据集：{target_table_id}"
+                )
+            matching_strategy = "fixed"
         if (
             match.get("file_type")
             and data_type_group_for_file(match["file_type"]) != "unknown"
@@ -283,6 +316,11 @@ def plan_source_routes(
                 "target_dataset_id": dataset.id,
                 "target_dataset_name": dataset.name,
                 "target_dataset_type": dataset.data_type,
+                "target_table_id": target_table.id if target_table else "",
+                "target_table_name": (
+                    target_table.display_name if target_table else ""
+                ),
+                "matching_strategy": matching_strategy,
                 **template_details,
                 "enabled": bool(route.enabled),
             }
@@ -312,6 +350,8 @@ def create_source_routes(
         if existing is not None:
             existing.match = planned["match"]
             existing.target_dataset_id = planned["target_dataset_id"]
+            existing.target_table_id = planned["target_table_id"] or None
+            existing.matching_strategy = planned["matching_strategy"]
             existing.template_code = planned["template_code"]
             existing.enabled = planned["enabled"]
             created.append(existing)
@@ -321,6 +361,8 @@ def create_source_routes(
             match=planned["match"],
             signature=planned["signature"],
             target_dataset_id=planned["target_dataset_id"],
+            target_table_id=planned["target_table_id"] or None,
+            matching_strategy=planned["matching_strategy"],
             template_code=planned["template_code"],
             enabled=planned["enabled"],
         )
@@ -381,30 +423,53 @@ def resolve_route(
     return candidates[0][1], warnings
 
 
-def route_scan_file(
+def resolve_scan_target(
     db: Session,
     *,
     job: Any,
     file_type: str,
     filename: str,
     table_name: str = "",
-) -> tuple[str, str]:
+) -> dict[str, str]:
     if job.routing_mode != "routes":
         if not job.dataset_id:
             raise ValueError("扫描任务缺少目标数据集")
+        dataset = (
+            db.get(Dataset, job.dataset_id)
+            if hasattr(db, "get")
+            else None
+        )
+        if hasattr(db, "get") and dataset is None:
+            raise ValueError("扫描任务目标数据集不存在")
+        target_table_id = str(getattr(job, "target_table_id", "") or "")
+        if target_table_id and hasattr(db, "get"):
+            table = db.get(DatasetTable, target_table_id)
+            if table is None or table.dataset_id != dataset.id:
+                raise ValueError("扫描任务固定目标表不存在或不属于当前数据集")
         template_code = (
             job.template_code
             if job.template_code != "auto"
             else {
                 "csv": "tabular_standard",
                 "excel": "tabular_standard",
+                "structured": "structured_standard",
                 "pdf": "document_standard",
                 "document": "document_standard",
                 "image": "media_standard",
                 "video": "media_standard",
             }.get(file_type, "document_standard")
         )
-        return job.dataset_id, template_code
+        return {
+            "dataset_id": (
+                dataset.id if dataset is not None else job.dataset_id
+            ),
+            "template_code": template_code,
+            "target_table_id": target_table_id,
+            "matching_strategy": (
+                "fixed" if target_table_id else "schema_match"
+            ),
+            "reason": "固定目标表" if target_table_id else "按字段结构匹配",
+        }
     route, warnings = resolve_route(
         db,
         source_id=job.source_id,
@@ -420,10 +485,43 @@ def route_scan_file(
         )
     if warnings:
         job.last_error = "；".join(warnings)
-    return (
-        route.target_dataset_id,
-        _resolve_route_template(route.template_code, file_type=file_type),
+    target_table_id = str(route.target_table_id or "")
+    if target_table_id:
+        table = db.get(DatasetTable, target_table_id)
+        if table is None or table.dataset_id != route.target_dataset_id:
+            raise ValueError("路由目标表不存在或不属于目标数据集")
+    return {
+        "dataset_id": route.target_dataset_id,
+        "template_code": _resolve_route_template(
+            route.template_code,
+            file_type=file_type,
+        ),
+        "target_table_id": target_table_id,
+        "matching_strategy": (
+            "fixed"
+            if target_table_id
+            else str(route.matching_strategy or "schema_match")
+        ),
+        "reason": "路由指定目标表" if target_table_id else "路由按字段结构匹配",
+    }
+
+
+def route_scan_file(
+    db: Session,
+    *,
+    job: Any,
+    file_type: str,
+    filename: str,
+    table_name: str = "",
+) -> tuple[str, str]:
+    target = resolve_scan_target(
+        db,
+        job=job,
+        file_type=file_type,
+        filename=filename,
+        table_name=table_name,
     )
+    return target["dataset_id"], target["template_code"]
 
 
 def inspect_source_catalog(source: DataSource) -> dict[str, Any]:

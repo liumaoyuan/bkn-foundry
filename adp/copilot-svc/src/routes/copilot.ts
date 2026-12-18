@@ -83,6 +83,7 @@ import {
   listDataConnections,
   previewTable,
   listDataDatasets,
+  listDatasetTables,
   listDataSpaces,
   listImportHistory,
   listDatasetSheets,
@@ -556,9 +557,31 @@ export async function copilotRoutes(app: FastifyInstance) {
       const dataset = datasets.find((item) => item.id === params.datasetId);
       if (!dataset)
         return reply.code(404).send({ ok: false, error: "数据集不存在" });
+      const tables =
+        dataset.tables?.length
+          ? dataset.tables
+          : await listDatasetTables(token, spaceId, dataset.id).catch(() => []);
+      const requestedTableId = String(
+        (request.query as { tableId?: string }).tableId ?? "",
+      ).trim();
+      const table = requestedTableId
+        ? tables.find((item) => item.id === requestedTableId)
+        : tables.length === 1
+          ? tables[0]
+          : undefined;
+      if (requestedTableId && !table)
+        return reply.code(404).send({ ok: false, error: "目标表不存在" });
+      if (!table && tables.length > 1)
+        return reply.code(409).send({
+          ok: false,
+          error: "当前数据集包含多张表，请选择 tableId",
+          tables,
+        });
       return {
         ok: true,
-        profile: await profileDataset(token, spaceId, dataset),
+        table: table ?? null,
+        tables,
+        profile: await profileDataset(token, spaceId, dataset, 200, table?.id),
       };
     } catch (error) {
       return reply.code(502).send({ ok: false, error: dataImportError(error) });
@@ -580,8 +603,47 @@ export async function copilotRoutes(app: FastifyInstance) {
       const dataset = datasets.find((item) => item.id === params.datasetId);
       if (!dataset)
         return reply.code(404).send({ ok: false, error: "数据集不存在" });
-      const sheets = await listDatasetSheets(token, spaceId, dataset.id);
+      const tables =
+        dataset.tables?.length
+          ? dataset.tables
+          : await listDatasetTables(token, spaceId, dataset.id).catch(() => []);
+      const sheets =
+        tables.length > 0
+          ? tables.map((table, index) => ({
+              name: table.displayName,
+              index,
+              rowCount: table.recordCount,
+              columns: table.fieldSchema
+                .map((field) => String(field.name ?? ""))
+                .filter(Boolean),
+            }))
+          : await listDatasetSheets(token, spaceId, dataset.id);
       return { ok: true, sheets };
+    } catch (error) {
+      return reply.code(502).send({ ok: false, error: dataImportError(error) });
+    }
+  });
+
+  app.get("/data/datasets/:datasetId/tables", async (request, reply) => {
+    const token = readToken(
+      request as unknown as { headers: Record<string, unknown> },
+    );
+    if (!token)
+      return reply
+        .code(401)
+        .send({ ok: false, error: "需要登录平台后才能读取数据集" });
+    const params = request.params as { datasetId?: string };
+    const spaceId = readSpaceId(request);
+    try {
+      const datasets = await listDataDatasets(token, spaceId);
+      const dataset = datasets.find((item) => item.id === params.datasetId);
+      if (!dataset)
+        return reply.code(404).send({ ok: false, error: "数据集不存在" });
+      const tables =
+        dataset.tables?.length
+          ? dataset.tables
+          : await listDatasetTables(token, spaceId, dataset.id);
+      return { ok: true, tables };
     } catch (error) {
       return reply.code(502).send({ ok: false, error: dataImportError(error) });
     }
@@ -598,6 +660,7 @@ export async function copilotRoutes(app: FastifyInstance) {
     const body = (request.body ?? {}) as {
       spaceId?: string;
       datasetId?: string;
+      tableId?: string;
       networkId?: string;
       mapping?: ImportMapping;
       sheetName?: string;
@@ -614,12 +677,37 @@ export async function copilotRoutes(app: FastifyInstance) {
       const dataset = datasets.find((item) => item.id === body.datasetId);
       if (!dataset)
         return reply.code(404).send({ ok: false, error: "数据集不存在" });
+      const tables =
+        dataset.tables?.length
+          ? dataset.tables
+          : await listDatasetTables(token, spaceId, dataset.id).catch(() => []);
+      const requestedTableId = String(body.tableId ?? "").trim();
+      const table = requestedTableId
+        ? tables.find((item) => item.id === requestedTableId)
+        : tables.length === 1
+          ? tables[0]
+          : undefined;
+      if (requestedTableId && !table)
+        return reply.code(404).send({ ok: false, error: "目标表不存在" });
+      if (!table && tables.length > 1 && !sheetName)
+        return reply.code(409).send({
+          ok: false,
+          error: "当前数据集包含多张表，请选择 tableId",
+          tables,
+        });
       const sheets = await listDatasetSheets(token, spaceId, dataset.id).catch(
         () => [],
       );
       let mapping = body.mapping;
       let warnings: string[] = [];
-      const sampledItems = sheetName
+      const sampledItems = table
+        ? (
+            await collectDatasetRecords(token, spaceId, dataset.id, {
+              tableId: table.id,
+              maxRecords: 400,
+            })
+          ).slice(0, 50)
+        : sheetName
         ? (
             await collectDatasetRecords(token, spaceId, dataset.id, {
               sheetName,
@@ -627,9 +715,14 @@ export async function copilotRoutes(app: FastifyInstance) {
             })
           ).slice(0, 50)
         : (await fetchDatasetRecords(token, spaceId, dataset.id, 1, 50)).items;
+      const effectiveDataset = table
+        ? { ...dataset, recordCount: table.recordCount }
+        : dataset;
       const profile = {
-        dataset,
-        total: sheetName
+        dataset: effectiveDataset,
+        total: table
+          ? table.recordCount ?? sampledItems.length
+          : sheetName
           ? (sheets.find((item) => item.name === sheetName)?.rowCount ??
             dataset.recordCount ??
             sampledItems.length)
@@ -647,12 +740,16 @@ export async function copilotRoutes(app: FastifyInstance) {
       mapping = resolvedMapping;
       warnings = mapping === suggestion.mapping ? suggestion.warnings : [];
       const transformed = transformRecords(sampledItems, resolvedMapping);
-      const datasetLabel = sheetName
-        ? `数据集「${dataset.name}」·工作表「${sheetName}」`
-        : `数据集「${dataset.name}」`;
+      const datasetLabel = table
+        ? `数据集「${dataset.name}」·表「${table.displayName}」`
+        : sheetName
+          ? `数据集「${dataset.name}」·工作表「${sheetName}」`
+          : `数据集「${dataset.name}」`;
       return {
         ok: true,
-        dataset,
+        dataset: effectiveDataset,
+        table: table ?? null,
+        tables,
         sheets,
         sheetName,
         mapping,
@@ -687,6 +784,7 @@ export async function copilotRoutes(app: FastifyInstance) {
     const body = (request.body ?? {}) as {
       spaceId?: string;
       datasetId?: string;
+      tableId?: string;
       sheetName?: string;
       limit?: number;
     };
@@ -698,7 +796,18 @@ export async function copilotRoutes(app: FastifyInstance) {
     const limit = Math.min(Math.max(Number(body.limit ?? 50), 1), 200);
     try {
       let items: Array<Record<string, unknown>> = [];
-      if (sheetName) {
+      if (body.tableId) {
+        items = (
+          await fetchDatasetRecords(
+            token,
+            spaceId,
+            body.datasetId,
+            1,
+            limit,
+            body.tableId,
+          )
+        ).items;
+      } else if (sheetName) {
         items = await collectDatasetRecords(token, spaceId, body.datasetId, {
           sheetName,
           maxRecords: limit,
@@ -738,6 +847,7 @@ export async function copilotRoutes(app: FastifyInstance) {
     const body = (request.body ?? {}) as {
       spaceId?: string;
       datasetId?: string;
+      tableId?: string;
       networkId?: string;
       mapping?: ImportMapping;
       writeMode?: string;
@@ -767,7 +877,10 @@ export async function copilotRoutes(app: FastifyInstance) {
         dataset,
         body.networkId,
         body.mapping,
-        readImportOptions(body),
+        {
+          ...readImportOptions(body),
+          tableId: body.tableId,
+        },
       );
       return { ok: report.ok, report };
     } catch (error) {
@@ -787,7 +900,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       spaceId?: string;
       networkId?: string;
       mapping?: ImportMapping;
-      sheets?: Array<{ datasetId?: string; sheetName?: string; label?: string }>;
+      sheets?: Array<{ datasetId?: string; tableId?: string; sheetName?: string; label?: string }>;
       writeMode?: string;
       watermarkField?: string;
       watermarkValue?: string;
@@ -796,6 +909,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       .filter((sheet) => Boolean(sheet.datasetId))
       .map((sheet) => ({
         datasetId: String(sheet.datasetId),
+        tableId: sheet.tableId,
         sheetName: sheet.sheetName,
         label: sheet.label,
       }));
@@ -959,7 +1073,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       return reply.code(401).send({ ok: false, error: "需要登录平台后才能探测关系" });
     const body = (request.body ?? {}) as {
       spaceId?: string;
-      datasets?: Array<{ datasetId?: string; label?: string }>;
+      datasets?: Array<{ datasetId?: string; tableId?: string; label?: string }>;
     };
     const datasets = (body.datasets ?? []).filter((item) => Boolean(item.datasetId));
     if (datasets.length < 2) {
@@ -968,9 +1082,9 @@ export async function copilotRoutes(app: FastifyInstance) {
     try {
       const tables = await Promise.all(
         datasets.map((item) =>
-          collectDatasetRecords(token, body.spaceId ?? "default", String(item.datasetId)).then(
-            (rows) => rows.map((row) => ({ ...row })),
-          ),
+          collectDatasetRecords(token, body.spaceId ?? "default", String(item.datasetId), {
+            tableId: item.tableId,
+          }).then((rows) => rows.map((row) => ({ ...row }))),
         ),
       );
       const links = detectSheetLinks(

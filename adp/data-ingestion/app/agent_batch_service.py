@@ -26,6 +26,11 @@ from .dataset_service import (
     prepare_excel_sheet_runs,
     resolve_dataset_reference,
 )
+from .dataset_table_service import (
+    match_or_create_dataset_table,
+    preview_dataset_table_match,
+    tables_for_dataset,
+)
 from .file_inspector import inspect_file
 from .ingestion_service import (
     content_fingerprint,
@@ -42,6 +47,7 @@ from .models import (
     AgentSession,
     DataSource,
     Dataset,
+    DatasetTable,
     IngestionRun,
     new_id,
     utc_now,
@@ -305,6 +311,7 @@ def _resolve_target(
     dataset_ref: str,
     target_dataset_id: str,
     target_dataset_name: str,
+    target_table_id: str = "",
     dataset_action: str,
     dataset_create_spec: dict[str, Any] | None,
 ) -> dict[str, Any]:
@@ -314,6 +321,8 @@ def _resolve_target(
         return {
             "target_dataset_id": target_dataset_id,
             "target_dataset_name": target_dataset_name,
+            "target_table_id": target_table_id,
+            "target_table_name": "",
             "dataset_action": "skip",
             "dataset_create_spec": {},
             "target_source": "skipped",
@@ -327,9 +336,19 @@ def _resolve_target(
         )
         if resolved["status"] == "resolved":
             dataset = resolved["dataset"]
+            resolved_table_id = ""
+            resolved_table_name = ""
+            if target_table_id:
+                table = db.get(DatasetTable, target_table_id)
+                if table is None or table.dataset_id != dataset.id:
+                    raise ValueError("目标表不存在或不属于目标数据集")
+                resolved_table_id = table.id
+                resolved_table_name = table.display_name
             return {
                 "target_dataset_id": dataset.id,
                 "target_dataset_name": dataset.name,
+                "target_table_id": resolved_table_id,
+                "target_table_name": resolved_table_name,
                 "dataset_action": (
                     "derive_excel_sheet_datasets"
                     if dataset_action == "derive_excel_sheet_datasets"
@@ -365,6 +384,8 @@ def _resolve_target(
             return {
                 "target_dataset_id": "",
                 "target_dataset_name": str(spec["name"]),
+                "target_table_id": "",
+                "target_table_name": "",
                 "dataset_action": "create_dataset",
                 "dataset_create_spec": spec,
                 "target_source": "create",
@@ -385,6 +406,8 @@ def _resolve_target(
         return {
             "target_dataset_id": "",
             "target_dataset_name": str(spec["name"]),
+            "target_table_id": "",
+            "target_table_name": "",
             "dataset_action": dataset_action,
             "dataset_create_spec": spec,
             "target_source": "create",
@@ -455,6 +478,7 @@ def create_batch_plan(
     seen_fingerprints: Counter[str] = Counter()
     group_payloads: list[dict[str, Any]] = []
     target_groups: dict[str, str] = {}
+    inspections_by_id: dict[str, dict[str, Any]] = {}
     for group in payload.groups:
         if group.data_type_group not in EXPECTED_PIPELINE:
             raise ValueError(f"不支持的数据类型分组：{group.data_type_group}")
@@ -489,6 +513,10 @@ def create_batch_plan(
                     f"{group.data_type_group}"
                 )
             file_types.append(str(inspection["file_type"]))
+            inspections_by_id[attachment_id] = {
+                **inspection,
+                "_filename": path.name,
+            }
             fingerprint = content_fingerprint(content)
             if fingerprint:
                 seen_fingerprints[fingerprint] += 1
@@ -521,6 +549,7 @@ def create_batch_plan(
             dataset_ref=group.dataset_ref,
             target_dataset_id=group.target_dataset_id,
             target_dataset_name=group.target_dataset_name,
+            target_table_id=group.target_table_id,
             dataset_action=group.dataset_action,
             dataset_create_spec=group.dataset_create_spec,
         )
@@ -531,6 +560,59 @@ def create_batch_plan(
         )
         if compatibility_warning:
             warnings.append(compatibility_warning)
+        target_dataset = (
+            db.get(Dataset, target["target_dataset_id"])
+            if target["target_dataset_id"]
+            else None
+        )
+        table_intents_by_id: dict[str, dict[str, Any]] = {}
+        for attachment_id in group.attachment_ids:
+            inspection = inspections_by_id.get(attachment_id, {})
+            filename = str(inspection.get("_filename") or "")
+            if target_dataset is None:
+                intent = {
+                    "table_id": "",
+                    "display_name": "",
+                    "table_action": "create",
+                    "reason": "数据集创建后按字段结构自动新建表",
+                }
+            else:
+                intent = preview_dataset_table_match(
+                    db,
+                    dataset=target_dataset,
+                    inspection=inspection,
+                    filename=filename,
+                    template_code=resolved_template,
+                    source_object=filename,
+                    source_kind_override="file",
+                    explicit_table_id=(
+                        target.get("target_table_id") or None
+                    ),
+                )
+            table_intents_by_id[attachment_id] = intent
+        reused_ids = {
+            str(intent.get("table_id") or "")
+            for intent in table_intents_by_id.values()
+            if intent.get("table_id")
+        }
+        group_table_id = str(target.get("target_table_id") or "")
+        group_table_name = str(target.get("target_table_name") or "")
+        if (
+            not group_table_id
+            and table_intents_by_id
+            and len(reused_ids) == 1
+            and all(
+                intent.get("table_id")
+                for intent in table_intents_by_id.values()
+            )
+        ):
+            group_table_id = next(iter(reused_ids))
+            group_table_name = str(
+                next(iter(table_intents_by_id.values())).get(
+                    "display_name"
+                )
+                or ""
+            )
         if target["dataset_action"] != "skip":
             target_key = (
                 target["target_dataset_id"]
@@ -560,6 +642,9 @@ def create_batch_plan(
                 "template_code": resolved_template,
                 "sheet_names_by_id": sheet_names_by_id,
                 **target,
+                "table_intents_by_id": table_intents_by_id,
+                "target_table_id": group_table_id,
+                "target_table_name": group_table_name,
             }
         )
 
@@ -583,6 +668,11 @@ def create_batch_plan(
             template_code=group_payload["template_code"],
             target_dataset_id=group_payload["target_dataset_id"] or None,
             target_dataset_name=group_payload["target_dataset_name"],
+            target_table_id=group_payload["target_table_id"] or None,
+            target_table_name=group_payload["target_table_name"],
+            table_intent={
+                "items": group_payload["table_intents_by_id"],
+            },
             dataset_action=group_payload["dataset_action"],
             dataset_create_spec=group_payload["dataset_create_spec"],
             status="pending",
@@ -602,6 +692,22 @@ def create_batch_plan(
                 template_code=group.template_code,
                 target_dataset_id=group.target_dataset_id,
                 target_dataset_name=group.target_dataset_name,
+                target_table_id=(
+                    group_payload["table_intents_by_id"]
+                    .get(attachment_id, {})
+                    .get("table_id")
+                    or group.target_table_id
+                ),
+                target_table_name=(
+                    group_payload["table_intents_by_id"]
+                    .get(attachment_id, {})
+                    .get("display_name")
+                    or group.target_table_name
+                ),
+                table_intent=group_payload["table_intents_by_id"].get(
+                    attachment_id,
+                    {},
+                ),
                 target_source=group_payload["target_source"],
                 dataset_action=group.dataset_action,
                 dataset_create_spec=group.dataset_create_spec,
@@ -697,6 +803,7 @@ def update_batch_plan(
             dataset_ref=patch.dataset_ref,
             target_dataset_id=patch.target_dataset_id,
             target_dataset_name=patch.target_dataset_name,
+            target_table_id=patch.target_table_id or group.target_table_id or "",
             dataset_action=patch.dataset_action or group.dataset_action,
             dataset_create_spec=(
                 patch.dataset_create_spec
@@ -747,11 +854,17 @@ def update_batch_plan(
                     )
         group.target_dataset_id = target["target_dataset_id"] or None
         group.target_dataset_name = target["target_dataset_name"]
+        group.target_table_id = target.get("target_table_id") or None
+        group.target_table_name = str(
+            target.get("target_table_name") or ""
+        )
         group.dataset_action = target["dataset_action"]
         group.dataset_create_spec = target["dataset_create_spec"]
         for item in group.items:
             item.target_dataset_id = group.target_dataset_id
             item.target_dataset_name = group.target_dataset_name
+            item.target_table_id = group.target_table_id
+            item.target_table_name = group.target_table_name
             item.target_source = target["target_source"]
             item.dataset_action = group.dataset_action
             item.dataset_create_spec = group.dataset_create_spec
@@ -930,6 +1043,8 @@ def _upsert_batch_run(
         )
         db.add(batch_run)
     batch_run.dataset_id = run.dataset_id
+    batch_run.table_id = run.table_id
+    batch_run.table_name = run.table_name
     batch_run.sheet_name = sheet_name
     batch_run.status = _batch_run_status(run)
     batch_run.inserted_count = int(run.inserted_count or 0)
@@ -992,11 +1107,37 @@ def _execute_item(item_id: str, space_id: str) -> str:
             from .ingestion_service import content_fingerprint
 
             fingerprint = content_fingerprint(content)
+        target_dataset = db.get(Dataset, item.target_dataset_id)
+        if target_dataset is None:
+            raise ValueError("目标数据集不存在")
         if inspection["file_type"] != "excel":
+            target_table, table_action, table_reason = (
+                match_or_create_dataset_table(
+                    db,
+                    dataset=target_dataset,
+                    inspection=inspection,
+                    filename=item.filename,
+                    template_code=template_code,
+                    source_object=item.filename,
+                    explicit_table_id=item.target_table_id or None,
+                    ambiguous_policy="first",
+                    source_kind_override="agent",
+                )
+            )
+            item.target_table_id = target_table.id
+            item.target_table_name = target_table.display_name
+            item.table_intent = {
+                "table_id": target_table.id,
+                "display_name": target_table.display_name,
+                "table_action": table_action,
+                "reason": table_reason,
+            }
             duplicate = find_duplicate_ingestion_run(
                 db,
                 dataset_id=item.target_dataset_id,
                 fingerprint=fingerprint,
+                table_id=target_table.id,
+                template_code=template_code,
             )
             if duplicate is not None:
                 _upsert_batch_run(db, item, duplicate)
@@ -1008,18 +1149,20 @@ def _execute_item(item_id: str, space_id: str) -> str:
                 filename=item.filename,
                 content=content,
                 dataset_id=item.target_dataset_id,
+                table_id=target_table.id,
                 template_code=template_code,
                 space_id=space_id,
                 source_object=item.filename,
-                resource_key=f"agent:{item.file_path or item.attachment_id}",
-                member_key=item.filename,
                 source_context={
                     "kind": "agent_batch",
                     "batch_plan_id": plan.id,
                     "batch_item_id": item.id,
                     "attachment_id": item.attachment_id,
+                    "table_id": target_table.id,
+                    "table_name": target_table.display_name,
                 },
                 inspection_override=inspection,
+                dedupe_fingerprint=fingerprint,
             )
             batch_run = _upsert_batch_run(db, item, run)
             batch_run.status = "running"
@@ -1033,9 +1176,7 @@ def _execute_item(item_id: str, space_id: str) -> str:
             db.commit()
             return item.status
 
-        dataset = db.get(Dataset, item.target_dataset_id)
-        if dataset is None:
-            raise ValueError("Excel 命名基准数据集不存在")
+        dataset = target_dataset
         plans = prepare_excel_sheet_runs(
             db,
             base_dataset=dataset,
@@ -1045,8 +1186,6 @@ def _execute_item(item_id: str, space_id: str) -> str:
             source_id=None,
             space_id=space_id,
             source_object=item.filename,
-            resource_key=f"agent:{item.file_path or item.attachment_id}",
-            member_key=item.filename,
             sheet_names=item.sheet_names or None,
             source_context={
                 "kind": "agent_batch",
@@ -1056,6 +1195,50 @@ def _execute_item(item_id: str, space_id: str) -> str:
             },
             inspection=inspection,
         )
+        item.table_intent = {
+            "sheets": [
+                {
+                    "sheet_name": str(
+                        (
+                            getattr(sheet_plan, "table", None).source_metadata
+                            or {}
+                        ).get(
+                            "sheet_name"
+                        )
+                        or ""
+                    )
+                    if getattr(sheet_plan, "table", None) is not None
+                    else "",
+                    "table_id": (
+                        getattr(sheet_plan, "table", None).id
+                        if getattr(sheet_plan, "table", None) is not None
+                        else ""
+                    ),
+                    "table_name": (
+                        getattr(sheet_plan, "table", None).display_name
+                        if getattr(sheet_plan, "table", None) is not None
+                        else ""
+                    ),
+                    "table_action": getattr(
+                        sheet_plan,
+                        "table_action",
+                        "reuse",
+                    ),
+                    "reason": getattr(
+                        sheet_plan,
+                        "table_match_reason",
+                        "",
+                    ),
+                }
+                for sheet_plan in plans
+            ]
+        }
+        first_sheet_table = (
+            getattr(plans[0], "table", None) if plans else None
+        )
+        if len(plans) == 1 and first_sheet_table is not None:
+            item.target_table_id = first_sheet_table.id
+            item.target_table_name = first_sheet_table.display_name
         failures = []
         for sheet_plan in plans:
             run = sheet_plan.run
@@ -1399,6 +1582,9 @@ def serialize_batch_plan(plan: AgentBatchPlan) -> dict[str, Any]:
                 "template_code": group.template_code,
                 "target_dataset_id": group.target_dataset_id,
                 "target_dataset_name": group.target_dataset_name,
+                "target_table_id": group.target_table_id or "",
+                "target_table_name": group.target_table_name or "",
+                "table_intent": group.table_intent or {},
                 "dataset_action": group.dataset_action,
                 "dataset_create_spec": group.dataset_create_spec or {},
                 "dataset_confirmation": {
@@ -1451,6 +1637,9 @@ def serialize_batch_plan(plan: AgentBatchPlan) -> dict[str, Any]:
                 "template_code": item.template_code,
                 "target_dataset_id": item.target_dataset_id,
                 "target_dataset_name": item.target_dataset_name,
+                "target_table_id": item.target_table_id or "",
+                "target_table_name": item.target_table_name or "",
+                "table_intent": item.table_intent or {},
                 "target_source": item.target_source,
                 "dataset_action": item.dataset_action,
                 "dataset_create_spec": item.dataset_create_spec or {},
@@ -1462,6 +1651,8 @@ def serialize_batch_plan(plan: AgentBatchPlan) -> dict[str, Any]:
                         "id": run.id,
                         "run_id": run.run_id,
                         "dataset_id": run.dataset_id,
+                        "table_id": run.table_id or "",
+                        "table_name": run.table_name or "",
                         "sheet_name": run.sheet_name,
                         "status": run.status,
                         "inserted_count": run.inserted_count,
@@ -1492,6 +1683,11 @@ def serialize_source_route(route: Any) -> dict[str, Any]:
         "match": route.match or {},
         "target_dataset_id": route.target_dataset_id,
         "target_dataset_name": route.dataset.name if route.dataset else "",
+        "target_table_id": route.target_table_id or "",
+        "target_table_name": (
+            route.target_table.display_name if route.target_table else ""
+        ),
+        "matching_strategy": route.matching_strategy or "schema_match",
         "template_code": details["template_code"],
         "template_name": details["template_name"],
         "supported_types": details["supported_types"],

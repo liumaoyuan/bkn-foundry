@@ -9,6 +9,7 @@ import json
 import logging
 import posixpath
 import stat
+import tempfile
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -28,6 +29,7 @@ from sqlalchemy import (
 )
 
 from .config import (
+    API_SOURCE_CONCURRENCY,
     AUTO_SCAN_CONCURRENCY,
     AUTO_SCAN_DATABASE_FULL_SNAPSHOT_INTERVAL_SECONDS,
     AUTO_SCAN_FILE_STABILITY_SECONDS,
@@ -35,6 +37,11 @@ from .config import (
     AUTO_SCAN_ENABLED,
     AUTO_SCAN_MAX_FILES_PER_RUN,
     AUTO_SCAN_TICK_SECONDS,
+    DATABASE_SOURCE_CONCURRENCY,
+    DATABASE_SOURCE_BATCH_SIZE,
+    DATABASE_SOURCE_MAX_ROWS,
+    DATABASE_SOURCE_QUERY_TIMEOUT_SECONDS,
+    FILESYSTEM_SOURCE_CONCURRENCY,
     MAX_UPLOAD_BYTES,
     MCP_ALLOWED_ROOTS,
 )
@@ -46,11 +53,18 @@ from .data_source_service import resolved_source_config
 from .runtime_metrics import pressure_active
 from .task_executors import dispatch_pipeline_backlog, dispatch_report_backlog
 from .dataset_service import (
-    ensure_database_table_dataset,
     prepare_excel_sheet_runs,
+)
+from .dataset_table_service import (
+    ensure_default_dataset_table,
+    match_or_create_dataset_table,
+    shared_record_conditions,
+    table_uses_physical_storage,
+    tables_for_dataset,
 )
 from .file_inspector import inspect_file
 from .ingestion_service import (
+    activate_dataset_version,
     content_fingerprint,
     create_ingestion_run,
     find_duplicate_ingestion_run,
@@ -65,6 +79,9 @@ from .models import (
     Dataset,
     DatasetPublication,
     DatasetRecord,
+    DatasetTable,
+    DatasetTablePublication,
+    IngestionBatch,
     IngestionRun,
     utc_now,
 )
@@ -74,7 +91,9 @@ from .record_storage import (
     delete_dedicated_source_records,
     lock_dataset_for_write,
     prune_dedicated_source_records,
+    rename_dedicated_source_object,
 )
+from .table_record_service import create_version_snapshot
 from .source_connectors import (
     configured_table_names,
     database_incremental_query,
@@ -83,7 +102,7 @@ from .source_connectors import (
     load_sftp_private_key,
     request_api_source,
 )
-from .source_routing import route_scan_file
+from .source_routing import resolve_scan_target, route_scan_file
 
 
 logger = logging.getLogger(__name__)
@@ -96,6 +115,13 @@ class SourceSizeLimitExceeded(ValueError):
 
 SUPPORTED_SUFFIXES = {
     ".csv",
+    ".json",
+    ".jsonl",
+    ".ndjson",
+    ".xml",
+    ".yaml",
+    ".yml",
+    ".tsv",
     ".xlsx",
     ".xlsm",
     ".pdf",
@@ -164,6 +190,16 @@ class AutoScanScheduler:
         self.running = False
         self.max_concurrency = max(1, AUTO_SCAN_CONCURRENCY)
         self.active_jobs = 0
+        self._active_by_kind: dict[str, int] = {
+            "filesystem": 0,
+            "api": 0,
+            "database": 0,
+        }
+        self._limits_by_kind: dict[str, int] = {
+            "filesystem": FILESYSTEM_SOURCE_CONCURRENCY,
+            "api": API_SOURCE_CONCURRENCY,
+            "database": DATABASE_SOURCE_CONCURRENCY,
+        }
         self._job_events: dict[str, tuple[threading.Event, threading.Event]] = {}
         self._cancel_requested: set[str] = set()
         self._event_lock = threading.Lock()
@@ -250,10 +286,30 @@ class AutoScanScheduler:
         return len(job_refs)
 
     async def _run_job_limited(self, job_id: str, space_id: str) -> None:
+        db = session_for_space(space_id)
+        try:
+            job = db.get(AutoScanJob, job_id)
+            scan_type = str(job.scan_type if job is not None else "").lower()
+        finally:
+            db.close()
+        source_kind = (
+            "database"
+            if scan_type == "database"
+            else "api"
+            if scan_type == "api"
+            else "filesystem"
+        )
         while True:
             async with self._concurrency_lock:
-                if self.active_jobs < max(1, self.max_concurrency):
+                if (
+                    self.active_jobs < max(1, self.max_concurrency)
+                    and self._active_by_kind.get(source_kind, 0)
+                    < max(1, self._limits_by_kind.get(source_kind, 1))
+                ):
                     self.active_jobs += 1
+                    self._active_by_kind[source_kind] = (
+                        self._active_by_kind.get(source_kind, 0) + 1
+                    )
                     break
             await asyncio.sleep(0.1)
         try:
@@ -261,6 +317,10 @@ class AutoScanScheduler:
         finally:
             async with self._concurrency_lock:
                 self.active_jobs = max(0, self.active_jobs - 1)
+                self._active_by_kind[source_kind] = max(
+                    0,
+                    self._active_by_kind.get(source_kind, 1) - 1,
+                )
 
     def _claim_due_jobs(self, space_id: str) -> list[str]:
         db = session_for_space(space_id)
@@ -393,10 +453,12 @@ class AutoScanScheduler:
         self.max_concurrency = max(1, min(int(value), 32))
         return self.max_concurrency
 
-    def concurrency_status(self) -> dict[str, int]:
+    def concurrency_status(self) -> dict[str, Any]:
         return {
             "max_concurrency": self.max_concurrency,
             "active_jobs": self.active_jobs,
+            "source_active": dict(self._active_by_kind),
+            "source_limits": dict(self._limits_by_kind),
         }
 
     def _is_cancelled(self, job_id: str) -> bool:
@@ -414,9 +476,16 @@ class AutoScanScheduler:
     ) -> AutoScanRun | None:
         if not hasattr(db, "add") or not hasattr(db, "flush"):
             return None
+        target_table = (
+            db.get(DatasetTable, job.target_table_id)
+            if job.target_table_id
+            else None
+        )
         scan_run = AutoScanRun(
             job_id=job.id,
             source_id=job.source_id,
+            table_id=target_table.id if target_table else "",
+            table_name=target_table.display_name if target_table else "",
             scope=scope,
             status="running",
             started_at=utc_now(),
@@ -432,7 +501,11 @@ class AutoScanScheduler:
         return scan_run
 
     @staticmethod
-    def _mark_publication_pending(db, dataset_id: str) -> None:
+    def _mark_publication_pending(
+        db,
+        dataset_id: str,
+        table_id: str = "",
+    ) -> None:
         publication = db.get(DatasetPublication, dataset_id)
         if publication is None:
             db.add(
@@ -444,6 +517,22 @@ class AutoScanScheduler:
         elif publication.status != "pending":
             publication.status = "pending"
             publication.last_error = ""
+        if table_id:
+            table = db.get(DatasetTable, table_id)
+            if table is not None:
+                table.publication_status = "pending"
+            table_publication = db.get(DatasetTablePublication, table_id)
+            if table_publication is None:
+                db.add(
+                    DatasetTablePublication(
+                        table_id=table_id,
+                        dataset_id=dataset_id,
+                        status="pending",
+                    )
+                )
+            else:
+                table_publication.status = "pending"
+                table_publication.last_error = ""
 
     @staticmethod
     def _record_event(
@@ -456,12 +545,48 @@ class AutoScanScheduler:
         change_type: str,
         status: str,
         ingestion_run_id: str | None = None,
+        table_id: str = "",
+        table_name: str = "",
+        table_action: str = "",
         previous_source_identity: str = "",
         message: str = "",
         details: dict[str, Any] | None = None,
     ) -> AutoScanEvent | None:
         if scan_run is None:
             return None
+        if not table_id:
+            job = db.get(AutoScanJob, scan_run.job_id)
+            if job is not None:
+                target_table = (
+                    db.get(DatasetTable, job.target_table_id)
+                    if job.target_table_id
+                    else None
+                )
+                if target_table is not None:
+                    table_id = target_table.id
+                    table_name = table_name or target_table.display_name
+                    table_action = table_action or "reuse"
+                else:
+                    mapped = dict(
+                        (job.scan_state or {}).get("source_tables") or {}
+                    ).get(source_identity)
+                    if not isinstance(mapped, dict):
+                        mapped_list = dict(
+                            (job.scan_state or {}).get(
+                                "source_table_maps"
+                            )
+                            or {}
+                        ).get(source_identity)
+                        if isinstance(mapped_list, list) and mapped_list:
+                            mapped = mapped_list[0]
+                    if isinstance(mapped, dict):
+                        table_id = str(mapped.get("table_id") or "")
+                        table_name = table_name or str(
+                            mapped.get("table_name") or ""
+                        )
+                        table_action = table_action or str(
+                            mapped.get("table_action") or ""
+                        )
         event = AutoScanEvent(
             scan_run_id=scan_run.id,
             item_type=item_type,
@@ -471,6 +596,9 @@ class AutoScanScheduler:
             change_type=change_type,
             status=status,
             ingestion_run_id=ingestion_run_id,
+            table_id=table_id,
+            table_name=table_name[:160],
+            table_action=table_action[:24],
             message=message[:4000],
             details=details or {},
         )
@@ -667,6 +795,10 @@ class AutoScanScheduler:
         active_source_objects: set[str] = set()
         complete_snapshot = True
         previous_seen = dict((job.scan_state or {}).get("seen", {}))
+        scan_started_at = (
+            scan_run.started_at if scan_run is not None else utc_now()
+        )
+        processed_run_ids: set[str] = set()
         for resolved_path in sorted(candidates, key=lambda item: str(item)):
             if self._is_cancelled(job.id):
                 return
@@ -845,6 +977,110 @@ class AutoScanScheduler:
             )
             attempted += 1
             run_id = job.last_run_id
+            ingested_run = db.get(IngestionRun, run_id) if run_id else None
+            duplicate_existing_run = bool(
+                run_id
+                and (
+                    run_id in processed_run_ids
+                    or (
+                        ingested_run is not None
+                        and ingested_run.created_at < scan_started_at
+                    )
+                )
+            )
+            if run_id:
+                processed_run_ids.add(run_id)
+            if duplicate_existing_run and succeeded and ingested_run is not None:
+                if ingested_run.table_id:
+                    mapped_table = db.get(DatasetTable, ingested_run.table_id)
+                    if mapped_table is not None:
+                        state = dict(job.scan_state or {})
+                        old_source_object = (
+                            previous_identity[len("local:") :]
+                            if change_type == "renamed"
+                            and previous_identity.startswith("local:")
+                            else ""
+                        )
+                        if old_source_object and old_source_object != source_object:
+                            if table_uses_physical_storage(db, mapped_table):
+                                rename_dedicated_source_object(
+                                    db.connection(),
+                                    mapped_table.physical_table,
+                                    source_id=job.source_id,
+                                    old_source_object=old_source_object,
+                                    new_source_object=source_object,
+                                )
+                            else:
+                                db.query(DatasetRecord).filter(
+                                    *shared_record_conditions(
+                                        dataset_id=mapped_table.dataset_id,
+                                        table=mapped_table,
+                                    ),
+                                    DatasetRecord.source_id == job.source_id,
+                                    DatasetRecord.source_object
+                                    == old_source_object,
+                                ).update(
+                                    {
+                                        DatasetRecord.source_object: source_object
+                                    },
+                                    synchronize_session=False,
+                                )
+                            tracked_by_type = dict(
+                                state.get("tracked_objects") or {}
+                            )
+                            for object_type, values in list(
+                                tracked_by_type.items()
+                            ):
+                                migrated: list[str] = []
+                                for value in values:
+                                    candidate = (
+                                        source_object
+                                        if value == old_source_object
+                                        else value
+                                    )
+                                    if candidate not in migrated:
+                                        migrated.append(candidate)
+                                tracked_by_type[object_type] = migrated
+                            state["tracked_objects"] = tracked_by_type
+                            missing_objects = dict(
+                                state.get("missing_objects") or {}
+                            )
+                            missing_objects.pop(old_source_object, None)
+                            state["missing_objects"] = missing_objects
+                            pending_confirmations = dict(
+                                state.get("pending_confirmations") or {}
+                            )
+                            pending_confirmations.pop(
+                                old_source_object,
+                                None,
+                            )
+                            state["pending_confirmations"] = (
+                                pending_confirmations
+                            )
+                        source_tables = dict(state.get("source_tables") or {})
+                        if old_source_object:
+                            source_tables.pop(old_source_object, None)
+                        source_tables[source_object] = {
+                            "dataset_id": mapped_table.dataset_id,
+                            "table_id": mapped_table.id,
+                            "table_name": mapped_table.display_name,
+                            "schema_signature": mapped_table.schema_signature,
+                            "table_action": "skip",
+                            "last_seen_at": utc_now().isoformat(),
+                        }
+                        source_table_maps = dict(
+                            state.get("source_table_maps") or {}
+                        )
+                        if old_source_object:
+                            old_map = source_table_maps.pop(
+                                old_source_object,
+                                None,
+                            )
+                            if old_map:
+                                source_table_maps[source_object] = old_map
+                        state["source_tables"] = source_tables
+                        state["source_table_maps"] = source_table_maps
+                        job.scan_state = state
             confirmation_pending = self._header_confirmation_pending(
                 job,
                 source_object,
@@ -857,17 +1093,32 @@ class AutoScanScheduler:
                 source_identity=source_object,
                 previous_source_identity=previous_identity[len("local:") :],
                 change_type=(
-                    change_type if succeeded or confirmation_pending else "failed"
+                    (
+                        "unchanged"
+                        if duplicate_existing_run
+                        and change_type != "renamed"
+                        else change_type
+                    )
+                    if succeeded or confirmation_pending
+                    else "failed"
                 ),
                 status=(
-                    "succeeded"
+                    "skipped"
+                    if duplicate_existing_run and succeeded
+                    else "succeeded"
                     if succeeded
                     else "requires_confirmation"
                     if confirmation_pending
                     else "failed"
                 ),
                 ingestion_run_id=run_id,
-                message=job.last_error if not succeeded else "",
+                message=(
+                    "源文件内容与已入库内容一致，重复跳过。"
+                    if duplicate_existing_run and succeeded
+                    else job.last_error
+                    if not succeeded
+                    else ""
+                ),
                 details={"digest": digest},
             )
             if succeeded:
@@ -1381,10 +1632,43 @@ class AutoScanScheduler:
         state = dict(job.scan_state or {})
         table_cursors = dict(state.get("table_cursors") or {})
         last_full_snapshots = dict(state.get("last_full_snapshots") or {})
-        engine = create_engine(
-            database_url(source_type, config),
-            pool_pre_ping=True,
-        )
+        source_url = database_url(source_type, config)
+        source_engine_options: dict[str, Any] = {
+            "pool_pre_ping": True,
+        }
+        if source_url.startswith("sqlite"):
+            source_engine_options["connect_args"] = {"check_same_thread": False}
+        else:
+            source_engine_options.update(
+                {
+                    "pool_size": 2,
+                    "max_overflow": 1,
+                    "pool_timeout": 30,
+                    "pool_recycle": 1800,
+                    "pool_use_lifo": True,
+                }
+            )
+            if source_url.startswith("mysql"):
+                source_engine_options["connect_args"] = {
+                    "connect_timeout": min(
+                        30,
+                        DATABASE_SOURCE_QUERY_TIMEOUT_SECONDS,
+                    ),
+                    "read_timeout": DATABASE_SOURCE_QUERY_TIMEOUT_SECONDS,
+                    "write_timeout": DATABASE_SOURCE_QUERY_TIMEOUT_SECONDS,
+                }
+            elif source_url.startswith("postgresql"):
+                source_engine_options["connect_args"] = {
+                    "connect_timeout": min(
+                        30,
+                        DATABASE_SOURCE_QUERY_TIMEOUT_SECONDS,
+                    ),
+                    "options": (
+                        "-c statement_timeout="
+                        f"{DATABASE_SOURCE_QUERY_TIMEOUT_SECONDS * 1000}"
+                    ),
+                }
+        engine = create_engine(source_url, **source_engine_options)
         snapshots: list[dict[str, Any]] = []
         schema_name = str(config.get("schema_name") or "").strip()
         available_tables: set[str] = set()
@@ -1432,7 +1716,73 @@ class AutoScanScheduler:
                         watermark_column = str(
                             config.get("watermark_column") or ""
                         ).strip()
-                        last_full_at = last_full_snapshots.get(source_object)
+                        if job.routing_mode == "routes":
+                            target_context = resolve_scan_target(
+                                db,
+                                job=job,
+                                file_type="csv",
+                                filename=f"{source_object}.csv",
+                                table_name=source_object,
+                            )
+                        else:
+                            if not job.dataset_id:
+                                raise LookupError("数据库同步目标数据集不存在")
+                            target_context = {
+                                "dataset_id": job.dataset_id,
+                                "template_code": job.template_code,
+                                "target_table_id": job.target_table_id or "",
+                                "matching_strategy": (
+                                    "fixed"
+                                    if job.target_table_id
+                                    else "schema_match"
+                                ),
+                                "reason": "扫描任务目标配置",
+                            }
+                        target_dataset = db.get(
+                            Dataset,
+                            target_context["dataset_id"],
+                        )
+                        if target_dataset is None:
+                            raise LookupError("数据库同步目标数据集不存在")
+                        prior_table: DatasetTable | None = None
+                        mapped = dict(
+                            state.get("source_tables") or {}
+                        ).get(source_object)
+                        if isinstance(mapped, dict) and mapped.get("table_id"):
+                            prior_table = db.get(
+                                DatasetTable,
+                                str(mapped["table_id"]),
+                            )
+                        if prior_table is None:
+                            prior_table = next(
+                                (
+                                    item
+                                    for item in tables_for_dataset(
+                                        db,
+                                        target_dataset.id,
+                                        create_default=False,
+                                    )
+                                    if str(
+                                        (item.source_metadata or {}).get(
+                                            "source_identity"
+                                        )
+                                        or ""
+                                    )
+                                    == (
+                                        f"{source.id}\0{source_object}\0"
+                                    )
+                                ),
+                                None,
+                            )
+                        cursor_key = (
+                            f"{prior_table.id}:{source_object}"
+                            if prior_table is not None
+                            else source_object
+                        )
+                        last_full_at = (
+                            last_full_snapshots.get(cursor_key)
+                            or last_full_snapshots.get(source_object)
+                        )
                         full_due = self._full_snapshot_due(last_full_at)
                         incremental = bool(
                             configured_sync_mode == "incremental"
@@ -1440,8 +1790,10 @@ class AutoScanScheduler:
                             and primary_keys
                             and not full_due
                         )
-                        cursor = str(table_cursors.get(source_object) or "") or str(
-                            config.get("initial_cursor") or ""
+                        cursor = (
+                            str(table_cursors.get(cursor_key) or "")
+                            or str(table_cursors.get(source_object) or "")
+                            or str(config.get("initial_cursor") or "")
                         )
                         query_config = {
                             **config,
@@ -1459,43 +1811,134 @@ class AutoScanScheduler:
                             if incremental
                             else database_source_query(engine, query_config)
                         )
+                        if not incremental and primary_keys:
+                            quote = engine.dialect.identifier_preparer.quote
+                            query = (
+                                f"{query} ORDER BY "
+                                + ", ".join(quote(item) for item in primary_keys)
+                            )
                         if not query.lower().startswith("select"):
                             raise ValueError("数据库扫描只允许配置 SELECT 查询")
-                        result = connection.execute(text(query))
-                        rows = [dict(row) for row in result.mappings().all()]
-                        rows.sort(
-                            key=lambda row: json.dumps(
-                                row,
-                                sort_keys=True,
-                                default=str,
-                                ensure_ascii=False,
-                            )
+                        result = connection.execution_options(
+                            stream_results=True,
+                            max_row_buffer=DATABASE_SOURCE_BATCH_SIZE,
+                        ).execute(text(query))
+                        mappings = result.mappings()
+                        column_names = sorted(
+                            str(column["name"]) for column in columns
                         )
+                        staged_file = tempfile.SpooledTemporaryFile(
+                            max_size=8 * 1024 * 1024,
+                            mode="w+b",
+                        )
+                        text_writer = io.TextIOWrapper(
+                            staged_file,
+                            encoding="utf-8-sig",
+                            newline="",
+                        )
+                        writer = csv.DictWriter(
+                            text_writer,
+                            fieldnames=column_names,
+                        )
+                        writer.writeheader()
+                        row_count = 0
+                        preview_rows: list[dict[str, Any]] = []
+                        first_row: dict[str, Any] = {}
+                        cursor_after: Any = cursor if incremental else ""
+                        while True:
+                            if self._is_cancelled(job.id):
+                                text_writer.detach()
+                                staged_file.close()
+                                return
+                            batch = mappings.fetchmany(DATABASE_SOURCE_BATCH_SIZE)
+                            if not batch:
+                                break
+                            for mapping in batch:
+                                row = dict(mapping)
+                                row_count += 1
+                                if row_count > DATABASE_SOURCE_MAX_ROWS:
+                                    text_writer.detach()
+                                    staged_file.close()
+                                    raise ValueError(
+                                        "数据库源单表读取行数超过上限 "
+                                        f"{DATABASE_SOURCE_MAX_ROWS}"
+                                    )
+                                if not first_row:
+                                    first_row = dict(row)
+                                if len(preview_rows) < 20:
+                                    preview_rows.append(
+                                        {
+                                            key: _json_value(row.get(key))
+                                            for key in column_names
+                                        }
+                                    )
+                                if watermark_column and row.get(
+                                    watermark_column
+                                ) not in (None, ""):
+                                    value = row.get(watermark_column)
+                                    if cursor_after in (None, ""):
+                                        cursor_after = value
+                                    else:
+                                        try:
+                                            if value > cursor_after:
+                                                cursor_after = value
+                                        except TypeError:
+                                            if str(value) > str(cursor_after):
+                                                cursor_after = value
+                                writer.writerow(
+                                    {
+                                        key: _json_value(row.get(key))
+                                        for key in column_names
+                                    }
+                                )
+                            text_writer.flush()
+                            if staged_file.tell() > MAX_UPLOAD_BYTES:
+                                text_writer.detach()
+                                staged_file.close()
+                                raise ValueError(
+                                    "数据库源单次查询暂存结果超过内存保护上限 "
+                                    f"{MAX_UPLOAD_BYTES} 字节，请缩小查询范围"
+                                )
+                        text_writer.flush()
+                        text_writer.detach()
+                        staged_file.seek(0)
+                        digest_builder = hashlib.sha256()
+                        while chunk := staged_file.read(1024 * 1024):
+                            digest_builder.update(chunk)
+                        staged_file.seek(0)
                         snapshots.append(
                             {
                                 "table_name": table_name,
                                 "source_object": source_object,
+                                "dataset_id": target_context["dataset_id"],
+                                "template_code": target_context[
+                                    "template_code"
+                                ],
+                                "target_table_id": target_context[
+                                    "target_table_id"
+                                ],
+                                "matching_strategy": target_context[
+                                    "matching_strategy"
+                                ],
+                                "prior_table_id": (
+                                    prior_table.id
+                                    if prior_table is not None
+                                    else ""
+                                ),
+                                "cursor_key": cursor_key,
                                 "columns": columns,
                                 "primary_keys": primary_keys,
-                                "rows": rows,
+                                "row_count": row_count,
+                                "preview_rows": preview_rows,
+                                "first_row": first_row,
+                                "content_file": staged_file,
+                                "digest": digest_builder.hexdigest(),
                                 "incremental": incremental,
                                 "watermark_column": watermark_column,
                                 "cursor_before": cursor,
-                                "cursor_after": (
-                                    _json_value(
-                                        max(
-                                            (
-                                                row.get(watermark_column)
-                                                for row in rows
-                                                if row.get(watermark_column)
-                                                not in (None, "")
-                                            ),
-                                            default=cursor,
-                                        )
-                                    )
-                                    if incremental
-                                    else ""
-                                ),
+                                "cursor_after": _json_value(cursor_after)
+                                if watermark_column
+                                else "",
                             }
                         )
                     except Exception as error:
@@ -1512,6 +1955,16 @@ class AutoScanScheduler:
         base_dataset = db.get(Dataset, job.dataset_id) if job.dataset_id else None
         if job.routing_mode != "routes" and base_dataset is None:
             raise LookupError("数据库同步模板数据集不存在")
+
+        def cleanup_staged_files() -> None:
+            for item in snapshots:
+                staged = item.pop("content_file", None)
+                if staged is not None:
+                    try:
+                        staged.close()
+                    except Exception:
+                        pass
+
         active_source_objects: set[str] = set()
         state = dict(job.scan_state or {})
         table_schemas = dict(state.get("table_schemas") or {})
@@ -1520,6 +1973,7 @@ class AutoScanScheduler:
             scan_run.discovered_count = len(table_names)
         for snapshot in snapshots:
             if self._is_cancelled(job.id):
+                cleanup_staged_files()
                 return
             source_object = str(snapshot["source_object"])
             active_source_objects.add(source_object)
@@ -1535,60 +1989,123 @@ class AutoScanScheduler:
                     message=str(snapshot["error"]),
                 )
                 continue
-            rows = list(snapshot["rows"])
+            staged_file = snapshot.pop("content_file", None)
+            if staged_file is not None:
+                staged_file.seek(0)
+                content = staged_file.read()
+                staged_file.close()
+            else:
+                content = bytes(snapshot.get("content") or b"")
+            preview_rows = list(snapshot.get("preview_rows") or [])
+            row_count = int(snapshot.get("row_count") or 0)
+            first_row = dict(
+                snapshot.get("first_row")
+                or (preview_rows[0] if preview_rows else {})
+            )
+            digest = str(
+                snapshot.get("digest")
+                or hashlib.sha256(content).hexdigest()
+            )
             columns = list(snapshot["columns"])
             primary_keys = list(snapshot["primary_keys"])
             incremental = bool(snapshot.get("incremental"))
             watermark_column = str(snapshot.get("watermark_column") or "")
             cursor_before = str(snapshot.get("cursor_before") or "")
             cursor_after = str(snapshot.get("cursor_after") or "")
+            dataset_id = str(snapshot.get("dataset_id") or job.dataset_id or "")
+            template_code = str(snapshot.get("template_code") or job.template_code)
+            dataset = db.get(Dataset, dataset_id)
+            if dataset is None:
+                raise LookupError("数据库同步目标数据集不存在")
             if job.routing_mode == "routes":
-                dataset_id, template_code = route_scan_file(
-                    db,
-                    job=job,
-                    file_type="csv",
-                    filename=f"{source_object}.csv",
-                    table_name=source_object,
-                )
                 routed_dataset_ids.add(dataset_id)
-                dataset = db.get(Dataset, dataset_id)
-                if dataset is None:
-                    raise LookupError(f"路由目标数据集不存在：{dataset_id}")
-            elif len(table_names) == 1:
-                dataset = base_dataset
-                if dataset is None:
-                    raise LookupError("数据库同步模板数据集不存在")
-                dataset_id = dataset.id
-                template_code = job.template_code
-            else:
-                if base_dataset is None:
-                    raise LookupError("数据库同步模板数据集不存在")
-                dataset = ensure_database_table_dataset(
+            if template_code == "auto":
+                template_code = "tabular_standard"
+            column_names = sorted(str(column["name"]) for column in columns)
+            table_inspection = {
+                "file_type": "csv",
+                "media_type": "text/csv",
+                "columns": column_names,
+                "rows": preview_rows,
+                "metadata": {},
+                "warnings": [],
+            }
+            table, table_action, table_match_reason = (
+                match_or_create_dataset_table(
                     db,
-                    base_dataset=base_dataset,
+                    dataset=dataset,
+                    inspection=table_inspection,
+                    filename=f"{source_object}.csv",
+                    template_code=template_code,
+                    source_object=source_object,
                     source_id=source.id,
-                    schema_name=schema_name,
-                    table_name=str(snapshot["table_name"]),
+                    explicit_table_id=(
+                        str(snapshot.get("target_table_id") or "")
+                        or None
+                    ),
+                    ambiguous_policy="first",
+                    source_kind_override="database_table",
                 )
-                dataset_id = dataset.id
-                template_code = job.template_code
-            current_state = dict(job.scan_state or {})
-            table_dataset_ids = list(current_state.get("table_dataset_ids") or [])
-            if dataset.id not in table_dataset_ids:
-                table_dataset_ids.append(dataset.id)
-            current_state["table_dataset_ids"] = table_dataset_ids
-            job.scan_state = current_state
+            )
             dataset = lock_dataset_for_write(db, dataset.id) or dataset
-            if not list(dataset.upsert_keys or []) and primary_keys:
+            if not list(table.upsert_keys or []) and primary_keys:
                 usable_keys = [
-                    key for key in primary_keys if not rows or key in rows[0]
+                    key
+                    for key in primary_keys
+                    if not row_count or key in first_row
                 ]
                 if usable_keys:
-                    dataset.upsert_keys = usable_keys
+                    table.upsert_keys = usable_keys
                     db.commit()
-            column_names = sorted(str(column["name"]) for column in columns)
+            cursor_key = str(
+                snapshot.get("cursor_key")
+                or f"{table.id}:{source_object}"
+            )
+            cursor_key = f"{table.id}:{source_object}"
+            current_state = dict(job.scan_state or {})
+            table_ids = list(current_state.get("table_ids") or [])
+            if table.id not in table_ids:
+                table_ids.append(table.id)
+            source_table_maps = dict(
+                current_state.get("source_table_maps") or {}
+            )
+            source_table_maps[source_object] = [
+                {
+                    "dataset_id": dataset.id,
+                    "table_id": table.id,
+                    "table_name": table.display_name,
+                    "source_object": source_object,
+                    "table_action": table_action,
+                    "table_match_reason": table_match_reason,
+                }
+            ]
+            source_tables = dict(current_state.get("source_tables") or {})
+            source_tables[source_object] = {
+                "dataset_id": dataset.id,
+                "table_id": table.id,
+                "table_name": table.display_name,
+                "schema_signature": table.schema_signature,
+                "table_action": table_action,
+                "last_seen_at": utc_now().isoformat(),
+            }
+            current_state.update(
+                {
+                    "table_ids": table_ids,
+                    "source_table_maps": source_table_maps,
+                    "source_tables": source_tables,
+                }
+            )
+            job.scan_state = current_state
+            previous_schema_key = str(
+                snapshot.get("cursor_key") or source_object
+            )
             previous = (
-                table_schemas.get(source_object)
+                table_schemas.get(previous_schema_key)
+                if isinstance(
+                    table_schemas.get(previous_schema_key),
+                    dict,
+                )
+                else table_schemas.get(source_object)
                 if isinstance(table_schemas.get(source_object), dict)
                 else {}
             )
@@ -1616,36 +2133,45 @@ class AutoScanScheduler:
                     item_name=str(snapshot["table_name"]),
                     source_identity=source_object,
                     change_type="schema_changed",
-                    status="requires_confirmation" if requires_remapping else "warning",
+                    status="warning",
+                    table_id=table.id,
+                    table_name=table.display_name,
+                    table_action=table_action,
                     message=message,
                     details={
                         "removed_columns": removed_columns,
                         "primary_keys_before": previous_pks,
                         "primary_keys_after": primary_keys,
+                        "table_id": table.id,
                     },
                 )
-                metadata = dict(dataset.source_metadata or {})
+                metadata = dict(table.source_metadata or {})
                 metadata.update(
                     {
                         "schema_review_required": requires_remapping,
                         "schema_warning": message,
                     }
                 )
-                dataset.source_metadata = metadata
-                if requires_remapping:
-                    job.last_error = job.last_error or message
-                    db.commit()
-                    continue
-            table_schemas[source_object] = {
+                table.source_metadata = metadata
+            table_schemas[cursor_key] = {
                 "columns": column_names,
                 "primary_keys": primary_keys,
             }
             current = dict(job.scan_state or {})
             current["table_schemas"] = table_schemas
+            if schema_changed:
+                schema_review = dict(
+                    current.get("schema_review_required") or {}
+                )
+                schema_review[cursor_key] = bool(
+                    removed_columns
+                    or (previous_pks and previous_pks != primary_keys)
+                )
+                current["schema_review_required"] = schema_review
             job.scan_state = current
             db.commit()
-            item_key = f"database:{job.id}:{source_object}"
-            if not rows:
+            item_key = f"database:{job.id}:{table.id}:{source_object}"
+            if row_count == 0:
                 if incremental:
                     self._record_event(
                         db,
@@ -1696,15 +2222,6 @@ class AutoScanScheduler:
                 )
                 db.commit()
                 continue
-            buffer = io.StringIO(newline="")
-            writer = csv.DictWriter(buffer, fieldnames=column_names)
-            writer.writeheader()
-            for row in rows:
-                writer.writerow(
-                    {key: _json_value(row.get(key)) for key in column_names}
-                )
-            content = buffer.getvalue().encode("utf-8-sig")
-            digest = hashlib.sha256(content).hexdigest()
             if not incremental and (
                 self._already_seen(job, item_key, digest)
                 or self._latest_database_digest_matches(
@@ -1713,6 +2230,7 @@ class AutoScanScheduler:
                     source_object=source_object,
                     digest=digest,
                     dataset_id=dataset_id,
+                    table_id=table.id,
                 )
             ):
                 self._mark_seen(job, item_key, digest)
@@ -1755,6 +2273,8 @@ class AutoScanScheduler:
                 content=content,
                 space_id=space_id,
                 dataset_id=dataset_id,
+                table_id=table.id,
+                matching_strategy="fixed",
                 template_code=template_code,
                 source_object=source_object,
                 source_context={
@@ -1785,6 +2305,9 @@ class AutoScanScheduler:
                 change_type=change_type if run.status == "success" else "failed",
                 status="succeeded" if run.status == "success" else "failed",
                 ingestion_run_id=run.id,
+                table_id=table.id,
+                table_name=table.display_name,
+                table_action=table_action,
                 message=run.error_message,
                 details={"digest": digest, "columns": columns},
             )
@@ -1794,32 +2317,31 @@ class AutoScanScheduler:
                 if incremental:
                     current_state["table_cursors"] = {
                         **dict(current_state.get("table_cursors") or {}),
-                        source_object: cursor_after,
+                        cursor_key: cursor_after,
                     }
                 else:
                     current_state["last_full_snapshots"] = {
                         **dict(current_state.get("last_full_snapshots") or {}),
-                        source_object: utc_now().isoformat(),
+                        cursor_key: utc_now().isoformat(),
                     }
                     current_state["table_cursors"] = {
                         **dict(current_state.get("table_cursors") or {}),
-                        source_object: (
-                            _json_value(
-                                max(
-                                    (
-                                        row.get(watermark_column)
-                                        for row in rows
-                                        if watermark_column
-                                        and row.get(watermark_column) not in (None, "")
-                                    ),
-                                    default="",
-                                )
-                            )
-                            if watermark_column
-                            else ""
-                        ),
+                        cursor_key: cursor_after if watermark_column else "",
                     }
                 current_state["unchanged"] = False
+                source_tables = dict(
+                    current_state.get("source_tables") or {}
+                )
+                source_tables[source_object] = {
+                    **dict(source_tables.get(source_object) or {}),
+                    "dataset_id": dataset_id,
+                    "table_id": table.id,
+                    "table_name": table.display_name,
+                    "schema_signature": table.schema_signature,
+                    "table_action": table_action,
+                    "last_seen_at": utc_now().isoformat(),
+                }
+                current_state["source_tables"] = source_tables
                 job.scan_state = current_state
                 db.commit()
         job.scan_state = {
@@ -1834,6 +2356,7 @@ class AutoScanScheduler:
             scan_run=scan_run,
             space_id=space_id,
         )
+        cleanup_staged_files()
 
     def _scan_api(
         self,
@@ -2229,6 +2752,8 @@ class AutoScanScheduler:
         template_code: str,
         source_object: str = "",
         source_context: dict[str, Any] | None = None,
+        table_id: str = "",
+        matching_strategy: str = "schema_match",
         replace_source_object: bool = True,
         dedupe_existing_file: bool = True,
     ) -> IngestionRun:
@@ -2247,6 +2772,54 @@ class AutoScanScheduler:
         )
         if template_code == "auto":
             template_code = inspection["recommended_pipeline"]
+        dataset = db.get(Dataset, dataset_id)
+        if dataset is None:
+            raise ValueError("扫描任务目标数据集不存在")
+        resolved_table: DatasetTable | None = None
+        table_action = "reuse"
+        table_match_reason = ""
+        if table_id:
+            resolved_table = db.get(DatasetTable, table_id)
+            if resolved_table is None or resolved_table.dataset_id != dataset.id:
+                raise ValueError("扫描目标表不存在或不属于目标数据集")
+            if matching_strategy != "fixed":
+                resolved_table, table_action, table_match_reason = (
+                    match_or_create_dataset_table(
+                        db,
+                        dataset=dataset,
+                        inspection=inspection,
+                        filename=filename,
+                        template_code=template_code,
+                        source_object=source_object,
+                        source_id=job.source_id,
+                        explicit_table_id=resolved_table.id,
+                        ambiguous_policy="first",
+                    )
+                )
+            else:
+                table_match_reason = "扫描任务或路由固定目标表"
+        else:
+            resolved_table, table_action, table_match_reason = (
+                match_or_create_dataset_table(
+                    db,
+                    dataset=dataset,
+                    inspection=inspection,
+                    filename=filename,
+                    template_code=template_code,
+                    source_object=source_object,
+                    source_id=job.source_id,
+                    ambiguous_policy="first",
+                    source_kind_override=source_context.get("kind") or "",
+                )
+            )
+        source_context = {
+            **source_context,
+            "table_id": resolved_table.id,
+            "table_name": resolved_table.display_name,
+            "table_action": table_action,
+            "table_match_reason": table_match_reason,
+            "replace_source_object": bool(replace_source_object),
+        }
         plan_value = (
             source_context.get("parse_plan")
             if isinstance(source_context.get("parse_plan"), dict)
@@ -2257,13 +2830,14 @@ class AutoScanScheduler:
         dedupe_fingerprint = ingestion_dedupe_fingerprint(
             content,
             parse_plans=plan_value,
-            source_identity=source_object or filename,
         )
         duplicate = (
             find_duplicate_ingestion_run(
                 db,
                 dataset_id=dataset_id,
                 fingerprint=content_fingerprint(content),
+                table_id=resolved_table.id,
+                template_code=template_code,
                 dedupe_fingerprint=dedupe_fingerprint,
                 source_id=job.source_id,
                 source_object=source_object,
@@ -2284,6 +2858,7 @@ class AutoScanScheduler:
             filename=filename,
             content=content,
             dataset_id=dataset_id,
+            table_id=resolved_table.id,
             template_code=template_code,
             source_id=job.source_id,
             space_id=space_id,
@@ -2294,6 +2869,9 @@ class AutoScanScheduler:
             inspection_override=inspection,
             dedupe_fingerprint=dedupe_fingerprint,
         )
+        # Release the SQLite read transaction opened by create/refresh before
+        # the pipeline worker writes from its own session.
+        db.commit()
         snapshot_fingerprints = run_pipeline(run.id, space_id)
         db.refresh(run)
         job.last_run_id = run.id
@@ -2303,11 +2881,47 @@ class AutoScanScheduler:
                     db,
                     job,
                     dataset_id=dataset_id,
+                    table_id=resolved_table.id,
                     source_object=run.source_object,
                     fingerprints=snapshot_fingerprints,
                 )
             job.processed_count += 1
-            self._mark_publication_pending(db, dataset_id or job.dataset_id)
+            self._mark_publication_pending(
+                db,
+                dataset_id or job.dataset_id,
+                resolved_table.id,
+            )
+            state = dict(job.scan_state or {})
+            source_tables = dict(state.get("source_tables") or {})
+            source_tables[run.source_object or source_object or filename] = {
+                "dataset_id": dataset_id,
+                "table_id": resolved_table.id,
+                "table_name": resolved_table.display_name,
+                "schema_signature": resolved_table.schema_signature,
+                "table_action": table_action,
+                "last_seen_at": utc_now().isoformat(),
+            }
+            source_table_key = run.source_object or source_object or filename
+            source_table_maps = dict(
+                state.get("source_table_maps") or {}
+            )
+            table_ids = list(state.get("table_ids") or [])
+            if resolved_table.id not in table_ids:
+                table_ids.append(resolved_table.id)
+            source_table_maps[source_table_key] = [
+                {
+                    "dataset_id": dataset_id,
+                    "table_id": resolved_table.id,
+                    "table_name": resolved_table.display_name,
+                    "sheet_name": "",
+                    "table_action": table_action,
+                    "table_match_reason": table_match_reason,
+                }
+            ]
+            state["source_table_maps"] = source_table_maps
+            state["source_tables"] = source_tables
+            state["table_ids"] = table_ids
+            job.scan_state = state
         elif run.error_message:
             job.last_error = job.last_error or run.error_message
         db.commit()
@@ -2376,13 +2990,15 @@ class AutoScanScheduler:
             job,
             source_object=source_object or filename,
         )
-        dataset_id, template_code = route_scan_file(
+        target = resolve_scan_target(
             db,
             job=job,
             file_type=str(inspection["file_type"]),
             filename=filename,
             table_name=str((source_context or {}).get("table_name") or ""),
         )
+        dataset_id = target["dataset_id"]
+        template_code = target["template_code"]
         if job.routing_mode == "routes":
             state = dict(job.scan_state or {})
             route_dataset_ids = list(state.get("route_dataset_ids") or [])
@@ -2401,6 +3017,8 @@ class AutoScanScheduler:
                 template_code=template_code,
                 source_object=source_object,
                 source_context=source_context,
+                table_id=target["target_table_id"],
+                matching_strategy=target["matching_strategy"],
                 replace_source_object=replace_source_object,
                 dedupe_existing_file=dedupe_existing_file,
             )
@@ -2422,11 +3040,79 @@ class AutoScanScheduler:
             source_object=source_object,
             source_context=source_context,
             inspection=inspection,
+            replace_source_object=replace_source_object,
         )
         all_succeeded = True
+        scanned_tables: list[dict[str, Any]] = []
+        previous_source_table_maps = dict(
+            (job.scan_state or {}).get("source_table_maps") or {}
+        )
+        workbook_key = source_object or filename
+        previous_tables = list(
+            previous_source_table_maps.get(workbook_key) or []
+        )
+        planned_table_ids = {
+            plan.table.id
+            for plan in plans
+            if plan.table is not None
+        }
+        for previous_table in previous_tables:
+            if not isinstance(previous_table, dict):
+                continue
+            previous_table_id = str(
+                previous_table.get("table_id") or ""
+            )
+            if not previous_table_id or previous_table_id in planned_table_ids:
+                continue
+            removed_table = db.get(DatasetTable, previous_table_id)
+            if removed_table is None:
+                continue
+            mark_source_object_mounts_stale(
+                db,
+                source_space_id=space_id,
+                dataset_id=removed_table.dataset_id,
+                source_object=workbook_key,
+                actor="auto-scan",
+                table_id=removed_table.id,
+            )
+            before_count = removed_table.record_count
+            if table_uses_physical_storage(db, removed_table):
+                delete_dedicated_source_records(
+                    db.connection(),
+                    removed_table.physical_table,
+                    source_id=job.source_id,
+                    source_object=workbook_key,
+                )
+            else:
+                db.query(DatasetRecord).filter(
+                    *shared_record_conditions(
+                        dataset_id=removed_table.dataset_id,
+                        table=removed_table,
+                    ),
+                    DatasetRecord.source_id == job.source_id,
+                    DatasetRecord.source_object == workbook_key,
+                ).delete(synchronize_session=False)
+            remaining_count = self._refresh_table_record_count(
+                db,
+                removed_table,
+            )
+            if before_count != remaining_count:
+                self._record_automatic_table_version(
+                    db,
+                    table=removed_table,
+                    action="sheet_removed",
+                    source_object=workbook_key,
+                    details={
+                        "deleted_count": max(
+                            0,
+                            before_count - remaining_count,
+                        )
+                    },
+                )
         for plan in plans:
             run = plan.run
             if not plan.duplicate:
+                db.commit()
                 snapshot_fingerprints = run_pipeline(run.id, space_id)
                 db.refresh(run)
                 if (
@@ -2438,26 +3124,61 @@ class AutoScanScheduler:
                         db,
                         job,
                         dataset_id=plan.dataset.id,
+                        table_id=plan.table.id if plan.table else "",
                         source_object=run.source_object,
                         fingerprints=snapshot_fingerprints,
                     )
+            if plan.table is not None:
+                scanned_tables.append(
+                    {
+                        "dataset_id": plan.dataset.id,
+                        "table_id": plan.table.id,
+                        "table_name": plan.table.display_name,
+                        "sheet_name": str(
+                            (plan.table.source_metadata or {}).get(
+                                "sheet_name"
+                            )
+                            or ""
+                        ),
+                    }
+                )
             job.last_run_id = run.id
             if run.status == "success":
                 job.processed_count += 1
-                self._mark_publication_pending(db, plan.dataset.id)
+                self._mark_publication_pending(
+                    db,
+                    plan.dataset.id,
+                    plan.table.id if plan.table else "",
+                )
             else:
                 all_succeeded = False
                 if run.error_message:
                     job.last_error = job.last_error or run.error_message
         state = dict(job.scan_state or {})
-        sheet_dataset_ids = list(state.get("sheet_dataset_ids") or [])
-        for plan in plans:
-            if plan.dataset.id not in sheet_dataset_ids:
-                sheet_dataset_ids.append(plan.dataset.id)
+        source_table_maps = dict(state.get("source_table_maps") or {})
+        source_table_maps[source_object or filename] = scanned_tables
+        source_tables = dict(state.get("source_tables") or {})
+        table_ids = list(state.get("table_ids") or [])
+        for item in scanned_tables:
+            if item["table_id"] not in table_ids:
+                table_ids.append(item["table_id"])
+        for item in scanned_tables:
+            source_tables[
+                f"{source_object or filename} / {item.get('sheet_name') or item['table_name']}"
+            ] = {
+                **item,
+                "schema_signature": "",
+                "last_seen_at": utc_now().isoformat(),
+            }
         job.scan_state = {
             **state,
             "unchanged": False,
-            "sheet_dataset_ids": sheet_dataset_ids,
+            "source_table_maps": source_table_maps,
+            "source_tables": source_tables,
+            "table_ids": table_ids,
+            "sheet_table_ids": [
+                item["table_id"] for item in scanned_tables
+            ],
         }
         db.commit()
         return all_succeeded
@@ -2567,20 +3288,42 @@ class AutoScanScheduler:
 
     @staticmethod
     def _refresh_dataset_record_count(db, dataset: Dataset) -> None:
-        if dataset.physical_table:
-            dataset.record_count = count_dedicated_records(
-                db.get_bind(),
-                dataset.physical_table,
-            )
-            return
+        db.flush()
         dataset.record_count = int(
             db.scalar(
-                select(func.count(DatasetRecord.id)).where(
-                    DatasetRecord.dataset_id == dataset.id
-                )
+                select(func.coalesce(func.sum(DatasetTable.record_count), 0))
+                .where(DatasetTable.dataset_id == dataset.id)
             )
             or 0
         )
+
+    @staticmethod
+    def _refresh_table_record_count(
+        db,
+        table: DatasetTable,
+    ) -> int:
+        if table_uses_physical_storage(db, table):
+            table.record_count = count_dedicated_records(
+                db.connection(),
+                table.physical_table,
+            )
+        else:
+            table.record_count = int(
+                db.scalar(
+                    select(func.count(DatasetRecord.id)).where(
+                        *shared_record_conditions(
+                            dataset_id=table.dataset_id,
+                            table=table,
+                        ),
+                        DatasetRecord.is_deleted.is_(False),
+                    )
+                )
+                or 0
+            )
+        dataset = db.get(Dataset, table.dataset_id)
+        if dataset is not None:
+            AutoScanScheduler._refresh_dataset_record_count(db, dataset)
+        return table.record_count
 
     def _replace_source_object_records(
         self,
@@ -2588,15 +3331,51 @@ class AutoScanScheduler:
         job: AutoScanJob,
         *,
         dataset_id: str = "",
+        table_id: str = "",
         source_object: str,
         fingerprints: set[str],
     ) -> None:
+        if table_id:
+            table = db.get(DatasetTable, table_id)
+            if table is not None:
+                if table_uses_physical_storage(db, table):
+                    delete_dedicated_source_records(
+                        db.connection(),
+                        table.physical_table,
+                        source_id=job.source_id,
+                        source_object=source_object,
+                        keep_fingerprints=fingerprints,
+                    )
+                else:
+                    stale_ids = [
+                        record_id
+                        for record_id, fingerprint in db.execute(
+                            select(
+                                DatasetRecord.id,
+                                DatasetRecord.fingerprint,
+                            ).where(
+                                *shared_record_conditions(
+                                    dataset_id=table.dataset_id,
+                                    table=table,
+                                ),
+                                DatasetRecord.source_id == job.source_id,
+                                DatasetRecord.source_object == source_object,
+                            )
+                        ).all()
+                        if fingerprint not in fingerprints
+                    ]
+                    if stale_ids:
+                        db.query(DatasetRecord).filter(
+                            DatasetRecord.id.in_(stale_ids)
+                        ).delete(synchronize_session=False)
+                self._refresh_table_record_count(db, table)
+                return
         dataset = db.get(Dataset, dataset_id or job.dataset_id)
         if dataset is None:
             return
         if dataset.physical_table:
             delete_dedicated_source_records(
-                db.get_bind(),
+                db.connection(),
                 dataset.physical_table,
                 source_id=job.source_id,
                 source_object=source_object,
@@ -2684,6 +3463,100 @@ class AutoScanScheduler:
         job.scan_state = state
         db.commit()
 
+    @staticmethod
+    def _record_automatic_table_version(
+        db,
+        *,
+        table: DatasetTable,
+        action: str,
+        source_object: str,
+        details: dict[str, Any] | None = None,
+    ) -> IngestionRun:
+        now = utc_now()
+        previous = (
+            db.get(IngestionRun, table.current_run_id)
+            if table.current_run_id
+            else None
+        )
+        fingerprint = hashlib.sha256(
+            f"{action}\0{table.id}\0{source_object}\0{now.isoformat()}".encode(
+                "utf-8"
+            )
+        ).hexdigest()
+        batch = IngestionBatch(
+            dataset_id=table.dataset_id,
+            original_name=source_object or action,
+            file_sha256=fingerprint,
+            source="auto_scan",
+            resource_key=(
+                previous.resource_key if previous is not None else ""
+            ),
+            member_key=previous.member_key if previous is not None else "",
+            raw_snapshot_format="",
+            status="running",
+            created_at=now,
+        )
+        db.add(batch)
+        db.flush()
+        run = IngestionRun(
+            dataset_id=table.dataset_id,
+            table_id=table.id,
+            batch_id=batch.id,
+            source_id=previous.source_id if previous is not None else None,
+            template_code=(
+                previous.template_code
+                if previous is not None
+                else "tabular_standard"
+            ),
+            pipeline_signature=(
+                previous.pipeline_signature
+                if previous is not None
+                else "auto_scan"
+            ),
+            status="success",
+            original_name=source_object or action,
+            file_type=previous.file_type if previous is not None else "unknown",
+            media_type=previous.media_type if previous is not None else "",
+            source_object=source_object,
+            source_context={
+                "kind": "auto_scan",
+                "action": action,
+                "source_object": source_object,
+            },
+            fingerprint=fingerprint,
+            dedupe_fingerprint=fingerprint,
+            resource_key=(
+                previous.resource_key if previous is not None else ""
+            ),
+            member_key=previous.member_key if previous is not None else "",
+            source_path=previous.source_path if previous is not None else "",
+            fetched_count=0,
+            inserted_count=0,
+            updated_count=0,
+            duplicate_count=0,
+            error_count=0,
+            quality_metadata={
+                "automatic_action": action,
+                "source_object": source_object,
+                "details": details or {},
+            },
+            started_at=now,
+            finished_at=now,
+            created_at=now,
+        )
+        db.add(run)
+        db.flush()
+        activate_dataset_version(db, run, content_changed=True)
+        create_version_snapshot(
+            db,
+            table=table,
+            run=run,
+            outcomes=[],
+        )
+        batch.status = "success"
+        batch.completed_at = now
+        return run
+
     def _delete_source_object_records(
         self,
         db,
@@ -2693,6 +3566,59 @@ class AutoScanScheduler:
         space_id: str,
     ) -> None:
         state = job.scan_state or {}
+        table_map = dict(state.get("source_table_maps") or {})
+        target_tables: dict[str, str] = {}
+        for item in table_map.get(source_object, []) or []:
+            if isinstance(item, dict) and item.get("table_id"):
+                target_tables[str(item["table_id"])] = str(
+                    item.get("dataset_id") or job.dataset_id or ""
+                )
+        for key, item in dict(state.get("source_tables") or {}).items():
+            if not isinstance(item, dict):
+                continue
+            if key == source_object or key.startswith(f"{source_object} / "):
+                table_id = str(item.get("table_id") or "")
+                if table_id:
+                    target_tables[table_id] = str(
+                        item.get("dataset_id") or job.dataset_id or ""
+                    )
+        if target_tables:
+            for table_id, dataset_id in target_tables.items():
+                table = db.get(DatasetTable, table_id)
+                if table is None:
+                    continue
+                mark_source_object_mounts_stale(
+                    db,
+                    source_space_id=space_id,
+                    dataset_id=table.dataset_id,
+                    source_object=source_object,
+                    actor="auto-scan",
+                    table_id=table.id,
+                )
+                if table_uses_physical_storage(db, table):
+                    delete_dedicated_source_records(
+                        db.connection(),
+                        table.physical_table,
+                        source_id=job.source_id,
+                        source_object=source_object,
+                    )
+                else:
+                    db.query(DatasetRecord).filter(
+                        *shared_record_conditions(
+                            dataset_id=table.dataset_id,
+                            table=table,
+                        ),
+                        DatasetRecord.source_id == job.source_id,
+                        DatasetRecord.source_object == source_object,
+                    ).delete(synchronize_session=False)
+                self._refresh_table_record_count(db, table)
+                self._record_automatic_table_version(
+                    db,
+                    table=table,
+                    action="source_deleted",
+                    source_object=source_object,
+                )
+            return
         dataset_ids = [job.dataset_id] if job.dataset_id else []
         for key in (
             "sheet_dataset_ids",
@@ -2715,7 +3641,7 @@ class AutoScanScheduler:
             )
             if dataset.physical_table:
                 delete_dedicated_source_records(
-                    db.get_bind(),
+                    db.connection(),
                     dataset.physical_table,
                     source_id=job.source_id,
                     source_object=source_object,
@@ -2854,6 +3780,83 @@ class AutoScanScheduler:
         dataset_id: str | None = None,
         space_id: str,
     ) -> None:
+        state = job.scan_state or {}
+        table_ids: set[str] = set()
+        for item in dict(state.get("source_table_maps") or {}).get(
+            source_object,
+            [],
+        ) or []:
+            if isinstance(item, dict) and item.get("table_id"):
+                table_ids.add(str(item["table_id"]))
+        for key, item in dict(state.get("source_tables") or {}).items():
+            if (
+                isinstance(item, dict)
+                and item.get("table_id")
+                and (
+                    key == source_object
+                    or key.startswith(f"{source_object} / ")
+                )
+            ):
+                table_ids.add(str(item["table_id"]))
+        if table_ids:
+            for table_id in table_ids:
+                table = db.get(DatasetTable, table_id)
+                if table is None:
+                    continue
+                mark_source_object_mounts_stale(
+                    db,
+                    source_space_id=space_id,
+                    dataset_id=table.dataset_id,
+                    source_object=source_object,
+                    actor="auto-scan",
+                    table_id=table.id,
+                )
+                before = (
+                    count_dedicated_records(
+                        db.connection(),
+                        table.physical_table,
+                    )
+                    if table_uses_physical_storage(db, table)
+                    else int(
+                        db.scalar(
+                            select(func.count(DatasetRecord.id)).where(
+                                *shared_record_conditions(
+                                    dataset_id=table.dataset_id,
+                                    table=table,
+                                ),
+                                DatasetRecord.source_id == source_id,
+                                DatasetRecord.source_object == source_object,
+                            )
+                        )
+                        or 0
+                    )
+                )
+                if table_uses_physical_storage(db, table):
+                    delete_dedicated_source_records(
+                        db.connection(),
+                        table.physical_table,
+                        source_id=source_id,
+                        source_object=source_object,
+                    )
+                else:
+                    db.query(DatasetRecord).filter(
+                        *shared_record_conditions(
+                            dataset_id=table.dataset_id,
+                            table=table,
+                        ),
+                        DatasetRecord.source_id == source_id,
+                        DatasetRecord.source_object == source_object,
+                    ).delete(synchronize_session=False)
+                remaining = self._refresh_table_record_count(db, table)
+                if before != remaining:
+                    self._record_automatic_table_version(
+                        db,
+                        table=table,
+                        action="source_cleared",
+                        source_object=source_object,
+                        details={"deleted_count": before - remaining},
+                    )
+            return
         target_dataset_id = dataset_id or job.dataset_id
         dataset = db.get(Dataset, target_dataset_id) if target_dataset_id else None
         if dataset is None:
@@ -2867,7 +3870,7 @@ class AutoScanScheduler:
         )
         if dataset.physical_table:
             delete_dedicated_source_records(
-                db.get_bind(),
+                db.connection(),
                 dataset.physical_table,
                 source_id=source_id,
                 source_object=source_object,
@@ -2888,6 +3891,53 @@ class AutoScanScheduler:
         source_id: str,
         active_source_objects: set[str],
     ) -> None:
+        state = job.scan_state or {}
+        table_ids: set[str] = set()
+        for entries in dict(state.get("source_table_maps") or {}).values():
+            for item in entries or []:
+                if isinstance(item, dict) and item.get("table_id"):
+                    table_ids.add(str(item["table_id"]))
+        for entry in dict(state.get("source_tables") or {}).values():
+            if isinstance(entry, dict) and entry.get("table_id"):
+                table_ids.add(str(entry["table_id"]))
+        if table_ids:
+            for table_id in table_ids:
+                table = db.get(DatasetTable, table_id)
+                if table is None:
+                    continue
+                before = table.record_count
+                if table_uses_physical_storage(db, table):
+                    prune_dedicated_source_records(
+                        db.connection(),
+                        table.physical_table,
+                        source_id=source_id,
+                        active_source_objects=active_source_objects,
+                    )
+                else:
+                    query = db.query(DatasetRecord).filter(
+                        *shared_record_conditions(
+                            dataset_id=table.dataset_id,
+                            table=table,
+                        ),
+                        DatasetRecord.source_id == source_id,
+                    )
+                    if active_source_objects:
+                        query = query.filter(
+                            DatasetRecord.source_object.notin_(
+                                active_source_objects
+                            )
+                        )
+                    query.delete(synchronize_session=False)
+                remaining = self._refresh_table_record_count(db, table)
+                if remaining != before:
+                    self._record_automatic_table_version(
+                        db,
+                        table=table,
+                        action="source_pruned",
+                        source_object="*",
+                        details={"deleted_count": max(0, before - remaining)},
+                    )
+            return
         dataset_ids = [job.dataset_id] if job.dataset_id else []
         for dataset_id in [
             *((job.scan_state or {}).get("sheet_dataset_ids", []) or []),
@@ -2901,7 +3951,7 @@ class AutoScanScheduler:
                 continue
             if dataset.physical_table:
                 prune_dedicated_source_records(
-                    db.get_bind(),
+                    db.connection(),
                     dataset.physical_table,
                     source_id=source_id,
                     active_source_objects=active_source_objects,
@@ -2957,6 +4007,7 @@ class AutoScanScheduler:
         source_object: str,
         digest: str,
         dataset_id: str | None = None,
+        table_id: str = "",
     ) -> bool:
         target_dataset_id = dataset_id or job.dataset_id
         dataset = db.get(Dataset, target_dataset_id) if target_dataset_id else None
@@ -2969,6 +4020,11 @@ class AutoScanScheduler:
                 IngestionRun.source_id == job.source_id,
                 IngestionRun.source_object == source_object,
                 IngestionRun.status == "success",
+                *(
+                    [IngestionRun.table_id == table_id]
+                    if table_id
+                    else []
+                ),
             )
             .order_by(IngestionRun.created_at.desc())
             .limit(1)

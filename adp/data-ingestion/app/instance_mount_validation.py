@@ -9,8 +9,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .downstream_contract import stable_record_id
-from .models import Dataset, DatasetRecord
-from .record_storage import dedicated_record_snapshot
+from .dataset_table_service import stable_record_id_for_table
+from .models import Dataset, DatasetRecord, DatasetTable
+from .record_storage import (
+    dedicated_record_identity,
+    dedicated_record_snapshot,
+)
 from .storage import storage
 
 
@@ -26,6 +30,8 @@ class SourceRecordSnapshot:
     source_id: str | None
     source_object: str
     source_locator: dict[str, Any]
+    table_id: str = ""
+    table_name: str = ""
 
 
 def source_content_fingerprint(
@@ -60,19 +66,57 @@ def load_source_record_snapshot(
     *,
     record_id: str,
     stable_record_id_value: str,
+    table_id: str = "",
 ) -> SourceRecordSnapshot | None:
-    if dataset.physical_table:
+    candidate_tables: list[DatasetTable] = []
+    if table_id:
+        target = db.get(DatasetTable, table_id)
+        if target is None or target.dataset_id != dataset.id:
+            return None
+        candidate_tables = [target]
+    else:
+        default = db.scalar(
+            select(DatasetTable)
+            .where(
+                DatasetTable.dataset_id == dataset.id,
+                DatasetTable.is_default.is_(True),
+            )
+            .limit(1)
+        )
+        if default is not None:
+            candidate_tables.append(default)
+        candidate_tables.extend(
+            table
+            for table in db.scalars(
+                select(DatasetTable).where(
+                    DatasetTable.dataset_id == dataset.id
+                )
+            )
+            if table.id not in {item.id for item in candidate_tables}
+        )
+
+    for table in candidate_tables:
+        if not table.physical_table:
+            continue
+        identity = dedicated_record_identity(
+            db.get_bind(),
+            table.physical_table,
+            record_id,
+        )
+        if identity is None:
+            continue
         row = dedicated_record_snapshot(
             db.get_bind(),
-            dataset.physical_table,
+            table.physical_table,
             record_id,
         )
         if row is None:
             return None
-        current_stable_id = stable_record_id(
-            dataset.id,
-            row["fingerprint"],
-            row["record_key"],
+        current_stable_id = stable_record_id_for_table(
+            dataset_id=dataset.id,
+            table=table,
+            fingerprint=row["fingerprint"],
+            record_key=row["record_key"],
         )
         if current_stable_id != stable_record_id_value:
             return None
@@ -95,12 +139,20 @@ def load_source_record_snapshot(
             ),
             source_object=row["source_object"],
             source_locator=row["source_locator"],
+            table_id=table.id,
+            table_name=table.display_name,
         )
 
+    table_filter = (
+        [DatasetRecord.table_id == table_id]
+        if table_id
+        else []
+    )
     record = db.scalar(
         select(DatasetRecord).where(
             DatasetRecord.id == record_id,
             DatasetRecord.dataset_id == dataset.id,
+            *table_filter,
         )
     )
     if record is None or record.stable_record_id != stable_record_id_value:
@@ -120,6 +172,8 @@ def load_source_record_snapshot(
         source_id=record.source_id,
         source_object=record.source_object or "",
         source_locator=record.source_locator or {},
+        table_id=record.table_id or "",
+        table_name=record.table.display_name if record.table else "",
     )
 
 

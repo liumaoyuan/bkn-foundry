@@ -7,6 +7,7 @@ import csv
 import hashlib
 import io
 import json
+import time
 from datetime import UTC, datetime
 from ftplib import FTP, FTP_TLS
 from pathlib import Path
@@ -391,10 +392,11 @@ def request_api_source(
                 payload_body[page_param] = page_number
                 payload_body[page_size_param] = page_size
             kwargs["json"] = payload_body
-        response = _limited_api_response(
+        response = _limited_api_response_with_retry(
             method,
             current_url,
             timeout=float(config.get("timeout_seconds") or 30),
+            response_metadata=response_metadata,
             **kwargs,
         )
         if response.status_code == 304:
@@ -546,6 +548,46 @@ def _limited_api_response(
             content=b"".join(chunks),
             request=response.request,
         )
+
+
+def _limited_api_response_with_retry(
+    method: str,
+    url: str,
+    *,
+    timeout: float,
+    response_metadata: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> httpx.Response:
+    retry_statuses = {429, 500, 502, 503, 504}
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            response = _limited_api_response(
+                method,
+                url,
+                timeout=timeout,
+                **kwargs,
+            )
+        except (httpx.TimeoutException, httpx.TransportError) as error:
+            last_error = error
+            if attempt >= 2:
+                raise
+            time.sleep(0.5 * (2**attempt))
+            continue
+        if response.status_code not in retry_statuses or attempt >= 2:
+            if response_metadata is not None:
+                response_metadata["retry_count"] = attempt
+            return response
+        retry_after = response.headers.get("retry-after", "").strip()
+        delay = 0.5 * (2**attempt)
+        try:
+            delay = max(0.0, min(5.0, float(retry_after)))
+        except ValueError:
+            pass
+        time.sleep(delay)
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("API 请求重试未完成")
 
 
 def _record_schema_digest(records: list[dict[str, Any]]) -> str:

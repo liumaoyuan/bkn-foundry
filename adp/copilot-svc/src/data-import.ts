@@ -48,6 +48,23 @@ export type DataDataset = {
   recordCount: number;
   targetTable: string;
   lastIngestedAt?: string;
+  tableCount?: number;
+  defaultTableId?: string;
+  tables?: DataTable[];
+};
+
+export type DataTable = {
+  id: string;
+  datasetId: string;
+  displayName: string;
+  slug: string;
+  isDefault: boolean;
+  tableType: string;
+  schemaSignature: string;
+  fieldSchema: Array<Record<string, unknown>>;
+  recordCount: number;
+  currentVersionNumber: number;
+  tableRevision: number;
 };
 
 export type ImportFieldProfile = {
@@ -91,6 +108,7 @@ export type ImportOptions = {
   writeMode?: ImportWriteMode;
   watermark?: ImportWatermark;
   sheetName?: string;
+  tableId?: string;
   /** 原始行号（从 0 开始）→ 剔除不写入。 */
   excludeIndexes?: number[];
   /** 原始行号 → 覆盖单元格（列名 → 新值），写入前应用。 */
@@ -270,6 +288,55 @@ export async function listDataDatasets(
     lastIngestedAt: item.last_ingested_at
       ? String(item.last_ingested_at)
       : undefined,
+    tableCount: Number(item.table_count ?? 0),
+    defaultTableId: String(item.default_table_id ?? ""),
+    tables: Array.isArray(item.tables)
+      ? item.tables.map((table) => {
+          const record = table as Record<string, unknown>;
+          return {
+            id: String(record.id ?? ""),
+            datasetId: String(record.dataset_id ?? item.id ?? ""),
+            displayName: String(record.display_name ?? ""),
+            slug: String(record.slug ?? ""),
+            isDefault: Boolean(record.is_default),
+            tableType: String(record.table_type ?? ""),
+            schemaSignature: String(record.schema_signature ?? ""),
+            fieldSchema: Array.isArray(record.field_schema)
+              ? (record.field_schema as Array<Record<string, unknown>>)
+              : [],
+            recordCount: Number(record.record_count ?? 0),
+            currentVersionNumber: Number(record.current_version_number ?? 0),
+            tableRevision: Number(record.table_revision ?? 0),
+          };
+        })
+      : [],
+  }));
+}
+
+export async function listDatasetTables(
+  token: string,
+  spaceId: string,
+  datasetId: string,
+): Promise<DataTable[]> {
+  const raw = await getJson<Array<Record<string, unknown>>>(
+    `${DATA_BASE}/api/datasets/${encodeURIComponent(datasetId)}/tables?space_id=${encodeURIComponent(spaceId)}`,
+    token,
+    30000,
+  );
+  return (Array.isArray(raw) ? raw : []).map((record) => ({
+    id: String(record.id ?? ""),
+    datasetId: String(record.dataset_id ?? ""),
+    displayName: String(record.display_name ?? ""),
+    slug: String(record.slug ?? ""),
+    isDefault: Boolean(record.is_default),
+    tableType: String(record.table_type ?? ""),
+    schemaSignature: String(record.schema_signature ?? ""),
+    fieldSchema: Array.isArray(record.field_schema)
+      ? (record.field_schema as Array<Record<string, unknown>>)
+      : [],
+    recordCount: Number(record.record_count ?? 0),
+    currentVersionNumber: Number(record.current_version_number ?? 0),
+    tableRevision: Number(record.table_revision ?? 0),
   }));
 }
 
@@ -304,10 +371,13 @@ export async function fetchDatasetRecords(
   datasetId: string,
   page = 1,
   pageSize = 200,
+  tableId = "",
 ): Promise<{ total: number; items: Array<Record<string, unknown>> }> {
-  const url = `${DATA_BASE}/api/datasets/${encodeURIComponent(datasetId)}/records?space_id=${encodeURIComponent(
-    spaceId,
-  )}&page=${page}&page_size=${Math.min(pageSize, 200)}`;
+  const url = tableId
+    ? `${DATA_BASE}/api/datasets/${encodeURIComponent(datasetId)}/tables/${encodeURIComponent(tableId)}/records?space_id=${encodeURIComponent(spaceId)}&page=${page}&page_size=${Math.min(pageSize, 200)}`
+    : `${DATA_BASE}/api/datasets/${encodeURIComponent(datasetId)}/records?space_id=${encodeURIComponent(
+        spaceId,
+      )}&page=${page}&page_size=${Math.min(pageSize, 200)}`;
   const raw = await getJson<{
     total?: number;
     items?: Array<Record<string, unknown>>;
@@ -344,7 +414,7 @@ export async function collectDatasetRecords(
   token: string,
   spaceId: string,
   datasetId: string,
-  options: { sheetName?: string; maxRecords?: number } = {},
+  options: { sheetName?: string; tableId?: string; maxRecords?: number } = {},
 ): Promise<Array<Record<string, unknown>>> {
   const limit = options.maxRecords ?? MAX_RECORDS;
   const collected: Array<Record<string, unknown>> = [];
@@ -355,6 +425,7 @@ export async function collectDatasetRecords(
       datasetId,
       page,
       200,
+      options.tableId,
     );
     if (chunk.items.length === 0) break;
     collected.push(...filterRecordsBySheet(chunk.items, options.sheetName));
@@ -390,6 +461,22 @@ export async function listDatasetSheets(
     index,
     rowCount: entry.rowCount,
     columns: [...entry.columns],
+  }));
+}
+
+export async function listDatasetTablesAsSheets(
+  token: string,
+  spaceId: string,
+  datasetId: string,
+): Promise<DatasetSheetInfo[]> {
+  const tables = await listDatasetTables(token, spaceId, datasetId);
+  return tables.map((table, index) => ({
+    name: table.displayName,
+    index,
+    rowCount: table.recordCount,
+    columns: table.fieldSchema
+      .map((field) => String(field.name ?? ""))
+      .filter(Boolean),
   }));
 }
 
@@ -466,6 +553,7 @@ export async function profileDataset(
   spaceId: string,
   dataset: DataDataset,
   pageSize = 200,
+  tableId = "",
 ): Promise<DatasetProfile> {
   const page = await fetchDatasetRecords(
     token,
@@ -473,6 +561,7 @@ export async function profileDataset(
     dataset.id,
     1,
     pageSize,
+    tableId,
   );
   return {
     dataset,
@@ -1570,6 +1659,7 @@ export async function importDataset(
 ): Promise<ImportReport> {
   const collected = await collectDatasetRecords(token, spaceId, dataset.id, {
     sheetName: options.sheetName,
+    tableId: options.tableId,
   });
   const sheetSuffix = options.sheetName
     ? `·工作表「${options.sheetName}」`
@@ -1581,7 +1671,12 @@ export async function importDataset(
     collected,
     {
       datasetId:
-        dataset.id + (options.sheetName ? "::" + options.sheetName : ""),
+        dataset.id +
+        (options.tableId
+          ? "::table::" + options.tableId
+          : options.sheetName
+            ? "::" + options.sheetName
+            : ""),
       sourceLabel: `数据集「${dataset.name}」${sheetSuffix}`,
       sourceKind: "dataset",
       sourceName: options.sheetName || dataset.name,
@@ -1592,6 +1687,7 @@ export async function importDataset(
 
 export type MergeSheetSpec = {
   datasetId: string;
+  tableId?: string;
   sheetName?: string;
   label?: string;
 };
@@ -1819,6 +1915,7 @@ export async function importMergedSheets(
     sheets.map((sheet) =>
       collectDatasetRecords(token, spaceId, sheet.datasetId, {
         sheetName: sheet.sheetName,
+        tableId: sheet.tableId,
       }).then((records) => records.map(stripInternal)),
     ),
   );

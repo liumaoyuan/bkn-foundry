@@ -460,6 +460,27 @@ class RebuildRequest(BaseModel):
     activate: bool = True
 
 
+class ReportExportCreate(BaseModel):
+    report_ids: list[str] = Field(default_factory=list, max_length=5000)
+    graph_id: str = ""
+    version_mode: str = Field(default="current", pattern=r"^(current|selected|all)$")
+    version_ids: list[str] = Field(default_factory=list, max_length=5000)
+    format: str = Field(
+        default="zip",
+        pattern=r"^(json|jsonl|xlsx|csv_zip|zip)$",
+    )
+    issued_after: str = ""
+    issued_before: str = ""
+    review_status: str = ""
+    entity_types: list[str] = Field(default_factory=list, max_length=200)
+    relation_types: list[str] = Field(default_factory=list, max_length=200)
+    confidence_min: float | None = Field(default=None, ge=0, le=1)
+    include_source: bool = True
+    include_text: bool = True
+    include_evidence: bool = True
+    include_review: bool = False
+
+
 class EvaluationRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

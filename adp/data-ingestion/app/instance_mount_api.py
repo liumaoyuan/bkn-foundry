@@ -235,6 +235,7 @@ def mount_instance(
             dataset,
             record_id=payload.record_id,
             stable_record_id_value=payload.stable_record_id,
+            table_id=payload.table_id,
         )
         if source is None:
             raise HTTPException(
@@ -281,6 +282,8 @@ def mount_instance(
             update={
                 "source_space_name": space.name,
                 "dataset_name": dataset.name,
+                "table_id": source.table_id,
+                "table_name": source.table_name,
                 "record_id": source.record_id,
                 "stable_record_id": source.stable_record_id,
                 "content_fingerprint": source.content_fingerprint,
@@ -325,6 +328,7 @@ def mount_instance(
 def mounts_by_record(
     source_space_id: str = Query(min_length=1),
     dataset_id: str = Query(min_length=1),
+    table_id: str = "",
     record_id: str = "",
     stable_record_id: str = "",
     include_unhealthy: bool = False,
@@ -337,6 +341,7 @@ def mounts_by_record(
             db,
             source_space_id=source_space_id,
             dataset_id=dataset_id,
+            table_id=table_id,
             record_id=record_id,
             stable_record_id=stable_record_id,
             include_unhealthy=include_unhealthy,
@@ -349,6 +354,7 @@ def mounts_by_record(
 def page_mounts_by_record(
     source_space_id: str = Query(min_length=1),
     dataset_id: str = Query(min_length=1),
+    table_id: str = "",
     record_id: str = Query(min_length=1),
     stable_record_id: str = "",
     include_unhealthy: bool = False,
@@ -361,6 +367,7 @@ def page_mounts_by_record(
             db,
             source_space_id=source_space_id,
             dataset_id=dataset_id,
+            table_id=table_id,
             record_id=record_id,
             stable_record_id=stable_record_id,
             include_unhealthy=include_unhealthy,
@@ -563,6 +570,7 @@ def reconcile_mounts(
                             dataset,
                             record_id=source_link.record_id,
                             stable_record_id_value=source_link.stable_record_id,
+                            table_id=source_link.table_id,
                         )
                         if dataset is not None
                         else None
@@ -597,6 +605,8 @@ def reconcile_mounts(
                         "data_space_name", source_link.source_space_name
                     ),
                     "dataset_name": dataset.name,
+                    "table_id": source.table_id,
+                    "table_name": source.table_name,
                     "run_id": source.run_id,
                     "source_kind": source.data_type,
                     "source_title": _source_title(source, dataset),
@@ -945,6 +955,7 @@ def mount_instances_batch(
                     dataset,
                     record_id=item.record_id,
                     stable_record_id_value=item.stable_record_id,
+                    table_id=item.table_id,
                 )
                 if source is None:
                     results[index].error = "数据记录不存在、已失效或不属于该数据集"
@@ -958,6 +969,8 @@ def mount_instances_batch(
                     update={
                         "source_space_name": space.name,
                         "dataset_name": dataset.name,
+                        "table_id": source.table_id,
+                        "table_name": source.table_name,
                         "record_id": source.record_id,
                         "stable_record_id": source.stable_record_id,
                         "content_fingerprint": source.content_fingerprint,

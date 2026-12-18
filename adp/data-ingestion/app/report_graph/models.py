@@ -1355,6 +1355,100 @@ class GraphProjectionVersion(Base):
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
+class GraphProjectionSyncHistory(Base):
+    __tablename__ = "report_graph_projection_sync_history"
+    __table_args__ = (
+        Index(
+            "ix_report_graph_projection_sync_history_graph",
+            "space_id",
+            "graph_id",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
+    projection_version: Mapped[str] = mapped_column(String(64), default="live")
+    trigger: Mapped[str] = mapped_column(String(64), default="manual")
+    batch_key: Mapped[str] = mapped_column(String(128), default="", index=True)
+    run_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(24), default="running", index=True)
+    processed: Mapped[int] = mapped_column(Integer, default=0)
+    succeeded: Mapped[int] = mapped_column(Integer, default=0)
+    skipped: Mapped[int] = mapped_column(Integer, default=0)
+    failed: Mapped[int] = mapped_column(Integer, default=0)
+    dead_lettered: Mapped[int] = mapped_column(Integer, default=0)
+    deferred: Mapped[int] = mapped_column(Integer, default=0)
+    reason: Mapped[str] = mapped_column(String(160), default="")
+    error_message: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        nullable=False,
+        index=True,
+    )
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        onupdate=utc_now,
+        nullable=False,
+    )
+
+
+class ReportExportTask(Base):
+    __tablename__ = "report_graph_export_task"
+    __table_args__ = (
+        Index(
+            "ix_report_graph_export_space_status",
+            "space_id",
+            "status",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_id: Mapped[str] = mapped_column(
+        String(32),
+        default="default",
+        nullable=False,
+        index=True,
+    )
+    report_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    version_mode: Mapped[str] = mapped_column(String(24), default="current")
+    version_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    export_format: Mapped[str] = mapped_column(String(24), default="zip")
+    options: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    filters: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(24), default="queued", index=True)
+    progress: Mapped[int] = mapped_column(Integer, default=0)
+    report_count: Mapped[int] = mapped_column(Integer, default=0)
+    exported_report_count: Mapped[int] = mapped_column(Integer, default=0)
+    file_name: Mapped[str] = mapped_column(String(255), default="")
+    file_path: Mapped[str] = mapped_column(Text, default="")
+    file_size: Mapped[int] = mapped_column(Integer, default=0)
+    error_message: Mapped[str] = mapped_column(Text, default="")
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_by: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        nullable=False,
+        index=True,
+    )
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), index=True)
+
+
 class TermLexicon(Base, TimestampMixin):
     __tablename__ = "report_graph_term_lexicon"
     __table_args__ = (

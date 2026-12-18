@@ -959,3 +959,81 @@ CREATE INDEX IF NOT EXISTS ix_report_graph_assertion_graph_status_confidence
   ON report_graph_assertion (space_id, graph_id, status, confidence);
 CREATE INDEX IF NOT EXISTS ix_report_graph_outbox_graph_status
   ON report_graph_outbox (space_id, graph_id, status, next_retry_at);
+
+CREATE TABLE IF NOT EXISTS report_graph_projection_sync_history (
+  id VARCHAR(32) NOT NULL,
+  space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
+  projection_version VARCHAR(64) NOT NULL DEFAULT 'live',
+  `trigger` VARCHAR(64) NOT NULL DEFAULT 'manual',
+  batch_key VARCHAR(128) NOT NULL DEFAULT '',
+  run_ids JSON NOT NULL,
+  status VARCHAR(24) NOT NULL DEFAULT 'running',
+  processed INTEGER NOT NULL DEFAULT 0,
+  succeeded INTEGER NOT NULL DEFAULT 0,
+  skipped INTEGER NOT NULL DEFAULT 0,
+  failed INTEGER NOT NULL DEFAULT 0,
+  dead_lettered INTEGER NOT NULL DEFAULT 0,
+  deferred INTEGER NOT NULL DEFAULT 0,
+  reason VARCHAR(160) NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL,
+  created_at DATETIME NOT NULL,
+  started_at DATETIME NULL,
+  finished_at DATETIME NULL,
+  updated_at DATETIME NOT NULL,
+  PRIMARY KEY (id)
+);
+
+CREATE TABLE IF NOT EXISTS report_graph_export_task (
+  id VARCHAR(32) NOT NULL,
+  space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL DEFAULT 'default',
+  report_ids JSON NOT NULL,
+  version_mode VARCHAR(24) NOT NULL DEFAULT 'current',
+  version_ids JSON NOT NULL,
+  export_format VARCHAR(24) NOT NULL DEFAULT 'zip',
+  options JSON NOT NULL,
+  filters JSON NOT NULL,
+  status VARCHAR(24) NOT NULL DEFAULT 'queued',
+  progress INTEGER NOT NULL DEFAULT 0,
+  report_count INTEGER NOT NULL DEFAULT 0,
+  exported_report_count INTEGER NOT NULL DEFAULT 0,
+  file_name VARCHAR(255) NOT NULL DEFAULT '',
+  file_path TEXT NOT NULL,
+  file_size INTEGER NOT NULL DEFAULT 0,
+  error_message TEXT NOT NULL,
+  cancel_requested BOOL NOT NULL DEFAULT FALSE,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  created_by VARCHAR(128) NOT NULL DEFAULT '',
+  created_at DATETIME NOT NULL,
+  started_at DATETIME NULL,
+  finished_at DATETIME NULL,
+  expires_at DATETIME NULL,
+  PRIMARY KEY (id)
+);
+
+CREATE INDEX IF NOT EXISTS ix_report_graph_projection_sync_history_space_id
+  ON report_graph_projection_sync_history (space_id);
+CREATE INDEX IF NOT EXISTS ix_report_graph_projection_sync_history_graph_id
+  ON report_graph_projection_sync_history (graph_id);
+CREATE INDEX IF NOT EXISTS ix_report_graph_projection_sync_history_batch_key
+  ON report_graph_projection_sync_history (batch_key);
+CREATE INDEX IF NOT EXISTS ix_report_graph_projection_sync_history_status
+  ON report_graph_projection_sync_history (status);
+CREATE INDEX IF NOT EXISTS ix_report_graph_projection_sync_history_created_at
+  ON report_graph_projection_sync_history (created_at);
+CREATE INDEX IF NOT EXISTS ix_report_graph_projection_sync_history_graph
+  ON report_graph_projection_sync_history (space_id, graph_id, created_at);
+
+CREATE INDEX IF NOT EXISTS ix_report_graph_export_space_status
+  ON report_graph_export_task (space_id, status);
+CREATE INDEX IF NOT EXISTS ix_report_graph_export_task_space_id
+  ON report_graph_export_task (space_id);
+CREATE INDEX IF NOT EXISTS ix_report_graph_export_task_graph_id
+  ON report_graph_export_task (graph_id);
+CREATE INDEX IF NOT EXISTS ix_report_graph_export_task_status
+  ON report_graph_export_task (status);
+CREATE INDEX IF NOT EXISTS ix_report_graph_export_task_created_at
+  ON report_graph_export_task (created_at);
+CREATE INDEX IF NOT EXISTS ix_report_graph_export_task_expires_at
+  ON report_graph_export_task (expires_at);

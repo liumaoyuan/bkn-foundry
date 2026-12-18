@@ -11,13 +11,21 @@ from sqlalchemy.orm import Session
 
 from .database import load_pipeline_template
 from .file_inspector import inspect_file
-from .models import Dataset, IngestionRun, StageRun, utc_now
+from .models import (
+    Dataset,
+    DatasetTable,
+    IngestionBatch,
+    IngestionRun,
+    StageRun,
+    utc_now,
+)
 from .storage import storage
 
 
 DATASET_TYPE_BY_FILE_TYPE = {
     "csv": "tabular",
     "excel": "tabular",
+    "structured": "tabular",
     "pdf": "document",
     "document": "document",
     "txt": "document",
@@ -95,6 +103,8 @@ def find_duplicate_ingestion_run(
     *,
     dataset_id: str,
     fingerprint: str,
+    table_id: str | None = None,
+    template_code: str = "",
     source_id: str | None = None,
     source_object: str | None = None,
     dedupe_fingerprint: str | None = None,
@@ -112,30 +122,60 @@ def find_duplicate_ingestion_run(
         fingerprint_match,
         IngestionRun.status.in_(["queued", "running", "success"]),
     )
+    if table_id:
+        statement = statement.where(IngestionRun.table_id == table_id)
+    if template_code:
+        statement = statement.where(
+            IngestionRun.template_code == template_code
+        )
     return db.scalar(statement.order_by(IngestionRun.created_at.desc()).limit(1))
 
 
 def activate_dataset_version(
     db: Session,
     run: IngestionRun,
+    *,
+    content_changed: bool = True,
 ) -> IngestionRun:
     dataset = db.get(Dataset, run.dataset_id)
     if dataset is None:
         return run
+    table = (
+        db.scalar(
+            select(DatasetTable)
+            .where(DatasetTable.id == run.table_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if run.table_id
+        else None
+    )
     resource_key = run.resource_key.strip() or f"run:{run.id}"
     member_key = run.member_key.strip() or dataset_file_member_key(run.original_name)
     run.resource_key = resource_key
     run.member_key = member_key
+    if not content_changed:
+        run.version_number = 0
+        run.is_current = False
+        run.activated_at = None
+        return run
     if run.is_current and run.version_number > 0:
         dataset.current_run_id = run.id
         return run
+    # The documented version boundary is
+    # dataset_id + table_id + resource_key + member_key. Different source
+    # resources in the same table keep independent current versions.
+    version_scope = [
+        IngestionRun.dataset_id == run.dataset_id,
+        IngestionRun.resource_key == resource_key,
+        IngestionRun.member_key == member_key,
+        *([IngestionRun.table_id == table.id] if table is not None else []),
+    ]
     next_version = (
         int(
             db.scalar(
                 select(func.max(IngestionRun.version_number)).where(
-                    IngestionRun.dataset_id == run.dataset_id,
-                    IngestionRun.resource_key == resource_key,
-                    IngestionRun.member_key == member_key,
+                    *version_scope,
                     IngestionRun.version_number > 0,
                 )
             )
@@ -144,9 +184,7 @@ def activate_dataset_version(
         + 1
     )
     db.query(IngestionRun).filter(
-        IngestionRun.dataset_id == run.dataset_id,
-        IngestionRun.resource_key == resource_key,
-        IngestionRun.member_key == member_key,
+        *version_scope,
         IngestionRun.is_current.is_(True),
     ).update(
         {
@@ -157,6 +195,23 @@ def activate_dataset_version(
     run.version_number = next_version
     run.is_current = True
     run.activated_at = utc_now()
+    if table is not None:
+        table.current_run_id = run.id
+        table.current_version_number = next_version
+        table.table_revision = max(table.table_revision + 1, next_version)
+        table.record_count = (
+            int(
+                db.scalar(
+                    select(func.count(DatasetRecord.id)).where(
+                        DatasetRecord.table_id == table.id,
+                        DatasetRecord.is_deleted.is_(False),
+                    )
+                )
+                or 0
+            )
+            if not table.physical_table
+            else table.record_count
+        )
     dataset.current_run_id = run.id
     return run
 
@@ -167,6 +222,108 @@ def dataset_file_member_key(filename: str) -> str:
         .strip()
         .casefold()
     )
+
+
+def automatic_ingestion_identity(
+    db: Session,
+    *,
+    dataset_id: str,
+    table_id: str,
+    file_sha256: str,
+    source_id: str | None = None,
+    source_object: str = "",
+    filename: str = "",
+    sheet_name: str = "",
+    explicit_resource_key: str = "",
+    explicit_member_key: str = "",
+) -> tuple[str, str]:
+    """Generate stable version-chain identities without exposing them in the UI."""
+    if explicit_resource_key.strip() and explicit_member_key.strip():
+        return (
+            explicit_resource_key.strip()[:160],
+            explicit_member_key.strip()[:160],
+        )
+    same_content = db.scalar(
+        select(IngestionRun)
+        .where(
+            IngestionRun.dataset_id == dataset_id,
+            IngestionRun.table_id == table_id,
+            IngestionRun.fingerprint == file_sha256,
+            IngestionRun.status == "success",
+            IngestionRun.resource_key.not_like("run:%"),
+        )
+        .order_by(IngestionRun.created_at.desc(), IngestionRun.id.desc())
+        .limit(1)
+    )
+    normalized_source = (
+        str(source_object or "").strip()
+        or str(filename or "").strip()
+        or "source"
+    )
+    normalized_sheet = " ".join(str(sheet_name or "").split())
+    computed_resource = "auto:" + hashlib.sha256(
+        (
+            f"{dataset_id}\0{table_id}\0{source_id or ''}\0"
+            f"{normalized_source if not normalized_sheet else str(filename or normalized_source)}"
+        ).encode("utf-8")
+    ).hexdigest()[:40]
+    computed_member = (
+        f"sheet:{normalized_sheet.casefold()}"
+        if normalized_sheet
+        else dataset_file_member_key(filename or normalized_source)
+    )
+    resource_key = (
+        explicit_resource_key.strip()[:160]
+        or (
+            same_content.resource_key
+            if same_content is not None and same_content.resource_key
+            else computed_resource
+        )
+        or computed_resource
+    )
+    member_key = (
+        explicit_member_key.strip()[:160]
+        or (
+            same_content.member_key
+            if same_content is not None and same_content.member_key
+            else computed_member
+        )
+        or computed_member
+    )
+    return resource_key, member_key
+
+
+def refresh_ingestion_batch_status(
+    db: Session,
+    batch_id: str | None,
+) -> IngestionBatch | None:
+    if not batch_id:
+        return None
+    batch = db.get(IngestionBatch, batch_id)
+    if batch is None:
+        return None
+    runs = list(
+        db.scalars(
+            select(IngestionRun).where(IngestionRun.batch_id == batch.id)
+        ).all()
+    )
+    statuses = {run.status for run in runs}
+    if not runs or statuses.intersection({"queued", "running"}):
+        batch.status = "running" if statuses.intersection({"running"}) else "queued"
+        batch.completed_at = None
+    elif statuses == {"success"}:
+        batch.status = "success"
+        batch.completed_at = utc_now()
+    elif statuses == {"cancelled"}:
+        batch.status = "cancelled"
+        batch.completed_at = utc_now()
+    elif statuses.intersection({"success"}):
+        batch.status = "partial_success"
+        batch.completed_at = utc_now()
+    else:
+        batch.status = "failed"
+        batch.completed_at = utc_now()
+    return batch
 
 
 def backfill_dataset_versions(db: Session) -> int:
@@ -181,7 +338,7 @@ def backfill_dataset_versions(db: Session) -> int:
             ).all()
         )
         successful = [item for item in runs if item.status == "success"]
-        grouped: dict[tuple[str, str], list[IngestionRun]] = {}
+        grouped: dict[tuple[str, str, str], list[IngestionRun]] = {}
         for run in successful:
             resource_key = run.resource_key.strip() or f"run:{run.id}"
             member_key = run.member_key.strip() or dataset_file_member_key(
@@ -193,7 +350,10 @@ def backfill_dataset_versions(db: Session) -> int:
             if run.member_key != member_key:
                 run.member_key = member_key
                 changed += 1
-            grouped.setdefault((resource_key, member_key), []).append(run)
+            grouped.setdefault(
+                (run.table_id or "", resource_key, member_key),
+                [],
+            ).append(run)
         current_ids: set[str] = set()
         for group in grouped.values():
             group.sort(key=lambda item: (item.created_at, item.id))
@@ -208,6 +368,36 @@ def backfill_dataset_versions(db: Session) -> int:
             if bool(run.is_current) != expected:
                 run.is_current = expected
                 changed += 1
+        current_by_table: dict[str, IngestionRun] = {}
+        for run in successful:
+            if run.table_id:
+                current_by_table[run.table_id] = run
+        if current_by_table:
+            tables = list(
+                db.scalars(
+                    select(DatasetTable).where(
+                        DatasetTable.id.in_(current_by_table)
+                    )
+                ).all()
+            )
+            for table in tables:
+                current = current_by_table.get(table.id)
+                if current is None:
+                    continue
+                expected_version = int(current.version_number or 0)
+                if table.current_run_id != current.id:
+                    table.current_run_id = current.id
+                    changed += 1
+                if int(table.current_version_number or 0) != expected_version:
+                    table.current_version_number = expected_version
+                    changed += 1
+                expected_revision = max(
+                    int(table.table_revision or 0),
+                    expected_version,
+                )
+                if int(table.table_revision or 0) != expected_revision:
+                    table.table_revision = expected_revision
+                    changed += 1
         current = successful[-1] if successful else None
         expected_current_run_id = current.id if current is not None else ""
         if dataset.current_run_id != expected_current_run_id:
@@ -253,6 +443,8 @@ def create_ingestion_run(
     filename: str,
     content: bytes,
     dataset_id: str,
+    table_id: str = "",
+    batch_id: str = "",
     template_code: str,
     source_id: str | None = None,
     space_id: str = "default",
@@ -288,6 +480,7 @@ def create_ingestion_run(
         labels = {
             "csv": "CSV",
             "excel": "Excel",
+            "structured": "JSON/XML/YAML/TSV",
             "txt": "TXT/MD",
             "pdf": "PDF",
             "document": "DOCX",
@@ -305,14 +498,76 @@ def create_ingestion_run(
 
     safe_filename = Path(filename).name
     fingerprint = content_fingerprint(content)
+    target_table: DatasetTable | None = None
+    if template_code == "report_graph_standard":
+        target_table = None
+    elif table_id:
+        target_table = db.get(DatasetTable, table_id)
+        if target_table is None or target_table.dataset_id != dataset_id:
+            raise IngestionValidationError(
+                400,
+                "目标表不存在或不属于当前数据集",
+            )
+    else:
+        from .dataset_table_service import resolve_dataset_table
+
+        target_table, tables, error = resolve_dataset_table(
+            db,
+            dataset_id=dataset_id,
+            allow_default=True,
+        )
+        if target_table is None:
+            raise IngestionValidationError(
+                409,
+                error or "请选择目标表",
+            )
+    if template_code != "report_graph_standard":
+        resource_key, member_key = automatic_ingestion_identity(
+            db,
+            dataset_id=dataset_id,
+            table_id=target_table.id if target_table is not None else "",
+            file_sha256=fingerprint,
+            source_id=source_id,
+            source_object=source_object,
+            filename=safe_filename,
+            sheet_name=str((source_context or {}).get("sheet_name") or ""),
+            explicit_resource_key=resource_key,
+            explicit_member_key=member_key,
+        )
+
+    batch: IngestionBatch | None = None
+    if batch_id:
+        batch = db.get(IngestionBatch, batch_id)
+        if batch is not None and batch.dataset_id != dataset_id:
+            raise IngestionValidationError(400, "导入批次不属于当前数据集")
+    if batch is None:
+        batch = IngestionBatch(
+            dataset_id=dataset_id,
+            original_name=safe_filename,
+            file_sha256=fingerprint,
+            file_size=len(content),
+            source=str((source_context or {}).get("kind") or "upload"),
+            resource_key=resource_key.strip()[:160],
+            member_key=member_key.strip()[:160],
+            raw_snapshot_path=source_path_override,
+            raw_snapshot_sha256=fingerprint,
+            raw_snapshot_format=str(inspection.get("file_type") or ""),
+            status="queued",
+        )
+        db.add(batch)
+        db.flush()
+
     run = IngestionRun(
         dataset_id=dataset_id,
+        table_id=target_table.id if target_table is not None else None,
+        batch_id=batch.id,
         source_id=source_id,
         template_code=template_code,
         status="queued",
         original_name=safe_filename,
         fingerprint=fingerprint,
         dedupe_fingerprint=dedupe_fingerprint or fingerprint,
+        pipeline_signature=template_code,
         source_object=source_object or safe_filename,
         resource_key=resource_key.strip()[:160],
         member_key=member_key.strip()[:160],
@@ -323,10 +578,24 @@ def create_ingestion_run(
     )
     db.add(run)
     db.flush()
+    existing_source_path = (
+        db.scalar(
+            select(IngestionRun.source_path)
+            .where(
+                IngestionRun.dataset_id == dataset_id,
+                IngestionRun.fingerprint == fingerprint,
+                IngestionRun.source_path != "",
+            )
+            .order_by(IngestionRun.created_at.asc())
+            .limit(1)
+        )
+        if not source_path_override
+        else ""
+    )
     run.source_path = (
         source_path_override
-        if source_path_override
-        else storage.save_bytes(
+        or existing_source_path
+        or storage.save_bytes(
             "raw",
             run.id,
             safe_filename,
@@ -334,6 +603,8 @@ def create_ingestion_run(
             space_id=space_id,
         )
     )
+    if not batch.raw_snapshot_path:
+        batch.raw_snapshot_path = run.source_path
     for sequence, step in enumerate(template.steps, start=1):
         db.add(
             StageRun(
