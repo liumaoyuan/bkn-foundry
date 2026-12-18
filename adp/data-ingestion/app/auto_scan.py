@@ -46,6 +46,7 @@ from .config import (
     MCP_ALLOWED_ROOTS,
 )
 from .database import (
+    SessionLocal,
     list_data_spaces,
     session_for_space,
 )
@@ -107,6 +108,45 @@ from .source_routing import resolve_scan_target, route_scan_file
 
 logger = logging.getLogger(__name__)
 READ_CHUNK_BYTES = 1024 * 1024
+
+
+def mark_source_mounts_stale(
+    *,
+    source_space_id: str,
+    dataset_id: str,
+    source_object: str,
+    actor: str,
+    table_id: str = "",
+) -> int:
+    """Update cross-space mount status in the control database.
+
+    Mount metadata belongs to the control database, while scan cleanup runs
+    against a data-space session.  Keep this maintenance update best-effort so
+    a mount registry issue cannot prevent stale source records from being
+    removed.
+    """
+    mount_db = SessionLocal()
+    try:
+        changed = mark_source_object_mounts_stale(
+            mount_db,
+            source_space_id=source_space_id,
+            dataset_id=dataset_id,
+            source_object=source_object,
+            actor=actor,
+            table_id=table_id,
+        )
+        mount_db.commit()
+        return int(changed or 0)
+    except Exception as error:
+        mount_db.rollback()
+        logger.warning(
+            "Failed to mark source-object mounts stale for %s: %s",
+            source_object,
+            error,
+        )
+        return 0
+    finally:
+        mount_db.close()
 
 
 class SourceSizeLimitExceeded(ValueError):
@@ -795,8 +835,12 @@ class AutoScanScheduler:
         active_source_objects: set[str] = set()
         complete_snapshot = True
         previous_seen = dict((job.scan_state or {}).get("seen", {}))
-        scan_started_at = (
-            scan_run.started_at if scan_run is not None else utc_now()
+        existing_run_ids_before_scan = set(
+            db.scalars(
+                select(IngestionRun.id).where(
+                    IngestionRun.source_id == job.source_id
+                )
+            ).all()
         )
         processed_run_ids: set[str] = set()
         for resolved_path in sorted(candidates, key=lambda item: str(item)):
@@ -982,10 +1026,7 @@ class AutoScanScheduler:
                 run_id
                 and (
                     run_id in processed_run_ids
-                    or (
-                        ingested_run is not None
-                        and ingested_run.created_at < scan_started_at
-                    )
+                    or run_id in existing_run_ids_before_scan
                 )
             )
             if run_id:
@@ -3067,8 +3108,7 @@ class AutoScanScheduler:
             removed_table = db.get(DatasetTable, previous_table_id)
             if removed_table is None:
                 continue
-            mark_source_object_mounts_stale(
-                db,
+            mark_source_mounts_stale(
                 source_space_id=space_id,
                 dataset_id=removed_table.dataset_id,
                 source_object=workbook_key,
@@ -3587,8 +3627,7 @@ class AutoScanScheduler:
                 table = db.get(DatasetTable, table_id)
                 if table is None:
                     continue
-                mark_source_object_mounts_stale(
-                    db,
+                mark_source_mounts_stale(
                     source_space_id=space_id,
                     dataset_id=table.dataset_id,
                     source_object=source_object,
@@ -3632,8 +3671,7 @@ class AutoScanScheduler:
             dataset = db.get(Dataset, dataset_id)
             if dataset is None:
                 continue
-            mark_source_object_mounts_stale(
-                db,
+            mark_source_mounts_stale(
                 source_space_id=space_id,
                 dataset_id=dataset.id,
                 source_object=source_object,
@@ -3803,8 +3841,7 @@ class AutoScanScheduler:
                 table = db.get(DatasetTable, table_id)
                 if table is None:
                     continue
-                mark_source_object_mounts_stale(
-                    db,
+                mark_source_mounts_stale(
                     source_space_id=space_id,
                     dataset_id=table.dataset_id,
                     source_object=source_object,
@@ -3861,8 +3898,7 @@ class AutoScanScheduler:
         dataset = db.get(Dataset, target_dataset_id) if target_dataset_id else None
         if dataset is None:
             return
-        mark_source_object_mounts_stale(
-            db,
+        mark_source_mounts_stale(
             source_space_id=space_id,
             dataset_id=dataset.id,
             source_object=source_object,
