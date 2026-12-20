@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 import io
 import json
 import mimetypes
@@ -14,6 +15,7 @@ from sqlalchemy import select
 from .auth import CallerIdentity
 from .config import (
     BKN_GATEWAY_URL,
+    VEGA_INTERNAL_URL,
     INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED,
     MEDIA_EVIDENCE_SYNC_ENABLED,
 )
@@ -45,12 +47,14 @@ from .ingestion_service import media_validation_failed
 from .media_evidence_service import (
     MediaEvidenceSyncResult,
     delete_media_evidence,
+    remove_deleted_instance_media,
     media_relation_type_id,
     sync_media_evidence,
 )
 from .models import DataAsset, Dataset, IngestionRun, InstanceMount, utc_now
 from .schemas import (
     InstanceDeleteOut,
+    InstanceCleanupRequest,
     InstanceDeleteRequest,
     InstanceMountCreate,
     InstanceMountBatchCreate,
@@ -713,6 +717,51 @@ def reconcile_mounts(
         db.close()
         for space_db in space_sessions.values():
             space_db.close()
+
+
+@router.post("/instances/cleanup", include_in_schema=False)
+def cleanup_deleted_instance(payload: InstanceCleanupRequest, request: Request) -> dict[str, int]:
+    """Consume a confirmed BKN deletion, never delete the business instance again."""
+    if not getattr(request.state, "internal_service_call", False):
+        raise HTTPException(status_code=403, detail="Internal service only")
+    actor = request.headers.get("x-data-ingestion-actor-subject", "").strip()
+    account_type = request.headers.get("x-data-ingestion-actor-type", "").strip()
+    if not actor or not account_type:
+        raise HTTPException(status_code=400, detail="Missing original actor")
+    try:
+        identity = instance_identity_uk(payload.target_instance_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # A retry must not remove a new mount created after the primary key was reused.
+    cutoff = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=payload.deleted_at_ms)
+    removed = 0
+    with SessionLocal() as db, httpx.Client(
+        base_url=VEGA_INTERNAL_URL,
+        headers={"x-account-id": actor, "x-account-type": account_type},
+        timeout=httpx.Timeout(10, connect=3),
+        follow_redirects=False,
+    ) as client:
+        mounts = db.scalars(
+            select(InstanceMount).where(
+                InstanceMount.target_kn_id == payload.target_kn_id,
+                InstanceMount.target_object_type_id == payload.target_object_type_id,
+                InstanceMount.target_scope == "instance",
+                InstanceMount.target_instance_uk == identity,
+                InstanceMount.status != "removed",
+                InstanceMount.updated_at <= cutoff,
+            ).with_for_update()
+        ).all()
+        for mount in mounts:
+            try:
+                remove_deleted_instance_media(mount, client)
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail="Media cleanup failed") from exc
+            mount.status = "removed"
+            mount.verified_by = actor
+            mount.updated_at = utc_now()
+            removed += 1
+        db.commit()
+    return {"mounts_removed": removed}
 
 
 @router.post("/instances/delete", response_model=InstanceDeleteOut)

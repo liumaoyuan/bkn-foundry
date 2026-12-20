@@ -28,6 +28,7 @@ type ObjectInstancePropertyUpdateRequest struct {
 
 // ObjectInstancePropertyUpdateResult reports what the update changed.
 type ObjectInstancePropertyUpdateResult struct {
+	EventWarning string `json:"event_warning,omitempty"`
 	// InstanceID is the dataset document ID of the updated instance.
 	InstanceID string `json:"instance_id"`
 	// PrimaryKeyValues echoes the values that selected the instance.
@@ -49,6 +50,7 @@ type ObjectInstanceCreateRequest struct {
 
 // ObjectInstanceCreateResult reports the created instance.
 type ObjectInstanceCreateResult struct {
+	EventWarning string `json:"event_warning,omitempty"`
 	// InstanceID is the dataset document ID assigned to the new instance. A table
 	// resource has no document ID, so it is empty there.
 	InstanceID string `json:"instance_id"`
@@ -59,7 +61,7 @@ type ObjectInstanceCreateResult struct {
 }
 
 // ObjectInstanceDeleteRequest deletes one object instance. Deletion is physical
-// and affects exactly one row; there is no batch or condition-based delete.
+// and affects exactly one row; batch requests call this operation once per item.
 type ObjectInstanceDeleteRequest struct {
 	// Branch selects the knowledge-network branch the object type is read from.
 	Branch string `json:"branch"`
@@ -73,9 +75,53 @@ type ObjectInstanceDeleteRequest struct {
 
 // ObjectInstanceDeleteResult reports the deleted instance.
 type ObjectInstanceDeleteResult struct {
+	EventWarning string `json:"event_warning,omitempty"`
 	// InstanceID is the dataset document ID of the deleted instance. A table
 	// resource has no document ID, so it is empty there.
 	InstanceID string `json:"instance_id"`
 	// PrimaryKeyValues echoes the values that selected the instance.
 	PrimaryKeyValues map[string]any `json:"primary_key_values"`
+}
+
+type InstanceEditorField struct {
+	Name        string `json:"name"`
+	DisplayName string `json:"display_name"`
+	Type        string `json:"type"`
+	PrimaryKey  bool   `json:"primary_key"`
+	Required    bool   `json:"required"`
+	Editable    bool   `json:"editable"`
+}
+
+type InstanceEditorSchema struct {
+	ObjectTypeID   string                `json:"object_type_id"`
+	ObjectTypeName string                `json:"object_type_name"`
+	PrimaryKeys    []string              `json:"primary_keys"`
+	Fields         []InstanceEditorField `json:"fields"`
+	CanCreate      bool                  `json:"can_create"`
+	CanUpdate      bool                  `json:"can_update"`
+	CanDelete      bool                  `json:"can_delete"`
+}
+
+const InstanceBatchLimit = 200
+
+type InstanceBatchRequest struct {
+	Branch string              `json:"branch"`
+	Items  []InstanceBatchItem `json:"items"`
+}
+type InstanceBatchItem struct {
+	PrimaryKeyValues      map[string]any `json:"primary_key_values,omitempty"`
+	Properties            map[string]any `json:"properties,omitempty"`
+	ExpectedCurrentValues map[string]any `json:"expected_current_values,omitempty"`
+}
+type InstanceBatchOutcome struct {
+	Index     int    `json:"index"`
+	Status    int    `json:"status"`
+	Action    string `json:"action"`
+	Result    any    `json:"result,omitempty"`
+	ErrorCode string `json:"error_code,omitempty"`
+}
+type InstanceBatchResult struct {
+	Succeeded int                    `json:"succeeded"`
+	Failed    int                    `json:"failed"`
+	Results   []InstanceBatchOutcome `json:"results"`
 }

@@ -135,6 +135,23 @@ class DatasetNamingTest(unittest.TestCase):
         self.assertNotEqual(first.target_table, second.target_table)
         self.assertNotEqual(first.physical_table, second.physical_table)
 
+    def test_create_dataset_keeps_distinct_ascii_names_with_different_punctuation(
+        self,
+    ) -> None:
+        first = create_dataset_record(
+            self.db,
+            name="Warehouse Data",
+            data_type="tabular",
+        )
+        second = create_dataset_record(
+            self.db,
+            name="Warehouse-Data",
+            data_type="tabular",
+        )
+
+        self.assertNotEqual(first.slug, second.slug)
+        self.assertNotEqual(first.target_table, second.target_table)
+
     def test_database_constraint_rejects_normalized_duplicate_name(self) -> None:
         normalized = normalize_dataset_name("Fleet Data")
         self.db.add(

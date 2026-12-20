@@ -12,6 +12,7 @@ import (
 
 // Instance write events that trigger the rules whose branch subject owns the instance.
 const (
+	RULE_TRIGGER_EVENT_DELETE = "delete"
 	RULE_TRIGGER_EVENT_CREATE = "create"
 	RULE_TRIGGER_EVENT_UPDATE = "update"
 )
@@ -42,6 +43,9 @@ const (
 // branch subject is the written object type. It is persisted in the trigger outbox so a process
 // restart does not lose the evaluation.
 type RuleTriggerEvent struct {
+	// Before holds the deleted object's logical properties. Never re-read an identity after deletion.
+	Before map[string]any `json:"before,omitempty"`
+
 	ID               string         `json:"id"`
 	KNID             string         `json:"kn_id"`
 	Branch           string         `json:"branch"`

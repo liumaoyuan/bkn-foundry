@@ -169,7 +169,8 @@ describe("buildSchemaBaseline", () => {
     expect(baseline.quality.objectCoverage).toBeGreaterThanOrEqual(0.99);
     expect(baseline.quality.relationRecall).toBeGreaterThanOrEqual(0.8);
     expect(baseline.quality.mappedProperties).toBeGreaterThan(0);
-    expect(baseline.questions.some((question) => question.includes("码表"))).toBe(true);
+    expect(baseline.questions.some((question) => question.includes("选项值"))).toBe(true);
+    expect(baseline.questions.some((question) => /码表|主键|外键|枚举/.test(question))).toBe(false);
   });
 
   it("works without comments and keeps column names as mapped fields", () => {
@@ -199,7 +200,8 @@ describe("buildSchemaBaseline", () => {
       "device_name",
       "status_code",
     ]);
-    expect(baseline.questions.some((question) => question.includes("没有表/列注释"))).toBe(true);
+    expect(baseline.questions.some((question) => question.includes("没有业务说明"))).toBe(true);
+    expect(baseline.questions.some((question) => /主键|外键|表名|字段名/.test(question))).toBe(false);
   });
 });
 

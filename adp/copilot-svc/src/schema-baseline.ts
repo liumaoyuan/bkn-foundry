@@ -247,7 +247,9 @@ export function buildSchemaBaseline(schema: Schema, networkName: string): Schema
 
   for (const table of schema.tables) {
     if (objects.length >= MAX_OBJECTS) {
-      questions.push(`表数量超过 ${MAX_OBJECTS}，其余表未纳入基线`);
+      questions.push(
+        `识别出的业务对象较多，当前版本先保留最重要的 ${MAX_OBJECTS} 个，其余内容是否稍后再补充？`,
+      );
       break;
     }
     const role = classifyTableRole(table, inboundOf(table));
@@ -265,7 +267,7 @@ export function buildSchemaBaseline(schema: Schema, networkName: string): Schema
         reason: referenced ? "码表，降级为引用方的枚举属性" : "码表且无人引用，忽略",
       });
       if (!referenced) {
-        questions.push(`码表 ${table.name} 没有被任何表引用，已忽略，如需要可手动保留`);
+        questions.push("有一类选项数据暂时没有关联到业务对象，是否需要保留？");
       }
       continue;
     }
@@ -328,7 +330,7 @@ export function buildSchemaBaseline(schema: Schema, networkName: string): Schema
           cardinality: "N:N",
         });
       } else {
-        questions.push(`关联表 ${table.name} 的父表未被建模，关系已跳过`);
+        questions.push("有一组关联记录暂时找不到对应的业务对象，这部分关系是否先保留？");
       }
       continue;
     }
@@ -370,15 +372,19 @@ export function buildSchemaBaseline(schema: Schema, networkName: string): Schema
   );
 
   if (!schema.hasComments) {
-    questions.push("这个库没有表/列注释：对象与属性名称按字段名推断，建议人工确认关键业务对象。");
+    questions.push("这份数据没有业务说明，能否确认当前识别出的业务对象是否基本正确？");
   }
   const withoutPrimary = objects.filter((object) => !object.primaryKey).length;
   if (withoutPrimary > 0) {
-    questions.push(`有 ${withoutPrimary} 个对象没有主键，请确认用什么字段唯一标识一条记录。`);
+    questions.push(
+      `有 ${withoutPrimary} 个对象需要补充唯一编号，请确认每条记录应该用哪个业务信息来区分。`,
+    );
   }
   const demoted = decisions.filter((decision) => decision.role === "code").length;
   if (demoted > 0) {
-    questions.push(`有 ${demoted} 张码表已降级为枚举属性，确认这些枚举是否需要独立成对象。`);
+    questions.push(
+      `有 ${demoted} 类选项值目前放在对象中，请确认这些选项是否需要单独管理。`,
+    );
   }
 
   const ir: OntologyIr = {

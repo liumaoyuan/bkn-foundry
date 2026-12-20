@@ -125,9 +125,9 @@ const ACTION_TYPE_ALIAS: Record<string, string> = {
 const OBJECT_PROMPT = `你是本体建模专家。请从给定材料中抽取「对象类型与属性」，严格输出 JSON：
 {"networkName":"知识网络名称(≤20字)","description":"一句话说明","objectTypes":[{"id":"小写英文标识","name":"中文名","description":"说明","primaryKey":"主键属性名","properties":[{"name":"属性标识(小写英文)","displayName":"中文名","type":"string|number|boolean|datetime","description":"说明"}]}]}
 要求：
-1. 抽取材料中真实出现的业务对象，6-14 个，按材料结构粒度逐个列出（如司令部、舰队、战队、基地指挥部、军港、舰艇、军官、装备等），不要把上下级或不同表合并成一个泛化对象，也不要编造。
-1.1 属性与对象的边界：文档里描述某对象「包含 / 具有 / 记录」的字段（姓名、军衔、学历、经历、状态、时间、数量、编号、位置等）必须写成该对象的属性，不得拆成独立对象。判断标准：有独立业务标识、需要被单独维护并在多处引用的才是对象。以「记录 / 信息 / 明细 / 历史 / 日志 / 档案」结尾的名词默认作为父对象的属性或描述（例如「学历」「经历」「履历」是军官的属性，不是对象），只有文档明确给出它自己的编号、状态流转和生命周期时，才升级为对象。
-2. 每个对象 3-12 个属性，必须有主键（如 xxx_id），字段名用材料里的原始含义；材料里单独成表/单独成段、且具备独立标识与生命周期的实体才独立成对象类。
+1. 抽取材料中真实出现且可以直接落地的业务对象，3-14 个；不同独立表或具有独立生命周期的实体不要合并成一个泛化对象，也不要编造。
+1.1 属性与对象的边界：文档里描述某对象「包含 / 具有 / 记录」的字段（等级、联系方式、历史信息、状态、时间、数量、编号、位置等）必须写成该对象的属性，不得拆成独立对象。判断标准：有独立业务标识、需要被单独维护并在多处引用的才是对象。以「记录 / 信息 / 明细 / 历史 / 日志 / 档案」结尾的名词默认作为父对象的属性或描述（例如「联系历史」「备注档案」是客户的属性，不是对象），只有文档明确给出它自己的编号、状态流转和生命周期时，才升级为对象。
+2. 每个对象 3-12 个属性，必须从真实属性中选择一个业务主键，字段名用材料里的原始含义；单独成表/单独成段且具备独立标识与生命周期的实体应独立成对象类。
 3. 对象/属性中文名要贴近材料用词；不要包含关系、行动、风险。
 4. 只输出 JSON。`;
 
@@ -135,8 +135,8 @@ const RELATION_PROMPT = `你是本体建模专家。给定对象清单与材料�
 {"relations":[{"id":"小写英文标识","name":"中文动词短语(2-8字)","source":"源对象id","target":"目标对象id","description":"说明","mapping":[{"sourceProperty":"源对象属性名","targetProperty":"目标对象属性名"}]}]}
 要求：
 1. source/target 必须严格等于给定对象清单的 id（不要写中文名），字段名就叫 source/target；不要新增对象。
-2. 至少给出 6 条关系，覆盖组织隶属、舰艇归属、驻泊、任职、履历关联等；能确定连接字段时给 mapping（外键→主键），不确定就省略。
-3. 名称用动词短语，如「隶属」「驻泊于」「任职于」「下辖」。
+2. 关系数量以材料能确定的内容为准，不要为了凑数量编造关系；能确定连接字段时给 mapping（外键→主键），不确定就省略。
+3. 名称用动词短语，如「归属于」「指派给」「发生于」「包含」。
 4. 只输出 JSON。`;
 
 const ACTION_PROMPT = `你是本体建模专家。给定对象与关系清单，抽取「行动类型与风险类型」，严格输出 JSON：
@@ -146,6 +146,29 @@ const ACTION_PROMPT = `你是本体建模专家。给定对象与关系清单，
 1. boundObject 必须严格等于给定对象清单里 id 字段的值（不要写中文名）；每个对象最多 2 个行动，总数 3-8 个。
 2. 风险 1-4 个，必须给出可执行策略。
 3. 只输出 JSON。`;
+
+export type StagedPromptOptions = {
+  /** 输入主要来自 CSV/Excel 等数据表。 */
+  tabular?: boolean;
+};
+
+export function buildStagedPrompts(options: StagedPromptOptions = {}) {
+  const objects = options.tabular
+    ? `${OBJECT_PROMPT}
+
+数据表补充要求：
+- 每张独立数据表通常对应一个业务对象；带独立业务编号的明细表（如订单行）也必须单独建模，不要并入主表。
+- 每个对象只保留自己的字段，不得把其他对象的字段并入主表。
+- 主键使用该对象自己的业务编号，不要把其他对象的关联字段当作主键。
+- 输入中没有通用 id 列时不要虚构 id 属性。`
+    : OBJECT_PROMPT;
+  const relations = options.tabular
+    ? `${RELATION_PROMPT}
+
+数据表补充要求：优先根据同名字段和真实关联字段建立关系；端点必须来自对象清单；不要为了凑数量编造关系。`
+    : RELATION_PROMPT;
+  return { objects, relations, actions: ACTION_PROMPT };
+}
 
 /**
  * 分步抽取：对象属性 → 关系 → 行动风险。
@@ -167,10 +190,12 @@ export async function extractIrStagedWithPlatform(
   modelId: string | undefined,
   text: string,
   onProgress?: (event: StagedProgress) => void,
+  options: StagedPromptOptions = {},
 ): Promise<StagedExtractResult> {
   if (!token) return { ok: false, error: "缺少平台访问令牌", stages: [] };
   if (!String(text ?? "").trim()) return { ok: false, error: "没有可分析的内容", stages: [] };
 
+  const prompts = buildStagedPrompts(options);
   const stages: { stage: string; ms: number; attempt: number }[] = [];
   const warnings: string[] = [];
   const source = sliceText(text, 24_000);
@@ -180,7 +205,7 @@ export async function extractIrStagedWithPlatform(
     networkName?: string;
     description?: string;
     objectTypes?: StageObject[];
-  }>(token, model, modelId, "objects", OBJECT_PROMPT, source, stages, onProgress);
+  }>(token, model, modelId, "objects", prompts.objects, source, stages, onProgress);
   if (!objectsStage.ok) {
     onProgress?.({ stage: "objects", status: "done", error: objectsStage.error });
     return { ok: false, error: objectsStage.error, stages };
@@ -228,7 +253,7 @@ export async function extractIrStagedWithPlatform(
     model,
     modelId,
     "relations",
-    RELATION_PROMPT,
+    prompts.relations,
     relationInput,
     stages,
     onProgress,
@@ -306,8 +331,8 @@ export async function extractIrStagedWithPlatform(
       model,
       modelId,
       "relations-retry",
-      RELATION_PROMPT,
-      `${relationInput}\n\n至少给出 3 条关系；source/target 必须直接复制对象清单里的 id 字符串。`,
+      prompts.relations,
+      `${relationInput}\n\n只输出材料能确定的关系，不要为了凑数量编造；source/target 必须直接复制对象清单里的 id 字符串。`,
       stages,
       onProgress,
     );
@@ -337,7 +362,7 @@ export async function extractIrStagedWithPlatform(
   const actionStage = await runStage<{
     actionTypes?: Record<string, unknown>[];
     riskTypes?: Record<string, unknown>[];
-  }>(token, model, modelId, "actions", ACTION_PROMPT, actionInput, stages, onProgress);
+  }>(token, model, modelId, "actions", prompts.actions, actionInput, stages, onProgress);
   if (!actionStage.ok) {
     warnings.push(`行动/风险阶段失败：${actionStage.error}，已保留对象与关系`);
   }

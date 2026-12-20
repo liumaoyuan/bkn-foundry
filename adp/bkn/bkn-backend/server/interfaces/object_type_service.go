@@ -13,6 +13,7 @@ import (
 
 //go:generate mockgen -source ../interfaces/object_type_service.go -destination ../interfaces/mock/mock_object_type_service.go
 type ObjectTypeService interface {
+	GetInstanceEditorSchema(ctx context.Context, knID, branch, otID string) (*InstanceEditorSchema, error)
 	CheckObjectTypeExistByID(ctx context.Context, knID string, branch string, otID string) (string, bool, error)
 	CheckObjectTypeExistByName(ctx context.Context, knID string, branch string, otName string) (string, bool, error)
 	CreateObjectTypes(ctx context.Context, tx *sql.Tx, objectTypes []*ObjectType, mode string, needCreateConceptGroupRelation bool, strictMode bool) ([]string, error)

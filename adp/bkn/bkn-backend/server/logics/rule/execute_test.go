@@ -415,3 +415,39 @@ func Test_ExecuteRule_PermissionDeniedStopsBeforeWrites(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no modify permission")
 }
+
+func TestExecuteRuleUsesDeletedInstanceSnapshot(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ra := mock.NewMockRuleAccess(ctrl)
+	ota := mock.NewMockObjectTypeAccess(ctrl)
+	ots := mock.NewMockObjectTypeService(ctrl)
+	// No search or resource access is wired. A reused primary key must never be queried.
+	service := &ruleService{ra: ra, ota: ota, ots: ots}
+	rule := newSingleActionRule(&interfaces.RuleAction{
+		Kind:         interfaces.RULE_ACTION_KIND_CREATE_OBJECT,
+		ObjectTypeID: "ot2",
+		Properties: []*interfaces.RuleActionPropertyValue{{
+			Property: "order_id",
+			Value: &interfaces.RuleActionValueSource{
+				Kind:     interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY,
+				Property: "order_id",
+			},
+		}},
+	})
+	rule.Branches[0].TriggerEvent = interfaces.RULE_TRIGGER_EVENT_DELETE
+	ra.EXPECT().GetRulesByIDs(gomock.Any(), "kn1", "main", []string{rule.RuleID}).
+		Return([]*interfaces.RuleDefinition{rule}, nil)
+	ota.EXPECT().GetObjectTypesByIDs(gomock.Any(), nil, "kn1", "main", []string{"ot1"}).
+		Return([]*interfaces.ObjectType{newRiskyOrderObjectType()}, nil)
+	ots.EXPECT().CreateObjectInstance(gomock.Any(), "kn1", "main", "ot2", &interfaces.ObjectInstanceCreateRequest{
+		Branch: "main", Properties: map[string]any{"order_id": "o1"},
+	}).Return(&interfaces.ObjectInstanceCreateResult{InstanceID: "new"}, nil)
+
+	result, err := service.ExecuteRule(context.Background(), "kn1", rule.RuleID, interfaces.RuleExecuteRequest{
+		ObjectTypeID:       "ot1",
+		InstanceIdentities: []map[string]any{{"order_id": "o1"}},
+		DeletedSnapshot:    map[string]any{"order_id": "o1", "amount": 1500},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Succeeded)
+}

@@ -67,6 +67,21 @@ Omit `--apply` to inspect the exact resource IDs first. The script never deletes
 MySQL user tables and refuses to mark resources stale when discovery was
 incomplete.
 
+## Internal cleanup after instance deletion
+
+For deletions on the knowledge network's `main` branch, the BKN worker calls
+`POST /api/instance-mounts/instances/cleanup` directly on the service. Configure
+the same `DATA_INGESTION_INTERNAL_TOKEN` on both services, `DATA_INGESTION_INTERNAL_URL`
+on BKN and `VEGA_INTERNAL_URL` on Data Ingestion.
+
+Send `X-Data-Ingestion-Internal-Token`, `X-Data-Ingestion-Actor-Subject` and
+`X-Data-Ingestion-Actor-Type` headers. The JSON body contains `target_kn_id`,
+`target_object_type_id`, the complete `target_instance_key` object and the start
+of the deletion in Unix milliseconds as `deleted_at_ms`. The service cleans up
+matching mounts last updated at or before that time and their derived media.
+It returns the `mounts_removed` count. Retry the same cleanup request on failure
+without repeating the business deletion.
+
 ## Local development
 
 ```bash

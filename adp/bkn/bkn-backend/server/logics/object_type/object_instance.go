@@ -11,7 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -23,7 +23,7 @@ import (
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces/data_type"
-	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/permission"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics"
 )
 
 // objectInstanceQueryLimit reads one matching instance plus, at most, one more row: the second row
@@ -62,23 +62,7 @@ func (ots *objectTypeService) UpdateObjectInstanceProperties(ctx context.Context
 		branch = interfaces.MAIN_BRANCH
 	}
 
-	if err := permission.ValidateKNChildAuthorizationIDs(ctx, knID, []string{otID}); err != nil {
-		return nil, err
-	}
-	_, exists, err := ots.CheckObjectTypeExistByID(ctx, knID, branch, otID)
-	if err != nil {
-		return nil, err
-	}
-	if !exists {
-		return nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_ObjectType_ObjectTypeNotFound)
-	}
-	if err := ots.ps.CheckPermission(ctx,
-		interfaces.KNChildPermissionResource(interfaces.RESOURCE_TYPE_OBJECT_TYPE, knID, otID),
-		[]string{interfaces.OPERATION_TYPE_MODIFY}); err != nil {
-		return nil, err
-	}
-
-	objectType, err := ots.ota.GetObjectTypeByID(ctx, nil, knID, branch, otID)
+	objectType, err := ots.loadWritableObjectType(ctx, knID, branch, otID)
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +221,7 @@ func (ots *objectTypeService) UpdateObjectInstanceProperties(ctx context.Context
 
 	instance := response.Entries[0]
 	docID, _ := instance["_id"].(string)
-	if capability.ResourceCategory == resourceCategoryDataset && strings.TrimSpace(docID) == "" {
+	if !capability.validWriteTarget(instance, identity, docID) {
 		return nil, invalid("InstanceNotWritable", map[string]any{"objectType": objectTypeName})
 	}
 
@@ -279,7 +263,18 @@ func (ots *objectTypeService) UpdateObjectInstanceProperties(ctx context.Context
 		previousValues[name] = instance[previousFields[name]]
 	}
 
+	var warning string
+	for name, value := range updatedValues {
+		if !instanceValuesEqual(instancePropertyType(properties[name]), previousValues[name], value) {
+			warning = ots.publishInstance(ctx, interfaces.RuleTriggerEvent{
+				KNID: knID, Branch: branch, ObjectTypeID: otID, Event: interfaces.RULE_TRIGGER_EVENT_UPDATE,
+				InstanceIdentity: normalizedIdentity(capability, identity),
+			})
+			break
+		}
+	}
 	return &interfaces.ObjectInstancePropertyUpdateResult{
+		EventWarning:      warning,
 		InstanceID:        docID,
 		PrimaryKeyValues:  request.PrimaryKeyValues,
 		UpdatedProperties: updatedValues,
@@ -323,7 +318,7 @@ func normalizeInstanceValue(propertyType string, value any) (any, error) {
 	switch strings.ToLower(strings.TrimSpace(propertyType)) {
 	case data_type.DATATYPE_INTEGER, data_type.DATATYPE_UNSIGNED_INTEGER, data_type.INT,
 		data_type.BIGINT, "long":
-		return normalizeInstanceInteger(value)
+		return logics.NormalizeInstanceInteger(value)
 	case data_type.DATATYPE_FLOAT, data_type.DATATYPE_DECIMAL, data_type.DOUBLE,
 		data_type.REAL, data_type.NUMBER, data_type.NUMERIC:
 		return normalizeInstanceFloat(value)
@@ -338,44 +333,6 @@ func normalizeInstanceValue(propertyType string, value any) (any, error) {
 	}
 }
 
-func normalizeInstanceInteger(value any) (any, error) {
-	switch typed := value.(type) {
-	case json.Number:
-		if parsed, err := typed.Int64(); err == nil {
-			return parsed, nil
-		}
-		parsed, err := typed.Float64()
-		if err != nil || parsed != math.Trunc(parsed) {
-			return nil, fmt.Errorf("value is not an integer")
-		}
-		return int64(parsed), nil
-	case float64:
-		if typed != math.Trunc(typed) {
-			return nil, fmt.Errorf("value is not an integer")
-		}
-		return int64(typed), nil
-	case float32:
-		if float64(typed) != math.Trunc(float64(typed)) {
-			return nil, fmt.Errorf("value is not an integer")
-		}
-		return int64(typed), nil
-	case int:
-		return int64(typed), nil
-	case int32:
-		return int64(typed), nil
-	case int64:
-		return typed, nil
-	case string:
-		parsed, err := strconv.ParseInt(strings.TrimSpace(typed), 10, 64)
-		if err != nil {
-			return nil, err
-		}
-		return parsed, nil
-	default:
-		return nil, fmt.Errorf("unsupported integer value type %T", value)
-	}
-}
-
 // normalizeInstanceFloat keeps a JSON or textual literal as json.Number so a decimal is written
 // with the precision it was sent with; only Go floats are turned into float64.
 func normalizeInstanceFloat(value any) (any, error) {
@@ -387,8 +344,8 @@ func normalizeInstanceFloat(value any) (any, error) {
 		return typed, nil
 	case string:
 		trimmed := strings.TrimSpace(typed)
-		if _, err := strconv.ParseFloat(trimmed, 64); err != nil {
-			return nil, err
+		if _, err := strconv.ParseFloat(trimmed, 64); err != nil || !json.Valid([]byte(trimmed)) {
+			return nil, fmt.Errorf("invalid decimal value")
 		}
 		return json.Number(trimmed), nil
 	case float64:
@@ -396,9 +353,9 @@ func normalizeInstanceFloat(value any) (any, error) {
 	case float32:
 		return float64(typed), nil
 	case int:
-		return float64(typed), nil
+		return json.Number(strconv.Itoa(typed)), nil
 	case int64:
-		return float64(typed), nil
+		return json.Number(strconv.FormatInt(typed, 10)), nil
 	default:
 		return nil, fmt.Errorf("unsupported float value type %T", value)
 	}
@@ -443,12 +400,19 @@ func instanceValuesEqual(propertyType string, current, expected any) bool {
 	switch strings.ToLower(strings.TrimSpace(propertyType)) {
 	case data_type.DATATYPE_INTEGER, data_type.DATATYPE_UNSIGNED_INTEGER, data_type.INT,
 		data_type.BIGINT, "long":
-		currentValue, currentErr = normalizeInstanceInteger(current)
-		expectedValue, expectedErr = normalizeInstanceInteger(expected)
+		currentValue, currentErr = logics.NormalizeInstanceInteger(current)
+		expectedValue, expectedErr = logics.NormalizeInstanceInteger(expected)
 	case data_type.DATATYPE_FLOAT, data_type.DATATYPE_DECIMAL, data_type.DOUBLE,
 		data_type.REAL, data_type.NUMBER, data_type.NUMERIC:
-		currentValue, currentErr = instanceFloat64(current)
-		expectedValue, expectedErr = instanceFloat64(expected)
+		// Compare decimal keys and expected values without rounding them to float64.
+		currentValue, currentErr = normalizeInstanceFloat(current)
+		expectedValue, expectedErr = normalizeInstanceFloat(expected)
+		if currentErr != nil || expectedErr != nil {
+			return false
+		}
+		a, okA := new(big.Rat).SetString(fmt.Sprint(currentValue))
+		b, okB := new(big.Rat).SetString(fmt.Sprint(expectedValue))
+		return okA && okB && a.Cmp(b) == 0
 	case data_type.DATATYPE_BOOLEAN, "bool":
 		currentValue, currentErr = normalizeInstanceBool(current)
 		expectedValue, expectedErr = normalizeInstanceBool(expected)
@@ -459,25 +423,6 @@ func instanceValuesEqual(propertyType string, current, expected any) bool {
 		return false
 	}
 	return currentValue == expectedValue
-}
-
-func instanceFloat64(value any) (float64, error) {
-	switch typed := value.(type) {
-	case json.Number:
-		return typed.Float64()
-	case float64:
-		return typed, nil
-	case float32:
-		return float64(typed), nil
-	case int:
-		return float64(typed), nil
-	case int64:
-		return float64(typed), nil
-	case string:
-		return strconv.ParseFloat(strings.TrimSpace(typed), 64)
-	default:
-		return 0, fmt.Errorf("unsupported float value type %T", value)
-	}
 }
 
 func formatInstanceValue(value any) string {

@@ -156,6 +156,9 @@ HYDRA_ADMIN_URL = os.getenv(
     "http://bkn-safe-hydra-admin:4445",
 ).rstrip("/")
 BKN_SAFE_URL = os.getenv("BKN_SAFE_URL", "http://bkn-safe:3000").rstrip("/")
+VEGA_INTERNAL_URL = os.getenv(
+    "VEGA_INTERNAL_URL", "http://vega-backend-svc:13014"
+).rstrip("/")
 BKN_GATEWAY_URL = os.getenv("BKN_GATEWAY_URL", "http://gateway").rstrip("/")
 AUTHZ_RESOURCE_TYPE = os.getenv("DATA_INGESTION_AUTHZ_RESOURCE_TYPE", "data_ingestion")
 AUTHZ_RESOURCE_ID = os.getenv("DATA_INGESTION_AUTHZ_RESOURCE_ID", "platform")

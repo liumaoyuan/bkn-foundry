@@ -80,6 +80,14 @@ spec:
           timeoutSeconds: 30
           failureThreshold: 3
         env:
+          - name: DATA_INGESTION_INTERNAL_URL
+            value: {{ .Values.instanceCleanup.url | quote }}
+          - name: DATA_INGESTION_INTERNAL_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.instanceCleanup.existingSecret | quote }}
+                key: {{ .Values.instanceCleanup.tokenKey | quote }}
+                optional: true
           - name: TZ
             value: {{ .Values.env.timezone }}
           - name: LANG

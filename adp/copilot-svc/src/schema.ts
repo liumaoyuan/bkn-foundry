@@ -605,15 +605,17 @@ export function schemaToIr(
 
   const questions: string[] = [];
   if (!schema.hasComments) {
-    questions.push("这个库没有表/列注释，请确认：主要业务对象（表）分别代表什么？");
+    questions.push("这份数据没有业务说明，能否确认当前识别出的业务对象是否基本正确？");
   }
   const withoutPrimary = objects.filter((object) => !object.primaryKey).length;
   if (withoutPrimary > 0) {
-    questions.push(`有 ${withoutPrimary} 张表没有主键，请确认用什么列唯一标识一条记录。`);
+    questions.push(
+      `有 ${withoutPrimary} 个对象需要补充唯一编号，请确认每条记录应该用哪个业务信息来区分。`,
+    );
   }
   const fkCount = schema.tables.reduce((total, table) => total + table.foreignKeys.length, 0);
   if (fkCount === 0 && schema.tables.length > 1) {
-    questions.push("库中没有外键约束，对象之间的关系需要人工确认（如订单表与设备表如何关联）。");
+    questions.push("这些业务对象之间目前还不能确定如何关联，请确认它们之间是否存在业务关系？");
   }
 
     const governance = deriveActionsAndRisks(

@@ -45,6 +45,7 @@ var (
 )
 
 type objectTypeService struct {
+	events     interfaces.RuleTriggerAccess
 	appSetting *common.AppSetting
 	db         *sql.DB
 	aoa        interfaces.AgentOperatorAccess
@@ -97,6 +98,7 @@ func NewObjectTypeService(appSetting *common.AppSetting) interfaces.ObjectTypeSe
 		otService = &objectTypeService{
 			appSetting: appSetting,
 			db:         logics.DB,
+			events:     logics.RTrigA,
 			aoa:        logics.AOA,
 			cga:        logics.CGA,
 			mfs:        model_factory.NewModelFactoryService(appSetting, logics.MFA),
