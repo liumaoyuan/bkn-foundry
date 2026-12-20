@@ -218,6 +218,9 @@ class DatasetOut(ORMModel):
     table_count: int = 0
     default_table_id: str = ""
     tables: list[DatasetTableOut] = Field(default_factory=list)
+    publication_status: str = "not_published"
+    last_ingested_at: datetime | None = None
+    created_at: datetime
 
 
 class DatasetPageOut(BaseModel):

@@ -1733,7 +1733,6 @@ async def publish_dataset(
         publication.last_published_at = utc_now()
         db.commit()
         db.refresh(publication)
-        return serialize_dataset_publication(dataset_id, publication)
     except Exception as error:
         db.rollback()
         publication = db.get(DatasetPublication, dataset_id)
@@ -1750,6 +1749,66 @@ async def publish_dataset(
             else f"Vega 发布失败：{type(error).__name__}: {error}"
         )
         raise HTTPException(status_code=502, detail=message) from error
+
+    # A dataset publication is an aggregate view in the multi-table model.
+    # Publish every table independently so a failure on one table does not
+    # prevent the remaining tables from becoming available.
+    tables = tables_for_dataset(
+        db,
+        dataset_id,
+        create_default=True,
+    )
+    table_failures: list[str] = []
+    for table in tables:
+        try:
+            await publish_dataset_table(
+                dataset_id,
+                table.id,
+                request,
+                db,
+            )
+        except HTTPException as error:
+            table_failures.append(
+                f"{table.display_name}: {error.detail}"
+            )
+
+    db.expire_all()
+    dataset_publication = db.get(DatasetPublication, dataset_id)
+    if dataset_publication is None:
+        dataset_publication = DatasetPublication(dataset_id=dataset_id)
+        db.add(dataset_publication)
+    aggregate_status = _refresh_dataset_publication_aggregate(
+        db,
+        dataset_id,
+    )
+    db.commit()
+    db.refresh(dataset_publication)
+
+    table_publications = [
+        db.get(DatasetTablePublication, table.id)
+        for table in tables
+    ]
+    if (
+        table_failures
+        and table_publications
+        and all(
+            publication is not None and publication.status == "failed"
+            for publication in table_publications
+        )
+    ):
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                dataset_publication.last_error
+                or "；".join(table_failures)
+                or "数据集表发布失败"
+            ),
+        )
+    if aggregate_status == "failed" and not dataset_publication.last_error:
+        dataset_publication.last_error = "；".join(table_failures)
+        db.commit()
+        db.refresh(dataset_publication)
+    return serialize_dataset_publication(dataset_id, dataset_publication)
 
 
 @app.post("/api/datasets/{dataset_id}/tables/{table_id}/publish")
