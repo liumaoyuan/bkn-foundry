@@ -10,7 +10,10 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .database import load_pipeline_template
-from .file_inspector import inspect_file
+from .file_inspector import (
+    MULTI_SHEET_INFORMATIONAL_WARNING,
+    inspect_file,
+)
 from .models import (
     Dataset,
     DatasetRecord,
@@ -405,6 +408,107 @@ def backfill_dataset_versions(db: Session) -> int:
         if dataset.current_run_id != expected_current_run_id:
             dataset.current_run_id = expected_current_run_id
             changed += 1
+    if changed:
+        db.commit()
+    return changed
+
+
+def repair_excel_sheet_informational_warnings(db: Session) -> int:
+    """Remove workbook-wide multi-sheet notices from per-sheet run warnings."""
+    changed = 0
+    runs = list(
+        db.scalars(
+            select(IngestionRun).where(IngestionRun.file_type == "excel")
+        ).all()
+    )
+    for run in runs:
+        context = (
+            dict(run.source_context or {})
+            if isinstance(run.source_context, dict)
+            else {}
+        )
+        selected_names = context.get("sheet_names")
+        selected_sheet = str(context.get("sheet_name") or "").strip()
+        if (
+            not selected_sheet
+            and isinstance(selected_names, list)
+            and len(selected_names) == 1
+        ):
+            selected_sheet = str(selected_names[0] or "").strip()
+        if not selected_sheet:
+            continue
+        quality = (
+            dict(run.quality_metadata or {})
+            if isinstance(run.quality_metadata, dict)
+            else {}
+        )
+        raw_warnings = quality.get("warnings")
+        if not isinstance(raw_warnings, list):
+            continue
+        remaining = [
+            warning
+            for warning in raw_warnings
+            if warning != MULTI_SHEET_INFORMATIONAL_WARNING
+        ]
+        if len(remaining) == len(raw_warnings):
+            continue
+        quality["warnings"] = remaining
+        cleaning = (
+            quality.get("cleaning")
+            if isinstance(quality.get("cleaning"), dict)
+            else {}
+        )
+        if (
+            not remaining
+            and run.extraction_status == "warning"
+            and int(cleaning.get("rejected_count") or 0) == 0
+        ):
+            run.extraction_status = "success"
+            quality["extraction_status"] = "success"
+        run.quality_metadata = quality
+
+        validate_stage = db.scalar(
+            select(StageRun).where(
+                StageRun.run_id == run.id,
+                StageRun.stage_key == "validate",
+            )
+        )
+        if validate_stage is not None:
+            summary = (
+                dict(validate_stage.summary or {})
+                if isinstance(validate_stage.summary, dict)
+                else {}
+            )
+            stage_warnings = summary.get("warnings")
+            if isinstance(stage_warnings, list):
+                stage_remaining = [
+                    warning
+                    for warning in stage_warnings
+                    if warning != MULTI_SHEET_INFORMATIONAL_WARNING
+                ]
+                if len(stage_remaining) != len(stage_warnings):
+                    summary["warnings"] = stage_remaining
+                    validate_stage.summary = summary
+                if (
+                    validate_stage.status == "warning"
+                    and not stage_remaining
+                ):
+                    validate_stage.status = "success"
+                    validate_stage.warning_count = 0
+                    validate_stage.logs = [
+                        "文件格式与内容校验通过。"
+                    ]
+                    validate_stage.error_message = ""
+                else:
+                    current_logs = list(validate_stage.logs or [])
+                    filtered_logs = [
+                        log
+                        for log in current_logs
+                        if log != MULTI_SHEET_INFORMATIONAL_WARNING
+                    ]
+                    if filtered_logs != current_logs:
+                        validate_stage.logs = filtered_logs
+        changed += 1
     if changed:
         db.commit()
     return changed

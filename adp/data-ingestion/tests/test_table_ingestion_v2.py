@@ -22,10 +22,14 @@ from app.dataset_table_service import (
     match_or_create_dataset_table,
     table_schema_signature,
 )
-from app.file_inspector import inspect_file
+from app.file_inspector import (
+    MULTI_SHEET_INFORMATIONAL_WARNING,
+    inspect_file,
+)
 from app.ingestion_service import (
     create_ingestion_run,
     find_duplicate_ingestion_run,
+    repair_excel_sheet_informational_warnings,
 )
 from app.main import download_cleaning_rejected
 from app.models import (
@@ -34,6 +38,7 @@ from app.models import (
     DatasetTable,
     IngestionBatch,
     IngestionRun,
+    StageRun,
 )
 from app.pipeline import run_pipeline
 from app.record_storage import (
@@ -183,6 +188,13 @@ class TableIngestionV2Test(unittest.TestCase):
         items_run = db.get(IngestionRun, plans[1].run.id)
         self.assertEqual(orders_run.version_number, 1)
         self.assertEqual(items_run.version_number, 1)
+        for sheet_run in (orders_run, items_run):
+            self.assertEqual(sheet_run.status, "success")
+            self.assertEqual(sheet_run.extraction_status, "success")
+            self.assertEqual(
+                list((sheet_run.quality_metadata or {}).get("warnings") or []),
+                [],
+            )
 
         repeated = prepare_excel_sheet_runs(
             db,
@@ -223,6 +235,96 @@ class TableIngestionV2Test(unittest.TestCase):
                 .where(IngestionRun.id == items.current_run_id)
             ),
             1,
+        )
+        db.close()
+
+    def test_repair_removes_workbook_notice_from_sheet_tasks(self) -> None:
+        db, dataset = self._dataset(name="Excel sheet warning repair")
+        content = _workbook_bytes(
+            {
+                "Orders": [["id", "value"], [1, "a"]],
+                "Items": [["id", "value"], [2, "b"]],
+            }
+        )
+        clean_run = create_ingestion_run(
+            db,
+            filename="repair.xlsx",
+            content=content,
+            dataset_id=dataset.id,
+            template_code="tabular_standard",
+            source_context={
+                "sheet_mode": "table",
+                "sheet_name": "Orders",
+                "sheet_names": ["Orders"],
+            },
+        )
+        clean_run.status = "success"
+        clean_run.extraction_status = "warning"
+        clean_run.quality_metadata = {
+            "extraction_status": "warning",
+            "warnings": [MULTI_SHEET_INFORMATIONAL_WARNING],
+            "cleaning": {"rejected_count": 0},
+        }
+        clean_validate = db.scalar(
+            select(StageRun).where(
+                StageRun.run_id == clean_run.id,
+                StageRun.stage_key == "validate",
+            )
+        )
+        clean_validate.status = "warning"
+        clean_validate.summary = {
+            "warnings": [MULTI_SHEET_INFORMATIONAL_WARNING],
+        }
+        clean_validate.logs = [MULTI_SHEET_INFORMATIONAL_WARNING]
+
+        real_warning_run = create_ingestion_run(
+            db,
+            filename="repair.xlsx",
+            content=content,
+            dataset_id=dataset.id,
+            template_code="tabular_standard",
+            source_context={
+                "sheet_mode": "table",
+                "sheet_name": "Items",
+                "sheet_names": ["Items"],
+            },
+        )
+        real_warning_run.status = "success"
+        real_warning_run.extraction_status = "warning"
+        real_warning_run.quality_metadata = {
+            "extraction_status": "warning",
+            "warnings": [
+                MULTI_SHEET_INFORMATIONAL_WARNING,
+                "工作表为空或未检测到表头。",
+            ],
+            "cleaning": {"rejected_count": 0},
+        }
+        db.commit()
+
+        repaired = repair_excel_sheet_informational_warnings(db)
+        db.expire_all()
+
+        self.assertGreaterEqual(repaired, 2)
+        clean_result = db.get(IngestionRun, clean_run.id)
+        self.assertEqual(clean_result.extraction_status, "success")
+        self.assertEqual(
+            (clean_result.quality_metadata or {}).get("warnings"),
+            [],
+        )
+        clean_stage = db.scalar(
+            select(StageRun).where(
+                StageRun.run_id == clean_run.id,
+                StageRun.stage_key == "validate",
+            )
+        )
+        self.assertEqual(clean_stage.status, "success")
+        self.assertEqual(clean_stage.logs, ["文件格式与内容校验通过。"])
+
+        real_result = db.get(IngestionRun, real_warning_run.id)
+        self.assertEqual(real_result.extraction_status, "warning")
+        self.assertEqual(
+            (real_result.quality_metadata or {}).get("warnings"),
+            ["工作表为空或未检测到表头。"],
         )
         db.close()
 

@@ -633,6 +633,68 @@ def _excel_with_selected_sheets(
             source.close()
 
 
+def _inspection_for_selected_sheet(
+    inspection: dict[str, Any],
+    source_context: dict[str, Any],
+) -> dict[str, Any]:
+    """Use the selected worksheet's warnings instead of workbook-wide notices."""
+    if inspection.get("file_type") != "excel":
+        return inspection
+    sheets = inspection.get("sheets")
+    if not isinstance(sheets, list) or not sheets:
+        return inspection
+    requested = str(source_context.get("sheet_name") or "").strip()
+    if not requested:
+        requested_names = source_context.get("sheet_names")
+        if isinstance(requested_names, list) and len(requested_names) == 1:
+            requested = str(requested_names[0] or "").strip()
+    if not requested:
+        return inspection
+    selected = next(
+        (
+            sheet
+            for sheet in sheets
+            if isinstance(sheet, dict)
+            and str(sheet.get("name") or "").strip() == requested
+        ),
+        None,
+    )
+    if selected is None:
+        return inspection
+    selected_metadata = (
+        dict(selected.get("metadata") or {})
+        if isinstance(selected.get("metadata"), dict)
+        else {}
+    )
+    inspection_metadata = (
+        dict(inspection.get("metadata") or {})
+        if isinstance(inspection.get("metadata"), dict)
+        else {}
+    )
+    return {
+        **inspection,
+        "columns": list(selected.get("columns") or []),
+        "rows": list(selected.get("rows") or []),
+        "metadata": {**inspection_metadata, **selected_metadata},
+        "warnings": list(selected.get("warnings") or []),
+        "sheet_name": str(selected.get("name") or requested),
+        "header_mode": selected.get("header_mode"),
+        "header_row": selected.get("header_row"),
+        "data_start_row": selected.get("data_start_row"),
+        "sheet_title": selected.get("sheet_title") or "",
+        "preamble_text": list(selected.get("preamble_text") or []),
+        "header_candidates": list(selected.get("header_candidates") or []),
+        "recommended_header_row": selected.get(
+            "recommended_header_row"
+        ),
+        "header_confidence": selected.get("header_confidence"),
+        "requires_header_confirmation": bool(
+            selected.get("requires_header_confirmation")
+        ),
+        "parse_plan": selected.get("parse_plan"),
+    }
+
+
 def _result_count(value: Any) -> int:
     if isinstance(value, list):
         return len(value)
@@ -2032,6 +2094,10 @@ def _run_pipeline(
                 sheet_plans=source_context.get("sheet_plans"),
                 cancel_check=lambda: _raise_if_cancelled(db, run),
             )
+        inspection = _inspection_for_selected_sheet(
+            inspection,
+            source_context,
+        )
         if file_type == "unknown":
             raise ValueError("暂不支持该文件类型，请先扩展解析器。")
         raw_validation_status = (

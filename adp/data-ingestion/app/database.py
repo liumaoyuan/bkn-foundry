@@ -462,7 +462,10 @@ def init_database() -> None:
                 repair_legacy_iso_range_assertion_times,
             )
             from .report_graph.rules import migrate_rule_profile_modes
-            from .ingestion_service import backfill_dataset_versions
+            from .ingestion_service import (
+                backfill_dataset_versions,
+                repair_excel_sheet_informational_warnings,
+            )
 
             space_db = session_factory_for_space(space.id)()
             try:
@@ -483,6 +486,7 @@ def init_database() -> None:
                 repair_informational_report_statuses(space_db)
                 repair_legacy_iso_range_assertion_times(space_db)
                 backfill_dataset_versions(space_db)
+                repair_excel_sheet_informational_warnings(space_db)
                 space_db.query(AgentSession).filter(
                     AgentSession.status == "running"
                 ).update(

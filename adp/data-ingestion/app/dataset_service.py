@@ -637,7 +637,24 @@ def prepare_excel_sheet_runs(
                 "columns": list(sheet.get("columns") or []),
                 "rows": list(sheet.get("rows") or []),
                 "metadata": metadata,
+                "warnings": list(sheet.get("warnings") or []),
                 "sheet_name": sheet_name,
+                "header_mode": sheet.get("header_mode"),
+                "header_row": sheet.get("header_row"),
+                "data_start_row": sheet.get("data_start_row"),
+                "sheet_title": sheet.get("sheet_title") or "",
+                "preamble_text": list(sheet.get("preamble_text") or []),
+                "header_candidates": list(
+                    sheet.get("header_candidates") or []
+                ),
+                "recommended_header_row": sheet.get(
+                    "recommended_header_row"
+                ),
+                "header_confidence": sheet.get("header_confidence"),
+                "requires_header_confirmation": bool(
+                    sheet.get("requires_header_confirmation")
+                ),
+                "parse_plan": sheet.get("parse_plan"),
             }
             dataset = base_dataset
             table, table_action, table_reason = match_or_create_dataset_table(
@@ -736,7 +753,7 @@ def prepare_excel_sheet_runs(
                     f"{member_key}/{sheet_name}" if member_key else ""
                 ),
                 source_context=context,
-                inspection_override=inspection,
+                inspection_override=sheet_inspection,
                 source_path_override=shared_source_path,
                 dedupe_fingerprint=dedupe_fingerprint,
             )
