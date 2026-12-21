@@ -2241,6 +2241,7 @@ def graph_collections(
     return list_graph_collections(
         db,
         space_id=current_space_id(request),
+        viewer=viewer_from_request(request),
     )
 
 

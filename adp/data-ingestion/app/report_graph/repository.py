@@ -718,6 +718,7 @@ def list_graph_collections(
     db: Session,
     *,
     space_id: str,
+    viewer: Viewer | None = None,
 ) -> list[dict[str, Any]]:
     ensure_default_graph_collection(db, space_id=space_id)
     collections = list(
@@ -730,16 +731,19 @@ def list_graph_collections(
             )
         ).all()
     )
-    counts = dict(
-        db.execute(
-            select(Report.graph_id, func.count(Report.id))
-            .where(
-                Report.space_id == space_id,
-                Report.deleted_at.is_(None),
-            )
-            .group_by(Report.graph_id)
-        ).all()
+    count_statement = (
+        select(Report.graph_id, func.count(Report.id))
+        .where(
+            Report.space_id == space_id,
+            Report.deleted_at.is_(None),
+        )
+        .group_by(Report.graph_id)
     )
+    if viewer is not None:
+        visible = visible_report_ids(db, space_id=space_id, viewer=viewer)
+        if visible is not None:
+            count_statement = count_statement.where(Report.id.in_(visible))
+    counts = dict(db.execute(count_statement).all())
     return [
         {
             "id": collection.id,

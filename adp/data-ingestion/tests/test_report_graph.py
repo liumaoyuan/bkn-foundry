@@ -3733,6 +3733,21 @@ class ReportGraphTest(unittest.TestCase):
             scoped.report.id,
         )
 
+        default_report = self.db.get(Report, default_result.report.id)
+        default_acl = self.db.scalar(
+            select(ReportAcl).where(ReportAcl.report_id == default_report.id)
+        )
+        self.assertIsNotNone(default_acl)
+        default_report.owner_subject = "analyst-2"
+        default_acl.subject = "analyst-2"
+        self.db.commit()
+        scoped_collections = {
+            item["id"]: item
+            for item in client.get("/api/report-graph/graph-collections").json()
+        }
+        self.assertEqual(scoped_collections["default"]["report_count"], 0)
+        self.assertEqual(scoped_collections[graph_id]["report_count"], 1)
+
     def test_quality_evaluation_meets_built_in_gate(self) -> None:
         run = run_evaluation(self.db, space_id=SPACE_ID)
         self.assertTrue(run.gate_passed, run.metrics)
