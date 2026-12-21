@@ -219,9 +219,10 @@ class DirtyDataCleaningTest(unittest.TestCase):
             },
         )
 
-        self.assertEqual(result.stats["output_rows"], 2)
+        self.assertEqual(result.stats["output_rows"], 3)
         self.assertEqual(result.stats["duplicate_rows"], 1)
-        self.assertEqual(result.stats["rejected_count"], 4)
+        self.assertEqual(result.stats["rejected_count"], 3)
+        self.assertGreater(result.stats["warning_count"], 0)
         codes = {
             error["code"]
             for rejected in result.rejected_rows
@@ -231,10 +232,10 @@ class DirtyDataCleaningTest(unittest.TestCase):
             {
                 "unique_key_conflict",
                 "foreign_key_violation",
-                "enum_value_invalid",
                 "required_field_missing",
             }.issubset(codes)
         )
+        self.assertNotIn("enum_value_invalid", codes)
 
     def test_inventory_composite_key_zero_stock_and_cross_field_rules(
         self,
@@ -442,6 +443,40 @@ class DirtyDataCleaningTest(unittest.TestCase):
             result.rows[0]["status"],
             "派送中",
         )
+
+    def test_multiple_reference_enum_values_warn_instead_of_rejecting_new_value(
+        self,
+    ) -> None:
+        result = _cleaned(
+            [
+                {
+                    "warehouse_id": "WH002",
+                    "warehouse_type": "前置仓",
+                    "status": "正常",
+                }
+            ],
+            reference_rows=[
+                {
+                    "warehouse_id": "WH001",
+                    "warehouse_type": "中心仓",
+                    "status": "正常",
+                },
+                {
+                    "warehouse_id": "WH003",
+                    "warehouse_type": "区域仓",
+                    "status": "停用",
+                },
+            ],
+            primary_key_fields=["warehouse_id"],
+        )
+
+        self.assertEqual(result.stats["output_rows"], 1)
+        self.assertEqual(result.stats["rejected_count"], 0)
+        self.assertEqual(
+            result.rows[0]["warehouse_type"],
+            "前置仓",
+        )
+        self.assertGreater(result.stats["warning_count"], 0)
 
     def test_document_cleaning_deduplicates_paragraphs_dates_and_tables(
         self,

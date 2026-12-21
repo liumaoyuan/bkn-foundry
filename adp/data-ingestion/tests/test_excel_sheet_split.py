@@ -298,7 +298,10 @@ class ExcelSheetSplitTest(unittest.TestCase):
             self.assertEqual(len(items), 2)
             self.assertEqual(
                 [item["table"]["display_name"] for item in items],
-                ["站点清单", "观测记录"],
+                [
+                    "taiwan_marine_multi_sheet_站点清单",
+                    "taiwan_marine_multi_sheet_观测记录",
+                ],
             )
             self.assertEqual(
                 {item["dataset"]["id"] for item in items},
@@ -333,6 +336,11 @@ class ExcelSheetSplitTest(unittest.TestCase):
                     deleted = client.delete(
                         f"/api/datasets/{base.id}",
                         headers={"x-data-ingestion-space": "default"},
+                        params={
+                            "permanent": True,
+                            "reason": "测试清理",
+                            "confirm": True,
+                        },
                     )
             self.assertEqual(deleted.status_code, 204, deleted.text)
             db.expire_all()

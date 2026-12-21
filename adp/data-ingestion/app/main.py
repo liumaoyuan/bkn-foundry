@@ -67,6 +67,7 @@ from .dataset_service import (
     create_dataset_record,
     dataset_name_conflict,
     dataset_is_targetable,
+    excel_sheet_dedupe_fingerprint,
     hidden_catalog_dataset_ids,
     prepare_excel_sheet_runs,
     resolve_dataset_reference,
@@ -116,7 +117,7 @@ from .instance_mount_service import (
     mark_dataset_mounts_stale,
     mark_run_mounts_stale,
 )
-from .version_service import write_audit_log
+from .version_service import mark_dataset_deleted, write_audit_log
 from .record_storage import (
     backfill_dedicated_record_keys,
     backfill_dedicated_provenance,
@@ -134,6 +135,7 @@ from .schemas import (
     DatabaseCatalogRequest,
     DataSourceCreate,
     DataSourceUpdate,
+    DatasetDeleteRequest,
     DatasetOut,
     DatasetPageOut,
     DatasetNameValidationOut,
@@ -141,6 +143,7 @@ from .schemas import (
     DatasetUpdate,
     DatasetRecordOut,
     DatasetRecordChangesOut,
+    DatasetRestoreRequest,
     DatasetSchemaOut,
     InspectionOut,
     RunListItem,
@@ -1184,10 +1187,14 @@ def update_dataset(
 @app.get("/api/datasets/{dataset_id}", response_model=DatasetOut)
 def dataset_detail(
     dataset_id: str,
+    include_deleted: Annotated[bool, Query()] = False,
     db: Session = Depends(get_db),
 ) -> Dataset:
     dataset = db.get(Dataset, dataset_id)
-    if dataset is None:
+    if dataset is None or (
+        not include_deleted
+        and str(dataset.lifecycle_status or "active") == "deleted"
+    ):
         raise HTTPException(status_code=404, detail="数据集不存在")
     return dataset
 
@@ -1196,11 +1203,95 @@ def dataset_detail(
 def delete_dataset(
     dataset_id: str,
     request: Request,
+    permanent: Annotated[bool, Query()] = False,
+    reason: Annotated[str, Query(min_length=1, max_length=1000)] = "删除数据集",
+    confirm: Annotated[bool, Query()] = True,
     db: Session = Depends(get_db),
 ) -> Response:
     dataset = db.get(Dataset, dataset_id)
     if dataset is None:
         raise HTTPException(status_code=404, detail="数据集不存在")
+    if not confirm:
+        raise HTTPException(status_code=400, detail="删除数据集需要明确确认")
+    if not permanent:
+        active = db.scalar(
+            select(IngestionRun.id).where(
+                IngestionRun.dataset_id == dataset_id,
+                IngestionRun.status.in_(["queued", "running"]),
+            )
+        )
+        if active:
+            raise HTTPException(status_code=409, detail="数据集仍有运行中的入库任务")
+        active_batch = db.scalar(
+            select(AgentBatchItem.id)
+            .join(
+                AgentBatchPlan,
+                AgentBatchPlan.id == AgentBatchItem.plan_id,
+            )
+            .where(
+                AgentBatchItem.target_dataset_id == dataset_id,
+                AgentBatchItem.status.in_(["queued", "running"]),
+                AgentBatchPlan.status.in_(["approved", "running"]),
+            )
+            .limit(1)
+        )
+        if active_batch:
+            raise HTTPException(
+                status_code=409,
+                detail="数据集仍被待执行或运行中的入库批次引用",
+            )
+        db.query(DataSourceRoute).filter(
+            DataSourceRoute.target_dataset_id == dataset_id
+        ).update(
+            {DataSourceRoute.enabled: False},
+            synchronize_session=False,
+        )
+        db.query(AutoScanJob).filter(
+            AutoScanJob.dataset_id == dataset_id
+        ).update(
+            {
+                AutoScanJob.enabled: False,
+                AutoScanJob.status: "disabled",
+                AutoScanJob.last_error: "目标数据集已删除",
+            },
+            synchronize_session=False,
+        )
+        result = mark_dataset_deleted(
+            db,
+            dataset=dataset,
+            reason=reason,
+            actor=str(
+                getattr(
+                    getattr(request.state, "caller", None),
+                    "subject",
+                    "",
+                )
+                or "system:data-ingestion"
+            ),
+            deleted=True,
+        )
+        mount_db = SessionLocal()
+        try:
+            mark_dataset_mounts_stale(
+                mount_db,
+                source_space_id=current_space_id(request),
+                dataset_id=dataset_id,
+                actor=str(
+                    getattr(
+                        getattr(request.state, "caller", None),
+                        "subject",
+                        "",
+                    )
+                    or "system:data-ingestion"
+                ),
+            )
+            mount_db.commit()
+        except Exception:
+            mount_db.rollback()
+        finally:
+            mount_db.close()
+        del result
+        return Response(status_code=204)
     dataset_links = list(db.execute(select(Dataset.id, Dataset.source_metadata)).all())
     child_ids_by_parent: dict[str, list[str]] = {}
     for candidate_id, metadata in dataset_links:
@@ -1404,6 +1495,36 @@ def delete_dataset(
             status_code=409, detail="数据集删除失败，仍有引用"
         ) from error
     return Response(status_code=204)
+
+
+@app.post("/api/datasets/{dataset_id}/restore", response_model=DatasetOut)
+def restore_dataset(
+    dataset_id: str,
+    payload: DatasetRestoreRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> Dataset:
+    dataset = db.get(Dataset, dataset_id)
+    if dataset is None:
+        raise HTTPException(status_code=404, detail="数据集不存在")
+    if not payload.confirm or not payload.reason.strip():
+        raise HTTPException(status_code=400, detail="恢复数据集需要确认并填写原因")
+    mark_dataset_deleted(
+        db,
+        dataset=dataset,
+        reason=payload.reason,
+        actor=str(
+            getattr(
+                getattr(request.state, "caller", None),
+                "subject",
+                "",
+            )
+            or "system:data-ingestion"
+        ),
+        deleted=False,
+    )
+    db.refresh(dataset)
+    return dataset
 
 
 @app.get("/api/datasets/{dataset_id}/schema", response_model=DatasetSchemaOut)
@@ -2607,10 +2728,6 @@ async def create_run(
         )
     except (TypeError, ValueError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
-    dedupe_fingerprint = ingestion_dedupe_fingerprint(
-        content,
-        parse_plans=resolved_plan.as_dict(),
-    )
     try:
         inspection = await run_upload_parse(
             inspect_file,
@@ -2685,6 +2802,26 @@ async def create_run(
             ),
             "sheet_name": sheet_name,
         }
+    if inspection.get("file_type") == "excel":
+        dedupe_fingerprint = excel_sheet_dedupe_fingerprint(
+            content,
+            sheet_name=sheet_name,
+            columns=list(effective_inspection.get("columns") or []),
+            metadata=(
+                effective_inspection.get("metadata")
+                if isinstance(effective_inspection.get("metadata"), dict)
+                else {}
+            ),
+        )
+    else:
+        dedupe_fingerprint = ingestion_dedupe_fingerprint(
+            content,
+            parse_plans=(
+                resolved_plan.as_dict()
+                if parsed_plan is not None
+                else None
+            ),
+        )
     source = db.get(DataSource, source_id) if source_id else None
     source_object = (
         filename
@@ -2692,9 +2829,23 @@ async def create_run(
         or str(source.source_type or "").strip().lower() in {"upload", "local_dir", "local"}
         else source.name
     )
-    try:
-        target_table, table_action, table_match_reason = (
-            match_or_create_dataset_table(
+    duplicate = find_duplicate_ingestion_run(
+        db,
+        dataset_id=dataset_id,
+        fingerprint=content_fingerprint(content),
+        template_code=template_code,
+        dedupe_fingerprint=dedupe_fingerprint,
+        source_id=source_id,
+        source_object=source_object,
+    )
+    if duplicate is not None:
+        duplicate_table = (
+            db.get(DatasetTable, duplicate.table_id)
+            if duplicate.table_id
+            else None
+        )
+        if duplicate_table is None and template_code != "report_graph_standard":
+            duplicate_table, _, _ = match_or_create_dataset_table(
                 db,
                 dataset=target_dataset,
                 inspection=effective_inspection,
@@ -2705,41 +2856,56 @@ async def create_run(
                 sheet_name=sheet_name,
                 explicit_table_id=table_id or None,
                 ambiguous_policy="error",
+                reuse_existing_source=False,
             )
-        )
-    except AmbiguousDatasetTableError as error:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "message": str(error),
-                "tables": [
-                    {
-                        "id": item.id,
-                        "display_name": item.display_name,
-                        "table_type": item.table_type,
-                    }
-                    for item in error.candidates
-                ],
-            },
-        ) from error
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    duplicate = find_duplicate_ingestion_run(
-        db,
-        dataset_id=dataset_id,
-        fingerprint=content_fingerprint(content),
-        table_id=target_table.id,
-        template_code=template_code,
-        dedupe_fingerprint=dedupe_fingerprint,
-    )
-    if duplicate is not None:
         return {
             **serialize_run(duplicate),
             "duplicate": True,
-            "table": table_serializable(target_table),
+            "table": (
+                table_serializable(duplicate_table)
+                if duplicate_table is not None
+                else None
+            ),
             "table_action": "skip",
-            "table_match_reason": "同一目标表和处理管线完全重复",
+            "table_match_reason": "同一数据集、管线和内容完全重复",
         }
+    if template_code == "report_graph_standard":
+        target_table = None
+        table_action = "specialized"
+        table_match_reason = "报文图谱使用独立专用存储"
+    else:
+        try:
+            target_table, table_action, table_match_reason = (
+                match_or_create_dataset_table(
+                    db,
+                    dataset=target_dataset,
+                    inspection=effective_inspection,
+                    filename=filename,
+                    template_code=template_code,
+                    source_object=source_object,
+                    source_id=source_id,
+                    sheet_name=sheet_name,
+                    explicit_table_id=table_id or None,
+                    ambiguous_policy="error",
+                )
+            )
+        except AmbiguousDatasetTableError as error:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": str(error),
+                    "tables": [
+                        {
+                            "id": item.id,
+                            "display_name": item.display_name,
+                            "table_type": item.table_type,
+                        }
+                        for item in error.candidates
+                    ],
+                },
+            ) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
 
     try:
         run = create_ingestion_run(
@@ -2747,7 +2913,7 @@ async def create_run(
             filename=filename,
             content=content,
             dataset_id=dataset_id,
-            table_id=target_table.id,
+            table_id=target_table.id if target_table is not None else "",
             template_code=template_code,
             source_id=source_id,
             space_id=current_space_id(request),
@@ -2757,8 +2923,8 @@ async def create_run(
             source_context={
                 "kind": "file",
                 "filename": filename,
-                "table_id": target_table.id,
-                "table_name": target_table.display_name,
+                "table_id": target_table.id if target_table is not None else "",
+                "table_name": target_table.display_name if target_table is not None else "",
                 "table_action": table_action,
                 "table_match_reason": table_match_reason,
                 "resource_key": resource_key,
@@ -2802,7 +2968,11 @@ async def create_run(
         raise HTTPException(status_code=429, detail=str(error)) from error
     return {
         **serialize_run(run),
-        "table": table_serializable(target_table),
+        "table": (
+            table_serializable(target_table)
+            if target_table is not None
+            else None
+        ),
         "table_action": table_action,
         "table_match_reason": table_match_reason,
     }

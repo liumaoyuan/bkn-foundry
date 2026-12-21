@@ -92,6 +92,19 @@ class DataIngestionAuthTest(unittest.TestCase):
             "delete",
         )
         self.assertEqual(
+            required_operation(request("DELETE", "/api/datasets/dataset-1")),
+            "view",
+        )
+        self.assertEqual(
+            required_operation(
+                request(
+                    "POST",
+                    "/api/datasets/dataset-1/tables/table-1/records/delete",
+                )
+            ),
+            "view",
+        )
+        self.assertEqual(
             required_operation(request("POST", "/api/instance-mounts")),
             "modify",
         )

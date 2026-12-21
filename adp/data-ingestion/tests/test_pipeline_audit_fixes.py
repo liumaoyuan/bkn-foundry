@@ -337,6 +337,11 @@ class PipelineAuditFixTest(unittest.TestCase):
                     response = client.delete(
                         f"/api/datasets/{parent_id}",
                         headers={"x-data-ingestion-space": "default"},
+                        params={
+                            "permanent": True,
+                            "reason": "测试彻底删除",
+                            "confirm": True,
+                        },
                     )
             self.assertEqual(response.status_code, 204, response.text)
             db.expire_all()

@@ -2085,6 +2085,7 @@ class AutoScanScheduler:
                     ),
                     ambiguous_policy="first",
                     source_kind_override="database_table",
+                    reuse_existing_source=True,
                 )
             )
             dataset = lock_dataset_for_write(db, dataset.id) or dataset
@@ -2845,6 +2846,7 @@ class AutoScanScheduler:
                         source_id=job.source_id,
                         explicit_table_id=resolved_table.id,
                         ambiguous_policy="first",
+                        reuse_existing_source=True,
                     )
                 )
             else:
@@ -2861,10 +2863,13 @@ class AutoScanScheduler:
                     source_id=job.source_id,
                     ambiguous_policy="first",
                     source_kind_override=source_context.get("kind") or "",
+                    reuse_existing_source=True,
                 )
             )
         source_context = {
             **source_context,
+            "source_kind": "auto_scan",
+            "scan_job_id": job.id,
             "table_id": resolved_table.id,
             "table_name": resolved_table.display_name,
             "table_action": table_action,
@@ -2904,6 +2909,31 @@ class AutoScanScheduler:
             }
             db.commit()
             return duplicate
+        current_table_run = (
+            db.get(IngestionRun, resolved_table.current_run_id)
+            if resolved_table.current_run_id
+            else None
+        )
+        if (
+            bool((resolved_table.source_metadata or {}).get("manual_override"))
+            or (
+                current_table_run is not None
+                and str(current_table_run.operation_type or "ingest")
+                in {
+                    "edit",
+                    "replace",
+                    "delete",
+                    "permanent_delete",
+                    "restore",
+                    "restore_table",
+                    "delete_table",
+                }
+            )
+        ):
+            raise ValueError(
+                "检测到版本管理中的人工修改，自动扫描已暂停覆盖；"
+                "请先确认保留人工版本或接受源端更新。"
+            )
         run = create_ingestion_run(
             db,
             filename=filename,
@@ -2997,6 +3027,8 @@ class AutoScanScheduler:
             job.last_error = self._oversized_file_error(filename, len(content))
             return False
         source_context = dict(source_context or {})
+        source_context.setdefault("source_kind", "auto_scan")
+        source_context.setdefault("scan_job_id", job.id)
         source_context.setdefault(
             "dedupe_scope",
             source_object or filename,
@@ -3092,6 +3124,7 @@ class AutoScanScheduler:
             source_context=source_context,
             inspection=inspection,
             replace_source_object=replace_source_object,
+            reuse_existing_source_tables=True,
         )
         all_succeeded = True
         scanned_tables: list[dict[str, Any]] = []
@@ -3518,6 +3551,7 @@ class AutoScanScheduler:
         action: str,
         source_object: str,
         details: dict[str, Any] | None = None,
+        operation_batch: IngestionBatch | None = None,
     ) -> IngestionRun:
         now = utc_now()
         previous = (
@@ -3530,21 +3564,28 @@ class AutoScanScheduler:
                 "utf-8"
             )
         ).hexdigest()
-        batch = IngestionBatch(
-            dataset_id=table.dataset_id,
-            original_name=source_object or action,
-            file_sha256=fingerprint,
-            source="auto_scan",
-            resource_key=(
-                previous.resource_key if previous is not None else ""
-            ),
-            member_key=previous.member_key if previous is not None else "",
-            raw_snapshot_format="",
-            status="running",
-            created_at=now,
-        )
-        db.add(batch)
-        db.flush()
+        owns_batch = operation_batch is None
+        batch = operation_batch
+        if batch is None:
+            batch = IngestionBatch(
+                dataset_id=table.dataset_id,
+                original_name=source_object or action,
+                file_sha256=fingerprint,
+                source="auto_scan",
+                resource_key=(
+                    previous.resource_key if previous is not None else ""
+                ),
+                member_key=(
+                    previous.member_key if previous is not None else ""
+                ),
+                raw_snapshot_format="",
+                status="running",
+                created_at=now,
+            )
+            db.add(batch)
+            db.flush()
+        elif batch.dataset_id != table.dataset_id:
+            raise ValueError("自动扫描批次不能跨数据集共享")
         run = IngestionRun(
             dataset_id=table.dataset_id,
             table_id=table.id,
@@ -3581,7 +3622,10 @@ class AutoScanScheduler:
             inserted_count=0,
             updated_count=0,
             duplicate_count=0,
+            deleted_count=int((details or {}).get("deleted_count") or 0),
             error_count=0,
+            operation_type=action,
+            change_reason="自动扫描来源快照同步",
             quality_metadata={
                 "automatic_action": action,
                 "source_object": source_object,
@@ -3600,8 +3644,9 @@ class AutoScanScheduler:
             run=run,
             outcomes=[],
         )
-        batch.status = "success"
-        batch.completed_at = now
+        if owns_batch:
+            batch.status = "success"
+            batch.completed_at = now
         return run
 
     def _delete_source_object_records(
@@ -3630,10 +3675,33 @@ class AutoScanScheduler:
                         item.get("dataset_id") or job.dataset_id or ""
                     )
         if target_tables:
+            operation_batches: dict[str, IngestionBatch] = {}
             for table_id, dataset_id in target_tables.items():
                 table = db.get(DatasetTable, table_id)
                 if table is None:
                     continue
+                before_count = int(table.record_count or 0)
+                batch = operation_batches.get(table.dataset_id)
+                if batch is None:
+                    now = utc_now()
+                    batch_fingerprint = hashlib.sha256(
+                        (
+                            "source_deleted\0"
+                            f"{job.id}\0{source_object}\0{now.isoformat()}"
+                        ).encode("utf-8")
+                    ).hexdigest()
+                    batch = IngestionBatch(
+                        dataset_id=table.dataset_id,
+                        original_name=f"source_deleted: {source_object}"[:255],
+                        file_sha256=batch_fingerprint,
+                        source="auto_scan",
+                        raw_snapshot_format="source_deleted",
+                        status="running",
+                        created_at=now,
+                    )
+                    db.add(batch)
+                    db.flush()
+                    operation_batches[table.dataset_id] = batch
                 mark_source_mounts_stale(
                     source_space_id=space_id,
                     dataset_id=table.dataset_id,
@@ -3657,13 +3725,24 @@ class AutoScanScheduler:
                         DatasetRecord.source_id == job.source_id,
                         DatasetRecord.source_object == source_object,
                     ).delete(synchronize_session=False)
-                self._refresh_table_record_count(db, table)
+                remaining_count = self._refresh_table_record_count(db, table)
                 self._record_automatic_table_version(
                     db,
                     table=table,
                     action="source_deleted",
                     source_object=source_object,
+                    details={
+                        "deleted_count": max(
+                            0,
+                            before_count - remaining_count,
+                        )
+                    },
+                    operation_batch=batch,
                 )
+            completed_at = utc_now()
+            for batch in operation_batches.values():
+                batch.status = "success"
+                batch.completed_at = completed_at
             return
         dataset_ids = [job.dataset_id] if job.dataset_id else []
         for key in (

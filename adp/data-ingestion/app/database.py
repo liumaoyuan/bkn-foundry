@@ -1822,7 +1822,12 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
     additions = {
         "datasets": {
             "current_run_id": "VARCHAR(32) NOT NULL DEFAULT ''",
+            "current_version_number": "INTEGER NOT NULL DEFAULT 0",
             "lifecycle_status": "VARCHAR(24) NOT NULL DEFAULT 'active'",
+        },
+        "dataset_tables": {
+            "lifecycle_status": "VARCHAR(24) NOT NULL DEFAULT 'active'",
+            "deleted_at": "DATETIME NULL",
         },
         "ingestion_runs": {
             "table_id": "VARCHAR(32) NULL",
@@ -1839,6 +1844,7 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
             "resource_key": "VARCHAR(160) NOT NULL DEFAULT ''",
             "member_key": "VARCHAR(160) NOT NULL DEFAULT ''",
             "version_number": "INTEGER NOT NULL DEFAULT 0",
+            "dataset_version_number": "INTEGER NOT NULL DEFAULT 0",
             "is_current": "BOOLEAN NOT NULL DEFAULT FALSE",
             "activated_at": "DATETIME NULL",
             "raw_snapshot_path": "TEXT NULL",
@@ -1848,6 +1854,9 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
             "restored_from_run_id": "VARCHAR(32) NOT NULL DEFAULT ''",
             "restore_mode": "VARCHAR(24) NOT NULL DEFAULT ''",
             "cancel_requested": "BOOLEAN NOT NULL DEFAULT FALSE",
+            "deleted_count": "INTEGER NOT NULL DEFAULT 0",
+            "operation_type": "VARCHAR(32) NOT NULL DEFAULT 'ingest'",
+            "change_reason": "TEXT NULL",
         },
         "dataset_records": {
             "table_id": "VARCHAR(32) NULL",

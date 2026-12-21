@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import io
+import json
 import re
 import threading
 from pathlib import Path
@@ -24,6 +26,7 @@ from .ingestion_service import (
     create_ingestion_run,
     find_duplicate_ingestion_run,
     ingestion_dedupe_fingerprint,
+    ingestion_unit_fingerprint,
     validate_dataset_file_type,
 )
 from .models import (
@@ -89,7 +92,17 @@ def dataset_name_conflict(
 
 
 def targetable_dataset_ids(db: Session) -> set[str]:
-    rows = list(db.execute(select(Dataset.id, Dataset.source_metadata)).all())
+    rows = list(
+        db.execute(
+            select(Dataset.id, Dataset.source_metadata).where(
+                or_(
+                    Dataset.lifecycle_status == "active",
+                    Dataset.lifecycle_status == "",
+                    Dataset.lifecycle_status.is_(None),
+                )
+            )
+        ).all()
+    )
     metadata_by_id = {
         str(dataset_id): metadata if isinstance(metadata, dict) else {}
         for dataset_id, metadata in rows
@@ -151,6 +164,8 @@ def resolve_dataset_reference(
         return {"status": "missing", "candidates": []}
     allowed_ids = targetable_dataset_ids(db) if targetable_only else None
     exact_id = db.get(Dataset, raw)
+    if exact_id is not None and str(exact_id.lifecycle_status or "active") == "deleted":
+        return {"status": "missing", "candidates": []}
     if exact_id is not None:
         if allowed_ids is not None and exact_id.id not in allowed_ids:
             return {
@@ -161,7 +176,14 @@ def resolve_dataset_reference(
         return {"status": "resolved", "match": "id", "dataset": exact_id, "candidates": [exact_id]}
     all_exact = db.scalars(
         select(Dataset)
-        .where(Dataset.name == raw)
+        .where(
+            Dataset.name == raw,
+            or_(
+                Dataset.lifecycle_status == "active",
+                Dataset.lifecycle_status == "",
+                Dataset.lifecycle_status.is_(None),
+            ),
+        )
         .order_by(Dataset.created_at.asc())
     ).all()
     exact = (
@@ -188,6 +210,11 @@ def resolve_dataset_reference(
         for candidate in db.scalars(
             select(Dataset)
             .where(
+                or_(
+                    Dataset.lifecycle_status == "active",
+                    Dataset.lifecycle_status == "",
+                    Dataset.lifecycle_status.is_(None),
+                ),
                 or_(
                     Dataset.name_normalized == normalized,
                     Dataset.name_normalized.is_(None),
@@ -521,11 +548,7 @@ def selected_workbook_sheets(
 ) -> list[dict[str, Any]]:
     sheets = workbook_sheets(filename, content, inspection=inspection)
     if not requested_names:
-        return [
-            sheet
-            for sheet in sheets
-            if str(sheet.get("state") or "visible") == "visible"
-        ]
+        return sheets
     by_name = {
         str(sheet.get("name")): sheet
         for sheet in sheets
@@ -547,6 +570,58 @@ def selected_workbook_sheets(
     ]
 
 
+def excel_sheet_dedupe_fingerprint(
+    content: bytes,
+    *,
+    sheet_name: str,
+    columns: list[str],
+    metadata: dict[str, Any],
+) -> str:
+    """Hash parsed worksheet content without workbook or sheet-name identity."""
+    from openpyxl import load_workbook
+
+    data_start_row = int(metadata.get("data_start_row") or 2)
+    workbook = load_workbook(
+        io.BytesIO(content),
+        read_only=True,
+        data_only=True,
+    )
+    digest = hashlib.sha256()
+    try:
+        worksheet = workbook[sheet_name]
+        for row_number, values in enumerate(
+            worksheet.iter_rows(values_only=True),
+            start=1,
+        ):
+            if row_number < data_start_row:
+                continue
+            if not any(
+                value is not None and str(value).strip()
+                for value in values
+            ):
+                continue
+            digest.update(
+                json.dumps(
+                    list(values),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    default=str,
+                ).encode("utf-8")
+            )
+            digest.update(b"\n")
+    finally:
+        workbook.close()
+    parse_plan = dict(metadata.get("parse_plan") or {})
+    parse_plan.pop("sheet_name", None)
+    return ingestion_unit_fingerprint(
+        {
+            "columns": list(columns),
+            "content_sha256": digest.hexdigest(),
+        },
+        parse_plans=parse_plan,
+    )
+
+
 def prepare_excel_sheet_runs(
     db: Session,
     *,
@@ -564,6 +639,7 @@ def prepare_excel_sheet_runs(
     inspection: dict[str, Any] | None = None,
     sheet_plans: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None,
     replace_source_object: bool = True,
+    reuse_existing_source_tables: bool = False,
 ) -> list[ExcelSheetRun]:
     current_base = db.get(Dataset, base_dataset.id)
     if current_base is None:
@@ -657,6 +733,51 @@ def prepare_excel_sheet_runs(
                 "parse_plan": sheet.get("parse_plan"),
             }
             dataset = base_dataset
+            sheet_fingerprint = excel_sheet_dedupe_fingerprint(
+                content,
+                sheet_name=sheet_name,
+                columns=list(sheet.get("columns") or []),
+                metadata=metadata,
+            )
+            duplicate = find_duplicate_ingestion_run(
+                db,
+                dataset_id=dataset.id,
+                fingerprint=fingerprint,
+                template_code=template_code,
+                dedupe_fingerprint=sheet_fingerprint,
+                source_id=source_id,
+                source_object=source_object or filename,
+            )
+            if duplicate is not None:
+                existing_table = (
+                    db.get(DatasetTable, duplicate.table_id)
+                    if duplicate.table_id
+                    else None
+                )
+                if existing_table is None:
+                    existing_table, _, _ = match_or_create_dataset_table(
+                        db,
+                        dataset=dataset,
+                        inspection=sheet_inspection,
+                        filename=filename,
+                        template_code=template_code,
+                        source_object=source_object or filename,
+                        source_id=source_id,
+                        sheet_name=sheet_name,
+                        ambiguous_policy="first",
+                        reuse_existing_source=reuse_existing_source_tables,
+                    )
+                plans.append(
+                    ExcelSheetRun(
+                        dataset=dataset,
+                        run=duplicate,
+                        duplicate=True,
+                        table=existing_table,
+                        table_action="skip",
+                        table_match_reason="同一数据集、管线和 Sheet 内容完全重复",
+                    )
+                )
+                continue
             table, table_action, table_reason = match_or_create_dataset_table(
                 db,
                 dataset=dataset,
@@ -667,6 +788,7 @@ def prepare_excel_sheet_runs(
                 source_id=source_id,
                 sheet_name=sheet_name,
                 ambiguous_policy="first",
+                reuse_existing_source=reuse_existing_source_tables,
             )
             sheet_metadata = dict(table.source_metadata or {})
             sheet_metadata.update(
@@ -686,33 +808,7 @@ def prepare_excel_sheet_runs(
             )
             table.source_metadata = sheet_metadata
             dataset = lock_dataset_for_write(db, dataset.id) or dataset
-            dedupe_fingerprint = ingestion_dedupe_fingerprint(
-                content,
-                parse_plans=parse_plan.as_dict(),
-                source_identity=source_object or f"{filename} / {sheet_name}",
-            )
-            duplicate = find_duplicate_ingestion_run(
-                db,
-                dataset_id=dataset.id,
-                fingerprint=fingerprint,
-                table_id=table.id,
-                template_code=template_code,
-                dedupe_fingerprint=dedupe_fingerprint,
-                source_id=source_id,
-                source_object=source_object or filename,
-            )
-            if duplicate is not None:
-                plans.append(
-                    ExcelSheetRun(
-                        dataset=dataset,
-                        run=duplicate,
-                        duplicate=True,
-                        table=table,
-                        table_action="skip",
-                        table_match_reason="同一 Sheet、表和处理管线完全重复",
-                    )
-                )
-                continue
+            dedupe_fingerprint = sheet_fingerprint
             context = {
                 **(source_context or {}),
                 "sheet_mode": "table",

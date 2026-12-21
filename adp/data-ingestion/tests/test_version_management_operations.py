@@ -1,0 +1,959 @@
+# Copyright openbkn.ai
+#
+# Licensed under the OpenBKN License. See LICENSE-OPENBKN.txt in the project root.
+
+from __future__ import annotations
+
+import io
+import tempfile
+import unittest
+from datetime import UTC, datetime
+from unittest.mock import patch
+from pathlib import Path
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+from openpyxl import Workbook
+from PIL import Image
+from sqlalchemy import func, select
+
+from app.database import SessionLocal, init_database
+from app.auto_scan import AutoScanScheduler
+from app.dataset_service import create_dataset_record, prepare_excel_sheet_runs
+from app.dataset_table_service import (
+    _backfill_versions_for_table,
+    match_or_create_dataset_table,
+    tables_for_dataset,
+)
+from app.file_inspector import inspect_file
+from app.ingestion_service import (
+    backfill_dataset_versions,
+    create_ingestion_run,
+    find_duplicate_ingestion_run,
+    ingestion_dedupe_fingerprint,
+)
+from app.main import app
+from app.models import (
+    AutoScanJob,
+    DataSource,
+    Dataset,
+    DatasetRecordRevision,
+    DatasetRecordSnapshot,
+    DatasetTable,
+    IngestionBatch,
+    IngestionRun,
+)
+from app.pipeline import run_pipeline
+from app.seed import seed_database
+from app.table_record_service import (
+    current_table_records,
+    load_version_snapshot,
+)
+from app.version_service import (
+    delete_table_records,
+    logical_delete_dataset_table,
+    mark_dataset_deleted,
+    restore_deleted_dataset_table,
+    update_table_records,
+)
+
+
+def _image_bytes(color: tuple[int, int, int]) -> bytes:
+    image = Image.new("RGB", (8, 8), color)
+    output = io.BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def _workbook_bytes(sheet_name: str, rows: list[list[object]]) -> bytes:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = sheet_name
+    for row in rows:
+        sheet.append(row)
+    output = io.BytesIO()
+    workbook.save(output)
+    workbook.close()
+    return output.getvalue()
+
+
+class VersionManagementOperationsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        init_database()
+        db = SessionLocal()
+        try:
+            seed_database(db)
+        finally:
+            db.close()
+
+    def _dataset(self, name: str) -> tuple:
+        db = SessionLocal()
+        dataset = create_dataset_record(
+            db,
+            name=f"{name} {uuid4().hex[:8]}",
+            description="",
+            data_type="mixed",
+        )
+        return db, dataset
+
+    def _ingest(
+        self,
+        db,
+        dataset: Dataset,
+        *,
+        filename: str,
+        content: bytes,
+        template_code: str,
+    ) -> tuple[DatasetTable, IngestionRun]:
+        inspection = inspect_file(filename, content)
+        table, _, _ = match_or_create_dataset_table(
+            db,
+            dataset=dataset,
+            inspection=inspection,
+            filename=filename,
+            template_code=template_code,
+            source_object=filename,
+            ambiguous_policy="first",
+        )
+        run = create_ingestion_run(
+            db,
+            filename=filename,
+            content=content,
+            dataset_id=dataset.id,
+            table_id=table.id,
+            template_code=template_code,
+            source_object=filename,
+            source_context={
+                "kind": "file",
+                "filename": filename,
+                "table_id": table.id,
+            },
+            inspection_override=inspection,
+        )
+        run_pipeline(run.id, "default")
+        db.expire_all()
+        return db.get(DatasetTable, table.id), db.get(IngestionRun, run.id)
+
+    def test_partial_table_edit_creates_versions_and_keeps_history(self) -> None:
+        db, dataset = self._dataset("Version edit")
+        table, first_run = self._ingest(
+            db,
+            dataset,
+            filename="orders.csv",
+            content=b"id,name\n1,alpha\n2,beta\n",
+            template_code="tabular_standard",
+        )
+        current = current_table_records(db, table)
+        target = next(item for item in current if item["payload"]["id"] == "1")
+        result = update_table_records(
+            db,
+            table=table,
+            updates=[
+                {
+                    "stable_record_id": "ignored",
+                    "record_id": target["id"],
+                    "payload": {"name": "alpha-updated"},
+                }
+            ],
+            expected_current_run_id=table.current_run_id,
+            reason="人工修正订单名称",
+            actor="tester",
+            confirm=True,
+        )
+        self.assertFalse(result["no_change"])
+        db.expire_all()
+        refreshed = db.get(DatasetTable, table.id)
+        self.assertEqual(refreshed.current_version_number, 2)
+        self.assertEqual(
+            db.get(Dataset, dataset.id).current_version_number,
+            2,
+        )
+        latest = current_table_records(db, refreshed)
+        self.assertEqual(
+            next(item for item in latest if item["payload"]["id"] == "1")[
+                "payload"
+            ]["name"],
+            "alpha-updated",
+        )
+        original = load_version_snapshot(db, refreshed, first_run.id)
+        self.assertEqual(
+            next(item for item in original if item["payload"]["id"] == "1")[
+                "payload"
+            ]["name"],
+            "alpha",
+        )
+        db.close()
+
+    def test_delete_record_is_versioned_and_permanent_delete_removes_history(
+        self,
+    ) -> None:
+        db, dataset = self._dataset("Version delete")
+        table, _ = self._ingest(
+            db,
+            dataset,
+            filename="orders.csv",
+            content=b"id,name\n1,alpha\n2,beta\n",
+            template_code="tabular_standard",
+            )
+        target = next(
+            item
+            for item in current_table_records(db, table)
+            if item["payload"]["id"] == "1"
+        )
+        result = delete_table_records(
+            db,
+            table=table,
+            identifiers=[target["id"]],
+            expected_current_run_id=table.current_run_id,
+            reason="删除错误记录",
+            actor="tester",
+            confirm=True,
+            permanent=False,
+        )
+        self.assertEqual(result["deleted_count"], 1)
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        self.assertEqual(table.record_count, 1)
+        self.assertEqual(table.current_version_number, 2)
+        target2 = current_table_records(db, table)[0]
+        delete_table_records(
+            db,
+            table=table,
+            identifiers=[target2["id"]],
+            expected_current_run_id=table.current_run_id,
+            reason="彻底删除剩余记录",
+            actor="tester",
+            confirm=True,
+            permanent=True,
+        )
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        self.assertEqual(table.record_count, 0)
+        remaining_snapshots = db.scalar(
+            select(func.count(DatasetRecordSnapshot.id)).where(
+                DatasetRecordSnapshot.table_id == table.id,
+                DatasetRecordSnapshot.fingerprint
+                == target2["fingerprint"],
+            )
+        )
+        self.assertEqual(remaining_snapshots, 0)
+        db.close()
+
+    def test_logical_table_and_dataset_delete_are_restorable(self) -> None:
+        db, dataset = self._dataset("Logical delete")
+        table, _ = self._ingest(
+            db,
+            dataset,
+            filename="orders.csv",
+            content=b"id,name\n1,alpha\n",
+            template_code="tabular_standard",
+        )
+        logical_delete_dataset_table(
+            db,
+            table=table,
+            expected_current_run_id=table.current_run_id,
+            reason="删除表但保留历史",
+            actor="tester",
+            confirm=True,
+        )
+        self.assertEqual(
+            tables_for_dataset(db, dataset.id, create_default=False),
+            [],
+        )
+        deleted = next(
+            item
+            for item in tables_for_dataset(
+                db,
+                dataset.id,
+                create_default=False,
+                include_deleted=True,
+            )
+            if item.id == table.id
+        )
+        restore_deleted_dataset_table(
+            db,
+            table=deleted,
+            reason="恢复误删表",
+            actor="tester",
+            confirm=True,
+        )
+        self.assertEqual(
+            [item.id for item in tables_for_dataset(db, dataset.id)],
+            [table.id],
+        )
+        mark_dataset_deleted(
+            db,
+            dataset=db.get(Dataset, dataset.id),
+            reason="逻辑删除数据集",
+            actor="tester",
+            deleted=True,
+        )
+        self.assertEqual(
+            db.get(Dataset, dataset.id).lifecycle_status,
+            "deleted",
+        )
+        mark_dataset_deleted(
+            db,
+            dataset=db.get(Dataset, dataset.id),
+            reason="恢复数据集",
+            actor="tester",
+            deleted=False,
+        )
+        self.assertEqual(
+            db.get(Dataset, dataset.id).lifecycle_status,
+            "active",
+        )
+        db.close()
+
+    def test_replace_media_record_file_keeps_stable_id_and_old_snapshot(
+        self,
+    ) -> None:
+        db, dataset = self._dataset("Replace media")
+        first_content = _image_bytes((255, 0, 0))
+        table, first_run = self._ingest(
+            db,
+            dataset,
+            filename="red.png",
+            content=first_content,
+            template_code="media_standard",
+        )
+        before = current_table_records(db, table)[0]
+        before_stable = str(
+            next(
+                item["stable_record_id"]
+                for item in __import__(
+                    "app.dataset_table_api",
+                    fromlist=["_page_table_records"],
+                )._page_table_records(
+                    db,
+                    dataset_id=dataset.id,
+                    table=table,
+                    page=1,
+                    page_size=20,
+                    q="",
+                    run_id="",
+                )["items"]
+            )
+        )
+        replacement = _image_bytes((0, 0, 255))
+        with self.assertNoLogs("app.pipeline", level="ERROR"):
+            with (
+                patch("app.auth.AUTH_ENABLED", False),
+                TestClient(app) as client,
+            ):
+                response = client.post(
+                    (
+                        f"/api/datasets/{dataset.id}/tables/{table.id}/records/"
+                        f"{before['id']}/replace-file"
+                    ),
+                    data={
+                        "reason": "替换错传图片",
+                        "expected_current_run_id": table.current_run_id,
+                        "confirm": "true",
+                    },
+                    files={"file": ("blue.png", replacement, "image/png")},
+                    headers={"x-data-ingestion-space": "default"},
+                )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["stable_record_id"], before_stable)
+        db.expire_all()
+        refreshed = db.get(DatasetTable, table.id)
+        current = current_table_records(db, refreshed)
+        self.assertEqual(len(current), 1)
+        self.assertEqual(
+            current[0]["payload"]["fileSha256"],
+            __import__("hashlib").sha256(replacement).hexdigest(),
+        )
+        original = load_version_snapshot(db, refreshed, first_run.id)
+        self.assertEqual(
+            original[0]["payload"]["fileSha256"],
+            __import__("hashlib").sha256(first_content).hexdigest(),
+        )
+        db.close()
+
+    def test_upload_replace_whole_table_keeps_table_and_old_version(self) -> None:
+        db, dataset = self._dataset("Replace whole table")
+        table, first_run = self._ingest(
+            db,
+            dataset,
+            filename="orders.csv",
+            content=b"id,name\n1,alpha\n2,beta\n",
+            template_code="tabular_standard",
+        )
+        replacement = b"id,name\n1,alpha-new\n3,gamma\n"
+        with (
+            patch("app.auth.AUTH_ENABLED", False),
+            TestClient(app) as client,
+        ):
+            response = client.post(
+                f"/api/datasets/{dataset.id}/tables/{table.id}/replace-file",
+                data={
+                    "reason": "整表覆盖",
+                    "expected_current_run_id": table.current_run_id,
+                    "confirm": "true",
+                },
+                files={"file": ("replacement.csv", replacement, "text/csv")},
+                headers={"x-data-ingestion-space": "default"},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["deleted_count"], 2)
+        db.expire_all()
+        refreshed = db.get(DatasetTable, table.id)
+        current = current_table_records(db, refreshed)
+        self.assertEqual(
+            {item["payload"]["id"] for item in current},
+            {"1", "3"},
+        )
+        self.assertEqual(refreshed.current_version_number, 2)
+        self.assertEqual(
+            {
+                item["payload"]["id"]
+                for item in load_version_snapshot(
+                    db,
+                    refreshed,
+                    first_run.id,
+                )
+            },
+            {"1", "2"},
+        )
+        db.close()
+
+    def test_document_chunks_and_structured_pipeline_versions(self) -> None:
+        db, document_dataset = self._dataset("Document chunks")
+        first_document = (
+            "# 第一部分\n\n"
+            + ("A" * 4200)
+            + "\n\n# 第二部分\n\n短正文"
+        ).encode("utf-8")
+        document_table, first_run = self._ingest(
+            db,
+            document_dataset,
+            filename="guide.md",
+            content=first_document,
+            template_code="document_standard",
+        )
+        document_table_id = document_table.id
+        records = current_table_records(db, document_table)
+        self.assertGreaterEqual(len(records), 2)
+        self.assertTrue(all(item["payload"].get("documentId") for item in records))
+        self.assertEqual(
+            [item["payload"].get("chunkIndex") for item in records],
+            list(range(len(records))),
+        )
+        second_document = b"# Another\n\n" + b"B" * 100
+        document_table, second_run = self._ingest(
+            db,
+            document_dataset,
+            filename="other.md",
+            content=second_document,
+            template_code="document_standard",
+        )
+        self.assertEqual(document_table.id, document_table_id)
+        self.assertEqual(document_table.current_version_number, 2)
+        self.assertEqual(
+            db.get(Dataset, document_dataset.id).current_version_number,
+            2,
+        )
+        self.assertNotEqual(first_run.id, second_run.id)
+
+        _, structured_dataset = self._dataset("Structured append")
+        structured_table, first_json = self._ingest(
+            db,
+            structured_dataset,
+            filename="one.json",
+            content=b'[{"id":1,"name":"alpha"}]',
+            template_code="structured_standard",
+        )
+        structured_table, second_json = self._ingest(
+            db,
+            structured_dataset,
+            filename="two.json",
+            content=b'[{"id":2,"name":"beta"}]',
+            template_code="structured_standard",
+        )
+        self.assertEqual(structured_table.current_version_number, 2)
+        self.assertEqual(structured_table.record_count, 2)
+        self.assertEqual(first_json.version_number, 1)
+        self.assertEqual(second_json.version_number, 2)
+        db.close()
+
+    def test_excel_dedupes_same_sheet_content_across_names(self) -> None:
+        db, dataset = self._dataset("Excel cross-name dedupe")
+        first_content = _workbook_bytes(
+            "Sheet A",
+            [["id", "name"], [1, "alpha"], [2, "beta"]],
+        )
+        second_content = _workbook_bytes(
+            "Sheet B",
+            [["id", "name"], [1, "alpha"], [2, "beta"]],
+        )
+        plans = prepare_excel_sheet_runs(
+            db,
+            base_dataset=dataset,
+            filename="orders-a.xlsx",
+            content=first_content,
+            template_code="tabular_standard",
+            source_id=None,
+            space_id="default",
+        )
+        self.assertFalse(plans[0].duplicate)
+        run_pipeline(plans[0].run.id, "default")
+        db.expire_all()
+        repeated = prepare_excel_sheet_runs(
+            db,
+            base_dataset=db.get(Dataset, dataset.id),
+            filename="orders-b.xlsx",
+            content=second_content,
+            template_code="tabular_standard",
+            source_id=None,
+            space_id="default",
+        )
+        self.assertTrue(repeated[0].duplicate)
+        self.assertEqual(repeated[0].table.id, plans[0].table.id)
+        self.assertEqual(
+            db.get(Dataset, dataset.id).current_version_number,
+            1,
+        )
+        db.close()
+
+    def test_document_ocr_media_use_one_table_per_pipeline(self) -> None:
+        db, document_dataset = self._dataset("Unified document")
+        document_one, _, _ = match_or_create_dataset_table(
+            db,
+            dataset=document_dataset,
+            inspection=inspect_file(
+                "a.txt",
+                b"first document",
+            ),
+            filename="a.txt",
+            template_code="document_standard",
+            source_object="a.txt",
+        )
+        document_two, _, _ = match_or_create_dataset_table(
+            db,
+            dataset=document_dataset,
+            inspection=inspect_file(
+                "b.md",
+                b"# second document\n\ncontent",
+            ),
+            filename="b.md",
+            template_code="document_standard",
+            source_object="b.md",
+        )
+        self.assertEqual(document_one.id, document_two.id)
+
+        db2, ocr_dataset = self._dataset("Unified OCR")
+        image_inspection = {
+            "file_type": "image",
+            "columns": [],
+            "rows": [],
+            "metadata": {},
+        }
+        pdf_inspection = {
+            "file_type": "pdf",
+            "columns": [],
+            "rows": [],
+            "metadata": {},
+        }
+        ocr_one, _, _ = match_or_create_dataset_table(
+            db2,
+            dataset=ocr_dataset,
+            inspection=image_inspection,
+            filename="scan.png",
+            template_code="ocr_standard",
+            source_object="scan.png",
+        )
+        ocr_two, _, _ = match_or_create_dataset_table(
+            db2,
+            dataset=ocr_dataset,
+            inspection=pdf_inspection,
+            filename="scan.pdf",
+            template_code="ocr_standard",
+            source_object="scan.pdf",
+        )
+        self.assertEqual(ocr_one.id, ocr_two.id)
+
+        db3, media_dataset = self._dataset("Unified media")
+        media_one, _, _ = match_or_create_dataset_table(
+            db3,
+            dataset=media_dataset,
+            inspection={**image_inspection, "media_type": "image/png"},
+            filename="a.png",
+            template_code="media_standard",
+            source_object="a.png",
+        )
+        media_two, _, _ = match_or_create_dataset_table(
+            db3,
+            dataset=media_dataset,
+            inspection={
+                "file_type": "video",
+                "columns": [],
+                "rows": [],
+                "metadata": {},
+                "media_type": "video/mp4",
+            },
+            filename="b.mp4",
+            template_code="media_standard",
+            source_object="b.mp4",
+        )
+        self.assertEqual(media_one.id, media_two.id)
+        db.close()
+        db2.close()
+        db3.close()
+
+    def test_auto_scan_does_not_silently_overwrite_manual_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_path = root / "orders.csv"
+            source_path.write_text(
+                "id,name\n1,alpha\n",
+                encoding="utf-8",
+            )
+            db, dataset = self._dataset("Auto scan manual conflict")
+            source = DataSource(
+                name=f"Local source {uuid4().hex[:8]}",
+                source_type="local_dir",
+                config={"path": str(root)},
+            )
+            db.add(source)
+            db.flush()
+            job = AutoScanJob(
+                name=f"Local job {uuid4().hex[:8]}",
+                source_id=source.id,
+                dataset_id=dataset.id,
+                template_code="auto",
+                scan_type="local",
+                path=str(root),
+                file_pattern="*",
+                enabled=True,
+            )
+            db.add(job)
+            db.commit()
+            scheduler = AutoScanScheduler()
+            with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]):
+                scheduler._scan_local(db, job, source, "default")
+            db.expire_all()
+            table = tables_for_dataset(db, dataset.id)[0]
+            current = current_table_records(db, table)[0]
+            update_table_records(
+                db,
+                table=table,
+                updates=[
+                    {
+                        "record_id": current["id"],
+                        "payload": {"name": "manual-value"},
+                    }
+                ],
+                expected_current_run_id=table.current_run_id,
+                reason="人工修正",
+                actor="tester",
+                confirm=True,
+            )
+            db.expire_all()
+            table = db.get(DatasetTable, table.id)
+            manual_run = db.get(IngestionRun, table.current_run_id)
+            self.assertIsNotNone(manual_run)
+            self.assertEqual(manual_run.operation_type, "edit")
+            scan_source_object = (
+                manual_run.source_object or str(source_path)
+            )
+            with self.assertRaisesRegex(ValueError, "人工修改"):
+                scheduler._ingest(
+                    db,
+                    job,
+                    filename="orders.csv",
+                    content=b"id,name\n1,source-value\n",
+                    space_id="default",
+                    dataset_id=dataset.id,
+                    template_code="tabular_standard",
+                    source_object=scan_source_object,
+                    source_context={"kind": "file"},
+                    replace_source_object=True,
+                    dedupe_existing_file=False,
+                )
+            db.expire_all()
+            table = db.get(DatasetTable, table.id)
+            self.assertEqual(
+                current_table_records(db, table)[0]["payload"]["name"],
+                "manual-value",
+            )
+            db.close()
+
+    def test_dataset_and_table_delete_restore_api_flow(self) -> None:
+        db, dataset = self._dataset("Delete restore API")
+        table, _ = self._ingest(
+            db,
+            dataset,
+            filename="orders.csv",
+            content=b"id,name\n1,alpha\n",
+            template_code="tabular_standard",
+        )
+        headers = {"x-data-ingestion-space": "default"}
+        with (
+            patch("app.auth.AUTH_ENABLED", False),
+            TestClient(app) as client,
+        ):
+            dataset_versions = client.get(
+                f"/api/datasets/{dataset.id}/versions",
+                headers=headers,
+            )
+            self.assertEqual(
+                dataset_versions.status_code,
+                200,
+                dataset_versions.text,
+            )
+            rejected_permanent_delete = client.delete(
+                f"/api/datasets/{dataset.id}/tables/{table.id}",
+                headers=headers,
+                params={
+                    "reason": "未确认的彻底删除",
+                    "confirm": "false",
+                    "permanent": "true",
+                },
+            )
+            self.assertEqual(
+                rejected_permanent_delete.status_code,
+                400,
+                rejected_permanent_delete.text,
+            )
+            db.expire_all()
+            self.assertIsNotNone(db.get(DatasetTable, table.id))
+            delete_table = client.delete(
+                f"/api/datasets/{dataset.id}/tables/{table.id}",
+                headers=headers,
+                params={
+                    "reason": "删除当前表",
+                    "confirm": "true",
+                    "permanent": "false",
+                },
+            )
+            self.assertEqual(delete_table.status_code, 204, delete_table.text)
+            restore_table = client.post(
+                f"/api/datasets/{dataset.id}/tables/{table.id}/restore",
+                headers=headers,
+                json={"reason": "恢复当前表", "confirm": True},
+            )
+            self.assertEqual(restore_table.status_code, 200, restore_table.text)
+            delete_dataset = client.delete(
+                f"/api/datasets/{dataset.id}",
+                headers=headers,
+                params={
+                    "reason": "删除数据集",
+                    "confirm": "true",
+                    "permanent": "false",
+                },
+            )
+            self.assertEqual(
+                delete_dataset.status_code,
+                204,
+                delete_dataset.text,
+            )
+            db.expire_all()
+            self.assertEqual(
+                db.get(Dataset, dataset.id).lifecycle_status,
+                "deleted",
+            )
+            restore_dataset = client.post(
+                f"/api/datasets/{dataset.id}/restore",
+                headers=headers,
+                json={"reason": "恢复数据集", "confirm": True},
+            )
+            self.assertEqual(
+                restore_dataset.status_code,
+                200,
+                restore_dataset.text,
+            )
+        db.expire_all()
+        self.assertEqual(
+            db.get(Dataset, dataset.id).lifecycle_status,
+            "active",
+        )
+        db.close()
+
+    def test_backfill_does_not_promote_noop_runs_to_versions(self) -> None:
+        db, dataset = self._dataset("Noop backfill")
+        table, first_run = self._ingest(
+            db,
+            dataset,
+            filename="orders.csv",
+            content=b"id,name\n1,alpha\n",
+            template_code="tabular_standard",
+        )
+        noop = create_ingestion_run(
+            db,
+            filename="orders-copy.csv",
+            content=b"id,name\n1,alpha\n",
+            dataset_id=dataset.id,
+            table_id=table.id,
+            template_code="tabular_standard",
+            source_object="orders-copy.csv",
+            source_context={"kind": "file"},
+        )
+        run_pipeline(noop.id, "default")
+        db.expire_all()
+        noop = db.get(IngestionRun, noop.id)
+        self.assertEqual(noop.status, "success")
+        self.assertEqual(noop.version_number, 0)
+        _backfill_versions_for_table(db, db.get(DatasetTable, table.id))
+        backfill_dataset_versions(db)
+        db.expire_all()
+        self.assertEqual(db.get(IngestionRun, noop.id).version_number, 0)
+        self.assertEqual(
+            db.get(DatasetTable, table.id).current_version_number,
+            1,
+        )
+        self.assertEqual(
+            db.get(Dataset, dataset.id).current_version_number,
+            1,
+        )
+        self.assertEqual(
+            db.get(IngestionRun, first_run.id).version_number,
+            1,
+        )
+        db.close()
+
+    def test_logically_deleted_table_does_not_block_reupload_dedupe(self) -> None:
+        db, dataset = self._dataset("Reupload after delete")
+        content = b"id,name\n1,alpha\n"
+        table, _ = self._ingest(
+            db,
+            dataset,
+            filename="orders.csv",
+            content=content,
+            template_code="tabular_standard",
+        )
+        logical_delete_dataset_table(
+            db,
+            table=table,
+            expected_current_run_id=table.current_run_id,
+            reason="删除表",
+            actor="tester",
+            confirm=True,
+        )
+        duplicate = find_duplicate_ingestion_run(
+            db,
+            dataset_id=dataset.id,
+            fingerprint=__import__("hashlib").sha256(content).hexdigest(),
+            template_code="tabular_standard",
+            dedupe_fingerprint=ingestion_dedupe_fingerprint(content),
+        )
+        self.assertIsNone(duplicate)
+        db.close()
+
+    def test_backfill_preserves_existing_versions_when_timestamps_tie(self) -> None:
+        db, dataset = self._dataset("Backfill stable versions")
+        table, _ = self._ingest(
+            db,
+            dataset,
+            filename="orders.csv",
+            content=b"id,name\n1,alpha\n2,beta\n",
+            template_code="tabular_standard",
+        )
+        fixed = datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC)
+        with patch("app.version_service.utc_now", return_value=fixed):
+            for value in ("alpha-2", "alpha-3"):
+                table = db.get(DatasetTable, table.id)
+                target = next(
+                    item
+                    for item in current_table_records(db, table)
+                    if item["payload"]["id"] == "1"
+                )
+                update_table_records(
+                    db,
+                    table=table,
+                    updates=[
+                        {
+                            "record_id": target["id"],
+                            "payload": {"name": value},
+                        }
+                    ],
+                    expected_current_run_id=table.current_run_id,
+                    reason=f"修正为 {value}",
+                    actor="tester",
+                    confirm=True,
+                )
+                db.expire_all()
+        marker_batch = IngestionBatch(
+            dataset_id=dataset.id,
+            original_name="dataset-marker",
+            file_sha256="dataset-marker",
+            status="success",
+        )
+        db.add(marker_batch)
+        db.flush()
+        marker = IngestionRun(
+            dataset_id=dataset.id,
+            table_id=None,
+            batch_id=marker_batch.id,
+            template_code="dataset",
+            status="success",
+            original_name="dataset-marker",
+            fingerprint="dataset-marker",
+            inserted_count=1,
+            dataset_version_number=4,
+            operation_type="dataset_marker",
+            finished_at=fixed,
+            created_at=fixed,
+        )
+        db.add(marker)
+        db.commit()
+        db.expire_all()
+        expected = {
+            "alpha-2": (2, 2),
+            "alpha-3": (3, 3),
+        }
+        before = {
+            item["payload"].get("name"): (
+                db.get(IngestionRun, item["run_id"]).version_number,
+                db.get(IngestionRun, item["run_id"]).dataset_version_number,
+            )
+            for item in current_table_records(
+                db,
+                db.get(DatasetTable, table.id),
+            )
+        }
+        self.assertEqual(before["alpha-3"], expected["alpha-3"])
+        _backfill_versions_for_table(
+            db,
+            db.get(DatasetTable, table.id),
+        )
+        backfill_dataset_versions(db)
+        db.expire_all()
+        self.assertEqual(
+            db.get(Dataset, dataset.id).current_version_number,
+            4,
+        )
+        self.assertEqual(
+            db.get(Dataset, dataset.id).current_run_id,
+            marker.id,
+        )
+        self.assertEqual(
+            db.get(DatasetTable, table.id).current_version_number,
+            3,
+        )
+        versions = sorted(
+            (
+                run.version_number,
+                run.dataset_version_number,
+                run.operation_type,
+            )
+            for run in db.scalars(
+                select(IngestionRun).where(
+                    IngestionRun.table_id == table.id
+                )
+            )
+        )
+        self.assertEqual(
+            versions,
+            [
+                (1, 1, "ingest"),
+                (2, 2, "edit"),
+                (3, 3, "edit"),
+            ],
+        )
+        db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

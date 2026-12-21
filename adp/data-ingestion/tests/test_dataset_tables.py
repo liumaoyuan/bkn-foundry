@@ -186,7 +186,14 @@ class DatasetTableModelMigrationTest(unittest.TestCase):
                 }
             )
             request.state.data_space_id = "default"
-            response = delete_dataset(dataset_id, request, db)
+            response = delete_dataset(
+                dataset_id,
+                request,
+                permanent=True,
+                reason="测试彻底删除",
+                confirm=True,
+                db=db,
+            )
             self.assertEqual(response.status_code, 204)
             db.expire_all()
             self.assertIsNone(db.get(Dataset, dataset_id))

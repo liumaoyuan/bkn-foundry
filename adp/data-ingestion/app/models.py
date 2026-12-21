@@ -107,6 +107,7 @@ class Dataset(Base):
     partition_mode: Mapped[str] = mapped_column(String(24), default="")
     record_count: Mapped[int] = mapped_column(Integer, default=0)
     current_run_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    current_version_number: Mapped[int] = mapped_column(Integer, default=0)
     lifecycle_status: Mapped[str] = mapped_column(
         String(24),
         default="active",
@@ -190,6 +191,12 @@ class DatasetTable(Base):
     current_run_id: Mapped[str] = mapped_column(String(32), default="", index=True)
     current_version_number: Mapped[int] = mapped_column(Integer, default=0)
     table_revision: Mapped[int] = mapped_column(Integer, default=0)
+    lifecycle_status: Mapped[str] = mapped_column(
+        String(24),
+        default="active",
+        index=True,
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     source_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     quality_status: Mapped[str] = mapped_column(String(24), default="not_checked")
     publication_status: Mapped[str] = mapped_column(
@@ -534,6 +541,7 @@ class IngestionRun(Base):
     resource_key: Mapped[str] = mapped_column(String(160), default="", index=True)
     member_key: Mapped[str] = mapped_column(String(160), default="", index=True)
     version_number: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    dataset_version_number: Mapped[int] = mapped_column(Integer, default=0, index=True)
     is_current: Mapped[bool] = mapped_column(default=False, index=True)
     activated_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     source_path: Mapped[str] = mapped_column(Text, default="")
@@ -542,7 +550,10 @@ class IngestionRun(Base):
     inserted_count: Mapped[int] = mapped_column(Integer, default=0)
     updated_count: Mapped[int] = mapped_column(Integer, default=0)
     duplicate_count: Mapped[int] = mapped_column(Integer, default=0)
+    deleted_count: Mapped[int] = mapped_column(Integer, default=0)
     error_count: Mapped[int] = mapped_column(Integer, default=0)
+    operation_type: Mapped[str] = mapped_column(String(32), default="ingest", index=True)
+    change_reason: Mapped[str] = mapped_column(Text, default="")
     extraction_status: Mapped[str] = mapped_column(String(24), default="")
     quality_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     incremental_cursor_before: Mapped[str] = mapped_column(String(255), default="")

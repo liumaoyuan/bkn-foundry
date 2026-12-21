@@ -613,7 +613,7 @@ def load_version_snapshot(
 
 
 def _record_identity(record: dict[str, Any]) -> str:
-    return str(record.get("record_key") or "") or "fp:" + str(
+    return str(record.get("record_key") or "") or str(
         record.get("fingerprint") or ""
     )
 
@@ -963,26 +963,26 @@ def delete_stale_source_records(
     source_object: str,
     keep_fingerprints: set[str],
 ) -> list[dict[str, Any]]:
-    """Remove rows no longer present in a full source snapshot."""
+    """Remove rows no longer present in a source or whole-table snapshot."""
     deleted: list[dict[str, Any]] = []
-    if not source_object:
-        return deleted
     if table_uses_physical_storage(db, table):
         quoted = _quote_table(table.physical_table, db.connection())
-        conditions = [
-            "source_object = :source_object",
-        ]
-        params: dict[str, Any] = {"source_object": source_object}
-        if source_id:
+        conditions: list[str] = []
+        params: dict[str, Any] = {}
+        if source_object:
+            conditions.append("source_object = :source_object")
+            params["source_object"] = source_object
+        if source_id and source_object:
             conditions.append("source_id = :source_id")
             params["source_id"] = source_id
+        where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         with nullcontext(db.connection()) as connection:
             rows = connection.execute(
                 text(
                     f"SELECT id, run_id, fingerprint, record_key, data_type, "
                     f"payload, source_id, source_object, source_locator, "
                     f"raw_locator, asset_path FROM {quoted} "
-                    f"WHERE {' AND '.join(conditions)}"
+                    f"{where_sql}"
                 ),
                 params,
             ).mappings()
@@ -1026,9 +1026,12 @@ def delete_stale_source_records(
                 dataset_id=table.dataset_id,
                 table=table,
             ),
-            DatasetRecord.source_object == source_object,
         )
-        if source_id:
+        if source_object:
+            query = query.where(
+                DatasetRecord.source_object == source_object
+            )
+        if source_id and source_object:
             query = query.where(DatasetRecord.source_id == source_id)
         records = list(db.scalars(query).all())
         stale_records = [

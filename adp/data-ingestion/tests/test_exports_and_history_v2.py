@@ -281,7 +281,7 @@ class DatasetExportV2Test(unittest.TestCase):
                             workbook.close()
 
     def test_table_match_preview_resolves_existing_and_new_tables(self) -> None:
-        reuse = preview_dataset_table_match_endpoint(
+        create = preview_dataset_table_match_endpoint(
             self.dataset.id,
             DatasetTableMatchPreviewRequest(
                 filename="orders.csv",
@@ -295,8 +295,26 @@ class DatasetExportV2Test(unittest.TestCase):
             ),
             self.db,
         )
-        self.assertEqual(reuse["table_action"], "reuse")
-        self.assertEqual(reuse["table_id"], self.table.id)
+        self.assertEqual(create["table_action"], "create")
+        self.assertEqual(create["table_id"], "")
+        self.assertEqual(create["display_name"], "orders")
+        explicit = preview_dataset_table_match_endpoint(
+            self.dataset.id,
+            DatasetTableMatchPreviewRequest(
+                filename="ignored.csv",
+                template_code="tabular_standard",
+                explicit_table_id=self.table.id,
+                inspection={
+                    "file_type": "csv",
+                    "columns": ["order_id", "amount"],
+                    "rows": [{"order_id": 2, "amount": 3.5}],
+                    "metadata": {},
+                },
+            ),
+            self.db,
+        )
+        self.assertEqual(explicit["table_action"], "reuse")
+        self.assertEqual(explicit["table_id"], self.table.id)
         create = preview_dataset_table_match_endpoint(
             self.dataset.id,
             DatasetTableMatchPreviewRequest(

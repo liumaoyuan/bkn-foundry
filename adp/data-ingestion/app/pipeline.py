@@ -268,6 +268,12 @@ def _prepare_cleaning_rules(
                 table
                 for table in tables
                 if table.id != table_id
+                and (
+                    target_table is None
+                    or not target_table.schema_signature
+                    or table.schema_signature
+                    != target_table.schema_signature
+                )
                 and any(
                     name.rstrip("s") == stem
                     for name in table_names.get(table.id, set())
@@ -410,6 +416,12 @@ def _prepare_cleaning_rules(
                     table
                     for table in tables
                     if table.id != table_id
+                    and (
+                        target_table is None
+                        or not target_table.schema_signature
+                        or table.schema_signature
+                        != target_table.schema_signature
+                    )
                     and any(
                         name.rstrip("s") == stem
                         for name in table_names.get(table.id, set())
@@ -452,11 +464,13 @@ def payload_fingerprint(
     *,
     source_object: str = "",
 ) -> str:
+    # Record dedupe is content based. File names and source objects must not
+    # change the identity of the same normalized record.
+    del source_object
     canonical = json.dumps(
         {
             "data_type": data_type,
             "payload": payload,
-            "source_object": source_object,
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -492,6 +506,209 @@ def build_document_payload(
         "text_truncated": len(recognized_text) > MAX_DOCUMENT_TEXT_CHARS,
         "text_preview": recognized_text[:4000],
         "artifact_path": artifact_path,
+    }
+
+
+def _document_chunks(
+    text: str,
+    *,
+    max_chars: int = 4000,
+) -> list[dict[str, Any]]:
+    """Split extracted text into ordered, bounded document chunks."""
+    normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not normalized.strip():
+        return [
+            {
+                "chunk_type": "empty",
+                "content": "",
+                "page_number": None,
+                "section_title": "",
+                "section_path": "",
+            }
+        ]
+    pages: list[tuple[int | None, str]] = []
+    page_pattern = re.compile(r"^---\s*page\s+(\d+)\s*---\s*$", re.IGNORECASE)
+    current_page: int | None = None
+    buffer: list[str] = []
+    for line in normalized.splitlines():
+        match = page_pattern.match(line.strip())
+        if match:
+            if buffer:
+                pages.append((current_page, "\n".join(buffer)))
+                buffer = []
+            current_page = int(match.group(1))
+            continue
+        buffer.append(line)
+    if buffer:
+        pages.append((current_page, "\n".join(buffer)))
+    if not pages:
+        pages = [(None, normalized)]
+
+    chunks: list[dict[str, Any]] = []
+    section_stack: list[tuple[int, str]] = []
+    for page_number, page_text in pages:
+        current: list[str] = []
+        current_title = ""
+        current_type = "text"
+
+        def flush() -> None:
+            nonlocal current, current_title, current_type
+            content = "\n".join(current).strip()
+            if not content:
+                current = []
+                return
+            chunks.append(
+                {
+                    "chunk_type": current_type,
+                    "content": content,
+                    "page_number": page_number,
+                    "section_title": current_title,
+                    "section_path": " / ".join(item[1] for item in section_stack),
+                }
+            )
+            current = []
+
+        for paragraph in re.split(r"\n\s*\n", page_text):
+            paragraph = paragraph.strip()
+            if not paragraph:
+                continue
+            heading = re.match(r"^(#{1,6})\s+(.+?)\s*$", paragraph)
+            if heading:
+                flush()
+                level = len(heading.group(1))
+                title = heading.group(2).strip()
+                while section_stack and section_stack[-1][0] >= level:
+                    section_stack.pop()
+                section_stack.append((level, title))
+                current_title = title
+                current_type = "heading"
+                current.append(paragraph)
+                flush()
+                continue
+            is_table = "\n" in paragraph and (
+                "|" in paragraph
+                and re.search(r"^\s*\|?\s*:?-{3,}", paragraph, re.MULTILINE)
+            )
+            chunk_type = "table" if is_table else "text"
+            if current and (
+                len("\n\n".join([*current, paragraph])) > max_chars
+                or chunk_type != current_type
+            ):
+                flush()
+            current_type = chunk_type
+            current_title = section_stack[-1][1] if section_stack else current_title
+            if len(paragraph) > max_chars:
+                remainder = paragraph
+                while remainder:
+                    if current:
+                        flush()
+                    current = [remainder[:max_chars]]
+                    remainder = remainder[max_chars:]
+                    flush()
+                continue
+            current.append(paragraph)
+        flush()
+    return chunks or [
+        {
+            "chunk_type": "text",
+            "content": normalized[:max_chars],
+            "page_number": None,
+            "section_title": "",
+            "section_path": "",
+        }
+    ]
+
+
+def build_document_payloads(
+    *,
+    filename: str,
+    file_type: str,
+    media_type: str,
+    size: int,
+    metadata: dict[str, Any],
+    recognized_text: str,
+    artifact_path: str,
+    sha256: str = "",
+    document_id: str = "",
+) -> list[dict[str, Any]]:
+    chunks = _document_chunks(recognized_text)
+    resolved_document_id = document_id or sha256 or hashlib.sha256(
+        f"{filename}\0{file_type}".encode("utf-8")
+    ).hexdigest()
+    payloads: list[dict[str, Any]] = []
+    for index, chunk in enumerate(chunks):
+        legacy = build_document_payload(
+            filename=filename,
+            file_type=file_type,
+            media_type=media_type,
+            size=size,
+            metadata=metadata,
+            recognized_text=str(chunk.get("content") or ""),
+            artifact_path=artifact_path,
+            sha256=sha256,
+        )
+        payloads.append(
+            {
+                **legacy,
+                "record_type": "document_chunk",
+                "documentId": resolved_document_id,
+                "sourceFile": filename,
+                "fileSha256": sha256,
+                "chunkIndex": index,
+                "pageNumber": chunk.get("page_number"),
+                "sectionTitle": str(chunk.get("section_title") or ""),
+                "sectionPath": str(chunk.get("section_path") or ""),
+                "chunkType": str(chunk.get("chunk_type") or "text"),
+                "content": str(chunk.get("content") or ""),
+                "context": {
+                    "chunkIndex": index,
+                    "chunkCount": len(chunks),
+                    "previousChunk": index - 1 if index > 0 else None,
+                    "nextChunk": index + 1 if index + 1 < len(chunks) else None,
+                },
+                "metadata": metadata,
+            }
+        )
+    return payloads
+
+
+def build_media_payload(
+    *,
+    filename: str,
+    file_type: str,
+    media_type: str,
+    size: int,
+    metadata: dict[str, Any],
+    artifact_path: str,
+    sha256: str,
+    thumbnail_path: str,
+    preview_path: str,
+    source_uri: str,
+    media_id: str = "",
+) -> dict[str, Any]:
+    legacy = build_document_payload(
+        filename=filename,
+        file_type=file_type,
+        media_type=media_type,
+        size=size,
+        metadata=metadata,
+        recognized_text="",
+        artifact_path=artifact_path,
+        sha256=sha256,
+    )
+    return {
+        **legacy,
+        "record_type": "media",
+        "mediaId": media_id or sha256,
+        "sourceFile": filename,
+        "fileSha256": sha256,
+        "fileType": file_type,
+        "mediaType": media_type,
+        "size": size,
+        "metadata": metadata,
+        "thumbnailPath": thumbnail_path,
+        "previewPath": preview_path,
+        "sourceUri": source_uri,
     }
 
 
@@ -1507,10 +1724,44 @@ def _run_ocr_pipeline(
     }
     db.commit()
 
+    replacement_context = (
+        run.source_context
+        if isinstance(run.source_context, dict)
+        else {}
+    )
+    document_id = str(
+        replacement_context.get("replace_document_id")
+        or run.fingerprint
+    )
     for page in pages:
         page["source_uri"] = run.source_path
         page["run_id"] = run.id
         page["table_id"] = target_table.id
+        page.update(
+            {
+                "documentId": document_id,
+                "sourceFile": run.original_name,
+                "fileSha256": run.fingerprint,
+                "pageIndex": max(0, int(page.get("page_number") or 1) - 1),
+                "text": str(
+                    page.get("recognized_text")
+                    or page.get("text_preview")
+                    or ""
+                ),
+                "confidence": page.get("ocr_confidence"),
+                "warnings": list(
+                    page.get("ocr_warnings")
+                    or page.get("warnings")
+                    or []
+                ),
+                "metadata": {
+                    "media_type": page.get("media_type") or "",
+                    "page_count": page.get("page_count") or 0,
+                    "width": page.get("width") or 0,
+                    "height": page.get("height") or 0,
+                },
+            }
+        )
     payloads = [
         {
             "data_type": "ocr_page",
@@ -1523,11 +1774,16 @@ def _run_ocr_pipeline(
                 },
                 source_object=run.fingerprint,
             ),
+            "record_key": (
+                f"{document_id}:{max(0, int(page.get('page_number') or 1) - 1)}"
+                if replacement_context.get("replace_document_id")
+                else ""
+            ),
             "payload": page,
         }
         for page in pages
     ]
-    inserted, updated, duplicates, outcomes, _ = _persist_table_payloads(
+    inserted, updated, duplicates, outcomes, snapshot_fingerprints = _persist_table_payloads(
         db,
         run=run,
         dataset=db.get(Dataset, run.dataset_id),
@@ -1538,6 +1794,56 @@ def _run_ocr_pipeline(
         upsert_keys=[],
         space_id=space_id,
     )
+    deleted_count = 0
+    if (
+        source_context.get("replace_source_object")
+        or source_context.get("replace_table_current")
+    ):
+        deleted_records = delete_stale_source_records(
+            db,
+            table=target_table,
+            source_id=(
+                run.source_id
+                if source_context.get("replace_source_object")
+                else None
+            ),
+            source_object=(
+                run.source_object or run.original_name
+                if source_context.get("replace_source_object")
+                else ""
+            ),
+            keep_fingerprints=set(snapshot_fingerprints or set()),
+        )
+        deleted_count = len(deleted_records)
+        for record in deleted_records:
+            outcomes.append(
+                {
+                    "fingerprint": record.get("fingerprint", ""),
+                    "record_key": record.get("record_key", ""),
+                    "record_id": record.get("id", ""),
+                    "dedupe_result": "deleted",
+                    "change_type": "deleted",
+                    "before": record,
+                    "after": {},
+                }
+            )
+            db.add(
+                DatasetRecordRevision(
+                    dataset_id=target_table.dataset_id,
+                    table_id=target_table.id,
+                    record_id=str(record.get("id") or ""),
+                    run_id=run.id,
+                    revision_number=target_table.table_revision + 1,
+                    change_type="deleted",
+                    before_fingerprint=str(record.get("fingerprint") or ""),
+                    after_fingerprint="",
+                    before_payload=record.get("payload") or {},
+                    after_payload={},
+                    before_source_locator=record.get("source_locator") or {},
+                    after_source_locator={},
+                )
+            )
+    run.deleted_count = deleted_count
     _finalize_versioned_run(
         db,
         run=run,
@@ -1548,7 +1854,7 @@ def _run_ocr_pipeline(
         duplicates=duplicates,
         outcomes=outcomes,
         stages=stages,
-        content_changed=bool(inserted or updated),
+        content_changed=bool(inserted or updated or deleted_count),
     )
     observe_throughput("ingestion_files", 1)
     observe_throughput("ingestion_rows", inserted)
@@ -1663,6 +1969,11 @@ def _run_report_graph_pipeline(
     run.error_count = 0
     run.status = "success"
     run.finished_at = utc_now()
+    from .report_graph.models import ReportVersion
+
+    report_version = db.get(ReportVersion, result.run.report_version_id)
+    if report_version is not None:
+        run.version_number = int(report_version.version_number or 0)
     dataset = db.get(Dataset, run.dataset_id)
     if dataset is not None:
         dataset.record_count += run.inserted_count
@@ -2252,12 +2563,54 @@ def _run_pipeline(
         updated = 0
         duplicates = 0
         fingerprint_scope = str((run.source_context or {}).get("dedupe_scope") or "")
-        document_payload = bool(
-            not normalized_rows
-            and (normalized_text or file_type in {"image", "video", "pdf", "document"})
+        replacement_context = (
+            run.source_context
+            if isinstance(run.source_context, dict)
+            else {}
         )
+        document_payloads: list[dict[str, Any]] = []
+        media_payload_items: list[dict[str, Any]] = []
+        if not normalized_rows and file_type in {"document", "pdf", "txt"}:
+            document_payloads = build_document_payloads(
+                filename=run.original_name,
+                file_type=file_type,
+                media_type=run.media_type,
+                size=run.file_size,
+                metadata=metadata,
+                recognized_text=normalized_text,
+                artifact_path=artifact_path,
+                sha256=run.fingerprint,
+                document_id=str(
+                    replacement_context.get("replace_document_id") or ""
+                ),
+            )
+        elif not normalized_rows and file_type in {"image", "video"}:
+            media_payload_items = [
+                build_media_payload(
+                    filename=run.original_name,
+                    file_type=file_type,
+                    media_type=run.media_type,
+                    size=run.file_size,
+                    metadata=metadata,
+                    artifact_path=artifact_path,
+                    sha256=run.fingerprint,
+                    thumbnail_path=str(
+                        derivative_paths.get("thumbnail_path") or ""
+                    ),
+                    preview_path=str(
+                        derivative_paths.get("preview_path") or ""
+                    ),
+                    source_uri=run.source_path,
+                    media_id=str(
+                        replacement_context.get("replace_media_id") or ""
+                    ),
+                )
+            ]
+        document_payload = bool(document_payloads or media_payload_items)
         total_payload_count = (
-            len(normalized_rows) if normalized_rows else (1 if document_payload else 0)
+            len(normalized_rows)
+            if normalized_rows
+            else len(document_payloads) + len(media_payload_items)
         )
 
         def iter_payload_batches():
@@ -2291,30 +2644,56 @@ def _run_pipeline(
                         ],
                     )
                 return
-            if document_payload:
+            if document_payloads:
                 yield (
                     0,
                     [
                         {
-                            "data_type": "document" if normalized_text else file_type,
+                            "data_type": "document",
                             "fingerprint": payload_fingerprint(
-                                "document" if normalized_text else file_type,
-                                {"sha256": run.fingerprint},
+                                "document",
+                                payload,
                                 source_object=fingerprint_scope,
                             ),
-                            "payload": build_document_payload(
-                                filename=run.original_name,
-                                file_type=file_type,
-                                media_type=run.media_type,
-                                size=run.file_size,
-                                metadata=metadata,
-                                recognized_text=normalized_text,
-                                artifact_path=artifact_path,
-                                sha256=run.fingerprint,
+                            "record_key": (
+                                f"{payload.get('documentId')}:"
+                                f"{payload.get('chunkIndex')}"
+                                if replacement_context.get("replace_document_id")
+                                else ""
                             ),
+                            "payload": payload,
                         }
+                        for payload in document_payloads
                     ],
                 )
+                return
+            if media_payload_items:
+                yield (
+                    0,
+                    [
+                        {
+                            "data_type": file_type,
+                            "fingerprint": payload_fingerprint(
+                                file_type,
+                                payload,
+                                source_object=fingerprint_scope,
+                            ),
+                            "record_key": (
+                                str(
+                                    replacement_context.get(
+                                        "replace_fingerprint"
+                                    )
+                                    or ""
+                                )
+                                if replacement_context.get("replace_record_id")
+                                else ""
+                            ),
+                            "payload": payload,
+                        }
+                        for payload in media_payload_items
+                    ],
+                )
+                return
 
         snapshot_fingerprints = set()
         dedupe_stage = stages.get("dedupe")
@@ -2365,6 +2744,21 @@ def _run_pipeline(
             if dataset is not None
             else []
         )
+        source_kind = str(source_context.get("kind") or "")
+        snapshot_sync = (
+            str(source_context.get("source_kind") or "") == "auto_scan"
+            or bool(source_context.get("replace_source_object"))
+            or bool(source_context.get("replace_table_current"))
+        )
+        ordinary_only_new = (
+            source_kind in {"file", "agent_batch"}
+            and not snapshot_sync
+        )
+        if ordinary_only_new:
+            # Manual file upload and Agent batch ingestion only append new,
+            # content-deduplicated records. Updates happen in version
+            # management or snapshot-based source synchronization.
+            upsert_keys = []
         outcomes: list[dict[str, Any]] = []
         physical_storage = bool(
             target_table is not None
@@ -2676,16 +3070,24 @@ def _run_pipeline(
             )
 
         deleted_count = 0
+        replace_whole_table = bool(
+            source_context.get("replace_table_current")
+        )
+        replace_source_object = bool(
+            source_context.get("replace_source_object")
+        )
         if (
             target_table is not None
-            and source_context.get("replace_source_object")
+            and (replace_whole_table or replace_source_object)
         ):
             deleted_records = delete_stale_source_records(
                 db,
                 table=target_table,
-                source_id=run.source_id,
+                source_id=run.source_id if replace_source_object else None,
                 source_object=(
                     run.source_object or run.original_name
+                    if replace_source_object
+                    else ""
                 ),
                 keep_fingerprints=set(snapshot_fingerprints or set()),
             )
@@ -2726,6 +3128,7 @@ def _run_pipeline(
                 **dict(run.quality_metadata or {}),
                 "deleted_count": deleted_count,
             }
+        run.deleted_count = deleted_count
 
         active_stage = stages.get("verify")
         if active_stage:

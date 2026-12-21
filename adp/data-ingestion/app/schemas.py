@@ -150,6 +150,8 @@ class DatasetTableOut(ORMModel):
     current_run_id: str
     current_version_number: int
     table_revision: int
+    lifecycle_status: str = "active"
+    deleted_at: datetime | None = None
     source_metadata: dict[str, Any] | None = None
     quality_status: str
     publication_status: str
@@ -199,6 +201,49 @@ class VersionRestoreRequest(BaseModel):
     confirm: bool = False
 
 
+class DatasetRecordUpdateItem(BaseModel):
+    record_id: str = ""
+    stable_record_id: str = ""
+    payload: dict[str, Any] = Field(default_factory=dict)
+    replace_payload: bool | None = None
+    asset_path: str | None = None
+
+
+class DatasetRecordBatchUpdateRequest(BaseModel):
+    updates: list[DatasetRecordUpdateItem] = Field(min_length=1, max_length=10_000)
+    expected_current_run_id: str = ""
+    reason: str = Field(min_length=1, max_length=1000)
+    confirm: bool = True
+    replace_payload: bool = False
+    action: str = Field(default="edit", pattern=r"^(edit|replace)$")
+
+
+class DatasetRecordBatchDeleteRequest(BaseModel):
+    record_ids: list[str] = Field(min_length=1, max_length=10_000)
+    expected_current_run_id: str = ""
+    reason: str = Field(min_length=1, max_length=1000)
+    confirm: bool = True
+    permanent: bool = False
+
+
+class DatasetTableDeleteRequest(BaseModel):
+    expected_current_run_id: str = ""
+    reason: str = Field(min_length=1, max_length=1000)
+    confirm: bool = True
+    permanent: bool = False
+
+
+class DatasetDeleteRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
+    confirm: bool = True
+    permanent: bool = False
+
+
+class DatasetRestoreRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
+    confirm: bool = True
+
+
 class DatasetOut(ORMModel):
     id: str
     name: str
@@ -214,6 +259,7 @@ class DatasetOut(ORMModel):
     partition_mode: str
     record_count: int
     current_run_id: str = ""
+    current_version_number: int = 0
     lifecycle_status: str = "active"
     table_count: int = 0
     default_table_id: str = ""
@@ -412,13 +458,17 @@ class RunOut(ORMModel):
     resource_key: str = ""
     member_key: str = ""
     version_number: int = 0
+    dataset_version_number: int = 0
     is_current: bool = False
     activated_at: datetime | None = None
     fetched_count: int
     inserted_count: int
     updated_count: int
     duplicate_count: int
+    deleted_count: int = 0
     error_count: int
+    operation_type: str = "ingest"
+    change_reason: str = ""
     extraction_status: str = ""
     quality_metadata: dict[str, Any] | None = None
     incremental_cursor_before: str

@@ -85,7 +85,9 @@ def required_operation(request: Request) -> str:
     if path.startswith("/api/spaces/") and path.endswith("/catalog-sync"):
         return "task_manage"
     if path.startswith("/api/datasets/") and method == "DELETE":
-        return "delete"
+        # Data deletion is intentionally available to every authenticated
+        # user without a separate administrator permission tier.
+        return "view"
     if path.startswith("/api/datasets/") and method == "PUT":
         return "modify"
     if path.startswith("/api/sources/") and method == "DELETE":

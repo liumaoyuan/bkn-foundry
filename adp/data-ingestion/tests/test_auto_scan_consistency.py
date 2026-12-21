@@ -264,10 +264,14 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
             )
 
         self.db.expire_all()
+        tables = tables_for_dataset(
+            self.db,
+            self.dataset.id,
+            create_default=False,
+        )
+        self.assertEqual(len(tables), 5)
         self.assertEqual(
-            self.db.query(DatasetRecord)
-            .filter(DatasetRecord.dataset_id == self.dataset.id)
-            .count(),
+            sum(int(table.record_count or 0) for table in tables),
             5,
         )
 

@@ -1266,9 +1266,7 @@ def infer_cleaning_rules(
             for row in (reference_rows or [])
             if (value := _normalized_cell(row.get(column), effective)) is not None
         )
-        if reference_counts and 2 <= len(reference_counts) <= 50:
-            enum_values[column] = sorted(reference_counts)
-        elif reference_counts and len(reference_counts) == 1:
+        if reference_counts and len(reference_counts) <= 50:
             enum_common_values[column] = sorted(reference_counts)
         elif sum(incoming_counts.values()) >= 8 and 2 <= len(incoming_counts) <= 20:
             frequent = sorted(

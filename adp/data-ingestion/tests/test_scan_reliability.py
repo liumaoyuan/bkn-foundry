@@ -180,16 +180,20 @@ class ScanReliabilityTest(unittest.TestCase):
             str(self.root),
         )
         assert scan_run is not None
-        real_read_bytes = Path.read_bytes
+        real_read_local_file = AutoScanScheduler._read_local_file
 
-        def read_bytes(path: Path) -> bytes:
+        def read_local_file(path: Path, *, filename: str = "") -> bytes:
             if path.name == broken.name:
                 raise PermissionError("file is locked")
-            return real_read_bytes(path)
+            return real_read_local_file(path, filename=filename)
 
         with (
             patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(self.root)]),
-            patch.object(Path, "read_bytes", read_bytes),
+            patch.object(
+                AutoScanScheduler,
+                "_read_local_file",
+                staticmethod(read_local_file),
+            ),
         ):
             AutoScanScheduler()._scan_local(
                 self.db,
@@ -202,11 +206,34 @@ class ScanReliabilityTest(unittest.TestCase):
         self.db.expire_all()
 
         self.db.refresh(dataset)
-        records = sample_dedicated_records(
-            self.db.get_bind(),
-            dataset.physical_table,
-            limit=10,
+        records: list[dict] = []
+        tables = list(
+            self.db.scalars(
+                select(DatasetTable).where(
+                    DatasetTable.dataset_id == dataset.id
+                )
+            )
         )
+        for table in tables:
+            if table.physical_table:
+                records.extend(
+                    sample_dedicated_records(
+                        self.db.get_bind(),
+                        table.physical_table,
+                        limit=10,
+                    )
+                )
+            else:
+                records.extend(
+                    {
+                        "payload": record.payload or {},
+                    }
+                    for record in self.db.scalars(
+                        select(DatasetRecord).where(
+                            DatasetRecord.table_id == table.id
+                        )
+                    )
+                )
         self.assertEqual(
             {record["payload"]["value"] for record in records},
             {"good"},

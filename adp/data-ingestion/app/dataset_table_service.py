@@ -69,7 +69,7 @@ def table_slug(value: str, *, fallback: str = "table") -> str:
         "-",
         raw.encode("ascii", "ignore").decode("ascii").lower(),
     ).strip("-")
-    if not token:
+    if not token or any(ord(char) > 127 for char in normalized):
         token = f"{fallback}-{hashlib.sha256(normalized.encode('utf-8')).hexdigest()[:10]}"
     return token[:120].strip("-") or fallback
 
@@ -527,6 +527,7 @@ def tables_for_dataset(
     dataset_id: str,
     *,
     create_default: bool = True,
+    include_deleted: bool = False,
 ) -> list[DatasetTable]:
     dataset = db.get(Dataset, dataset_id)
     alias = db.scalar(
@@ -541,11 +542,18 @@ def tables_for_dataset(
         return [alias]
     if dataset is None:
         return []
+    statement = select(DatasetTable).where(DatasetTable.dataset_id == dataset.id)
+    if not include_deleted:
+        statement = statement.where(
+            or_(
+                DatasetTable.lifecycle_status == "active",
+                DatasetTable.lifecycle_status == "",
+                DatasetTable.lifecycle_status.is_(None),
+            )
+        )
     tables = list(
         db.scalars(
-            select(DatasetTable)
-            .where(DatasetTable.dataset_id == dataset.id)
-            .order_by(
+            statement.order_by(
                 DatasetTable.is_default.desc(),
                 DatasetTable.created_at.asc(),
                 DatasetTable.id.asc(),
@@ -644,29 +652,59 @@ def _backfill_versions_for_table(db: Session, table: DatasetTable) -> None:
             .order_by(IngestionRun.created_at.asc(), IngestionRun.id.asc())
         ).all()
     )
-    grouped: dict[tuple[str, str], list[IngestionRun]] = {}
+    changed_runs: list[IngestionRun] = []
     for run in runs:
         resource_key = run.resource_key.strip() or f"run:{run.id}"
         member_key = run.member_key.strip() or run.original_name.casefold()
         run.resource_key = resource_key
         run.member_key = member_key
-        if run.status == "success":
-            grouped.setdefault((resource_key, member_key), []).append(run)
-    current_ids: set[str] = set()
-    for group in grouped.values():
-        group.sort(key=lambda item: (item.created_at, item.id))
-        current = group[-1]
-        current_ids.add(current.id)
-        for version_number, run in enumerate(group, start=1):
-            run.version_number = version_number
+        made_changes = (
+            int(run.inserted_count or 0)
+            + int(run.updated_count or 0)
+            + int(run.deleted_count or 0)
+            > 0
+            or int(run.version_number or 0) > 0
+            or int(run.dataset_version_number or 0) > 0
+        )
+        if run.status == "success" and made_changes:
+            changed_runs.append(run)
+    changed_ids = {run.id for run in changed_runs}
+    new_table_model = any(
+        int(run.dataset_version_number or 0) > 0
+        for run in changed_runs
+    )
+    cursor = 0
+    for index, run in enumerate(changed_runs, start=1):
+        existing = int(run.version_number or 0)
+        if new_table_model and existing > 0:
+            cursor = max(cursor, existing)
+        else:
+            expected = index if not new_table_model else cursor + 1
+            run.version_number = expected
+            cursor = max(cursor, expected)
+    current = (
+        max(
+            changed_runs,
+            key=lambda item: (
+                int(item.version_number or 0),
+                item.finished_at or item.created_at,
+                item.id,
+            ),
+        )
+        if changed_runs
+        else None
+    )
+    current_ids = {current.id} if current is not None else set()
     for run in runs:
         run.is_current = run.id in current_ids
+        if run.id not in changed_ids and run.status == "success":
+            run.version_number = 0
         if run.is_current and run.activated_at is None:
             run.activated_at = run.finished_at or run.created_at
-    successful = [run for run in runs if run.status == "success"]
-    current = successful[-1] if successful else None
     table.current_run_id = current.id if current is not None else ""
-    table.current_version_number = int(current.version_number if current else 0)
+    table.current_version_number = (
+        int(current.version_number or 0) if current is not None else 0
+    )
     table.table_revision = max(table.table_revision, table.current_version_number)
     if current is not None and current.finished_at and (
         table.updated_at is None or current.finished_at > table.updated_at
@@ -1093,6 +1131,8 @@ def table_serializable(table: DatasetTable) -> dict[str, Any]:
         "current_run_id": table.current_run_id,
         "current_version_number": table.current_version_number,
         "table_revision": table.table_revision,
+        "lifecycle_status": table.lifecycle_status,
+        "deleted_at": table.deleted_at,
         "source_metadata": table.source_metadata or {},
         "quality_status": table.quality_status,
         "publication_status": table.publication_status,
@@ -1180,6 +1220,73 @@ def _adoptable_empty_default(
     return None
 
 
+def _pipeline_preferred_name(
+    *,
+    family: str,
+    dataset: Dataset,
+    filename: str,
+    source_object: str,
+    sheet_name: str,
+    table_type: str,
+) -> str:
+    workbook_name = Path(filename or source_object or "workbook").stem
+    if family in {"structured", "document", "media", "ocr"}:
+        return dataset.name
+    if sheet_name:
+        return f"{workbook_name}_{sheet_name}"
+    if filename:
+        return Path(filename).stem
+    return source_object or dataset.name or table_type
+
+
+def _unified_pipeline_table(
+    tables: list[DatasetTable],
+    *,
+    family: str,
+    signature: str,
+) -> DatasetTable | None:
+    candidates = sorted(
+        tables,
+        key=lambda item: (
+            not item.is_default,
+            item.created_at,
+            item.id,
+        ),
+    )
+    if family in {"ocr", "media"}:
+        return next(
+            (
+                table
+                for table in candidates
+                if table.table_type == family
+                or (table.source_metadata or {}).get("pipeline_family") == family
+            ),
+            None,
+        )
+    if family == "document":
+        return next(
+            (
+                table
+                for table in candidates
+                if table.table_type == "document"
+                and (table.source_metadata or {}).get("pipeline_family") != "ocr"
+            ),
+            None,
+        )
+    if family == "structured":
+        return next(
+            (
+                table
+                for table in candidates
+                if (table.source_metadata or {}).get("pipeline_family")
+                == "structured"
+                and table.schema_signature == signature
+            ),
+            None,
+        )
+    return None
+
+
 def match_or_create_dataset_table(
     db: Session,
     *,
@@ -1194,6 +1301,7 @@ def match_or_create_dataset_table(
     ambiguous_policy: str = "error",
     force_new: bool = False,
     source_kind_override: str = "",
+    reuse_existing_source: bool = False,
 ) -> tuple[DatasetTable, str, str]:
     """Resolve an existing table or create one from the inspected schema."""
     tables = tables_for_dataset(db, dataset.id)
@@ -1218,6 +1326,10 @@ def match_or_create_dataset_table(
         return explicit, "reuse", "用户指定目标表"
 
     file_type = str(inspection.get("file_type") or "")
+    family = _pipeline_family(
+        file_type=file_type,
+        template_code=template_code,
+    )
     table_type, media_kind, extraction_schema = _inspection_table_shape(
         inspection,
         template_code=template_code,
@@ -1259,13 +1371,24 @@ def match_or_create_dataset_table(
     source_identity = (
         f"{source_id or ''}\0{source_object or filename}\0{normalized_sheet}"
     )
+    display_name = _pipeline_preferred_name(
+        family=family,
+        dataset=dataset,
+        filename=filename,
+        source_object=source_object,
+        sheet_name=normalized_sheet,
+        table_type=table_type,
+    )
+    pipeline_metadata = {
+        "pipeline_code": template_code,
+        "pipeline_family": family,
+        "source_kind": source_kind,
+        "source_identity": source_identity,
+        "sheet_name": normalized_sheet,
+        "media_kind": media_kind,
+        "extraction_schema": extraction_schema,
+    }
     if force_new:
-        display_name = (
-            normalized_sheet
-            or Path(filename).stem
-            or source_object
-            or f"{table_type} table"
-        )
         table = create_dataset_table_record(
             db,
             dataset=dataset,
@@ -1276,10 +1399,7 @@ def match_or_create_dataset_table(
             media_kind=media_kind,
             upsert_keys=table_upsert_keys,
             source_metadata={
-                "source_kind": source_kind,
-                "source_identity": source_identity,
-                "sheet_name": normalized_sheet,
-                "extraction_schema": extraction_schema,
+                **pipeline_metadata,
                 "cleaning_rules": resolve_cleaning_rules(
                     pipeline_defaults=(
                         {} if table_type == "tabular" else None
@@ -1288,66 +1408,40 @@ def match_or_create_dataset_table(
                 ),
             },
         )
-        return table, "create", "按字段结构新建表"
+        return table, "create", "按文件新建表"
 
-    exact_identity = next(
-        (
-            table
-            for table in tables
-            if _table_matches_identity(table, source_identity)
-            and table.schema_signature == signature
-        ),
-        None,
-    )
-    if exact_identity is not None:
-        return exact_identity, "reuse", "复用同一来源且字段结构一致的表"
-
-    if normalized_sheet:
-        named_tables = [
-            table
-            for table in tables
-            if str((table.source_metadata or {}).get("sheet_name") or "")
-            == normalized_sheet
-        ]
-        exact_sheet = next(
+    database_source = source_kind in {"database", "database_table", "api"}
+    if database_source or reuse_existing_source:
+        exact_identity = next(
             (
                 table
-                for table in named_tables
-                if table.schema_signature == signature
-                and table.table_type == table_type
+                for table in tables
+                if _table_matches_identity(table, source_identity)
+                and table.schema_signature == signature
             ),
             None,
         )
-        if exact_sheet is not None:
-            metadata = dict(exact_sheet.source_metadata or {})
-            metadata["source_identity"] = source_identity
-            exact_sheet.source_metadata = metadata
-            return exact_sheet, "reuse", "复用同名 Sheet 且字段结构一致的表"
+        if exact_identity is not None:
+            return exact_identity, "reuse", "复用同一来源且字段结构一致的表"
 
-    database_source = source_kind in {"database", "database_table", "api"}
-    candidates = [
-        table
-        for table in tables
-        if table.table_type == table_type
-        and table.schema_signature == signature
-        and not (normalized_sheet and (table.source_metadata or {}).get("sheet_name"))
-        and not (database_source and _table_matches_identity(table, source_identity))
-    ]
-    if database_source:
-        candidates = []
-    if candidates:
-        if len(candidates) > 1:
-            if ambiguous_policy == "first":
-                candidates.sort(
-                    key=lambda item: (
-                        not item.is_default,
-                        item.created_at,
-                        item.id,
-                    )
-                )
-            else:
-                raise AmbiguousDatasetTableError(candidates)
-        return candidates[0], "reuse", "复用字段结构一致的表"
+    if family in {"structured", "document", "media", "ocr"}:
+        unified = _unified_pipeline_table(
+            tables,
+            family=family,
+            signature=signature,
+        )
+        if unified is not None:
+            metadata = dict(unified.source_metadata or {})
+            metadata.update(
+                {
+                    "pipeline_code": template_code,
+                    "pipeline_family": family,
+                    "source_kind": source_kind,
+                    "schema_signature": signature,
+                }
+            )
+            unified.source_metadata = metadata
+            return unified, "reuse", "复用对应管线的统一数据表"
 
     adoptable = (
         None
@@ -1365,10 +1459,7 @@ def match_or_create_dataset_table(
         adoptable.display_name = _unique_adopted_name(
             db,
             adoptable,
-            normalized_sheet
-            or Path(filename).stem
-            or source_object
-            or table_type,
+            display_name,
         )
         adoptable.slug = table_slug(adoptable.display_name)
         adoptable.table_type = table_type
@@ -1380,21 +1471,11 @@ def match_or_create_dataset_table(
         adoptable.upsert_keys = list(dataset.upsert_keys or [])
         adoptable.source_metadata = {
             **dict(adoptable.source_metadata or {}),
-            "source_kind": source_kind,
-            "source_identity": source_identity,
-            "sheet_name": normalized_sheet,
-            "media_kind": media_kind,
-            "extraction_schema": extraction_schema,
+            **pipeline_metadata,
             "cleaning_rules": resolve_cleaning_rules(),
         }
         return adoptable, "reuse", "使用空的默认表"
 
-    display_name = (
-        normalized_sheet
-        or Path(filename).stem
-        or source_object
-        or table_type
-    )
     table = create_dataset_table_record(
         db,
         dataset=dataset,
@@ -1405,17 +1486,19 @@ def match_or_create_dataset_table(
         media_kind=media_kind,
         upsert_keys=table_upsert_keys,
         source_metadata={
-            "source_kind": source_kind,
-            "source_identity": source_identity,
-            "sheet_name": normalized_sheet,
-            "extraction_schema": extraction_schema,
+            **pipeline_metadata,
             "cleaning_rules": resolve_cleaning_rules(),
             "cleaning_rule_version": cleaning_rule_version(
                 resolve_cleaning_rules()
             ),
         },
     )
-    return table, "create", "字段结构不匹配，已新建表"
+    reason = (
+        "按文件新建表"
+        if family == "file"
+        else "首次创建该管线的统一数据表"
+    )
+    return table, "create", reason
 
 
 def preview_dataset_table_match(
@@ -1430,6 +1513,7 @@ def preview_dataset_table_match(
     sheet_name: str = "",
     explicit_table_id: str | None = None,
     source_kind_override: str = "",
+    reuse_existing_source: bool = False,
 ) -> dict[str, Any]:
     """Describe the table that would be reused or created without mutating data."""
     tables = tables_for_dataset(db, dataset.id)
@@ -1449,6 +1533,10 @@ def preview_dataset_table_match(
             "reason": "用户指定目标表",
         }
     file_type = str(inspection.get("file_type") or "")
+    family = _pipeline_family(
+        file_type=file_type,
+        template_code=template_code,
+    )
     table_type, media_kind, extraction_schema = _inspection_table_shape(
         inspection,
         template_code=template_code,
@@ -1482,86 +1570,72 @@ def preview_dataset_table_match(
     source_identity = (
         f"{source_id or ''}\0{source_object or filename}\0{normalized_sheet}"
     )
-    exact = next(
-        (
-            table
-            for table in tables
-            if _table_matches_identity(table, source_identity)
-            and table.schema_signature == signature
-        ),
-        None,
+    display_name = normalize_table_display_name(
+        _pipeline_preferred_name(
+            family=family,
+            dataset=dataset,
+            filename=filename,
+            source_object=source_object,
+            sheet_name=normalized_sheet,
+            table_type=table_type,
+        )
     )
-    if exact is not None:
-        return {
-            "table_id": exact.id,
-            "display_name": exact.display_name,
-            "table_action": "reuse",
-            "reason": "复用同一来源且字段结构一致的表",
-        }
-    if normalized_sheet:
-        exact_sheet = next(
-            (
-                table
-                for table in tables
-                if str((table.source_metadata or {}).get("sheet_name") or "")
-                == normalized_sheet
-                and table.schema_signature == signature
-            ),
-            None,
-        )
-        if exact_sheet is not None:
-            return {
-                "table_id": exact_sheet.id,
-                "display_name": exact_sheet.display_name,
-                "table_action": "reuse",
-                "reason": "复用同名 Sheet 且字段结构一致的表",
-            }
     database_source = source_kind in {"database", "database_table", "api"}
-    if not database_source:
-        candidate = next(
+    if database_source or reuse_existing_source:
+        exact = next(
             (
                 table
                 for table in tables
-                if table.table_type == table_type
+                if _table_matches_identity(table, source_identity)
                 and table.schema_signature == signature
-                and not (
-                    normalized_sheet
-                    and (table.source_metadata or {}).get("sheet_name")
-                )
             ),
             None,
         )
-        if candidate is not None:
+        if exact is not None:
             return {
-                "table_id": candidate.id,
-                "display_name": candidate.display_name,
+                "table_id": exact.id,
+                "display_name": exact.display_name,
                 "table_action": "reuse",
-                "reason": "复用字段结构一致的表",
+                "reason": "复用同一来源且字段结构一致的表",
             }
-    adoptable = _adoptable_empty_default(tables)
-    if adoptable is not None and not database_source:
-        base_name = normalize_table_display_name(
-            normalized_sheet
-            or Path(filename).stem
-            or source_object
-            or table_type
+    if family in {"structured", "document", "media", "ocr"}:
+        unified = _unified_pipeline_table(
+            tables,
+            family=family,
+            signature=signature,
         )
+        if unified is not None:
+            return {
+                "table_id": unified.id,
+                "display_name": unified.display_name,
+                "table_action": "reuse",
+                "reason": "复用对应管线的统一数据表",
+            }
+    adoptable = (
+        None
+        if database_source
+        and any(
+            str((item.source_metadata or {}).get("source_identity") or "")
+            for item in tables
+        )
+        else _adoptable_empty_default(tables)
+    )
+    if adoptable is not None and not database_source:
         return {
             "table_id": adoptable.id,
-            "display_name": base_name,
+            "display_name": display_name,
             "table_action": "reuse",
             "reason": "使用空的默认表",
         }
     return {
         "table_id": "",
-        "display_name": normalize_table_display_name(
-            normalized_sheet
-            or Path(filename).stem
-            or source_object
-            or table_type
-        ),
+        "display_name": display_name,
         "table_action": "create",
-        "reason": "未匹配到已有表，将按字段结构新建表",
+        "reason": (
+            "将按文件新建表"
+            if family == "file"
+            else "将创建该管线的统一数据表"
+        ),
     }
 
 
@@ -1585,6 +1659,78 @@ def _source_kind(file_type: str, sheet_name: str) -> str:
     return file_type or "file"
 
 
+_DOCUMENT_EXTRACTION_SCHEMA = {
+    "record_type": "document",
+    "documentId": "",
+    "sourceFile": "",
+    "fileSha256": "",
+    "chunkIndex": "",
+    "pageNumber": "",
+    "sectionTitle": "",
+    "sectionPath": "",
+    "chunkType": "",
+    "content": "",
+    "context": "",
+    "metadata": "",
+    "filename": "",
+    "file_type": "",
+    "media_type": "",
+    "size": "",
+}
+
+_OCR_EXTRACTION_SCHEMA = {
+    "record_type": "ocr_page",
+    "documentId": "",
+    "sourceFile": "",
+    "fileSha256": "",
+    "pageNumber": "",
+    "pageIndex": "",
+    "text": "",
+    "confidence": "",
+    "blocks": "",
+    "warnings": "",
+    "metadata": "",
+    "source_file": "",
+    "recognized_text": "",
+}
+
+_MEDIA_EXTRACTION_SCHEMA = {
+    "record_type": "media",
+    "mediaId": "",
+    "sourceFile": "",
+    "fileSha256": "",
+    "fileType": "",
+    "mediaType": "",
+    "size": "",
+    "metadata": "",
+    "thumbnailPath": "",
+    "previewPath": "",
+    "sourceUri": "",
+    "filename": "",
+    "media_type": "",
+}
+
+
+def _pipeline_family(
+    *,
+    file_type: str,
+    template_code: str,
+) -> str:
+    if template_code == "ocr_standard":
+        return "ocr"
+    if template_code == "structured_standard":
+        return "structured"
+    if template_code == "media_standard" or file_type in {"image", "video"}:
+        return "media"
+    if template_code == "document_standard" or file_type in {
+        "document",
+        "pdf",
+        "txt",
+    }:
+        return "document"
+    return "file"
+
+
 def _inspection_table_shape(
     inspection: dict[str, Any],
     *,
@@ -1593,35 +1739,29 @@ def _inspection_table_shape(
 ) -> tuple[str, str, dict[str, Any]]:
     file_type = str(inspection.get("file_type") or "")
     media_type = str(inspection.get("media_type") or "")
+    family = _pipeline_family(
+        file_type=file_type,
+        template_code=template_code,
+    )
     if template_code == "ocr_standard":
-        table_type = "document" if file_type == "pdf" else "image"
         return (
-            table_type,
-            f"{file_type}:ocr_page:{media_type}".strip(":"),
-            {
-                "record_type": "ocr_page",
-                "source_file_type": file_type,
-            },
+            "ocr",
+            "ocr_page",
+            dict(_OCR_EXTRACTION_SCHEMA),
         )
-    if file_type in {"image", "video"}:
+    if family == "media":
         return (
-            file_type,
-            media_type or file_type,
-            {
-                "record_type": file_type,
-                "media_type": media_type,
-            },
+            "media",
+            "media_asset",
+            dict(_MEDIA_EXTRACTION_SCHEMA),
         )
-    if file_type in {"document", "pdf", "txt"}:
+    if family == "document":
         return (
             "document",
-            media_type or file_type,
-            {
-                "record_type": "document",
-                "file_type": file_type,
-            },
+            "document_chunk",
+            dict(_DOCUMENT_EXTRACTION_SCHEMA),
         )
-    if template_code == "structured_standard":
+    if family == "structured":
         return (
             "tabular",
             "",

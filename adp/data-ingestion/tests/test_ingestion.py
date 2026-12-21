@@ -542,8 +542,8 @@ class IngestionServiceTest(unittest.TestCase):
             first = db.get(IngestionRun, first.id)
             second = db.get(IngestionRun, second.id)
             self.assertEqual(first.version_number, 1)
-            self.assertTrue(first.is_current)
-            self.assertEqual(second.version_number, 1)
+            self.assertEqual(second.version_number, 2)
+            self.assertFalse(first.is_current)
             self.assertTrue(second.is_current)
             self.assertNotEqual(first.resource_key, second.resource_key)
         finally:
@@ -590,8 +590,8 @@ class IngestionServiceTest(unittest.TestCase):
             first = db.get(IngestionRun, first.id)
             second = db.get(IngestionRun, second.id)
             self.assertEqual(first.version_number, 1)
-            self.assertTrue(first.is_current)
-            self.assertEqual(second.version_number, 1)
+            self.assertEqual(second.version_number, 2)
+            self.assertFalse(first.is_current)
             self.assertTrue(second.is_current)
             self.assertNotEqual(first.resource_key, second.resource_key)
         finally:

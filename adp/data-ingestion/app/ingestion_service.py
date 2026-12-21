@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 import unicodedata
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from .database import load_pipeline_template
@@ -55,7 +55,8 @@ def ingestion_dedupe_fingerprint(
     parse_plans: list[dict[str, Any]] | dict[str, Any] | None = None,
     source_identity: str = "",
 ) -> str:
-    """Return an identity that changes with content, parse plan, and source scope."""
+    """Return the dataset/pipeline content identity for one file unit."""
+    del source_identity
     normalized_plans: list[dict[str, Any]] = []
     if isinstance(parse_plans, dict):
         normalized_plans = [parse_plans]
@@ -72,7 +73,42 @@ def ingestion_dedupe_fingerprint(
     payload = {
         "content_sha256": content_fingerprint(content),
         "parse_plans": normalized_plans,
-        "source_identity": source_identity.strip(),
+    }
+    return hashlib.sha256(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def ingestion_unit_fingerprint(
+    unit_content: Any,
+    *,
+    parse_plans: list[dict[str, Any]] | dict[str, Any] | None = None,
+) -> str:
+    """Return a content-only fingerprint for an Excel sheet or other logical unit."""
+    normalized_plans: list[dict[str, Any]] = []
+    if isinstance(parse_plans, dict):
+        normalized_plans = [parse_plans]
+    elif isinstance(parse_plans, list):
+        normalized_plans = [
+            item for item in parse_plans if isinstance(item, dict)
+        ]
+    normalized_plans.sort(
+        key=lambda item: json.dumps(
+            item,
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+    )
+    payload = {
+        "unit_content": unit_content,
+        "parse_plans": normalized_plans,
     }
     return hashlib.sha256(
         json.dumps(
@@ -114,6 +150,9 @@ def find_duplicate_ingestion_run(
     source_object: str | None = None,
     dedupe_fingerprint: str | None = None,
 ) -> IngestionRun | None:
+    # Dedupe is defined by dataset + pipeline + parsed unit content. A table is
+    # chosen only after this check, so table_id cannot participate in the key.
+    del table_id, source_id, source_object
     effective_fingerprint = (dedupe_fingerprint or fingerprint).strip()
     if not effective_fingerprint:
         return None
@@ -122,13 +161,36 @@ def find_duplicate_ingestion_run(
         fingerprint_match = IngestionRun.dedupe_fingerprint == effective_fingerprint
     elif normalized_fingerprint:
         fingerprint_match = IngestionRun.fingerprint == normalized_fingerprint
-    statement = select(IngestionRun).where(
-        IngestionRun.dataset_id == dataset_id,
-        fingerprint_match,
-        IngestionRun.status.in_(["queued", "running", "success"]),
+    if dedupe_fingerprint and normalized_fingerprint:
+        fingerprint_match = or_(
+            fingerprint_match,
+            and_(
+                IngestionRun.fingerprint == normalized_fingerprint,
+                IngestionRun.dedupe_fingerprint == IngestionRun.fingerprint,
+            ),
+        )
+    statement = (
+        select(IngestionRun)
+        .outerjoin(
+            DatasetTable,
+            DatasetTable.id == IngestionRun.table_id,
+        )
+        .where(
+            IngestionRun.dataset_id == dataset_id,
+            fingerprint_match,
+            IngestionRun.status.in_(["queued", "running", "success"]),
+            IngestionRun.operation_type == "ingest",
+            or_(
+                IngestionRun.table_id.is_(None),
+                IngestionRun.table_id == "",
+                or_(
+                    DatasetTable.lifecycle_status == "active",
+                    DatasetTable.lifecycle_status == "",
+                    DatasetTable.lifecycle_status.is_(None),
+                ),
+            ),
+        )
     )
-    if table_id:
-        statement = statement.where(IngestionRun.table_id == table_id)
     if template_code:
         statement = statement.where(
             IngestionRun.template_code == template_code
@@ -161,49 +223,94 @@ def activate_dataset_version(
     run.member_key = member_key
     if not content_changed:
         run.version_number = 0
+        run.dataset_version_number = 0
         run.is_current = False
         run.activated_at = None
         return run
     if run.is_current and run.version_number > 0:
         dataset.current_run_id = run.id
         return run
-    # The documented version boundary is
-    # dataset_id + table_id + resource_key + member_key. Different source
-    # resources in the same table keep independent current versions.
-    version_scope = [
-        IngestionRun.dataset_id == run.dataset_id,
-        IngestionRun.resource_key == resource_key,
-        IngestionRun.member_key == member_key,
-        *([IngestionRun.table_id == table.id] if table is not None else []),
-    ]
-    next_version = (
+    # Table versions increase for every actual change to that table. Dataset
+    # versions increase once per operation batch, regardless of how many
+    # tables or Sheet runs belong to the same batch.
+    next_table_version = (
         int(
             db.scalar(
                 select(func.max(IngestionRun.version_number)).where(
-                    *version_scope,
+                    IngestionRun.dataset_id == run.dataset_id,
+                    IngestionRun.table_id == table.id,
                     IngestionRun.version_number > 0,
                 )
             )
             or 0
         )
         + 1
+        if table is not None
+        else int(run.version_number or 0)
     )
-    db.query(IngestionRun).filter(
-        *version_scope,
-        IngestionRun.is_current.is_(True),
-    ).update(
-        {
-            IngestionRun.is_current: False,
-        },
-        synchronize_session=False,
+    if table is not None:
+        next_table_version = max(
+            next_table_version,
+            int(table.current_version_number or 0) + 1,
+        )
+        db.query(IngestionRun).filter(
+            IngestionRun.table_id == table.id,
+            IngestionRun.is_current.is_(True),
+            IngestionRun.id != run.id,
+        ).update(
+            {IngestionRun.is_current: False},
+            synchronize_session="fetch",
+        )
+    else:
+        db.query(IngestionRun).filter(
+            IngestionRun.dataset_id == run.dataset_id,
+            IngestionRun.table_id.is_(None),
+            IngestionRun.is_current.is_(True),
+            IngestionRun.id != run.id,
+        ).update(
+            {IngestionRun.is_current: False},
+            synchronize_session="fetch",
+        )
+    batch_dataset_version = (
+        int(
+            db.scalar(
+                select(func.max(IngestionRun.dataset_version_number)).where(
+                    IngestionRun.dataset_id == run.dataset_id,
+                    IngestionRun.batch_id == run.batch_id,
+                    IngestionRun.dataset_version_number > 0,
+                    IngestionRun.id != run.id,
+                )
+            )
+            or 0
+        )
+        if run.batch_id
+        else 0
     )
-    run.version_number = next_version
+    next_dataset_version = batch_dataset_version or (
+        int(
+            db.scalar(
+                select(func.max(IngestionRun.dataset_version_number)).where(
+                    IngestionRun.dataset_id == run.dataset_id,
+                    IngestionRun.dataset_version_number > 0,
+                    IngestionRun.id != run.id,
+                )
+            )
+            or int(dataset.current_version_number or 0)
+            or 0
+        )
+        + 1
+    )
+    run.version_number = next_table_version
+    run.dataset_version_number = next_dataset_version
     run.is_current = True
     run.activated_at = utc_now()
     if table is not None:
         table.current_run_id = run.id
-        table.current_version_number = next_version
-        table.table_revision = max(table.table_revision + 1, next_version)
+        table.current_version_number = next_table_version
+        table.table_revision = max(
+            int(table.table_revision or 0) + 1,
+            next_table_version,
+        )
         table.record_count = (
             int(
                 db.scalar(
@@ -218,6 +325,10 @@ def activate_dataset_version(
             else table.record_count
         )
     dataset.current_run_id = run.id
+    dataset.current_version_number = max(
+        int(dataset.current_version_number or 0),
+        next_dataset_version,
+    )
     return run
 
 
@@ -342,9 +453,27 @@ def backfill_dataset_versions(db: Session) -> int:
                 .order_by(IngestionRun.created_at.asc(), IngestionRun.id.asc())
             ).all()
         )
-        successful = [item for item in runs if item.status == "success"]
-        grouped: dict[tuple[str, str, str], list[IngestionRun]] = {}
-        for run in successful:
+        successful = [
+            item
+            for item in runs
+            if item.status == "success"
+            and (
+                int(item.inserted_count or 0)
+                + int(item.updated_count or 0)
+                + int(item.deleted_count or 0)
+                > 0
+                or int(item.version_number or 0) > 0
+                or int(item.dataset_version_number or 0) > 0
+            )
+        ]
+        ordered = sorted(
+            successful,
+            key=lambda item: (
+                item.finished_at or item.created_at,
+                item.id,
+            ),
+        )
+        for run in ordered:
             resource_key = run.resource_key.strip() or f"run:{run.id}"
             member_key = run.member_key.strip() or dataset_file_member_key(
                 run.original_name
@@ -355,28 +484,98 @@ def backfill_dataset_versions(db: Session) -> int:
             if run.member_key != member_key:
                 run.member_key = member_key
                 changed += 1
-            grouped.setdefault(
-                (run.table_id or "", resource_key, member_key),
-                [],
-            ).append(run)
-        current_ids: set[str] = set()
-        for group in grouped.values():
-            group.sort(key=lambda item: (item.created_at, item.id))
-            current = group[-1]
-            current_ids.add(current.id)
-            for version_number, run in enumerate(group, start=1):
-                if int(run.version_number or 0) != version_number:
-                    run.version_number = version_number
-                    changed += 1
-        for run in runs:
-            expected = run.id in current_ids
-            if bool(run.is_current) != expected:
-                run.is_current = expected
-                changed += 1
-        current_by_table: dict[str, IngestionRun] = {}
-        for run in successful:
+
+        table_runs: dict[str, list[IngestionRun]] = {}
+        for run in ordered:
             if run.table_id:
-                current_by_table[run.table_id] = run
+                table_runs.setdefault(run.table_id, []).append(run)
+        current_by_table: dict[str, IngestionRun] = {}
+        for table_id, runs_for_table in table_runs.items():
+            # Runs created by the table-version model already carry a stable
+            # version number. Preserve it across restarts; only assign versions
+            # to legacy/no-number runs. Legacy datasets are rebuilt in order.
+            new_table_model = any(
+                int(item.dataset_version_number or 0) > 0
+                for item in runs_for_table
+            )
+            cursor = max(
+                (
+                    int(item.version_number or 0)
+                    for item in runs_for_table
+                    if int(item.version_number or 0) > 0
+                ),
+                default=0,
+            )
+            for index, run in enumerate(runs_for_table, start=1):
+                expected = int(run.version_number or 0)
+                if not new_table_model:
+                    expected = index
+                elif expected <= 0:
+                    cursor += 1
+                    expected = cursor
+                else:
+                    cursor = max(cursor, expected)
+                if int(run.version_number or 0) != expected:
+                    run.version_number = expected
+                    changed += 1
+            current_by_table[table_id] = max(
+                runs_for_table,
+                key=lambda item: (
+                    int(item.version_number or 0),
+                    item.finished_at or item.created_at,
+                    item.id,
+                ),
+            )
+
+        existing_batch_versions: dict[str, int] = {}
+        new_dataset_model = any(
+            int(item.dataset_version_number or 0) > 0
+            for item in successful
+        )
+        if new_dataset_model:
+            for run in ordered:
+                batch_key = str(run.batch_id or f"run:{run.id}")
+                existing = int(run.dataset_version_number or 0)
+                if existing > 0 and batch_key not in existing_batch_versions:
+                    existing_batch_versions[batch_key] = existing
+        dataset_cursor = max(
+            existing_batch_versions.values(),
+            default=0,
+        )
+        for run in ordered:
+            batch_key = str(run.batch_id or f"run:{run.id}")
+            if batch_key not in existing_batch_versions:
+                dataset_cursor += 1
+                existing_batch_versions[batch_key] = dataset_cursor
+            expected_dataset_version = existing_batch_versions[batch_key]
+            if int(run.dataset_version_number or 0) != expected_dataset_version:
+                run.dataset_version_number = expected_dataset_version
+                changed += 1
+
+        current = (
+            max(
+                successful,
+                key=lambda item: (
+                    int(item.dataset_version_number or 0),
+                    item.finished_at or item.created_at,
+                    item.id,
+                ),
+            )
+            if successful
+            else None
+        )
+        current_table_run_ids = {
+            run.id for run in current_by_table.values()
+        }
+        success_ids = {run.id for run in successful}
+        for run in runs:
+            expected = run.id in success_ids and (
+                run.id in current_table_run_ids
+                or (not run.table_id and current is not None and run.id == current.id)
+            )
+            if bool(run.is_current) != bool(expected):
+                run.is_current = bool(expected)
+                changed += 1
         if current_by_table:
             tables = list(
                 db.scalars(
@@ -386,12 +585,12 @@ def backfill_dataset_versions(db: Session) -> int:
                 ).all()
             )
             for table in tables:
-                current = current_by_table.get(table.id)
-                if current is None:
+                current_table = current_by_table.get(table.id)
+                if current_table is None:
                     continue
-                expected_version = int(current.version_number or 0)
-                if table.current_run_id != current.id:
-                    table.current_run_id = current.id
+                expected_version = int(current_table.version_number or 0)
+                if table.current_run_id != current_table.id:
+                    table.current_run_id = current_table.id
                     changed += 1
                 if int(table.current_version_number or 0) != expected_version:
                     table.current_version_number = expected_version
@@ -403,10 +602,17 @@ def backfill_dataset_versions(db: Session) -> int:
                 if int(table.table_revision or 0) != expected_revision:
                     table.table_revision = expected_revision
                     changed += 1
-        current = successful[-1] if successful else None
         expected_current_run_id = current.id if current is not None else ""
         if dataset.current_run_id != expected_current_run_id:
             dataset.current_run_id = expected_current_run_id
+            changed += 1
+        expected_dataset_version = (
+            int(current.dataset_version_number or 0)
+            if current is not None
+            else 0
+        )
+        if int(dataset.current_version_number or 0) != expected_dataset_version:
+            dataset.current_version_number = expected_dataset_version
             changed += 1
     if changed:
         db.commit()

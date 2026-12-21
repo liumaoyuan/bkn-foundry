@@ -33,6 +33,7 @@ from app.ingestion_service import (
 )
 from app.main import download_cleaning_rejected
 from app.models import (
+    Dataset,
     DatasetRecordRevision,
     DatasetRecordSnapshot,
     DatasetTable,
@@ -47,11 +48,15 @@ from app.record_storage import (
 )
 from app.seed import seed_database
 from app.structured_ingestion import inspect_structured_file
-from app.table_record_service import load_version_snapshot
+from app.table_record_service import current_table_records, load_version_snapshot
 from app.table_record_service import (
     write_table_records as write_table_records_original,
 )
-from app.version_service import restore_preview, restore_table_version
+from app.version_service import (
+    restore_preview,
+    restore_table_version,
+    update_table_records,
+)
 
 
 def _workbook_bytes(
@@ -222,20 +227,43 @@ class TableIngestionV2Test(unittest.TestCase):
             source_id=None,
             space_id="default",
         )
+        changed_by_sheet = {
+            str(
+                (
+                    plan.table.source_metadata
+                    if plan.table is not None
+                    else {}
+                ).get("sheet_name")
+                or ""
+            ): plan
+            for plan in changed_plans
+        }
+        self.assertFalse(changed_by_sheet["Orders"].duplicate)
+        self.assertNotEqual(
+            changed_by_sheet["Orders"].table.id,
+            orders_table.id,
+        )
+        self.assertTrue(changed_by_sheet["Items"].duplicate)
+        self.assertEqual(
+            changed_by_sheet["Items"].table.id,
+            items_table.id,
+        )
         for plan in changed_plans:
-            run_pipeline(plan.run.id, "default")
+            if not plan.duplicate:
+                run_pipeline(plan.run.id, "default")
         db.expire_all()
         orders = db.get(DatasetTable, orders_table.id)
         items = db.get(DatasetTable, items_table.id)
-        self.assertEqual(orders.current_version_number, 2)
+        self.assertEqual(orders.current_version_number, 1)
         self.assertEqual(items.current_version_number, 1)
         self.assertEqual(
-            db.scalar(
-                select(IngestionRun.version_number)
-                .where(IngestionRun.id == items.current_run_id)
-            ),
+            db.get(
+                DatasetTable,
+                changed_by_sheet["Orders"].table.id,
+            ).current_version_number,
             1,
         )
+        self.assertEqual(db.get(Dataset, dataset.id).current_version_number, 2)
         db.close()
 
     def test_repair_removes_workbook_notice_from_sheet_tasks(self) -> None:
@@ -348,21 +376,21 @@ class TableIngestionV2Test(unittest.TestCase):
             filename="orders-c.csv",
             content=b"id,amount\n3,10.5\n",
         )
-        self.assertEqual(table_one.id, table_two.id)
+        self.assertNotEqual(table_one.id, table_two.id)
         self.assertNotEqual(table_one.id, table_three.id)
         self.assertNotEqual(
             table_one.physical_table,
             table_three.physical_table,
         )
-        self.assertEqual(table_one.current_version_number, 2)
-        self.assertEqual(run_two.version_number, 2)
-        self.assertFalse(db.get(IngestionRun, run_one.id).is_current)
+        self.assertEqual(run_one.version_number, 1)
+        self.assertEqual(run_two.version_number, 1)
+        self.assertEqual(table_one.current_version_number, 1)
+        self.assertEqual(table_two.current_version_number, 1)
         self.assertEqual(run_three.version_number, 1)
         duplicate = find_duplicate_ingestion_run(
             db,
             dataset_id=dataset.id,
             fingerprint=run_two.fingerprint,
-            table_id=table_one.id,
             template_code="tabular_standard",
             dedupe_fingerprint=run_two.dedupe_fingerprint,
         )
@@ -413,12 +441,24 @@ class TableIngestionV2Test(unittest.TestCase):
             content=b"id,value\n1,first\n",
         )
         self.assertEqual(run_one.version_number, 1)
-        table, run_two = self._ingest(
+        current = current_table_records(db, table)
+        result = update_table_records(
             db,
-            dataset,
-            filename="products.csv",
-            content=b"id,value\n1,second\n",
+            table=table,
+            updates=[
+                {
+                    "record_id": current[0]["id"],
+                    "payload": {"value": "second"},
+                }
+            ],
+            expected_current_run_id=table.current_run_id,
+            reason="版本管理修改业务记录",
+            actor="tester",
+            confirm=True,
         )
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        run_two = db.get(IngestionRun, str(result["run_id"]))
         self.assertEqual(run_two.version_number, 2)
         self.assertFalse(
             db.get(IngestionRun, run_one.id).is_current
@@ -482,14 +522,16 @@ class TableIngestionV2Test(unittest.TestCase):
         table, run_one = self._ingest(
             db,
             dataset,
-            filename="snapshot.csv",
-            content=b"id,value\n1,one\n",
+            filename="snapshot-one.json",
+            content=b'[{"id":1,"value":"one"}]',
+            template_code="structured_standard",
         )
         table, run_two = self._ingest(
             db,
             dataset,
-            filename="snapshot.csv",
-            content=b"id,value\n1,one\n2,two\n",
+            filename="snapshot-two.json",
+            content=b'[{"id":2,"value":"two"}]',
+            template_code="structured_standard",
         )
         self.assertEqual(table.record_count, 2)
         restored = restore_table_version(
@@ -902,8 +944,9 @@ class TableIngestionV2Test(unittest.TestCase):
         self.assertNotEqual(summary.id, orders.id)
         self.assertEqual(summary_run.status, "success")
         cleaning = summary_run.quality_metadata["cleaning"]
-        self.assertEqual(cleaning["rejected_count"], 5)
-        self.assertEqual(summary_run.inserted_count, 10)
+        self.assertEqual(cleaning["rejected_count"], 4)
+        self.assertEqual(summary_run.inserted_count, 11)
+        self.assertGreater(cleaning["warning_count"], 0)
         profile = cleaning["reference_profile"]
         self.assertEqual(profile["foreign_key_fields"], ["customer_id"])
         self.assertIn(orders.id, profile["semantic_reference_table_ids"])
@@ -915,11 +958,11 @@ class TableIngestionV2Test(unittest.TestCase):
         self.assertTrue(
             {
                 "foreign_key_violation",
-                "enum_value_invalid",
                 "type_conversion_failed",
                 "unique_key_conflict",
             }.issubset(codes)
         )
+        self.assertNotIn("enum_value_invalid", codes)
         db.close()
 
     def test_exception_table_does_not_inherit_order_status_enum(self) -> None:
@@ -997,17 +1040,18 @@ class TableIngestionV2Test(unittest.TestCase):
             space_id="default",
         )
         self.assertEqual(len(plans), 1)
-        self.assertEqual(plans[0].table.id, existing.id)
+        self.assertNotEqual(plans[0].table.id, existing.id)
         run_pipeline(plans[0].run.id, "default")
         db.expire_all()
 
-        refreshed = db.get(DatasetTable, existing.id)
+        refreshed = db.get(DatasetTable, plans[0].table.id)
         sheet_run = db.get(IngestionRun, plans[0].run.id)
         self.assertEqual(existing_run.status, "success")
         self.assertEqual(sheet_run.status, "success")
-        self.assertEqual(sheet_run.inserted_count, 1)
-        self.assertEqual(sheet_run.duplicate_count, 2)
+        self.assertEqual(sheet_run.inserted_count, 2)
+        self.assertEqual(sheet_run.duplicate_count, 1)
         self.assertEqual(refreshed.record_count, 2)
+        self.assertEqual(db.get(DatasetTable, existing.id).record_count, 1)
         db.close()
 
 

@@ -8,15 +8,26 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from fastapi.responses import Response
-from sqlalchemy import func, inspect, select
+from sqlalchemy import func, inspect, or_, select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from .database import SessionLocal, current_space_id, get_db
 from .dataset_table_service import (
     create_dataset_table_record,
     delete_dataset_table,
+    match_or_create_dataset_table,
     normalize_table_display_name,
     recalculate_dataset_record_count,
     resolve_dataset_table,
@@ -29,17 +40,24 @@ from .dataset_table_service import (
     table_type_for,
 )
 from .downstream_contract import build_quality_report, infer_dataset_schema
+from .file_inspector import inspect_file
+from .ingestion_service import content_fingerprint, create_ingestion_run
 from .instance_mount_service import mark_table_mounts_stale
 from .models import (
+    AutoScanJob,
+    DataSourceRoute,
     Dataset,
+    DatasetPublication,
     DatasetRecord,
     DatasetRecordRevision,
     DatasetRecordSnapshot,
     DatasetTable,
     DatasetTablePublication,
+    IngestionBatch,
     IngestionRun,
     new_id,
 )
+from .pipeline import run_pipeline
 from .record_storage import (
     count_dedicated_records,
     dedicated_record_by_id,
@@ -47,23 +65,32 @@ from .record_storage import (
     sample_dedicated_records,
 )
 from .schemas import (
+    DatasetRecordBatchDeleteRequest,
+    DatasetRecordBatchUpdateRequest,
+    DatasetRestoreRequest,
     DatasetOut,
     DatasetSchemaOut,
     DatasetTableCreate,
+    DatasetTableDeleteRequest,
     DatasetTableMatchPreviewRequest,
     DatasetTableOut,
     DatasetTableUpdate,
     VersionRestoreRequest,
 )
 from .storage import storage
+from .upload_names import safe_upload_filename
 from .table_record_service import (
     compare_record_sets,
     load_version_snapshot,
 )
 from .version_service import (
     VersionConflictError,
+    delete_table_records,
+    logical_delete_dataset_table,
+    restore_deleted_dataset_table,
     restore_preview,
     restore_table_version,
+    update_table_records,
     write_audit_log,
 )
 
@@ -88,6 +115,8 @@ def _require_dataset(
         )
     )
     if dataset is None and alias is None:
+        raise HTTPException(status_code=404, detail="数据集不存在")
+    if dataset is not None and str(dataset.lifecycle_status or "active") == "deleted":
         raise HTTPException(status_code=404, detail="数据集不存在")
     if dataset is not None:
         return dataset
@@ -119,10 +148,81 @@ def _require_table(
     return table
 
 
+def _require_table_history(
+    db: Session,
+    dataset_id: str,
+    table_id: str,
+) -> DatasetTable:
+    dataset = _require_dataset(db, dataset_id)
+    table = next(
+        (
+            item
+            for item in tables_for_dataset(
+                db,
+                dataset.id,
+                create_default=False,
+                include_deleted=True,
+            )
+            if item.id == table_id
+        ),
+        None,
+    )
+    if table is None:
+        raise HTTPException(status_code=404, detail="目标表不存在")
+    return table
+
+
 def _table_filter_id(table: DatasetTable) -> str:
     if table.is_default or table.legacy_dataset_id:
         return ""
     return table.id
+
+
+def _table_pipeline_code(
+    db: Session,
+    table: DatasetTable,
+) -> str:
+    if table.current_run_id:
+        run = db.get(IngestionRun, table.current_run_id)
+        if run is not None and run.template_code:
+            return str(run.template_code)
+    metadata = dict(table.source_metadata or {})
+    return str(metadata.get("pipeline_code") or "").strip() or {
+        "tabular": "tabular_standard",
+        "document": "document_standard",
+        "ocr": "ocr_standard",
+        "media": "media_standard",
+    }.get(str(table.table_type or ""), "tabular_standard")
+
+
+def _current_record_by_identifier(
+    db: Session,
+    *,
+    dataset_id: str,
+    table: DatasetTable,
+    identifier: str,
+) -> dict[str, Any]:
+    page = 1
+    while True:
+        payload = _page_table_records(
+            db,
+            dataset_id=dataset_id,
+            table=table,
+            page=page,
+            page_size=200,
+            q="",
+            run_id="",
+        )
+        for item in payload["items"]:
+            if identifier in {
+                str(item.get("id") or ""),
+                str(item.get("stable_record_id") or ""),
+            }:
+                return item
+        if page * 200 >= int(payload["total"]):
+            break
+        page += 1
+    raise HTTPException(status_code=404, detail="记录不存在或不属于当前表")
 
 
 def _sample_table_records(
@@ -370,8 +470,7 @@ def list_versions(
 ) -> dict[str, Any]:
     statement = (
         select(IngestionRun)
-        .join(DatasetTable, DatasetTable.id == IngestionRun.table_id)
-        .where(IngestionRun.table_id != "")
+        .outerjoin(DatasetTable, DatasetTable.id == IngestionRun.table_id)
         .order_by(
             IngestionRun.created_at.desc(),
             IngestionRun.id.desc(),
@@ -402,15 +501,21 @@ def list_versions(
     def source_kind(run: IngestionRun) -> str:
         context = dict(run.source_context or {})
         raw = str(context.get("source_kind") or context.get("kind") or "").casefold()
-        if run.template_code == "ocr_standard":
-            return "ocr"
-        if run.template_code == "structured_standard":
-            return "structured"
         if raw in {"auto_scan", "scan"}:
             return "auto_scan"
         if raw in {"database", "api"}:
             return raw
-        if raw == "agent" or context.get("agent_session_id"):
+        if str(run.operation_type or "ingest") != "ingest":
+            return "version_management"
+        if raw == "version_management":
+            return "version_management"
+        if run.template_code == "report_graph_standard":
+            return "report_graph"
+        if run.template_code == "ocr_standard":
+            return "ocr"
+        if run.template_code == "structured_standard":
+            return "structured"
+        if raw in {"agent", "agent_batch"} or context.get("agent_session_id"):
             return "agent"
         return "upload"
 
@@ -468,13 +573,14 @@ def list_versions(
                 "dataset_name": datasets.get(run.dataset_id).name
                 if run.dataset_id in datasets
                 else "",
-                "table_id": run.table_id,
+                "table_id": run.table_id or "",
                 "table_name": tables.get(run.table_id).display_name
                 if run.table_id in tables
                 else "",
                 "batch_id": run.batch_id,
                 "status": run.status,
                 "version_number": run.version_number,
+                "dataset_version_number": run.dataset_version_number,
                 "is_current": run.is_current,
                 "resource_key": run.resource_key,
                 "member_key": run.member_key,
@@ -486,7 +592,10 @@ def list_versions(
                 "inserted_count": run.inserted_count,
                 "updated_count": run.updated_count,
                 "duplicate_count": run.duplicate_count,
+                "deleted_count": run.deleted_count,
                 "error_count": run.error_count,
+                "operation_type": run.operation_type,
+                "change_reason": run.change_reason,
                 "restored_from_run_id": run.restored_from_run_id,
                 "restore_mode": run.restore_mode,
                 "raw_snapshot_path": run.raw_snapshot_path,
@@ -663,6 +772,10 @@ def remove_dataset_table(
     dataset_id: str,
     table_id: str,
     request: Request,
+    reason: Annotated[str, Query(min_length=1, max_length=1000)] = "删除整表",
+    expected_current_run_id: Annotated[str, Query()] = "",
+    permanent: Annotated[bool, Query()] = False,
+    confirm: Annotated[bool, Query()] = True,
     db: Session = Depends(get_db),
 ) -> Response:
     table = _require_table(db, dataset_id, table_id)
@@ -679,11 +792,148 @@ def remove_dataset_table(
             status_code=409,
             detail="表仍有运行中的入库任务，暂不能删除",
         )
+    if not permanent:
+        try:
+            logical_delete_dataset_table(
+                db,
+                table=table,
+                expected_current_run_id=(
+                    expected_current_run_id or table.current_run_id
+                ),
+                reason=reason,
+                actor=_actor(request),
+                confirm=confirm,
+            )
+        except VersionConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        db.query(DataSourceRoute).filter(
+            DataSourceRoute.target_table_id == table.id
+        ).update(
+            {DataSourceRoute.enabled: False},
+            synchronize_session=False,
+        )
+        db.query(AutoScanJob).filter(
+            AutoScanJob.target_table_id == table.id
+        ).update(
+            {
+                AutoScanJob.enabled: False,
+                AutoScanJob.status: "disabled",
+                AutoScanJob.last_error: "目标表已删除",
+            },
+            synchronize_session=False,
+        )
+        db.query(DatasetPublication).filter(
+            DatasetPublication.dataset_id == dataset_id
+        ).update(
+            {
+                DatasetPublication.status: "stale",
+                DatasetPublication.last_error: "数据表已从当前版本删除",
+            },
+            synchronize_session=False,
+        )
+        db.commit()
+        mount_db = SessionLocal()
+        try:
+            mark_table_mounts_stale(
+                mount_db,
+                source_space_id=current_space_id(request),
+                dataset_id=dataset_id,
+                table_id=table.id,
+                actor=_actor(request),
+            )
+            mount_db.commit()
+        except Exception:
+            mount_db.rollback()
+        finally:
+            mount_db.close()
+        return Response(status_code=204)
+    if not confirm or not reason.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="彻底删除整表需要明确确认并填写原因",
+        )
     dataset_row = db.get(Dataset, table.dataset_id)
     deleted_dataset_id = table.dataset_id
     deleted_table_id = table.id
+    table_display_name = table.display_name
+    table_record_count = int(table.record_count or 0)
+    db.query(DataSourceRoute).filter(
+        DataSourceRoute.target_table_id == table.id
+    ).update(
+        {DataSourceRoute.enabled: False},
+        synchronize_session=False,
+    )
+    db.query(AutoScanJob).filter(
+        AutoScanJob.target_table_id == table.id
+    ).update(
+        {
+            AutoScanJob.enabled: False,
+            AutoScanJob.status: "disabled",
+            AutoScanJob.last_error: "目标表已彻底删除",
+        },
+        synchronize_session=False,
+    )
     paths = delete_dataset_table(db, table)
     if dataset_row is not None:
+        dataset_row.current_version_number = (
+            int(dataset_row.current_version_number or 0) + 1
+        )
+        now = datetime.now(UTC)
+        db.query(IngestionRun).filter(
+            IngestionRun.dataset_id == dataset_row.id,
+            IngestionRun.table_id.is_(None),
+            IngestionRun.is_current.is_(True),
+        ).update(
+            {IngestionRun.is_current: False},
+            synchronize_session="fetch",
+        )
+        batch = IngestionBatch(
+            dataset_id=dataset_row.id,
+            original_name=f"permanent_delete_table: {table_display_name}"[:255],
+            file_sha256=new_id(),
+            file_size=0,
+            source="version_management",
+            raw_snapshot_format="table_operation",
+            status="success",
+            created_at=now,
+            completed_at=now,
+        )
+        db.add(batch)
+        db.flush()
+        db.add(
+            IngestionRun(
+                dataset_id=dataset_row.id,
+                table_id=None,
+                batch_id=batch.id,
+                template_code="dataset",
+                pipeline_signature="version_management",
+                status="success",
+                original_name=table_display_name,
+                file_type="dataset_table",
+                media_type="",
+                source_object=table_display_name,
+                source_context={
+                    "kind": "version_management",
+                    "action": "permanent_delete_table",
+                    "reason": reason,
+                    "table_id": deleted_table_id,
+                    "table_name": table_display_name,
+                },
+                fingerprint=new_id(),
+                dedupe_fingerprint="",
+                dataset_version_number=dataset_row.current_version_number,
+                is_current=True,
+                activated_at=now,
+                deleted_count=table_record_count,
+                operation_type="permanent_delete_table",
+                change_reason=reason,
+                started_at=now,
+                finished_at=now,
+                created_at=now,
+            )
+        )
         recalculate_dataset_record_count(
             db,
             dataset_row,
@@ -698,8 +948,10 @@ def remove_dataset_table(
         object_type="dataset_table",
         object_id=table.id,
         details={
-            "display_name": table.display_name,
+            "display_name": table_display_name,
             "physical_table": table.physical_table,
+            "permanent": True,
+            "reason": reason,
         },
     )
     db.commit()
@@ -732,6 +984,41 @@ def remove_dataset_table(
         except Exception:
             pass
     return Response(status_code=204)
+
+
+@router.post("/datasets/{dataset_id}/tables/{table_id}/restore")
+def restore_dataset_table(
+    dataset_id: str,
+    table_id: str,
+    payload: DatasetRestoreRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    dataset = _require_dataset(db, dataset_id)
+    table = db.scalar(
+        select(DatasetTable).where(
+            DatasetTable.id == table_id,
+            DatasetTable.dataset_id == dataset.id,
+        )
+    )
+    if table is None:
+        raise HTTPException(status_code=404, detail="目标表不存在")
+    try:
+        result = restore_deleted_dataset_table(
+            db,
+            table=table,
+            reason=payload.reason,
+            actor=_actor(request),
+            confirm=payload.confirm,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {
+        "dataset_id": dataset_id,
+        "table_id": table.id,
+        "table_name": table.display_name,
+        **result,
+    }
 
 
 @router.get(
@@ -963,13 +1250,449 @@ def dataset_table_record_by_stable_id(
     raise HTTPException(status_code=404, detail="稳定记录 ID 不存在或不属于当前表")
 
 
+@router.post("/datasets/{dataset_id}/tables/{table_id}/records/update")
+def dataset_table_records_update(
+    dataset_id: str,
+    table_id: str,
+    payload: DatasetRecordBatchUpdateRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    table = _require_table(db, dataset_id, table_id)
+    try:
+        result = update_table_records(
+            db,
+            table=table,
+            updates=[item.model_dump(exclude_none=True) for item in payload.updates],
+            expected_current_run_id=payload.expected_current_run_id,
+            reason=payload.reason,
+            actor=_actor(request),
+            confirm=payload.confirm,
+            replace_payload=payload.replace_payload,
+            action=payload.action,
+        )
+    except VersionConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {
+        "dataset_id": dataset_id,
+        "table_id": table.id,
+        "table_name": table.display_name,
+        **result,
+    }
+
+
+@router.post("/datasets/{dataset_id}/tables/{table_id}/records/delete")
+def dataset_table_records_batch_delete(
+    dataset_id: str,
+    table_id: str,
+    payload: DatasetRecordBatchDeleteRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    table = _require_table(db, dataset_id, table_id)
+    try:
+        result = delete_table_records(
+            db,
+            table=table,
+            identifiers=payload.record_ids,
+            expected_current_run_id=payload.expected_current_run_id,
+            reason=payload.reason,
+            actor=_actor(request),
+            confirm=payload.confirm,
+            permanent=payload.permanent,
+        )
+    except VersionConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {
+        "dataset_id": dataset_id,
+        "table_id": table.id,
+        "table_name": table.display_name,
+        **result,
+    }
+
+
+@router.post(
+    "/datasets/{dataset_id}/tables/{table_id}/records/{record_id}/replace-file"
+)
+async def replace_dataset_table_record_file(
+    dataset_id: str,
+    table_id: str,
+    record_id: str,
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    reason: Annotated[str, Form(min_length=1, max_length=1000)] = "替换当前记录",
+    expected_current_run_id: Annotated[str, Form()] = "",
+    confirm: Annotated[bool, Form()] = True,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    table = _require_table(db, dataset_id, table_id)
+    if not confirm or not reason.strip():
+        raise HTTPException(status_code=400, detail="替换文件需要确认并填写原因")
+    if expected_current_run_id and table.current_run_id != expected_current_run_id:
+        raise HTTPException(status_code=409, detail="当前版本已变化，请刷新后重试")
+    template_code = _table_pipeline_code(db, table)
+    if template_code not in {
+        "document_standard",
+        "ocr_standard",
+        "media_standard",
+    }:
+        raise HTTPException(
+            status_code=400,
+            detail="单条文件替换仅适用于文档、OCR 和媒体记录；表格部分数据请使用批量修改",
+        )
+    record = _current_record_by_identifier(
+        db,
+        dataset_id=dataset_id,
+        table=table,
+        identifier=record_id,
+    )
+    filename = safe_upload_filename(file.filename or "", "replacement")
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="替换文件为空")
+    try:
+        inspection = inspect_file(filename, content)
+    except Exception as error:
+        raise HTTPException(
+            status_code=422,
+            detail=f"替换文件无法识别：{type(error).__name__}: {error}",
+        ) from error
+    file_type = str(inspection.get("file_type") or "")
+    allowed = (
+        {"document", "pdf", "txt"}
+        if template_code == "document_standard"
+        else {"image", "pdf"}
+        if template_code == "ocr_standard"
+        else {"image", "video"}
+    )
+    if file_type not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"当前表不能替换为 {file_type or '未知'} 文件",
+        )
+    try:
+        match_or_create_dataset_table(
+            db,
+            dataset=_require_dataset(db, dataset_id),
+            inspection=inspection,
+            filename=filename,
+            template_code=template_code,
+            explicit_table_id=table.id,
+            ambiguous_policy="error",
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    new_sha256 = content_fingerprint(content)
+    page = 1
+    while True:
+        existing = _page_table_records(
+            db,
+            dataset_id=dataset_id,
+            table=table,
+            page=page,
+            page_size=200,
+            q="",
+            run_id="",
+        )
+        for item in existing["items"]:
+            if str(item.get("id") or "") == str(record.get("id") or ""):
+                continue
+            payload = item.get("payload") or {}
+            if new_sha256 in {
+                str(payload.get("fileSha256") or ""),
+                str(payload.get("sha256") or ""),
+                str(item.get("fingerprint") or ""),
+            }:
+                raise HTTPException(
+                    status_code=409,
+                    detail="替换文件内容与当前表其他记录重复",
+                )
+        if page * 200 >= int(existing["total"]):
+            break
+        page += 1
+
+    target_run = db.get(IngestionRun, str(record.get("run_id") or ""))
+    source_object = str(
+        record.get("source_object")
+        or (target_run.source_object if target_run is not None else "")
+        or (target_run.original_name if target_run is not None else "")
+        or table.display_name
+    )
+    record_payload = dict(record.get("payload") or {})
+    stable_id = str(record.get("stable_record_id") or record.get("id") or "")
+    context = {
+        "kind": "version_management",
+        "action": "replace_file",
+        "reason": reason,
+        "replace_source_object": True,
+        "replace_record_id": str(record.get("id") or ""),
+        "replace_source_object_value": source_object,
+        "replace_fingerprint": str(record.get("fingerprint") or ""),
+        "replace_document_id": str(
+            record_payload.get("documentId")
+            or record_payload.get("document_id")
+            or stable_id
+        ),
+        "replace_media_id": str(
+            record_payload.get("mediaId")
+            or record_payload.get("media_id")
+            or stable_id
+        ),
+    }
+    try:
+        run = create_ingestion_run(
+            db,
+            filename=filename,
+            content=content,
+            dataset_id=dataset_id,
+            table_id=table.id,
+            template_code=template_code,
+            source_id=target_run.source_id if target_run is not None else None,
+            space_id=current_space_id(request),
+            source_object=source_object,
+            resource_key=(
+                target_run.resource_key if target_run is not None else ""
+            ),
+            member_key=(
+                target_run.member_key if target_run is not None else ""
+            ),
+            source_context=context,
+            inspection_override=inspection,
+        )
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    run.operation_type = "replace"
+    run.change_reason = reason
+    if run.batch is not None:
+        run.batch.source = "version_management"
+    db.commit()
+    await run_in_threadpool(
+        run_pipeline,
+        run.id,
+        current_space_id(request),
+    )
+    db.expire_all()
+    run = db.get(IngestionRun, run.id)
+    if run is None:
+        raise HTTPException(status_code=500, detail="替换任务记录丢失")
+    if run.status != "success":
+        raise HTTPException(
+            status_code=502,
+            detail=run.error_message or "替换文件失败",
+        )
+    refreshed_table = db.get(DatasetTable, table.id)
+    if refreshed_table is not None:
+        refreshed_table.source_metadata = {
+            **dict(refreshed_table.source_metadata or {}),
+            "manual_override": True,
+        }
+        db.commit()
+    return {
+        "dataset_id": dataset_id,
+        "table_id": table.id,
+        "record_id": str(record.get("id") or ""),
+        "stable_record_id": stable_id,
+        "run_id": run.id,
+        "version_number": run.version_number,
+        "dataset_version_number": run.dataset_version_number,
+        "no_change": int(run.version_number or 0) <= 0,
+        "deleted_count": int(run.deleted_count or 0),
+    }
+
+
+@router.post("/datasets/{dataset_id}/tables/{table_id}/replace-file")
+async def replace_dataset_table_file(
+    dataset_id: str,
+    table_id: str,
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    reason: Annotated[str, Form(min_length=1, max_length=1000)] = "上传覆盖整表",
+    expected_current_run_id: Annotated[str, Form()] = "",
+    confirm: Annotated[bool, Form()] = True,
+    sheet_name: Annotated[str, Form()] = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    table = _require_table(db, dataset_id, table_id)
+    if not confirm or not reason.strip():
+        raise HTTPException(status_code=400, detail="整表覆盖需要确认并填写原因")
+    if expected_current_run_id and table.current_run_id != expected_current_run_id:
+        raise HTTPException(status_code=409, detail="当前版本已变化，请刷新后重试")
+    filename = safe_upload_filename(file.filename or "", "replacement")
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="替换文件为空")
+    try:
+        inspection = inspect_file(filename, content)
+    except Exception as error:
+        raise HTTPException(
+            status_code=422,
+            detail=f"替换文件无法识别：{type(error).__name__}: {error}",
+        ) from error
+    effective_inspection = inspection
+    if inspection.get("file_type") == "excel":
+        sheets = [
+            item
+            for item in (inspection.get("sheets") or [])
+            if isinstance(item, dict)
+        ]
+        visible = [
+            item
+            for item in sheets
+            if str(item.get("state") or "visible") == "visible"
+        ]
+        if not sheet_name and len(visible) == 1:
+            sheet_name = str(visible[0].get("name") or "")
+        if not sheet_name and len(visible) > 1:
+            raise HTTPException(
+                status_code=409,
+                detail="工作簿包含多个工作表，覆盖单张表时必须指定 sheet_name",
+            )
+        selected = next(
+            (
+                item
+                for item in sheets
+                if str(item.get("name") or "") == sheet_name
+            ),
+            None,
+        )
+        if selected is None:
+            raise HTTPException(status_code=400, detail="指定的工作表不存在")
+        effective_inspection = {
+            **inspection,
+            "columns": list(selected.get("columns") or []),
+            "rows": list(selected.get("rows") or []),
+            "metadata": (
+                selected.get("metadata")
+                if isinstance(selected.get("metadata"), dict)
+                else {}
+            ),
+            "sheet_name": sheet_name,
+        }
+    template_code = _table_pipeline_code(db, table)
+    try:
+        match_or_create_dataset_table(
+            db,
+            dataset=_require_dataset(db, dataset_id),
+            inspection=effective_inspection,
+            filename=filename,
+            template_code=template_code,
+            explicit_table_id=table.id,
+            ambiguous_policy="error",
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    context = {
+        "kind": "version_management",
+        "action": "replace_table",
+        "reason": reason,
+        "replace_table_current": True,
+        "sheet_name": sheet_name,
+        "sheet_names": [sheet_name] if sheet_name else [],
+    }
+    try:
+        run = create_ingestion_run(
+            db,
+            filename=filename,
+            content=content,
+            dataset_id=dataset_id,
+            table_id=table.id,
+            template_code=template_code,
+            space_id=current_space_id(request),
+            source_object=filename,
+            source_context=context,
+            inspection_override=effective_inspection,
+        )
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    run.operation_type = "replace"
+    run.change_reason = reason
+    if run.batch is not None:
+        run.batch.source = "version_management"
+    db.commit()
+    await run_in_threadpool(
+        run_pipeline,
+        run.id,
+        current_space_id(request),
+    )
+    db.expire_all()
+    run = db.get(IngestionRun, run.id)
+    if run is None:
+        raise HTTPException(status_code=500, detail="替换任务记录丢失")
+    if run.status != "success":
+        raise HTTPException(
+            status_code=502,
+            detail=run.error_message or "整表替换失败",
+        )
+    refreshed_table = db.get(DatasetTable, table.id)
+    if refreshed_table is not None:
+        refreshed_table.source_metadata = {
+            **dict(refreshed_table.source_metadata or {}),
+            "manual_override": True,
+        }
+        db.commit()
+    return {
+        "dataset_id": dataset_id,
+        "table_id": table.id,
+        "run_id": run.id,
+        "version_number": run.version_number,
+        "dataset_version_number": run.dataset_version_number,
+        "inserted_count": run.inserted_count,
+        "updated_count": run.updated_count,
+        "deleted_count": run.deleted_count,
+        "no_change": int(run.version_number or 0) <= 0,
+    }
+
+
+@router.delete(
+    "/datasets/{dataset_id}/tables/{table_id}/records/{record_id}",
+)
+def dataset_table_record_delete(
+    dataset_id: str,
+    table_id: str,
+    record_id: str,
+    request: Request,
+    reason: Annotated[str, Query(min_length=1, max_length=1000)] = "删除当前记录",
+    expected_current_run_id: Annotated[str, Query()] = "",
+    permanent: Annotated[bool, Query()] = False,
+    confirm: Annotated[bool, Query()] = True,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    table = _require_table(db, dataset_id, table_id)
+    try:
+        result = delete_table_records(
+            db,
+            table=table,
+            identifiers=[record_id],
+            expected_current_run_id=expected_current_run_id,
+            reason=reason,
+            actor=_actor(request),
+            confirm=confirm,
+            permanent=permanent,
+        )
+    except VersionConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {
+        "dataset_id": dataset_id,
+        "table_id": table.id,
+        "table_name": table.display_name,
+        **result,
+    }
+
+
 @router.get("/datasets/{dataset_id}/tables/{table_id}/versions")
 def dataset_table_versions(
     dataset_id: str,
     table_id: str,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    table = _require_table(db, dataset_id, table_id)
+    table = _require_table_history(db, dataset_id, table_id)
     runs = list(
         db.scalars(
             select(IngestionRun)
@@ -1006,6 +1729,7 @@ def dataset_table_versions(
                 "table_name": table.display_name,
                 "status": run.status,
                 "version_number": run.version_number,
+                "dataset_version_number": run.dataset_version_number,
                 "is_current": run.is_current,
                 "resource_key": run.resource_key,
                 "member_key": run.member_key,
@@ -1015,7 +1739,10 @@ def dataset_table_versions(
                 "inserted_count": run.inserted_count,
                 "updated_count": run.updated_count,
                 "duplicate_count": run.duplicate_count,
+                "deleted_count": run.deleted_count,
                 "error_count": run.error_count,
+                "operation_type": run.operation_type,
+                "change_reason": run.change_reason,
                 "snapshot_record_count": int(snapshot_counts.get(run.id, 0)),
                 "can_restore": bool(
                     run.status == "success"
@@ -1044,7 +1771,7 @@ def dataset_table_version_compare(
     right_run_id: Annotated[str, Query(min_length=1)],
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    table = _require_table(db, dataset_id, table_id)
+    table = _require_table_history(db, dataset_id, table_id)
     left_run = db.get(IngestionRun, left_run_id)
     right_run = db.get(IngestionRun, right_run_id)
     if (
@@ -1078,7 +1805,7 @@ def dataset_table_restore_preview(
     run_id: str,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    table = _require_table(db, dataset_id, table_id)
+    table = _require_table_history(db, dataset_id, table_id)
     target_run = db.get(IngestionRun, run_id)
     if target_run is None or target_run.table_id != table.id:
         raise HTTPException(status_code=404, detail="历史版本不存在或不属于当前表")
@@ -1100,7 +1827,7 @@ def dataset_table_restore(
     request: Request,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    table = _require_table(db, dataset_id, table_id)
+    table = _require_table_history(db, dataset_id, table_id)
     target_run = db.get(IngestionRun, run_id)
     if target_run is None or target_run.table_id != table.id:
         raise HTTPException(status_code=404, detail="历史版本不存在或不属于当前表")
@@ -1133,7 +1860,7 @@ def dataset_table_version_detail(
     run_id: str,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    table = _require_table(db, dataset_id, table_id)
+    table = _require_table_history(db, dataset_id, table_id)
     run = db.get(IngestionRun, run_id)
     if run is None or run.table_id != table.id:
         raise HTTPException(status_code=404, detail="版本不存在或不属于当前表")
@@ -1176,7 +1903,7 @@ def dataset_table_version_records(
     page_size: Annotated[int, Query(ge=1, le=200)] = 20,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    table = _require_table(db, dataset_id, table_id)
+    table = _require_table_history(db, dataset_id, table_id)
     run = db.get(IngestionRun, run_id)
     if run is None or run.table_id != table.id:
         raise HTTPException(status_code=404, detail="版本不存在或不属于当前表")
@@ -1257,32 +1984,41 @@ def dataset_versions_summary(
     dataset_id: str,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    _require_dataset(db, dataset_id)
-    tables = tables_for_dataset(db, dataset_id)
+    dataset = _require_dataset(db, dataset_id)
+    tables = tables_for_dataset(db, dataset_id, include_deleted=True)
     table_ids = [table.id for table in tables]
-    runs = (
-        list(
-            db.scalars(
-                select(IngestionRun)
-                .where(IngestionRun.table_id.in_(table_ids))
-                .order_by(
-                    IngestionRun.created_at.desc(),
-                    IngestionRun.id.desc(),
-                )
-            ).all()
-        )
-        if table_ids
-        else []
+    runs = list(
+        db.scalars(
+            select(IngestionRun)
+            .where(
+                IngestionRun.dataset_id == dataset_id,
+                or_(
+                    IngestionRun.table_id.is_(None),
+                    IngestionRun.table_id == "",
+                    IngestionRun.table_id.in_(table_ids),
+                ),
+            )
+            .order_by(
+                IngestionRun.created_at.desc(),
+                IngestionRun.id.desc(),
+            )
+        ).all()
     )
     by_id = {table.id: table for table in tables}
     return {
         "dataset_id": dataset_id,
+        "current_version_number": dataset.current_version_number,
         "table_count": len(tables),
+        "active_table_count": sum(
+            1
+            for table in tables
+            if str(table.lifecycle_status or "active") != "deleted"
+        ),
         "items": [
             {
                 "run_id": run.id,
                 "dataset_id": dataset_id,
-                "table_id": run.table_id,
+                "table_id": run.table_id or "",
                 "table_name": (
                     by_id[run.table_id].display_name
                     if run.table_id in by_id
@@ -1290,13 +2026,17 @@ def dataset_versions_summary(
                 ),
                 "status": run.status,
                 "version_number": run.version_number,
+                "dataset_version_number": run.dataset_version_number,
                 "is_current": run.is_current,
                 "template_code": run.template_code,
                 "original_name": run.original_name,
                 "inserted_count": run.inserted_count,
                 "updated_count": run.updated_count,
                 "duplicate_count": run.duplicate_count,
+                "deleted_count": run.deleted_count,
                 "error_count": run.error_count,
+                "operation_type": run.operation_type,
+                "change_reason": run.change_reason,
                 "created_at": run.created_at,
                 "finished_at": run.finished_at,
             }

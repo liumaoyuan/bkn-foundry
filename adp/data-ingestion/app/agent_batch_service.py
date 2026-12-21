@@ -36,6 +36,7 @@ from .ingestion_service import (
     content_fingerprint,
     create_ingestion_run,
     find_duplicate_ingestion_run,
+    ingestion_dedupe_fingerprint,
 )
 from .database import load_pipeline_template
 from .models import (
@@ -47,6 +48,7 @@ from .models import (
     AgentSession,
     DataSource,
     Dataset,
+    DatasetTable,
     IngestionRun,
     new_id,
     utc_now,
@@ -1151,6 +1153,27 @@ def _execute_item(
         if target_dataset is None:
             raise ValueError("目标数据集不存在")
         if inspection["file_type"] != "excel":
+            dedupe_fingerprint = ingestion_dedupe_fingerprint(content)
+            duplicate = find_duplicate_ingestion_run(
+                db,
+                dataset_id=item.target_dataset_id,
+                fingerprint=fingerprint,
+                template_code=template_code,
+                dedupe_fingerprint=dedupe_fingerprint,
+            )
+            if duplicate is not None:
+                duplicate_table = (
+                    db.get(DatasetTable, duplicate.table_id)
+                    if duplicate.table_id
+                    else None
+                )
+                if duplicate_table is not None:
+                    item.target_table_id = duplicate_table.id
+                    item.target_table_name = duplicate_table.display_name
+                _upsert_batch_run(db, item, duplicate)
+                item.status = "duplicate"
+                db.commit()
+                return item.status
             target_table, table_action, table_reason = (
                 match_or_create_dataset_table(
                     db,
@@ -1172,18 +1195,6 @@ def _execute_item(
                 "table_action": table_action,
                 "reason": table_reason,
             }
-            duplicate = find_duplicate_ingestion_run(
-                db,
-                dataset_id=item.target_dataset_id,
-                fingerprint=fingerprint,
-                table_id=target_table.id,
-                template_code=template_code,
-            )
-            if duplicate is not None:
-                _upsert_batch_run(db, item, duplicate)
-                item.status = "duplicate"
-                db.commit()
-                return item.status
             run = create_ingestion_run(
                 db,
                 filename=item.filename,
@@ -1202,7 +1213,7 @@ def _execute_item(
                     "table_name": target_table.display_name,
                 },
                 inspection_override=inspection,
-                dedupe_fingerprint=fingerprint,
+                dedupe_fingerprint=dedupe_fingerprint,
             )
             batch_run = _upsert_batch_run(db, item, run)
             batch_run.status = "running"

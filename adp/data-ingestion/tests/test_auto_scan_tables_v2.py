@@ -86,6 +86,8 @@ class AutoScanTablesV2Test(unittest.TestCase):
             _workbook(root / "book.xlsx")
             db = SessionLocal()
             dataset = self._dataset(db, "Local table scan")
+            dataset.upsert_keys = ["id"]
+            db.commit()
             source = DataSource(
                 name=f"Local source {uuid4().hex[:8]}",
                 source_type="local_dir",
@@ -116,14 +118,27 @@ class AutoScanTablesV2Test(unittest.TestCase):
                     table.display_name
                     for table in tables
                 },
-                {"orders", "suppliers", "Left", "Right"},
+                {
+                    "orders",
+                    "orders_more",
+                    "suppliers",
+                    "book_Left",
+                    "book_Right",
+                },
             )
             self.assertEqual(
                 count_dedicated_records(
                     db.get_bind(),
                     by_name["orders"].physical_table,
                 ),
-                3,
+                2,
+            )
+            self.assertEqual(
+                count_dedicated_records(
+                    db.get_bind(),
+                    by_name["orders_more"].physical_table,
+                ),
+                1,
             )
             self.assertEqual(
                 count_dedicated_records(
@@ -138,10 +153,50 @@ class AutoScanTablesV2Test(unittest.TestCase):
             )
             suppliers_version = by_name["suppliers"].current_version_number
             orders_version_before = by_name["orders"].current_version_number
+            original_orders = sample_dedicated_records(
+                db.get_bind(),
+                by_name["orders"].physical_table,
+                limit=10,
+            )
+            original_id_by_name = {
+                str(item["payload"].get("name")): item["id"]
+                for item in original_orders
+            }
             self.assertIn("source_table_maps", job.scan_state)
             self.assertEqual(
                 len(job.scan_state["table_ids"]),
-                4,
+                5,
+            )
+
+            (root / "orders.csv").write_text(
+                "id,name\n1,alpha-updated\n2,beta\n",
+                encoding="utf-8",
+            )
+            with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]):
+                scheduler._scan_local(db, job, source, "default")
+            db.expire_all()
+            orders_updated = db.get(DatasetTable, by_name["orders"].id)
+            updated_orders = sample_dedicated_records(
+                db.get_bind(),
+                orders_updated.physical_table,
+                limit=10,
+            )
+            self.assertEqual(
+                orders_updated.current_version_number,
+                orders_version_before + 1,
+            )
+            self.assertEqual(
+                {
+                    str(item["payload"].get("name")): item["id"]
+                    for item in updated_orders
+                },
+                {
+                    "alpha-updated": original_id_by_name["alpha"],
+                    "beta": original_id_by_name["beta"],
+                },
+            )
+            orders_version_before_delete = (
+                orders_updated.current_version_number
             )
 
             (root / "orders.csv").unlink()
@@ -157,7 +212,7 @@ class AutoScanTablesV2Test(unittest.TestCase):
                         db.get_bind(),
                         orders_before_confirm.physical_table,
                     ),
-                    3,
+                    2,
                 )
                 scheduler._scan_local(db, job, source, "default")
             db.expire_all()
@@ -168,11 +223,11 @@ class AutoScanTablesV2Test(unittest.TestCase):
                     db.get_bind(),
                     orders_after.physical_table,
                 ),
-                1,
+                0,
             )
             self.assertEqual(
                 orders_after.current_version_number,
-                orders_version_before + 1,
+                orders_version_before_delete + 1,
             )
             self.assertEqual(
                 suppliers_after.current_version_number,
@@ -184,6 +239,37 @@ class AutoScanTablesV2Test(unittest.TestCase):
                     suppliers_after.physical_table,
                 ),
                 1,
+            )
+            dataset_version_before_book_delete = db.get(
+                Dataset,
+                dataset.id,
+            ).current_version_number
+            left_version = db.get(
+                DatasetTable,
+                by_name["book_Left"].id,
+            ).current_version_number
+            right_version = db.get(
+                DatasetTable,
+                by_name["book_Right"].id,
+            ).current_version_number
+            (root / "book.xlsx").unlink()
+            with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]):
+                scheduler._scan_local(db, job, source, "default")
+                scheduler._scan_local(db, job, source, "default")
+            db.expire_all()
+            book_left = db.get(DatasetTable, by_name["book_Left"].id)
+            book_right = db.get(DatasetTable, by_name["book_Right"].id)
+            self.assertEqual(
+                book_left.current_version_number,
+                left_version + 1,
+            )
+            self.assertEqual(
+                book_right.current_version_number,
+                right_version + 1,
+            )
+            self.assertEqual(
+                db.get(Dataset, dataset.id).current_version_number,
+                dataset_version_before_book_delete + 1,
             )
             db.close()
 
