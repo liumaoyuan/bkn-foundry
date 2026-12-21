@@ -93,6 +93,14 @@ STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 APP_NAME = os.getenv("APP_NAME", "九格多源数据入库系统")
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(512 * 1024 * 1024)))
 MAX_DOCUMENT_TEXT_CHARS = int(os.getenv("MAX_DOCUMENT_TEXT_CHARS", "1000000"))
+TEXT_PREVIEW_MAX_CHARS = max(
+    200,
+    int(os.getenv("TEXT_PREVIEW_MAX_CHARS", "1500")),
+)
+DOCUMENT_CHUNK_MAX_CHARS = max(
+    500,
+    int(os.getenv("DOCUMENT_CHUNK_MAX_CHARS", "4000")),
+)
 MAX_DOCUMENT_PAGES = int(os.getenv("MAX_DOCUMENT_PAGES", "500"))
 MAX_DOCUMENT_OCR_PAGES = int(os.getenv("MAX_DOCUMENT_OCR_PAGES", "50"))
 MAX_DOCUMENT_PROCESSING_SECONDS = float(

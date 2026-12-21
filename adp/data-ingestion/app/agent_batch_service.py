@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -49,6 +50,7 @@ from .models import (
     DataSource,
     Dataset,
     DatasetTable,
+    IngestionBatch,
     IngestionRun,
     new_id,
     utc_now,
@@ -1096,6 +1098,7 @@ def _execute_item(
     item_id: str,
     space_id: str,
     publish_context: PublicationContext | None = None,
+    batch_id: str = "",
 ) -> str:
     from .database import session_for_space
 
@@ -1201,6 +1204,7 @@ def _execute_item(
                 content=content,
                 dataset_id=item.target_dataset_id,
                 table_id=target_table.id,
+                batch_id=batch_id,
                 template_code=template_code,
                 space_id=space_id,
                 source_object=item.filename,
@@ -1237,6 +1241,7 @@ def _execute_item(
             base_dataset=dataset,
             filename=item.filename,
             content=content,
+            batch_id=batch_id,
             template_code=template_code,
             source_id=None,
             space_id=space_id,
@@ -1533,11 +1538,40 @@ def run_batch_plan_job(
             thread_name_prefix=f"agent-batch-{plan_id}",
         ) as executor:
             item_db = session_for_space(space_id)
+            batch_ids: dict[str, str] = {}
             try:
                 plan = load_batch_plan(item_db, plan_id)
                 item_ids = [
                     item.id for item in plan.items if item.status == "queued"
                 ]
+                dataset_ids = {
+                    str(item.target_dataset_id or "")
+                    for item in plan.items
+                    if item.status == "queued" and item.target_dataset_id
+                }
+                for dataset_id in sorted(dataset_ids):
+                    batch_id = hashlib.sha256(
+                        f"agent-batch:{plan_id}:{dataset_id}".encode("utf-8")
+                    ).hexdigest()[:32]
+                    batch = item_db.get(IngestionBatch, batch_id)
+                    if batch is None:
+                        item_db.add(
+                            IngestionBatch(
+                                id=batch_id,
+                                dataset_id=dataset_id,
+                                original_name=f"Agent batch {plan_id[:12]}",
+                                file_sha256="",
+                                file_size=0,
+                                source="agent_batch",
+                                status="queued",
+                            )
+                        )
+                    batch_ids[dataset_id] = batch_id
+                item_db.commit()
+                item_batch_ids = {
+                    item.id: batch_ids.get(str(item.target_dataset_id or ""), "")
+                    for item in plan.items
+                }
             finally:
                 item_db.close()
             futures = [
@@ -1546,6 +1580,7 @@ def run_batch_plan_job(
                     item_id,
                     space_id,
                     publish_context,
+                    item_batch_ids.get(item_id, ""),
                 )
                 for item_id in item_ids
             ]

@@ -5,6 +5,12 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .config import TEXT_PREVIEW_MAX_CHARS
+
+
+def _bounded_preview(value: Any) -> str:
+    return str(value or "")[:TEXT_PREVIEW_MAX_CHARS]
+
 
 class ORMModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -647,6 +653,11 @@ class InstanceMountCreate(BaseModel):
     confidence: float = Field(default=1.0, ge=0, le=1)
     reason: str = ""
 
+    @field_validator("content_preview", mode="before")
+    @classmethod
+    def bound_content_preview(cls, value: Any) -> str:
+        return _bounded_preview(value)
+
 
 class InstanceMountSourceOut(ORMModel):
     id: str
@@ -671,6 +682,11 @@ class InstanceMountSourceOut(ORMModel):
     status: str
     created_at: datetime
     last_seen_at: datetime
+
+    @field_validator("content_preview", mode="before")
+    @classmethod
+    def bound_content_preview(cls, value: Any) -> str:
+        return _bounded_preview(value)
 
 
 class InstanceMountOut(ORMModel):
@@ -717,6 +733,11 @@ class InstanceMountOut(ORMModel):
     updated_at: datetime
     source_count: int
     sources: list[InstanceMountSourceOut]
+
+    @field_validator("content_preview", mode="before")
+    @classmethod
+    def bound_content_preview(cls, value: Any) -> str:
+        return _bounded_preview(value)
 
 
 class InstanceMountPageOut(BaseModel):

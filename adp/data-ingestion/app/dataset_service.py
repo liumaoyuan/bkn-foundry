@@ -629,6 +629,7 @@ def prepare_excel_sheet_runs(
     filename: str,
     content: bytes,
     template_code: str,
+    batch_id: str = "",
     source_id: str | None,
     space_id: str,
     source_object: str = "",
@@ -667,21 +668,33 @@ def prepare_excel_sheet_runs(
         content,
         space_id=space_id,
     )
-    batch = IngestionBatch(
-        dataset_id=base_dataset.id,
-        original_name=Path(filename).name,
-        file_sha256=fingerprint,
-        file_size=len(content),
-        source="upload",
-        resource_key=resource_key.strip()[:160],
-        member_key=member_key.strip()[:160],
-        raw_snapshot_path=shared_source_path,
-        raw_snapshot_sha256=fingerprint,
-        raw_snapshot_format="excel",
-        status="queued",
+    batch = db.get(IngestionBatch, batch_id) if batch_id else None
+    if batch is not None and batch.dataset_id != base_dataset.id:
+        raise IngestionValidationError(400, "导入批次不属于当前数据集")
+    reused_batch = batch is not None
+    previous_batch_status = batch.status if batch is not None else ""
+    previous_batch_completed_at = (
+        batch.completed_at if batch is not None else None
     )
-    db.add(batch)
-    db.flush()
+    if batch is None:
+        batch = IngestionBatch(
+            dataset_id=base_dataset.id,
+            original_name=Path(filename).name,
+            file_sha256=fingerprint,
+            file_size=len(content),
+            source="upload",
+            resource_key=resource_key.strip()[:160],
+            member_key=member_key.strip()[:160],
+            raw_snapshot_path=shared_source_path,
+            raw_snapshot_sha256=fingerprint,
+            raw_snapshot_format="excel",
+            status="queued",
+        )
+        db.add(batch)
+        db.flush()
+    else:
+        batch.status = "queued"
+        batch.completed_at = None
     workbook_sheet_count = len(
         workbook_sheets(filename, content, inspection=inspection)
     )
@@ -876,7 +889,11 @@ def prepare_excel_sheet_runs(
         db.commit()
         raise
     if plans and all(plan.duplicate for plan in plans):
-        batch.status = "duplicate_skipped"
-        batch.completed_at = utc_now()
+        if reused_batch:
+            batch.status = previous_batch_status
+            batch.completed_at = previous_batch_completed_at
+        else:
+            batch.status = "duplicate_skipped"
+            batch.completed_at = utc_now()
         db.commit()
     return plans

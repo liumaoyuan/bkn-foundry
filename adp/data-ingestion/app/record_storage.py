@@ -19,13 +19,26 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session
 
-from .config import DEDICATED_RECORD_THRESHOLD, INGESTION_INSERT_BATCH_SIZE
+from .config import (
+    DEDICATED_RECORD_THRESHOLD,
+    INGESTION_INSERT_BATCH_SIZE,
+    TEXT_PREVIEW_MAX_CHARS,
+)
 from .models import Dataset, DatasetRecord, new_id
 
 
 _TABLE_NAME = re.compile(r"^di_(?:records|excel|table)_[a-zA-Z0-9_]+$")
 _LOOKUP_CHUNK_SIZE = 500
 _T = TypeVar("_T")
+
+
+def display_record_payload(payload: Any) -> dict[str, Any]:
+    values = dict(payload) if isinstance(payload, dict) else {}
+    for key in ("text_preview", "ocr_raw_text"):
+        value = values.get(key)
+        if isinstance(value, str):
+            values[key] = value[:TEXT_PREVIEW_MAX_CHARS]
+    return values
 
 
 @contextmanager

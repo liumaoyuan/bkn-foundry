@@ -10,6 +10,7 @@ from typing import Any, Iterable
 from sqlalchemy import String, and_, cast, delete, func, or_, select
 from sqlalchemy.orm import Session
 
+from ..config import TEXT_PREVIEW_MAX_CHARS
 from ..models import utc_now
 from .alignment import MEDIUM_THRESHOLD, canonical_entity_key
 from .graph_projection import (
@@ -2636,7 +2637,7 @@ def _serialize_evidence(evidence: Evidence | None) -> dict[str, Any] | None:
         "paragraph_number": evidence.paragraph_number,
         "char_start": evidence.char_start,
         "char_end": evidence.char_end,
-        "quote": evidence.quote,
+        "quote": evidence.quote[:TEXT_PREVIEW_MAX_CHARS],
         "extraction_model": evidence.extraction_model,
         "extraction_version": evidence.extraction_version,
         "prompt_version": evidence.prompt_version,

@@ -204,9 +204,6 @@ def activate_dataset_version(
     *,
     content_changed: bool = True,
 ) -> IngestionRun:
-    dataset = db.get(Dataset, run.dataset_id)
-    if dataset is None:
-        return run
     table = (
         db.scalar(
             select(DatasetTable)
@@ -217,6 +214,17 @@ def activate_dataset_version(
         if run.table_id
         else None
     )
+    # Sessions disable autoflush. Persist counts and status fields prepared by
+    # the caller before locking and refreshing the dataset row.
+    db.flush()
+    dataset = db.scalar(
+        select(Dataset)
+        .where(Dataset.id == run.dataset_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if dataset is None:
+        return run
     resource_key = run.resource_key.strip() or f"run:{run.id}"
     member_key = run.member_key.strip() or dataset_file_member_key(run.original_name)
     run.resource_key = resource_key
@@ -233,7 +241,30 @@ def activate_dataset_version(
     # Table versions increase for every actual change to that table. Dataset
     # versions increase once per operation batch, regardless of how many
     # tables or Sheet runs belong to the same batch.
-    next_table_version = (
+    batch_table_version = (
+        int(
+            db.scalar(
+                select(IngestionRun.version_number)
+                .where(
+                    IngestionRun.dataset_id == run.dataset_id,
+                    IngestionRun.table_id == table.id,
+                    IngestionRun.batch_id == run.batch_id,
+                    IngestionRun.version_number > 0,
+                    IngestionRun.id != run.id,
+                )
+                .order_by(
+                    IngestionRun.version_number.desc(),
+                    IngestionRun.created_at.desc(),
+                )
+                .limit(1)
+                .with_for_update()
+            )
+            or 0
+        )
+        if table is not None and run.batch_id
+        else 0
+    )
+    next_table_version = batch_table_version or (
         int(
             db.scalar(
                 select(func.max(IngestionRun.version_number)).where(
@@ -249,10 +280,11 @@ def activate_dataset_version(
         else int(run.version_number or 0)
     )
     if table is not None:
-        next_table_version = max(
-            next_table_version,
-            int(table.current_version_number or 0) + 1,
-        )
+        if batch_table_version <= 0:
+            next_table_version = max(
+                next_table_version,
+                int(table.current_version_number or 0) + 1,
+            )
         db.query(IngestionRun).filter(
             IngestionRun.table_id == table.id,
             IngestionRun.is_current.is_(True),
@@ -274,12 +306,19 @@ def activate_dataset_version(
     batch_dataset_version = (
         int(
             db.scalar(
-                select(func.max(IngestionRun.dataset_version_number)).where(
+                select(IngestionRun.dataset_version_number)
+                .where(
                     IngestionRun.dataset_id == run.dataset_id,
                     IngestionRun.batch_id == run.batch_id,
                     IngestionRun.dataset_version_number > 0,
                     IngestionRun.id != run.id,
                 )
+                .order_by(
+                    IngestionRun.dataset_version_number.desc(),
+                    IngestionRun.created_at.desc(),
+                )
+                .limit(1)
+                .with_for_update()
             )
             or 0
         )
@@ -899,6 +938,9 @@ def create_ingestion_run(
         )
         db.add(batch)
         db.flush()
+    else:
+        batch.status = "queued"
+        batch.completed_at = None
 
     run = IngestionRun(
         dataset_id=dataset_id,

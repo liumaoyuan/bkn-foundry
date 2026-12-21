@@ -17,6 +17,7 @@ from openpyxl import Workbook
 from PIL import Image
 from sqlalchemy import func, select
 
+from app.config import TEXT_PREVIEW_MAX_CHARS
 from app.database import SessionLocal, init_database
 from app.auto_scan import AutoScanScheduler
 from app.dataset_service import create_dataset_record, prepare_excel_sheet_runs
@@ -35,6 +36,7 @@ from app.ingestion_service import (
 from app.main import app
 from app.models import (
     AutoScanJob,
+    AutoScanRun,
     DataSource,
     Dataset,
     DatasetRecordRevision,
@@ -42,6 +44,7 @@ from app.models import (
     DatasetTable,
     IngestionBatch,
     IngestionRun,
+    utc_now,
 )
 from app.pipeline import run_pipeline
 from app.seed import seed_database
@@ -105,6 +108,7 @@ class VersionManagementOperationsTest(unittest.TestCase):
         filename: str,
         content: bytes,
         template_code: str,
+        batch_id: str = "",
     ) -> tuple[DatasetTable, IngestionRun]:
         inspection = inspect_file(filename, content)
         table, _, _ = match_or_create_dataset_table(
@@ -122,6 +126,7 @@ class VersionManagementOperationsTest(unittest.TestCase):
             content=content,
             dataset_id=dataset.id,
             table_id=table.id,
+            batch_id=batch_id,
             template_code=template_code,
             source_object=filename,
             source_context={
@@ -437,6 +442,13 @@ class VersionManagementOperationsTest(unittest.TestCase):
         records = current_table_records(db, document_table)
         self.assertGreaterEqual(len(records), 2)
         self.assertTrue(all(item["payload"].get("documentId") for item in records))
+        self.assertTrue(
+            all(
+                len(item["payload"].get("text_preview") or "")
+                <= TEXT_PREVIEW_MAX_CHARS
+                for item in records
+            )
+        )
         self.assertEqual(
             [item["payload"].get("chunkIndex") for item in records],
             list(range(len(records))),
@@ -476,6 +488,206 @@ class VersionManagementOperationsTest(unittest.TestCase):
         self.assertEqual(structured_table.record_count, 2)
         self.assertEqual(first_json.version_number, 1)
         self.assertEqual(second_json.version_number, 2)
+        db.close()
+
+    def test_short_document_with_sections_and_table_stays_one_record(self) -> None:
+        db, document_dataset = self._dataset("Short document")
+        short_document = (
+            "# 履约操作手册\n\n"
+            "本手册适用于仓库出库和承运商交接。\n\n"
+            "## 一、适用范围\n\n"
+            "适用于正常订单和异常订单。\n\n"
+            "## 二、质量检查\n\n"
+            "| 检查项 | 合格标准 |\n"
+            "| --- | --- |\n"
+            "| 数量 | 与拣货单一致 |\n"
+        ).encode("utf-8")
+        document_table, _ = self._ingest(
+            db,
+            document_dataset,
+            filename="short-guide.md",
+            content=short_document,
+            template_code="document_standard",
+        )
+        records = current_table_records(db, document_table)
+
+        self.assertEqual(len(records), 1)
+        payload = records[0]["payload"]
+        self.assertEqual(payload["chunkIndex"], 0)
+        self.assertEqual(payload["context"]["chunkCount"], 1)
+        self.assertIn("一、适用范围", payload["content"])
+        self.assertIn("质量检查", payload["content"])
+        self.assertIn("与拣货单一致", payload["content"])
+        db.close()
+
+    def test_replace_document_record_replaces_entire_chunk_group(self) -> None:
+        db, document_dataset = self._dataset("Replace document")
+        long_document = (
+            "# Long guide\n\n" + ("A" * 4200) + "\n\n# End\n\nLast section"
+        ).encode("utf-8")
+        document_table, _ = self._ingest(
+            db,
+            document_dataset,
+            filename="long-guide.md",
+            content=long_document,
+            template_code="document_standard",
+        )
+        before_records = current_table_records(db, document_table)
+        self.assertGreaterEqual(len(before_records), 2)
+
+        replacement = b"# Replacement\n\nThis is the corrected short document."
+        with (
+            patch("app.auth.AUTH_ENABLED", False),
+            TestClient(app) as client,
+        ):
+            response = client.post(
+                (
+                    f"/api/datasets/{document_dataset.id}/tables/"
+                    f"{document_table.id}/records/{before_records[0]['id']}/replace-file"
+                ),
+                data={
+                    "reason": "替换整份文档",
+                    "expected_current_run_id": document_table.current_run_id,
+                    "confirm": "true",
+                },
+                files={"file": ("long-guide.md", replacement, "text/markdown")},
+                headers={"x-data-ingestion-space": "default"},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        db.expire_all()
+        refreshed = db.get(DatasetTable, document_table.id)
+        current = current_table_records(db, refreshed)
+        self.assertEqual(len(current), 1)
+        self.assertIn("corrected short document", current[0]["payload"]["content"])
+        self.assertEqual(refreshed.current_version_number, 2)
+        db.close()
+
+    def test_shared_operation_batch_groups_versions_across_pipelines(self) -> None:
+        db, dataset = self._dataset("Shared operation batch")
+        table, first_run = self._ingest(
+            db,
+            dataset,
+            filename="customers.csv",
+            content=b"customer_id,name\nC1,Alpha\n",
+            template_code="tabular_standard",
+        )
+        batch_id = str(first_run.batch_id or "")
+        self.assertTrue(batch_id)
+        tables = [table]
+        tables.append(
+            self._ingest(
+                db,
+                dataset,
+                filename="orders.csv",
+                content=b"order_id,amount\nO1,10\n",
+                template_code="tabular_standard",
+                batch_id=batch_id,
+            )[0]
+        )
+        document_table = None
+        for index in range(3):
+            document_table, _ = self._ingest(
+                db,
+                dataset,
+                filename=f"guide-{index}.md",
+                content=f"# Guide {index}\n\nShort document {index}.".encode("utf-8"),
+                template_code="document_standard",
+                batch_id=batch_id,
+            )
+        assert document_table is not None
+        tables.append(document_table)
+        structured_table = None
+        for index in range(2):
+            structured_table, _ = self._ingest(
+                db,
+                dataset,
+                filename=f"items-{index}.json",
+                content=(
+                    f'[{{"id": "I{index}", "title": "Item {index}"}}]'
+                ).encode("utf-8"),
+                template_code="structured_standard",
+                batch_id=batch_id,
+            )
+        assert structured_table is not None
+        tables.append(structured_table)
+        media_table = None
+        for index, color in enumerate(((255, 0, 0), (0, 0, 255))):
+            media_table, _ = self._ingest(
+                db,
+                dataset,
+                filename=f"image-{index}.png",
+                content=_image_bytes(color),
+                template_code="media_standard",
+                batch_id=batch_id,
+            )
+        assert media_table is not None
+        tables.append(media_table)
+
+        db.expire_all()
+        refreshed_dataset = db.get(Dataset, dataset.id)
+        self.assertEqual(refreshed_dataset.current_version_number, 1)
+        for table in tables:
+            refreshed_table = db.get(DatasetTable, table.id)
+            self.assertEqual(refreshed_table.current_version_number, 1)
+
+        with (
+            patch("app.auth.AUTH_ENABLED", False),
+            TestClient(app) as client,
+        ):
+            document_versions = client.get(
+                (
+                    f"/api/datasets/{dataset.id}/tables/"
+                    f"{document_table.id}/versions"
+                ),
+                headers={"x-data-ingestion-space": "default"},
+            )
+            document_items = document_versions.json().get("items", [])
+            all_versions = client.get(
+                "/api/versions",
+                params={"dataset_id": dataset.id, "page_size": 50},
+                headers={"x-data-ingestion-space": "default"},
+            )
+            document_version_records = (
+                client.get(
+                    (
+                        f"/api/datasets/{dataset.id}/tables/"
+                        f"{document_table.id}/versions/"
+                        f"{document_items[0]['run_id']}/records"
+                    ),
+                    headers={"x-data-ingestion-space": "default"},
+                )
+                if document_items
+                else None
+            )
+
+        self.assertEqual(document_versions.status_code, 200, document_versions.text)
+        self.assertEqual(len(document_items), 1)
+        self.assertEqual(document_items[0]["version_number"], 1)
+        self.assertTrue(document_items[0]["is_current"])
+        self.assertEqual(document_items[0]["file_count"], 3)
+        self.assertEqual(document_items[0]["inserted_count"], 3)
+        self.assertEqual(
+            set(document_items[0]["file_names"]),
+            {"guide-0.md", "guide-1.md", "guide-2.md"},
+        )
+        self.assertIsNotNone(document_version_records)
+        assert document_version_records is not None
+        self.assertEqual(
+            document_version_records.status_code,
+            200,
+            document_version_records.text,
+        )
+        self.assertEqual(document_version_records.json()["total"], 3)
+        self.assertEqual(
+            document_version_records.json()["source"],
+            "snapshot",
+        )
+        self.assertEqual(all_versions.status_code, 200, all_versions.text)
+        all_items = all_versions.json()["items"]
+        self.assertEqual(len(all_items), 5)
+        self.assertTrue(all(item["version_number"] == 1 for item in all_items))
+        self.assertEqual(all_versions.json()["total"], 5)
         db.close()
 
     def test_excel_dedupes_same_sheet_content_across_names(self) -> None:
@@ -678,6 +890,76 @@ class VersionManagementOperationsTest(unittest.TestCase):
                 current_table_records(db, table)[0]["payload"]["name"],
                 "manual-value",
             )
+            db.close()
+
+    def test_auto_scan_groups_files_from_one_scan_run_into_one_version(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index in range(3):
+                (root / f"orders-{index}.csv").write_text(
+                    f"order_id,name\nO{index},Item {index}\n",
+                    encoding="utf-8",
+                )
+            db, dataset = self._dataset("Auto scan shared batch")
+            source = DataSource(
+                name=f"Local source {uuid4().hex[:8]}",
+                source_type="local_dir",
+                config={"path": str(root)},
+            )
+            db.add(source)
+            db.flush()
+            job = AutoScanJob(
+                name=f"Local job {uuid4().hex[:8]}",
+                source_id=source.id,
+                dataset_id=dataset.id,
+                template_code="tabular_standard",
+                scan_type="local",
+                path=str(root),
+                file_pattern="*.csv",
+                enabled=True,
+            )
+            db.add(job)
+            db.flush()
+            scan_run = AutoScanRun(
+                job_id=job.id,
+                source_id=source.id,
+                scope="full",
+                status="running",
+                started_at=utc_now(),
+            )
+            db.add(scan_run)
+            db.commit()
+            scheduler = AutoScanScheduler()
+            with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]):
+                scheduler._scan_local(
+                    db,
+                    job,
+                    source,
+                    "default",
+                    scan_run=scan_run,
+                )
+            db.expire_all()
+            runs = list(
+                db.scalars(
+                    select(IngestionRun).where(
+                        IngestionRun.dataset_id == dataset.id,
+                        IngestionRun.status == "success",
+                    )
+                ).all()
+            )
+            self.assertEqual(len(runs), 3)
+            table_ids = {run.table_id for run in runs}
+            self.assertEqual(len(table_ids), 3)
+            self.assertEqual({run.batch_id for run in runs}, {runs[0].batch_id})
+            self.assertTrue(all(run.version_number == 1 for run in runs))
+            self.assertTrue(
+                all(
+                    db.get(DatasetTable, table_id).current_version_number == 1
+                    for table_id in table_ids
+                )
+            )
+            refreshed_dataset = db.get(Dataset, dataset.id)
+            self.assertEqual(refreshed_dataset.current_version_number, 1)
             db.close()
 
     def test_dataset_and_table_delete_restore_api_flow(self) -> None:

@@ -8,6 +8,7 @@ from typing import Any, Callable, Protocol
 
 from pydantic import ValidationError
 
+from ..config import TEXT_PREVIEW_MAX_CHARS
 from .document import ReportChunkData
 from .lexicon import (
     TYPE_CONSTRAINTS,
@@ -2041,9 +2042,12 @@ class StructuredModelExtractor:
                 evidence=evidence_by_relation.get(
                     item.relation_ids[0] if item.relation_ids else "",
                     ExtractionEvidence(
-                        quote=text[: min(4000, len(text))],
+                        quote=text[: min(TEXT_PREVIEW_MAX_CHARS, len(text))],
                         char_start=0,
-                        char_end=max(1, min(4000, len(text))),
+                        char_end=max(
+                            1,
+                            min(TEXT_PREVIEW_MAX_CHARS, len(text)),
+                        ),
                         page_number=chunk.page_start,
                         paragraph_number=chunk.paragraph_start,
                     ),

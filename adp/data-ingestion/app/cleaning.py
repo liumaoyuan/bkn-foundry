@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from .config import TEXT_PREVIEW_MAX_CHARS
+
 
 DEFAULT_CLEANING_RULES: dict[str, Any] = {
     "trim_fields": True,
@@ -1789,8 +1791,8 @@ def clean_records(
                     rejected_rows.append(
                         {
                             "row_number": row_index + 1,
-                            "raw": _short_value(raw_value, 4000),
-                            "cleaned": _short_value(cleaned, 4000),
+                            "raw": _short_value(raw_value, TEXT_PREVIEW_MAX_CHARS),
+                            "cleaned": _short_value(cleaned, TEXT_PREVIEW_MAX_CHARS),
                             "errors": error_issues,
                         }
                     )

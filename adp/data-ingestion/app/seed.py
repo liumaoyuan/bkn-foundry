@@ -3,6 +3,7 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .config import TEXT_PREVIEW_MAX_CHARS
 from .models import DataSource, Dataset, PipelineTemplate
 from .report_graph.template import REPORT_GRAPH_PIPELINE_TEMPLATE
 
@@ -493,7 +494,7 @@ TEMPLATES = [
                 "SQLAlchemy",
                 {
                     "record_type": "document",
-                    "keep_text_preview_chars": 4000,
+                    "keep_text_preview_chars": TEXT_PREVIEW_MAX_CHARS,
                     "preserve_table_markdown": True,
                 },
             ),

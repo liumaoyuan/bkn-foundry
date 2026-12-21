@@ -24,6 +24,7 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 from starlette.testclient import TestClient
 
+from app.config import TEXT_PREVIEW_MAX_CHARS
 from app.database import get_db
 from app.data_asset_batch_service import create_no_agent_report_run
 from app.models import Base
@@ -85,6 +86,7 @@ from app.report_graph.models import (
     TermLexicon,
 )
 from app.report_graph.repository import (
+    _serialize_evidence,
     decide_review,
     decide_entity_alignment,
     decide_event_alignment,
@@ -167,6 +169,22 @@ class ReportGraphTest(unittest.TestCase):
         self.db.close()
         self.engine.dispose()
         self.temporary_directory.cleanup()
+
+    def test_evidence_serialization_uses_display_limit(self) -> None:
+        evidence = Evidence(
+            space_id=SPACE_ID,
+            report_id="report-1",
+            chunk_id="chunk-1",
+            char_start=0,
+            char_end=5000,
+            quote="证" * 5000,
+        )
+        serialized = _serialize_evidence(evidence)
+        self.assertIsNotNone(serialized)
+        self.assertEqual(
+            len(serialized["quote"]),
+            TEXT_PREVIEW_MAX_CHARS,
+        )
 
     def test_informational_warnings_do_not_mark_report_as_warning(self) -> None:
         informational = [

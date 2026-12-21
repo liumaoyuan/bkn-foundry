@@ -13,8 +13,9 @@ import httpx
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
+from app.config import TEXT_PREVIEW_MAX_CHARS
 from app.database import SessionLocal, init_database, session_for_space
-from app.instance_mount_api import delete_object_instances
+from app.instance_mount_api import _source_preview, delete_object_instances
 from app.instance_mount_service import (
     create_instance_mount,
     instance_identity_uk,
@@ -30,6 +31,7 @@ from app.instance_mount_service import (
     update_instance_mount_status,
 )
 from app.instance_mount_validation import (
+    SourceRecordSnapshot,
     load_source_record_snapshot,
     source_record_matches,
 )
@@ -50,6 +52,24 @@ class InstanceMountTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         init_database()
+
+    def test_source_preview_uses_display_limit(self) -> None:
+        source = SourceRecordSnapshot(
+            record_id="record-1",
+            stable_record_id="stable-1",
+            content_fingerprint="fingerprint-1",
+            run_id="run-1",
+            data_type="document",
+            payload={"text_preview": "长" * 5000},
+            asset_path="",
+            source_id=None,
+            source_object="long.md",
+            source_locator={},
+        )
+        self.assertEqual(
+            len(_source_preview(source)),
+            TEXT_PREVIEW_MAX_CHARS,
+        )
 
     def test_mount_is_idempotent_and_can_be_read_from_both_sides(self) -> None:
         suffix = uuid4().hex[:10]

@@ -61,6 +61,7 @@ from .pipeline import run_pipeline
 from .record_storage import (
     count_dedicated_records,
     dedicated_record_by_id,
+    display_record_payload,
     page_dedicated_records,
     sample_dedicated_records,
 )
@@ -323,6 +324,7 @@ def _serialize_record(
 ) -> dict[str, Any]:
     return {
         **item,
+        "payload": display_record_payload(item.get("payload")),
         "dataset_id": dataset_id,
         "table_id": table.id,
         "table_name": table.display_name,
@@ -333,6 +335,81 @@ def _serialize_record(
             record_key=str(item.get("record_key") or ""),
         ),
     }
+
+
+def _version_group_key(run: IngestionRun) -> tuple[str, ...]:
+    if (
+        run.table_id
+        and run.batch_id
+        and run.status == "success"
+        and int(run.version_number or 0) > 0
+    ):
+        return (
+            "batch",
+            run.dataset_id,
+            run.table_id,
+            run.batch_id,
+            str(int(run.version_number or 0)),
+        )
+    return ("run", run.id)
+
+
+def _version_representative_key(run: IngestionRun) -> tuple[str, ...]:
+    def timestamp(value: Any) -> str:
+        return value.isoformat() if value is not None else ""
+
+    return (
+        "1" if run.is_current else "0",
+        timestamp(run.activated_at),
+        timestamp(run.finished_at),
+        timestamp(run.created_at),
+        run.id,
+    )
+
+
+def _group_version_runs(
+    runs: list[IngestionRun],
+) -> list[dict[str, Any]]:
+    groups: list[dict[str, Any]] = []
+    indexes: dict[tuple[str, ...], int] = {}
+    for run in runs:
+        key = _version_group_key(run)
+        index = indexes.get(key)
+        if index is None:
+            indexes[key] = len(groups)
+            groups.append({"representative": run, "runs": [run]})
+        else:
+            group = groups[index]
+            group["runs"].append(run)
+            if _version_representative_key(run) > _version_representative_key(
+                group["representative"]
+            ):
+                group["representative"] = run
+    return groups
+
+
+def _version_group_files(runs: list[IngestionRun]) -> list[str]:
+    names: list[str] = []
+    for run in sorted(
+        runs,
+        key=lambda item: (
+            item.created_at,
+            item.id,
+        ),
+    ):
+        name = str(run.original_name or run.source_object or "").strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _version_group_error(runs: list[IngestionRun]) -> str:
+    messages: list[str] = []
+    for run in runs:
+        message = str(run.error_message or "").strip()
+        if message and message not in messages:
+            messages.append(message)
+    return "；".join(messages)
 
 
 def _page_table_records(
@@ -421,7 +498,7 @@ def _page_table_records(
             "source_object": record.source_object,
             "source_locator": record.source_locator or {},
             "raw_locator": record.raw_locator or {},
-            "payload": record.payload or {},
+            "payload": display_record_payload(record.payload or {}),
             "created_at": record.created_at,
             "updated_at": record.updated_at or record.created_at,
             "table_name": table.display_name,
@@ -481,6 +558,7 @@ def list_versions(
     if table_id:
         statement = statement.where(IngestionRun.table_id == table_id)
     runs = list(db.scalars(statement).all())
+    groups = _group_version_runs(runs)
 
     def parse_time(value: str | None) -> datetime | None:
         if not value:
@@ -522,16 +600,25 @@ def list_versions(
     normalized_scope = str(scope or "").strip().casefold()
     normalized_source = str(source_type or "").strip().casefold()
 
-    def matches(run: IngestionRun) -> bool:
-        if normalized_scope == "current" and not run.is_current:
+    def group_is_current(group: dict[str, Any]) -> bool:
+        return any(bool(item.is_current) for item in group["runs"])
+
+    def matches(group: dict[str, Any]) -> bool:
+        run = group["representative"]
+        group_runs = group["runs"]
+        is_current = group_is_current(group)
+        duplicate_count = sum(
+            int(item.duplicate_count or 0) for item in group_runs
+        )
+        if normalized_scope == "current" and not is_current:
             return False
         if normalized_scope == "history" and (
-            run.is_current or run.status != "success"
+            is_current or run.status != "success"
         ):
             return False
         if normalized_scope == "failed" and run.status != "failed":
             return False
-        if normalized_scope == "duplicate" and int(run.duplicate_count or 0) <= 0:
+        if normalized_scope == "duplicate" and duplicate_count <= 0:
             return False
         if normalized_source and source_kind(run) != normalized_source:
             return False
@@ -542,15 +629,22 @@ def list_versions(
             return False
         return True
 
-    filtered = [run for run in runs if matches(run)]
-    table_ids = {run.table_id for run in filtered if run.table_id}
+    filtered = [
+        group
+        for group in groups
+        if matches(group)
+    ]
+    representatives = [group["representative"] for group in filtered]
+    table_ids = {run.table_id for run in representatives if run.table_id}
     tables = {
         table.id: table
         for table in db.scalars(
             select(DatasetTable).where(DatasetTable.id.in_(table_ids))
         ).all()
     } if table_ids else {}
-    dataset_ids = {run.dataset_id for run in filtered if run.dataset_id}
+    dataset_ids = {
+        run.dataset_id for run in representatives if run.dataset_id
+    }
     datasets = {
         dataset.id: dataset
         for dataset in db.scalars(
@@ -558,14 +652,24 @@ def list_versions(
         ).all()
     } if dataset_ids else {}
     offset = (page - 1) * page_size
-    current_count = sum(1 for run in runs if run.is_current)
+    current_count = sum(1 for group in groups if group_is_current(group))
     history_count = sum(
-        1 for run in runs if not run.is_current and run.status == "success"
+        1
+        for group in groups
+        if not group_is_current(group)
+        and group["representative"].status == "success"
     )
     duplicate_skips = sum(int(run.duplicate_count or 0) for run in runs)
     latest = max((run.finished_at or run.created_at for run in runs), default=None)
-    return {
-        "items": [
+    page_items: list[dict[str, Any]] = []
+    for group in filtered[offset : offset + page_size]:
+        run = group["representative"]
+        group_runs = sorted(
+            group["runs"],
+            key=lambda item: (item.created_at, item.id),
+        )
+        file_names = _version_group_files(group_runs)
+        page_items.append(
             {
                 "id": run.id,
                 "run_id": run.id,
@@ -581,38 +685,70 @@ def list_versions(
                 "status": run.status,
                 "version_number": run.version_number,
                 "dataset_version_number": run.dataset_version_number,
-                "is_current": run.is_current,
+                "is_current": group_is_current(group),
                 "resource_key": run.resource_key,
                 "member_key": run.member_key,
                 "template_code": run.template_code,
                 "pipeline_signature": run.pipeline_signature,
                 "original_name": run.original_name,
                 "source_object": run.source_object,
+                "file_names": file_names,
+                "file_count": len(file_names),
                 "source_type": source_kind(run),
-                "inserted_count": run.inserted_count,
-                "updated_count": run.updated_count,
-                "duplicate_count": run.duplicate_count,
-                "deleted_count": run.deleted_count,
-                "error_count": run.error_count,
+                "inserted_count": sum(
+                    int(item.inserted_count or 0) for item in group_runs
+                ),
+                "updated_count": sum(
+                    int(item.updated_count or 0) for item in group_runs
+                ),
+                "duplicate_count": sum(
+                    int(item.duplicate_count or 0) for item in group_runs
+                ),
+                "deleted_count": sum(
+                    int(item.deleted_count or 0) for item in group_runs
+                ),
+                "error_count": sum(
+                    int(item.error_count or 0) for item in group_runs
+                ),
                 "operation_type": run.operation_type,
                 "change_reason": run.change_reason,
                 "restored_from_run_id": run.restored_from_run_id,
                 "restore_mode": run.restore_mode,
                 "raw_snapshot_path": run.raw_snapshot_path,
                 "raw_snapshot_status": run.raw_snapshot_status,
-                "created_at": run.created_at,
-                "started_at": run.started_at,
-                "finished_at": run.finished_at,
-                "error_message": run.error_message,
+                "created_at": group_runs[0].created_at,
+                "started_at": next(
+                    (
+                        item.started_at
+                        for item in group_runs
+                        if item.started_at is not None
+                    ),
+                    None,
+                ),
+                "finished_at": next(
+                    (
+                        item.finished_at
+                        for item in reversed(group_runs)
+                        if item.finished_at is not None
+                    ),
+                    None,
+                ),
+                "error_message": _version_group_error(group_runs),
+                "run_ids": [item.id for item in group_runs],
             }
-            for run in filtered[offset : offset + page_size]
-        ],
+        )
+    return {
+        "items": page_items,
         "total": len(filtered),
         "page": page,
         "page_size": page_size,
         "stats": {
             "datasets_with_versions": len(
-                {run.dataset_id for run in runs if run.version_number}
+                {
+                    group["representative"].dataset_id
+                    for group in groups
+                    if group["representative"].version_number
+                }
             ),
             "current_versions": current_count,
             "history_versions": history_count,
@@ -1388,6 +1524,12 @@ async def replace_dataset_table_record_file(
         raise HTTPException(status_code=400, detail=str(error)) from error
 
     new_sha256 = content_fingerprint(content)
+    record_payload = dict(record.get("payload") or {})
+    target_document_id = str(
+        record_payload.get("documentId")
+        or record_payload.get("document_id")
+        or ""
+    )
     page = 1
     while True:
         existing = _page_table_records(
@@ -1403,6 +1545,12 @@ async def replace_dataset_table_record_file(
             if str(item.get("id") or "") == str(record.get("id") or ""):
                 continue
             payload = item.get("payload") or {}
+            if target_document_id and str(
+                payload.get("documentId")
+                or payload.get("document_id")
+                or ""
+            ) == target_document_id:
+                continue
             if new_sha256 in {
                 str(payload.get("fileSha256") or ""),
                 str(payload.get("sha256") or ""),
@@ -1423,7 +1571,6 @@ async def replace_dataset_table_record_file(
         or (target_run.original_name if target_run is not None else "")
         or table.display_name
     )
-    record_payload = dict(record.get("payload") or {})
     stable_id = str(record.get("stable_record_id") or record.get("id") or "")
     context = {
         "kind": "version_management",
@@ -1713,6 +1860,80 @@ def dataset_table_versions(
             .group_by(DatasetRecordSnapshot.run_id)
         ).all()
     )
+    items: list[dict[str, Any]] = []
+    for group in _group_version_runs(runs):
+        representative = group["representative"]
+        group_runs = sorted(
+            group["runs"],
+            key=lambda item: (item.created_at, item.id),
+        )
+        file_names = _version_group_files(group_runs)
+        is_current = any(bool(item.is_current) for item in group_runs)
+        snapshot_count = int(snapshot_counts.get(representative.id, 0))
+        items.append(
+            {
+                "id": representative.id,
+                "run_id": representative.id,
+                "dataset_id": representative.dataset_id,
+                "table_id": table.id,
+                "table_name": table.display_name,
+                "batch_id": representative.batch_id or "",
+                "status": representative.status,
+                "version_number": representative.version_number,
+                "dataset_version_number": representative.dataset_version_number,
+                "is_current": is_current,
+                "resource_key": representative.resource_key,
+                "member_key": representative.member_key,
+                "template_code": representative.template_code,
+                "original_name": representative.original_name,
+                "source_object": representative.source_object,
+                "file_names": file_names,
+                "file_count": len(file_names),
+                "inserted_count": sum(
+                    int(item.inserted_count or 0) for item in group_runs
+                ),
+                "updated_count": sum(
+                    int(item.updated_count or 0) for item in group_runs
+                ),
+                "duplicate_count": sum(
+                    int(item.duplicate_count or 0) for item in group_runs
+                ),
+                "deleted_count": sum(
+                    int(item.deleted_count or 0) for item in group_runs
+                ),
+                "error_count": sum(
+                    int(item.error_count or 0) for item in group_runs
+                ),
+                "operation_type": representative.operation_type,
+                "change_reason": representative.change_reason,
+                "snapshot_record_count": snapshot_count,
+                "can_restore": bool(
+                    representative.status == "success"
+                    and (is_current or snapshot_count > 0)
+                ),
+                "restored_from_run_id": representative.restored_from_run_id,
+                "restore_mode": representative.restore_mode,
+                "created_at": group_runs[0].created_at,
+                "started_at": next(
+                    (
+                        item.started_at
+                        for item in group_runs
+                        if item.started_at is not None
+                    ),
+                    None,
+                ),
+                "finished_at": next(
+                    (
+                        item.finished_at
+                        for item in reversed(group_runs)
+                        if item.finished_at is not None
+                    ),
+                    None,
+                ),
+                "error_message": _version_group_error(group_runs),
+                "run_ids": [item.id for item in group_runs],
+            }
+        )
     return {
         "dataset_id": dataset_id,
         "table_id": table.id,
@@ -1720,46 +1941,7 @@ def dataset_table_versions(
         "current_run_id": table.current_run_id,
         "current_version_number": table.current_version_number,
         "table_revision": table.table_revision,
-        "items": [
-            {
-                "id": run.id,
-                "run_id": run.id,
-                "dataset_id": run.dataset_id,
-                "table_id": table.id,
-                "table_name": table.display_name,
-                "status": run.status,
-                "version_number": run.version_number,
-                "dataset_version_number": run.dataset_version_number,
-                "is_current": run.is_current,
-                "resource_key": run.resource_key,
-                "member_key": run.member_key,
-                "template_code": run.template_code,
-                "original_name": run.original_name,
-                "source_object": run.source_object,
-                "inserted_count": run.inserted_count,
-                "updated_count": run.updated_count,
-                "duplicate_count": run.duplicate_count,
-                "deleted_count": run.deleted_count,
-                "error_count": run.error_count,
-                "operation_type": run.operation_type,
-                "change_reason": run.change_reason,
-                "snapshot_record_count": int(snapshot_counts.get(run.id, 0)),
-                "can_restore": bool(
-                    run.status == "success"
-                    and (
-                        run.is_current
-                        or int(snapshot_counts.get(run.id, 0)) > 0
-                    )
-                ),
-                "restored_from_run_id": run.restored_from_run_id,
-                "restore_mode": run.restore_mode,
-                "created_at": run.created_at,
-                "started_at": run.started_at,
-                "finished_at": run.finished_at,
-                "error_message": run.error_message,
-            }
-            for run in runs
-        ],
+        "items": items,
     }
 
 
@@ -1947,7 +2129,7 @@ def dataset_table_version_records(
                     "fingerprint": item.fingerprint,
                     "record_key": item.record_key,
                     "data_type": item.data_type,
-                    "payload": item.payload or {},
+                    "payload": display_record_payload(item.payload or {}),
                     "raw_locator": item.raw_locator or {},
                     "source_id": item.source_id,
                     "source_object": item.source_object,

@@ -15,6 +15,7 @@ from fastapi import BackgroundTasks, UploadFile
 from sqlalchemy import func, select
 from starlette.requests import Request
 
+from app.config import TEXT_PREVIEW_MAX_CHARS
 from app.database import SessionLocal, init_database
 from app.ingestion_service import (
     content_fingerprint,
@@ -366,6 +367,22 @@ class IngestionServiceTest(unittest.TestCase):
         self.assertEqual(
             payload["artifact_path"],
             "artifacts/run-1/extracted.txt",
+        )
+        long_text = "长文本" * 1000
+        long_payload = build_document_payload(
+            filename="long.md",
+            file_type="txt",
+            media_type="text/markdown",
+            size=len(long_text.encode("utf-8")),
+            metadata={},
+            recognized_text=long_text,
+            artifact_path="artifacts/run-1/long.txt",
+        )
+        self.assertEqual(long_payload["recognized_text"], long_text)
+        self.assertEqual(long_payload["text_length"], len(long_text))
+        self.assertEqual(
+            len(long_payload["text_preview"]),
+            TEXT_PREVIEW_MAX_CHARS,
         )
 
     def test_appending_a_row_does_not_duplicate_existing_rows(self) -> None:

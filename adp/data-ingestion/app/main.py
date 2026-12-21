@@ -127,6 +127,7 @@ from .record_storage import (
     business_record_key,
     count_dedicated_records,
     delete_dedicated_run,
+    display_record_payload,
     drop_dedicated_table,
     iter_dedicated_payloads,
     lock_dataset_for_write,
@@ -2799,6 +2800,7 @@ async def create_run(
     member_key: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
     table_id: Annotated[str | None, Form()] = None,
+    batch_id: Annotated[str, Form()] = "",
 ) -> dict[str, Any]:
     viewer = viewer_from_request(request)
     filename = safe_upload_filename(file.filename or "", "unnamed")
@@ -2999,6 +3001,7 @@ async def create_run(
             content=content,
             dataset_id=dataset_id,
             table_id=target_table.id if target_table is not None else "",
+            batch_id=batch_id,
             template_code=template_code,
             source_id=source_id,
             space_id=current_space_id(request),
@@ -3076,6 +3079,7 @@ async def create_excel_sheet_runs(
     resource_key: Annotated[str, Form()] = "",
     member_key: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
+    batch_id: Annotated[str, Form()] = "",
 ) -> dict[str, Any]:
     filename = safe_upload_filename(file.filename or "", "unnamed")
     content = await read_upload_bytes(file)
@@ -3125,6 +3129,7 @@ async def create_excel_sheet_runs(
                 base_dataset=base_dataset,
                 filename=filename,
                 content=content,
+                batch_id=batch_id,
                 template_code=template_code,
                 source_id=source_id,
                 space_id=current_space_id(request),
@@ -3377,6 +3382,7 @@ def dataset_records(
             "items": [
                 {
                     **item,
+                    "payload": display_record_payload(item.get("payload")),
                     "dataset_id": effective_dataset_id,
                     "table_id": table.id,
                     "table_name": table.display_name,
@@ -3425,7 +3431,10 @@ def dataset_records(
         "table_id": table.id,
         "table_name": table.display_name,
         "items": [
-            DatasetRecordOut.model_validate(item).model_dump(mode="json")
+            {
+                **DatasetRecordOut.model_validate(item).model_dump(mode="json"),
+                "payload": display_record_payload(item.payload or {}),
+            }
             for item in records
         ],
     }

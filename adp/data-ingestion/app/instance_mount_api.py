@@ -18,6 +18,7 @@ from .config import (
     VEGA_INTERNAL_URL,
     INSTANCE_MOUNT_TARGET_VALIDATION_ENABLED,
     MEDIA_EVIDENCE_SYNC_ENABLED,
+    TEXT_PREVIEW_MAX_CHARS,
 )
 from .database import SessionLocal, resolve_data_space, session_for_space
 from .instance_mount_service import (
@@ -127,14 +128,14 @@ def _source_preview(source: SourceRecordSnapshot) -> str:
     for key in ("text_preview", "recognized_text"):
         value = _string_payload_value(source.payload, key)
         if value:
-            return value[:4000]
+            return value[:TEXT_PREVIEW_MAX_CHARS]
     try:
         return json.dumps(
             source.payload,
             ensure_ascii=False,
             indent=2,
             default=str,
-        )[:4000]
+        )[:TEXT_PREVIEW_MAX_CHARS]
     except (TypeError, ValueError):
         return ""
 

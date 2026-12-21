@@ -15,6 +15,7 @@ from .config import (
     PDF_OCR_LANGUAGE,
     PDF_OCR_MIN_TEXT_CHARS,
     RAPID_OCR_ENABLED,
+    TEXT_PREVIEW_MAX_CHARS,
 )
 from .pdf_ocr import ocr_pdf_pages
 from .ocr_preprocessing import (
@@ -191,10 +192,10 @@ def _page_payload(
         "width": width,
         "height": height,
         "recognized_text": bounded_text,
-        "text_preview": cleaned_text[:4000],
+        "text_preview": cleaned_text[:TEXT_PREVIEW_MAX_CHARS],
         "text_length": len(cleaned_text),
         "text_truncated": len(cleaned_text) > MAX_DOCUMENT_TEXT_CHARS,
-        "ocr_raw_text": raw_text[:4000],
+        "ocr_raw_text": raw_text[:TEXT_PREVIEW_MAX_CHARS],
         "ocr_engine": engine,
         "ocr_language": language,
         "ocr_confidence": confidence,

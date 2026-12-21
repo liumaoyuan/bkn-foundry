@@ -14,8 +14,10 @@ from typing import Any, Callable
 from sqlalchemy import func, select
 
 from .config import (
+    DOCUMENT_CHUNK_MAX_CHARS,
     INGESTION_INSERT_BATCH_SIZE,
     MAX_DOCUMENT_TEXT_CHARS,
+    TEXT_PREVIEW_MAX_CHARS,
     MAX_TABULAR_ROWS,
 )
 from .database import session_for_space
@@ -504,7 +506,7 @@ def build_document_payload(
         "recognized_text": saved_text,
         "text_length": len(recognized_text),
         "text_truncated": len(recognized_text) > MAX_DOCUMENT_TEXT_CHARS,
-        "text_preview": recognized_text[:4000],
+        "text_preview": recognized_text[:TEXT_PREVIEW_MAX_CHARS],
         "artifact_path": artifact_path,
     }
 
@@ -512,11 +514,12 @@ def build_document_payload(
 def _document_chunks(
     text: str,
     *,
-    max_chars: int = 4000,
+    max_chars: int = DOCUMENT_CHUNK_MAX_CHARS,
 ) -> list[dict[str, Any]]:
-    """Split extracted text into ordered, bounded document chunks."""
+    """Keep short documents intact and split only genuinely long documents."""
     normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
-    if not normalized.strip():
+    stripped = normalized.strip()
+    if not stripped:
         return [
             {
                 "chunk_type": "empty",
@@ -526,95 +529,168 @@ def _document_chunks(
                 "section_path": "",
             }
         ]
-    pages: list[tuple[int | None, str]] = []
-    page_pattern = re.compile(r"^---\s*page\s+(\d+)\s*---\s*$", re.IGNORECASE)
-    current_page: int | None = None
-    buffer: list[str] = []
-    for line in normalized.splitlines():
-        match = page_pattern.match(line.strip())
-        if match:
-            if buffer:
-                pages.append((current_page, "\n".join(buffer)))
-                buffer = []
-            current_page = int(match.group(1))
-            continue
-        buffer.append(line)
-    if buffer:
-        pages.append((current_page, "\n".join(buffer)))
-    if not pages:
-        pages = [(None, normalized)]
+
+    page_pattern = re.compile(
+        r"^(?:---\s*page\s+(\d+)\s*---|#{1,6}\s*第\s*(\d+)\s*页\s*)$",
+        re.IGNORECASE,
+    )
+    heading_pattern = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+
+    def split_prefix(value: str, limit: int) -> tuple[str, str]:
+        if len(value) <= limit:
+            return value, ""
+        window = value[:limit]
+        minimum = max(1, limit // 2)
+        for marker in ("\n\n", "\n", "。", "！", "？", "；", ". ", "! ", "? ", "; "):
+            position = window.rfind(marker)
+            if position >= minimum:
+                boundary = position + len(marker)
+                return value[:boundary], value[boundary:]
+        return value[:limit], value[limit:]
+
+    def page_number_from(paragraph: str) -> int | None:
+        match = page_pattern.match(paragraph.strip())
+        if not match:
+            return None
+        return int(match.group(1) or match.group(2))
+
+    first_page: int | None = None
+    first_heading = ""
+    for paragraph in re.split(r"\n\s*\n", stripped):
+        page_number = page_number_from(paragraph)
+        if first_page is None and page_number is not None:
+            first_page = page_number
+        heading = heading_pattern.match(paragraph.strip())
+        if not first_heading and heading:
+            first_heading = heading.group(2).strip()
+
+    if len(stripped) <= max_chars:
+        return [
+            {
+                "chunk_type": "text",
+                "content": stripped,
+                "page_number": first_page,
+                "section_title": first_heading,
+                "section_path": first_heading,
+            }
+        ]
 
     chunks: list[dict[str, Any]] = []
     section_stack: list[tuple[int, str]] = []
-    for page_number, page_text in pages:
-        current: list[str] = []
-        current_title = ""
-        current_type = "text"
+    active_page: int | None = None
+    current: list[str] = []
+    current_length = 0
+    current_has_body = False
+    current_page: int | None = None
+    current_title = ""
+    current_path = ""
+    current_body_types: set[str] = set()
 
-        def flush() -> None:
-            nonlocal current, current_title, current_type
-            content = "\n".join(current).strip()
-            if not content:
-                current = []
-                return
+    def flush() -> None:
+        nonlocal current, current_length, current_has_body
+        nonlocal current_page, current_title, current_path, current_body_types
+        content = "\n\n".join(current).strip()
+        if content:
+            if current_body_types == {"table"}:
+                chunk_type = "table"
+            elif len(current_body_types) > 1:
+                chunk_type = "mixed"
+            elif current_body_types:
+                chunk_type = next(iter(current_body_types))
+            else:
+                chunk_type = "heading"
             chunks.append(
                 {
-                    "chunk_type": current_type,
+                    "chunk_type": chunk_type,
                     "content": content,
-                    "page_number": page_number,
+                    "page_number": current_page,
                     "section_title": current_title,
-                    "section_path": " / ".join(item[1] for item in section_stack),
+                    "section_path": current_path,
                 }
             )
-            current = []
+        current = []
+        current_length = 0
+        current_has_body = False
+        current_page = None
+        current_title = ""
+        current_path = ""
+        current_body_types = set()
 
-        for paragraph in re.split(r"\n\s*\n", page_text):
-            paragraph = paragraph.strip()
-            if not paragraph:
-                continue
-            heading = re.match(r"^(#{1,6})\s+(.+?)\s*$", paragraph)
-            if heading:
-                flush()
-                level = len(heading.group(1))
-                title = heading.group(2).strip()
-                while section_stack and section_stack[-1][0] >= level:
-                    section_stack.pop()
-                section_stack.append((level, title))
-                current_title = title
-                current_type = "heading"
-                current.append(paragraph)
-                flush()
-                continue
+    def start_chunk() -> None:
+        nonlocal current_page, current_title, current_path
+        if current:
+            return
+        current_page = active_page
+        current_title = section_stack[-1][1] if section_stack else ""
+        current_path = " / ".join(item[1] for item in section_stack)
+
+    for raw_paragraph in re.split(r"\n\s*\n", stripped):
+        paragraph = raw_paragraph.strip()
+        if not paragraph:
+            continue
+
+        page_number = page_number_from(paragraph)
+        if page_number is not None:
+            active_page = page_number
+
+        heading = heading_pattern.match(paragraph)
+        if heading:
+            level = len(heading.group(1))
+            title = heading.group(2).strip()
+            while section_stack and section_stack[-1][0] >= level:
+                section_stack.pop()
+            section_stack.append((level, title))
+            kind = "heading"
+        else:
             is_table = "\n" in paragraph and (
                 "|" in paragraph
                 and re.search(r"^\s*\|?\s*:?-{3,}", paragraph, re.MULTILINE)
             )
-            chunk_type = "table" if is_table else "text"
-            if current and (
-                len("\n\n".join([*current, paragraph])) > max_chars
-                or chunk_type != current_type
-            ):
-                flush()
-            current_type = chunk_type
-            current_title = section_stack[-1][1] if section_stack else current_title
-            if len(paragraph) > max_chars:
-                remainder = paragraph
-                while remainder:
-                    if current:
-                        flush()
-                    current = [remainder[:max_chars]]
-                    remainder = remainder[max_chars:]
+            kind = "table" if is_table else "text"
+
+        separator = 2 if current else 0
+        if current and current_length + separator + len(paragraph) > max_chars:
+            if not current_has_body and kind != "heading":
+                room = max_chars - current_length - separator
+                if room > 0:
+                    piece, paragraph = split_prefix(paragraph, room)
+                    current.append(piece)
+                    current_length += separator + len(piece)
+                    current_has_body = True
+                    current_body_types.add(kind)
                     flush()
+                    if not paragraph:
+                        continue
+                else:
+                    flush()
+            else:
+                flush()
+
+        start_chunk()
+        while paragraph:
+            separator = 2 if current else 0
+            room = max_chars - current_length - separator
+            if room <= 0:
+                flush()
+                start_chunk()
                 continue
-            current.append(paragraph)
-        flush()
+            piece, paragraph = split_prefix(paragraph, room)
+            current.append(piece)
+            current_length += separator + len(piece)
+            if kind != "heading":
+                current_has_body = True
+                current_body_types.add(kind)
+            if paragraph:
+                flush()
+                start_chunk()
+    flush()
     return chunks or [
         {
             "chunk_type": "text",
-            "content": normalized[:max_chars],
-            "page_number": None,
-            "section_title": "",
-            "section_path": "",
+            "content": stripped[:max_chars],
+            "page_number": first_page,
+            "section_title": first_heading,
+            "section_path": first_heading,
         }
     ]
 
@@ -1650,7 +1726,8 @@ def _run_ocr_pipeline(
         )
 
     raw_text = "\n\n".join(
-        f"--- page {page['page_number']} ---\n{page.get('ocr_raw_text') or page.get('recognized_text') or ''}"
+        f"--- page {page['page_number']} ---\n"
+        f"{page.get('recognized_text') or page.get('ocr_raw_text') or ''}"
         for page in pages
     )
     raw_artifact = storage.save_text(
