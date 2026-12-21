@@ -29,6 +29,7 @@ const (
 
 // Rule action value sources.
 const (
+	RULE_ACTION_VALUE_SOURCE_BRANCH_INSTANCE   = "branch_instance"
 	RULE_ACTION_VALUE_SOURCE_CONST             = "const"
 	RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY = "instance_property"
 	RULE_ACTION_VALUE_SOURCE_TARGET_PROPERTY   = "target_property"
@@ -118,6 +119,7 @@ const RuleRunTraceLimitMax = 100
 
 // RuleActionValueSource is a constant or an instance property reference used by an action.
 type RuleActionValueSource struct {
+	Scope    *RuleScope `json:"scope,omitempty" mapstructure:"scope"`
 	Kind     string `json:"kind" mapstructure:"kind"`
 	Value    any    `json:"value,omitempty" mapstructure:"value"`
 	Property string `json:"property,omitempty" mapstructure:"property"`
@@ -358,6 +360,7 @@ type RuleCreatedInstance struct {
 
 // RuleActionExecution is the real outcome of one action applied to one matched instance.
 type RuleActionExecution struct {
+	ActionTypeID string `json:"action_type_id,omitempty"`
 	Kind        string                       `json:"kind"`
 	Status      string                       `json:"status"`
 	Updates     []*RuleActionExecutionUpdate `json:"updates,omitempty"`

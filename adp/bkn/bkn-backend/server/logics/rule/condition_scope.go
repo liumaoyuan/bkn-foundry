@@ -30,6 +30,23 @@ func ruleScopeOf(leaf *interfaces.RuleCondition) interfaces.RuleScope {
 	}
 }
 
+// A property must belong to the exact path used in this branch, including self-relation direction.
+func branchHasActionProperty(leaves []*interfaces.RuleCondition, subject string, source *interfaces.RuleActionValueSource) bool {
+	scope := interfaces.RuleScope{ObjectTypeID: subject}
+	if source.Scope != nil {
+		scope = *source.Scope
+		if scope.IsSubject() {
+			return false
+		}
+	}
+	for _, leaf := range leaves {
+		if ruleScopeOf(leaf) == scope && strings.TrimSpace(leaf.Field) == source.Property {
+			return true
+		}
+	}
+	return false
+}
+
 // collectRuleConditionLeaves returns every leaf of the condition tree in depth-first order.
 func collectRuleConditionLeaves(cfg *interfaces.RuleCondition) []*interfaces.RuleCondition {
 	leaves := make([]*interfaces.RuleCondition, 0)

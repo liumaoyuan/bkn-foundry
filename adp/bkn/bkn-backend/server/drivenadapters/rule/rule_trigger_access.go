@@ -423,13 +423,14 @@ func scanRuleRunLog(row rowScanner) (*interfaces.RuleRunLog, error) {
 // Keep the original wire shape for existing create/update events. Delete has a separate
 // event discriminator and stores a snapshot in the same LONGTEXT column.
 type deletedInstancePayload struct {
+	CleanupOnly bool `json:"cleanup_only,omitempty"`
 	Keys   map[string]any `json:"primary_key_values"`
 	Before map[string]any `json:"before"`
 }
 
 func encodeInstancePayload(e *interfaces.RuleTriggerEvent) ([]byte, error) {
 	if e.Event == interfaces.RULE_TRIGGER_EVENT_DELETE {
-		return json.Marshal(deletedInstancePayload{Keys: e.InstanceIdentity, Before: e.Before})
+		return json.Marshal(deletedInstancePayload{Keys: e.InstanceIdentity, Before: e.Before, CleanupOnly: e.CleanupOnly})
 	}
 	return json.Marshal(e.InstanceIdentity)
 }
@@ -444,6 +445,6 @@ func decodeInstancePayload(data []byte, e *interfaces.RuleTriggerEvent) error {
 	if err := decoder.Decode(&payload); err != nil {
 		return err
 	}
-	e.InstanceIdentity, e.Before = payload.Keys, payload.Before
+	e.InstanceIdentity, e.Before, e.CleanupOnly = payload.Keys, payload.Before, payload.CleanupOnly
 	return nil
 }

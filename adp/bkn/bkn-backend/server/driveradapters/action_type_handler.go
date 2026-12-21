@@ -25,6 +25,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common/visitor"
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/rule"
 )
 
 func (r *restHandler) HandleActionTypeGetOverrideByIn(c *gin.Context) {
@@ -75,131 +76,8 @@ func (r *restHandler) CreateActionTypesByEx(c *gin.Context) {
 
 // Create action types.
 func (r *restHandler) CreateActionTypes(c *gin.Context, visitor hydra.Visitor) {
-	logger.Debug("Handler CreateActionTypes Start")
-	ctx, span := oteltrace.StartServerSpan(c)
-	defer span.End()
-
-	accountInfo := interfaces.AccountInfo{
-		ID:   visitor.ID,
-		Type: string(visitor.Type),
-	}
-	// Store account ID in the context.
-	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
-
-	// Set trace attributes for the API.
-	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
-
-	// Read query parameters.
-	mode := c.DefaultQuery(interfaces.QueryParam_ImportMode, interfaces.ImportMode_Normal)
-	httpErr := validateImportMode(ctx, mode)
-	if httpErr != nil {
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	// Whether to validate dependencies, default true. Parse priority: strict_mode > validate_dependency (legacy) > true
-	strictModeStr := c.DefaultQuery(interfaces.QueryParam_StrictMode, "true")
-	strictMode, err := strconv.ParseBool(strictModeStr)
-	if err != nil {
-		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ActionType_InvalidParameter).
-			WithErrorDetails(commonValidationDetail(ctx, "StrictModeInvalid", map[string]any{"value": strictModeStr}))
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	// Read the kn_id path parameter.
-	knID := c.Param("kn_id")
-	branch := c.DefaultQuery("branch", interfaces.MAIN_BRANCH)
-	span.SetAttributes(
-		attr.Key("kn_id").String(knID),
-		attr.Key("branch").String(branch),
-	)
-
-	// Verify that the knowledge network exists.
-	_, exist, err := r.kns.CheckKNExistByID(ctx, knID, branch)
-	if err != nil {
-		httpErr := err.(*rest.HTTPError)
-		// Set trace attributes for the error.
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-	if !exist {
-		httpErr := rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_KnowledgeNetwork_NotFound)
-		// Set trace attributes for the error.
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	// Bind request parameters.
-	var requestData struct {
-		Entries []*interfaces.ActionType `json:"entries"`
-	}
-	err = c.ShouldBindJSON(&requestData)
-	if err != nil {
-		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ActionType_InvalidParameter).
-			WithErrorDetails(commonValidationDetail(ctx, "RequestBindingFailed", nil))
-
-		// Record the error log.
-		otellog.LogError(ctx, fmt.Sprintf("%s. %v", httpErr.BaseError.Description, httpErr.BaseError.ErrorDetails), nil)
-
-		// Set trace attributes for the error.
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	actionTypes := requestData.Entries
-
-	// Reject an empty entries array.
-	if len(actionTypes) == 0 {
-		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_InvalidParameter_RequestBody).
-			WithErrorDetails(commonValidationDetail(ctx, "EntriesRequired", nil))
-
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	// Record API request parameters: c.Request.RequestURI and body.
-	otellog.LogInfo(ctx, fmt.Sprintf("创建行动类请求参数: [%s,%v]", c.Request.RequestURI, actionTypes))
-
-	// Apply the branch from the URL to all requested action types.
-	for i := range actionTypes {
-		actionTypes[i].KNID = knID
-		actionTypes[i].Branch = branch
-	}
-
-	// Validate model names in the request body.
-	err = ValidateActionTypes(ctx, knID, actionTypes, strictMode)
-	if err != nil {
-		httpErr := err.(*rest.HTTPError)
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	// Create the resources.
-	atIDs, err := r.createActionTypes(ctx, knID, branch, actionTypes, mode, strictMode)
-	if err != nil {
-		httpErr := err.(*rest.HTTPError)
-		// Set trace attributes for the error.
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	result := []any{}
-	for _, atID := range atIDs {
-		result = append(result, map[string]any{"id": atID})
-	}
-
-	logger.Debug("Handler CreateActionTypes Success")
-	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
-	rest.ReplyOK(c, http.StatusCreated, result)
+	rest.ReplyError(c, rest.NewHTTPError(rest.GetLanguageCtx(c), http.StatusMethodNotAllowed,
+		berrors.BknBackend_ActionType_InvalidParameter).WithErrorDetails("Action types are generated from the object model."))
 }
 
 // ValidateActionTypesByIn validates action type dependencies without persistence (internal).
@@ -325,158 +203,8 @@ func (r *restHandler) UpdateActionTypeByEx(c *gin.Context) {
 
 // Update action types.
 func (r *restHandler) UpdateActionType(c *gin.Context, visitor hydra.Visitor) {
-	logger.Debug("Handler UpdateActionType Start")
-	ctx, span := oteltrace.StartServerSpan(c)
-	defer span.End()
-
-	accountInfo := interfaces.AccountInfo{
-		ID:   visitor.ID,
-		Type: string(visitor.Type),
-	}
-	// Store account ID in the context.
-	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
-
-	// Set trace attributes for the API.
-	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
-
-	// Read the kn_id path parameter.
-	knID := c.Param("kn_id")
-	branch := c.DefaultQuery("branch", interfaces.MAIN_BRANCH)
-	span.SetAttributes(
-		attr.Key("kn_id").String(knID),
-		attr.Key("branch").String(branch),
-	)
-
-	// Whether to validate dependencies, default true. Parse priority: strict_mode > validate_dependency (legacy) > true
-	strictModeStr := c.DefaultQuery(interfaces.QueryParam_StrictMode, "true")
-	strictMode, err := strconv.ParseBool(strictModeStr)
-	if err != nil {
-		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ActionType_InvalidParameter).
-			WithErrorDetails(commonValidationDetail(ctx, "StrictModeInvalid", map[string]any{"value": strictModeStr}))
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	// Verify that the knowledge network exists.
-	var exist bool
-	_, exist, err = r.kns.CheckKNExistByID(ctx, knID, branch)
-	if err != nil {
-		httpErr := err.(*rest.HTTPError)
-		// Set trace attributes for the error.
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-	if !exist {
-		httpErr := rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_KnowledgeNetwork_NotFound)
-		// Set trace attributes for the error.
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	// Read the at_id path parameter.
-	atID := c.Param("at_id")
-	span.SetAttributes(attr.Key("at_id").String(atID))
-
-	// Bind request parameters.
-	actionType := interfaces.ActionType{}
-	err = c.ShouldBindJSON(&actionType)
-	if err != nil {
-		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ActionType_InvalidParameter).
-			WithErrorDetails(commonValidationDetail(ctx, "RequestBindingFailed", nil))
-
-		// Record the error log.
-		otellog.LogError(ctx, fmt.Sprintf("%s. %v", httpErr.BaseError.Description, httpErr.BaseError.ErrorDetails), nil)
-
-		// Set trace attributes for the error.
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	actionType.ATID = atID
-	actionType.KNID = knID
-	actionType.Branch = branch
-
-	// Record API request parameters: c.Request.RequestURI and body.
-	otellog.LogInfo(ctx, fmt.Sprintf("修改行动类请求参数: [%s, %v]", c.Request.RequestURI, actionType))
-
-	// Load the existing resource by ID.
-	oldATName, exist, err := r.ats.CheckActionTypeExistByID(ctx, knID, branch, atID)
-	if err != nil {
-		httpErr := err.(*rest.HTTPError)
-
-		// Set trace attributes for the error.
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-	if !exist {
-		httpErr := rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_ActionType_ActionTypeNotFound)
-
-		// Set trace attributes for the error.
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	// Validate required action type fields, lengths, and enum values.
-	err = ValidateActionType(ctx, &actionType, strictMode)
-	if err != nil {
-		httpErr := err.(*rest.HTTPError)
-
-		// Record the error log.
-		otellog.LogError(ctx, fmt.Sprintf("Validate action type[%s] failed: %s. %v", actionType.ATName,
-			httpErr.BaseError.Description, httpErr.BaseError.ErrorDetails), nil)
-
-		// Set trace attributes for the error.
-		span.SetAttributes(attr.Key("at_name").String(actionType.ATName))
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	// When the name or group changes, ensure the new name is available.
-	ifNameModify := false
-	if oldATName != actionType.ATName {
-		ifNameModify = true
-		_, exist, err = r.ats.CheckActionTypeExistByName(ctx, knID, branch, actionType.ATName)
-		if err != nil {
-			httpErr := err.(*rest.HTTPError)
-
-			// Set trace attributes for the error.
-			oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-			rest.ReplyError(c, httpErr)
-			return
-		}
-		if exist {
-			httpErr := rest.NewHTTPError(ctx, http.StatusForbidden,
-				berrors.BknBackend_ActionType_ActionTypeNameExisted)
-
-			// Set trace attributes for the error.
-			oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-			rest.ReplyError(c, httpErr)
-			return
-		}
-	}
-	actionType.IfNameModify = ifNameModify
-
-	// Update the resource by ID.
-	err = r.updateActionType(ctx, &actionType, strictMode)
-	if err != nil {
-		httpErr := err.(*rest.HTTPError)
-
-		// Set trace attributes for the error.
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	logger.Debug("Handler UpdateActionType Success")
-	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
-	rest.ReplyOK(c, http.StatusNoContent, nil)
+	rest.ReplyError(c, rest.NewHTTPError(rest.GetLanguageCtx(c), http.StatusMethodNotAllowed,
+		berrors.BknBackend_ActionType_InvalidParameter).WithErrorDetails("Action types are generated from the object model."))
 }
 
 // Delete action types in batch.
@@ -637,6 +365,23 @@ func (r *restHandler) ListActionTypes(c *gin.Context, visitor hydra.Visitor) {
 		// Set trace attributes for the error.
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
+		return
+	}
+
+	if c.Query("catalog") == "fixed" {
+		objects, _, listErr := r.ots.ListObjectTypes(ctx, nil, interfaces.ObjectTypesQueryParams{
+			KNID: knID, Branch: branch,
+			PaginationQueryParameters: interfaces.PaginationQueryParameters{Limit: -1, Sort: "f_name", Direction: "asc"},
+		})
+		if listErr == nil {
+			objects, listErr = r.ots.FilterObjectTypesForRead(ctx, knID, objects)
+		}
+		if listErr != nil {
+			rest.ReplyError(c, listErr.(*rest.HTTPError))
+			return
+		}
+		actions := rule.FixedActions(objects)
+		rest.ReplyOK(c, http.StatusOK, gin.H{"entries": actions, "total_count": len(actions)})
 		return
 	}
 

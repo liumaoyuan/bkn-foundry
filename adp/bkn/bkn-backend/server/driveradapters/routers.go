@@ -112,6 +112,7 @@ func NewRestHandler(appSetting *common.AppSetting, recorder operationAuditRecord
 		cqs:                     cypher.NewCypherQueryService(appSetting),
 		odss:                    object_data_stats.NewObjectDataStatsService(appSetting),
 	}
+	rule.BindModelActionWriter(r.rules, r)
 	return r
 }
 

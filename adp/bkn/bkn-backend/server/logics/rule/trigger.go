@@ -126,6 +126,9 @@ func (ts *ruleTriggerService) ProcessInstanceTrigger(ctx context.Context,
 		if event.Branch == interfaces.MAIN_BRANCH {
 			cleanupErr = cleanupDeletedInstance(ctx, event)
 		}
+		if event.CleanupOnly {
+			return cleanupErr
+		}
 	}
 	rules, err := ts.ra.ListRules(ctx, interfaces.RuleDefinitionsQueryParams{
 		KNID:   event.KNID,

@@ -291,6 +291,11 @@ func validateRuleAction(ctx context.Context, action *interfaces.RuleAction) erro
 				return invalid("ActionParameterDuplicated", map[string]any{"name": entry.Name})
 			}
 			parameters[entry.Name] = struct{}{}
+			if entry.Value != nil && entry.Value.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_BRANCH_INSTANCE &&
+				action.ActionTypeID == "builtin:create_relation_instance" && (entry.Name == "source_instance" || entry.Name == "target_instance") &&
+				entry.Value.Scope != nil && entry.Value.Scope.ObjectTypeID != "" {
+				continue
+			}
 			if err := validateRuleActionValueSource(ctx, entry.Value, false); err != nil {
 				return err
 			}

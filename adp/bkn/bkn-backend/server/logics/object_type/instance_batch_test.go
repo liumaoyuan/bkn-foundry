@@ -82,6 +82,10 @@ func TestInstanceDeleteEvent(t *testing.T) {
 	if len(queue.events) != 1 {
 		t.Fatal("automatic rule loop")
 	}
+	svc.publishInstance(logics.WithAutomaticRule(ctx), *e)
+	if len(queue.events) != 2 || !queue.events[1].CleanupOnly || e.CleanupOnly {
+		t.Fatal("only automatic deletes must be marked for cleanup without another rule")
+	}
 }
 
 func TestInstanceInvalidMapping(t *testing.T) {

@@ -34,3 +34,15 @@ func TestInstanceEventRoundtrip(t *testing.T) {
 		}
 	}
 }
+
+func TestCleanupOnlySurvivesOutbox(t *testing.T) {
+	e := &interfaces.RuleTriggerEvent{Event: "delete", CleanupOnly: true}
+	raw, err := encodeInstancePayload(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := &interfaces.RuleTriggerEvent{Event: "delete"}
+	if err := decodeInstancePayload(raw, got); err != nil || !got.CleanupOnly {
+		t.Fatalf("automatic delete marker lost: %v", err)
+	}
+}

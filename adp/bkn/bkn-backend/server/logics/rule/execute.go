@@ -8,11 +8,9 @@ package rule
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/oteltrace"
@@ -23,16 +21,12 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 )
 
-// ruleFunctionExecutionTimeoutSeconds is the execution-factory proxy timeout for a rule-invoked
-// function. Functions called from a rule are synchronous and may run longer than an HTTP request.
-const ruleFunctionExecutionTimeoutSeconds = 300
-
-// ruleExecutionPlan is one matched instance and the action it will apply. Targets are resolved once,
-// before any write, so the write-limit preflight and the apply pass agree.
+// Every matched instance invokes one fixed action after preflight.
 type ruleExecutionPlan struct {
 	instance *ruleInstanceResult
 	action   *interfaces.RuleAction
-	targets  []*ruleUpdateTarget
+	fixed    *FixedAction
+	subject  string
 }
 
 // ExecuteRule performs a real execution: every matched instance runs its branch action and the
@@ -106,15 +100,9 @@ func missingRuleIdentities(evaluation *ruleEvaluationContext,
 	return missing
 }
 
-// buildRuleExecutionPlans resolves the action of every matched instance. An update_property action
-// resolves all of its targets here, before the write-limit check, so the count is exact.
+// buildRuleExecutionPlans resolves one branch for every match.
 func (rs *ruleService) buildRuleExecutionPlans(ctx context.Context, knID string, branch string,
 	evaluation *ruleEvaluationContext) ([]*ruleExecutionPlan, error) {
-	resolver := evaluation.resolver
-	if resolver == nil {
-		resolver = newRuleRelationResolver(ctx, rs, knID, branch, evaluation.objectType, evaluation.mapping)
-	}
-
 	plans := make([]*ruleExecutionPlan, 0, len(evaluation.instances))
 	for _, instance := range evaluation.instances {
 		if !instance.Matched {
@@ -132,56 +120,17 @@ func (rs *ruleService) buildRuleExecutionPlans(ctx context.Context, knID string,
 				berrors.BknBackend_Rule_InternalError_ExecuteFailed).
 				WithErrorDetails(fmt.Sprintf("branch %d has no action", instance.BranchIndex))
 		}
-		plan := &ruleExecutionPlan{instance: instance, action: branchDef.Action}
-		if branchDef.Action.Kind == interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY {
-			targets, err := resolveRuleUpdateTargets(ctx, branchDef.Action, instance,
-				evaluation.objectType, evaluation.mapping, instance.ConditionScopes,
-				instance.Witnesses, resolver)
-			if err != nil {
-				return nil, err
-			}
-			plan.targets = targets
-		}
+		plan := &ruleExecutionPlan{instance: instance, action: branchDef.Action, subject: branchDef.ObjectTypeID}
 		plans = append(plans, plan)
 	}
 	return plans, nil
 }
 
 // preflightRuleExecution rejects an execution before its first write: it checks the write target
-// count, modify permission on every target object type, and the action type / function references.
+// count, the fixed action schema and modify permission on each bound object type.
 func (rs *ruleService) preflightRuleExecution(ctx context.Context, knID string, branch string,
 	plans []*ruleExecutionPlan) error {
-	writeTargets := 0
-	objectTypeIDs := map[string]struct{}{}
-	actionTypeIDs := map[string]struct{}{}
-	functions := map[string]*interfaces.RuleActionFunctionRef{}
-
-	for _, plan := range plans {
-		action := plan.action
-		switch action.Kind {
-		case interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY:
-			writeTargets += len(plan.targets)
-			for _, target := range plan.targets {
-				objectTypeIDs[target.ObjectTypeID] = struct{}{}
-			}
-		case interfaces.RULE_ACTION_KIND_CREATE_OBJECT:
-			writeTargets++
-			if target := strings.TrimSpace(action.ObjectTypeID); target != "" {
-				objectTypeIDs[target] = struct{}{}
-			}
-		case interfaces.RULE_ACTION_KIND_EXECUTE_OPERATION:
-			if ruleOperationTargetsFunction(action) {
-				if action.Function != nil {
-					functions[action.Function.BoxID+"\x00"+action.Function.ToolID] = action.Function
-				}
-				continue
-			}
-			if actionTypeID := strings.TrimSpace(action.ActionTypeID); actionTypeID != "" {
-				actionTypeIDs[actionTypeID] = struct{}{}
-			}
-		}
-	}
-
+	writeTargets := len(plans)
 	if writeTargets > interfaces.RuleRunBindingsLimitMax {
 		return rest.NewHTTPError(ctx, http.StatusBadRequest,
 			berrors.BknBackend_Rule_ExecuteWriteLimitExceeded).
@@ -191,23 +140,36 @@ func (rs *ruleService) preflightRuleExecution(ctx context.Context, knID string, 
 			})
 	}
 
+	objectTypeIDs := map[string]struct{}{}
+	cache := newRuleValidationCache()
+	schemas := map[*interfaces.RuleAction]*FixedAction{}
+	for _, plan := range plans {
+		schema := schemas[plan.action]
+		if schema == nil {
+			var err error
+			schema, err = rs.resolveFixedAction(ctx, knID, branch, plan.action, cache)
+			if err != nil {
+				return err
+			}
+			if schema.link != nil {
+				if err := rs.authorizeRelation(ctx, knID, schema.link, plan.subject, plan.action); err != nil {
+					return err
+				}
+			}
+			schemas[plan.action] = schema
+		}
+		plan.fixed = schema
+		if schema.ObjectTypeID != "" {
+			objectTypeIDs[schema.ObjectTypeID] = struct{}{}
+		}
+	}
+
 	for _, objectTypeID := range sortedRuleKeys(objectTypeIDs) {
 		if err := rs.checkRuleObjectTypeWritePermission(ctx, knID, objectTypeID); err != nil {
 			return err
 		}
 	}
 
-	cache := newRuleValidationCache()
-	for _, actionTypeID := range sortedRuleKeys(actionTypeIDs) {
-		if _, err := rs.loadRuleActionType(ctx, knID, branch, actionTypeID, cache); err != nil {
-			return err
-		}
-	}
-	for _, key := range sortedRuleKeys(functions) {
-		if err := rs.validateRuleActionFunction(ctx, functions[key]); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
@@ -298,207 +260,18 @@ func (rs *ruleService) applyRuleExecution(ctx context.Context, knID string, bran
 	}
 }
 
-// applyRuleAction applies one resolved plan. It never returns an error: a failure is part of the
-// result so the caller can continue with the remaining instances.
-func (rs *ruleService) applyRuleAction(ctx context.Context, knID string, branch string,
+// applyRuleAction resolves all inputs before dispatch. Never submit a partial set of values.
+func (rs *ruleService) applyRuleAction(ctx context.Context, knID, branch string,
 	plan *ruleExecutionPlan, mapping map[string]string) *interfaces.RuleActionExecution {
 	action := plan.action
-	switch action.Kind {
-	case interfaces.RULE_ACTION_KIND_TEXT:
-		execution := &interfaces.RuleActionExecution{
-			Kind:   action.Kind,
-			Status: interfaces.RULE_EXECUTE_STATUS_SKIPPED,
-		}
-		if plan.instance.Action != nil {
-			execution.Warnings = plan.instance.Action.Warnings
-		}
-		return execution
-	case interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY:
-		return rs.applyRuleUpdateProperty(ctx, knID, branch, plan, mapping)
-	case interfaces.RULE_ACTION_KIND_CREATE_OBJECT:
-		return rs.applyRuleCreateObject(ctx, knID, branch, plan, mapping)
-	case interfaces.RULE_ACTION_KIND_EXECUTE_OPERATION:
-		return rs.applyRuleOperation(ctx, knID, plan, mapping)
-	default:
-		return &interfaces.RuleActionExecution{
-			Kind:   action.Kind,
-			Status: interfaces.RULE_EXECUTE_STATUS_FAILED,
-			Error:  fmt.Sprintf("unsupported action kind %q", action.Kind),
-		}
-	}
-}
-
-// applyRuleUpdateProperty writes every resolved target. Each target keeps its own status, and a
-// property whose value could not be resolved is skipped rather than written as null.
-func (rs *ruleService) applyRuleUpdateProperty(ctx context.Context, knID string, branch string,
-	plan *ruleExecutionPlan, subjectMapping map[string]string) *interfaces.RuleActionExecution {
-	action := plan.action
-	subject := plan.instance
-	execution := &interfaces.RuleActionExecution{Kind: action.Kind}
-	if len(plan.targets) == 0 {
-		execution.Status = interfaces.RULE_EXECUTE_STATUS_SKIPPED
-		execution.Warnings = []string{
-			fmt.Sprintf("update_target_empty:%s", ruleUpdateTargetScopeKey(action)),
-		}
-		return execution
-	}
-
-	execution.UpdateTotal = len(plan.targets)
-	execution.Updates = make([]*interfaces.RuleActionExecutionUpdate, 0, len(plan.targets))
-	if rs.ots == nil {
-		execution.Status = interfaces.RULE_EXECUTE_STATUS_FAILED
-		execution.Error = "object type service is not configured"
-		return execution
-	}
-
-	for _, target := range plan.targets {
-		update := &interfaces.RuleActionExecutionUpdate{
-			RuleActionPreviewUpdate: &interfaces.RuleActionPreviewUpdate{
-				TargetKind:        target.Kind,
-				ObjectTypeID:      target.ObjectTypeID,
-				RelationTypeID:    target.RelationTypeID,
-				RelationDirection: target.RelationDirection,
-				InstanceID:        target.InstanceID,
-				InstanceDisplay:   target.Display,
-				PrimaryKeyValues:  target.PrimaryKeyValues,
-				Properties:        make([]*interfaces.RuleActionPreviewUpdateValue, 0, len(action.Properties)),
-			},
-		}
-		values := make(map[string]any, len(action.Properties))
-		expected := make(map[string]any, len(action.Properties))
-		skippedValues := 0
-		for _, entry := range action.Properties {
-			if entry == nil {
-				continue
-			}
-			property := strings.TrimSpace(entry.Property)
-			previous, previousExists := lookupRuleActionSourceValue(target.Source, property, target.Mapping)
-			sourceKind := ruleActionValueSourceKind(entry.Value)
-			value, warning := resolveRuleActionValue(entry.Value, subject.Source, subjectMapping)
-			if sourceKind == interfaces.RULE_ACTION_VALUE_SOURCE_TARGET_PROPERTY {
-				value, warning = resolveRuleTargetPropertyValue(entry.Value, target)
-			}
-			update.Properties = append(update.Properties, &interfaces.RuleActionPreviewUpdateValue{
-				Property:   property,
-				Previous:   previous,
-				Value:      value,
-				SourceKind: sourceKind,
-				Warning:    warning,
-			})
-			if warning != "" {
-				skippedValues++
-				continue
-			}
-			values[property] = value
-			if previousExists {
-				expected[property] = previous
-			}
-		}
-
-		if len(values) == 0 {
-			update.Status = interfaces.RULE_EXECUTE_STATUS_FAILED
-			update.Error = "no property value could be resolved"
-		} else {
-			_, err := rs.ots.UpdateObjectInstanceProperties(ctx, knID, branch, target.ObjectTypeID,
-				&interfaces.ObjectInstancePropertyUpdateRequest{
-					Branch:                branch,
-					PrimaryKeyValues:      target.PrimaryKeyValues,
-					Properties:            values,
-					ExpectedCurrentValues: expected,
-				})
-			switch {
-			case err != nil:
-				update.Status = interfaces.RULE_EXECUTE_STATUS_FAILED
-				update.Error = err.Error()
-			case skippedValues > 0:
-				update.Status = interfaces.RULE_EXECUTE_STATUS_PARTIAL
-			default:
-				update.Status = interfaces.RULE_EXECUTE_STATUS_SUCCEEDED
-			}
-		}
-		execution.Updates = append(execution.Updates, update)
-	}
-
-	succeeded, partialCount := 0, 0
-	for _, update := range execution.Updates {
-		switch update.Status {
-		case interfaces.RULE_EXECUTE_STATUS_SUCCEEDED:
-			succeeded++
-		case interfaces.RULE_EXECUTE_STATUS_PARTIAL:
-			partialCount++
-		}
-	}
-	switch {
-	case succeeded == len(execution.Updates):
-		execution.Status = interfaces.RULE_EXECUTE_STATUS_SUCCEEDED
-	case succeeded == 0 && partialCount == 0:
-		execution.Status = interfaces.RULE_EXECUTE_STATUS_FAILED
-	default:
-		execution.Status = interfaces.RULE_EXECUTE_STATUS_PARTIAL
-	}
-	return execution
-}
-
-// applyRuleCreateObject creates one instance per matched subject. A property that cannot be
-// resolved aborts the creation: a partially filled object is worse than no object.
-func (rs *ruleService) applyRuleCreateObject(ctx context.Context, knID string, branch string,
-	plan *ruleExecutionPlan, mapping map[string]string) *interfaces.RuleActionExecution {
-	action := plan.action
-	execution := &interfaces.RuleActionExecution{Kind: action.Kind}
-	properties := make(map[string]any, len(action.Properties))
-	warnings := make([]string, 0)
-	for _, entry := range action.Properties {
-		if entry == nil {
-			continue
-		}
-		value, warning := resolveRuleActionValue(entry.Value, plan.instance.Source, mapping)
-		if warning != "" {
-			warnings = append(warnings, warning)
-			continue
-		}
-		properties[strings.TrimSpace(entry.Property)] = value
-	}
-	execution.Warnings = uniqueRuleActionWarnings(warnings)
-	if len(warnings) > 0 {
-		execution.Status = interfaces.RULE_EXECUTE_STATUS_FAILED
-		execution.Error = fmt.Sprintf("unresolved_property:%s", strings.Join(execution.Warnings, ", "))
-		return execution
-	}
-	if rs.ots == nil {
-		execution.Status = interfaces.RULE_EXECUTE_STATUS_FAILED
-		execution.Error = "object type service is not configured"
-		return execution
-	}
-
-	result, err := rs.ots.CreateObjectInstance(ctx, knID, branch, strings.TrimSpace(action.ObjectTypeID),
-		&interfaces.ObjectInstanceCreateRequest{Branch: branch, Properties: properties})
-	if err != nil {
-		execution.Status = interfaces.RULE_EXECUTE_STATUS_FAILED
-		execution.Error = err.Error()
-		return execution
-	}
-	execution.Status = interfaces.RULE_EXECUTE_STATUS_SUCCEEDED
-	execution.Created = &interfaces.RuleCreatedInstance{
-		ObjectTypeID:     strings.TrimSpace(action.ObjectTypeID),
-		InstanceID:       result.InstanceID,
-		PrimaryKeyValues: result.PrimaryKeyValues,
-	}
-	return execution
-}
-
-// applyRuleOperation runs an action type or a function once per matched instance. An action type is
-// asynchronous: being accepted is the result, and the final outcome lives in its execution record.
-func (rs *ruleService) applyRuleOperation(ctx context.Context, knID string,
-	plan *ruleExecutionPlan, mapping map[string]string) *interfaces.RuleActionExecution {
-	action := plan.action
-	execution := &interfaces.RuleActionExecution{Kind: action.Kind}
+	execution := &interfaces.RuleActionExecution{Kind: action.Kind, ActionTypeID: action.ActionTypeID}
 	parameters := make(map[string]any, len(action.Parameters))
 	warnings := make([]string, 0)
 	for _, entry := range action.Parameters {
 		if entry == nil {
 			continue
 		}
-		value, warning := resolveRuleActionValue(entry.Value, plan.instance.Source, mapping)
+		value, warning := resolveBranchActionValue(entry.Value, plan.instance.Source, mapping, plan.instance.Witnesses, plan.instance.PrimaryKeyValues)
 		if warning != "" {
 			warnings = append(warnings, warning)
 			continue
@@ -512,114 +285,40 @@ func (rs *ruleService) applyRuleOperation(ctx context.Context, knID string,
 		return execution
 	}
 
-	if ruleOperationTargetsFunction(action) {
-		return rs.applyRuleFunction(ctx, plan, parameters, execution)
-	}
-	if rs.aea == nil {
+	if plan.fixed == nil {
 		execution.Status = interfaces.RULE_EXECUTE_STATUS_FAILED
-		execution.Error = "action execution access is not configured"
-		return execution
-	}
-	result, err := rs.aea.ExecuteAction(ctx, interfaces.ActionExecutionRequest{
-		KNID:               knID,
-		ActionTypeID:       strings.TrimSpace(action.ActionTypeID),
-		TriggerType:        interfaces.RULE_EXECUTE_TRIGGER_TYPE,
-		InstanceIdentities: []map[string]any{plan.instance.PrimaryKeyValues},
-		DynamicParams:      parameters,
-	})
-	if err != nil {
-		execution.Status = interfaces.RULE_EXECUTE_STATUS_FAILED
-		execution.Error = err.Error()
-		return execution
-	}
-	execution.Status = interfaces.RULE_EXECUTE_STATUS_ACCEPTED
-	if result != nil {
-		execution.ExecutionID = result.ExecutionID
-	}
-	return execution
-}
-
-// applyRuleFunction calls an execution-factory tool through the tool proxy. The proxy reports the
-// tool answer, which may carry an exit code; a non-zero exit code is a failure.
-func (rs *ruleService) applyRuleFunction(ctx context.Context, plan *ruleExecutionPlan,
-	parameters map[string]any, execution *interfaces.RuleActionExecution) *interfaces.RuleActionExecution {
-	action := plan.action
-	if action.Function == nil || strings.TrimSpace(action.Function.BoxID) == "" ||
-		strings.TrimSpace(action.Function.ToolID) == "" {
-		execution.Status = interfaces.RULE_EXECUTE_STATUS_FAILED
-		execution.Error = "function reference is incomplete"
-		return execution
-	}
-	if rs.aoa == nil {
-		execution.Status = interfaces.RULE_EXECUTE_STATUS_FAILED
-		execution.Error = "agent operator access is not configured"
-		return execution
-	}
-	body, err := rs.aoa.ExecuteTool(ctx, action.Function.BoxID, action.Function.ToolID,
-		interfaces.ToolExecutionRequest{
-			Body:    parameters,
-			Timeout: ruleFunctionExecutionTimeoutSeconds,
-		})
-	if err != nil {
-		execution.Status = interfaces.RULE_EXECUTE_STATUS_FAILED
-		execution.Error = err.Error()
-		return execution
-	}
-	if failure := ruleFunctionExitFailure(body); failure != "" {
-		execution.Status = interfaces.RULE_EXECUTE_STATUS_FAILED
-		execution.Error = failure
+		execution.Error = "missing fixed action preflight"
 		return execution
 	}
 	execution.Status = interfaces.RULE_EXECUTE_STATUS_SUCCEEDED
+	expected := plan.expectedValues(parameters, mapping)
+	if err := rs.executeFixed(ctx, knID, branch, plan.fixed, parameters, expected, execution); err != nil {
+		execution.Status = interfaces.RULE_EXECUTE_STATUS_FAILED
+		execution.Error = err.Error()
+	}
 	return execution
 }
 
-func ruleOperationTargetsFunction(action *interfaces.RuleAction) bool {
-	targetType := action.TargetType
-	if targetType == "" {
-		targetType = interfaces.RULE_ACTION_TARGET_ACTION_TYPE
+// Preserve optimistic concurrency when an action maps back to the evaluated subject.
+// A different instance must never inherit the subject's old values.
+func (plan *ruleExecutionPlan) expectedValues(args map[string]any, mapping map[string]string) map[string]any {
+	op, id := fixedOperation(plan.fixed.ID)
+	if op != updateInstance || id != plan.subject {
+		return nil
 	}
-	return targetType == interfaces.RULE_ACTION_TARGET_FUNCTION
-}
-
-// ruleFunctionExitFailure reports a non-zero exit code in a function answer, or "" when the answer
-// carries no exit code.
-func ruleFunctionExitFailure(body any) string {
-	values, ok := body.(map[string]any)
-	if !ok {
-		return ""
-	}
-	for _, key := range []string{"exit_code", "exitCode"} {
-		value, exists := values[key]
-		if !exists {
+	expected := map[string]any{}
+	for _, input := range plan.fixed.Parameters {
+		if input.PrimaryKey {
+			if fmt.Sprint(plan.instance.PrimaryKeyValues[input.Name]) != fmt.Sprint(args[input.Name]) {
+				return nil
+			}
 			continue
 		}
-		if code, parsed := ruleExitCode(value); parsed && code != 0 {
-			return fmt.Sprintf("function exited with code %d", code)
+		if _, written := args[input.Name]; written {
+			if previous, ok := lookupRuleActionSourceValue(plan.instance.Source, input.Name, mapping); ok {
+				expected[input.Name] = previous
+			}
 		}
 	}
-	return ""
-}
-
-func ruleExitCode(value any) (int64, bool) {
-	switch typed := value.(type) {
-	case json.Number:
-		code, err := typed.Int64()
-		return code, err == nil
-	case float64:
-		return int64(typed), true
-	case float32:
-		return int64(typed), true
-	case int:
-		return int64(typed), true
-	case int32:
-		return int64(typed), true
-	case int64:
-		return typed, true
-	case string:
-		code, err := strconv.ParseInt(strings.TrimSpace(typed), 10, 64)
-		return code, err == nil
-	default:
-		return 0, false
-	}
+	return expected
 }

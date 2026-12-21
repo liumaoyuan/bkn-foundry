@@ -11,7 +11,9 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
+	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -45,10 +47,10 @@ type ruleService struct {
 	vba        interfaces.VegaBackendAccess
 	ata        interfaces.ActionTypeAccess
 	aoa        interfaces.AgentOperatorAccess
-	aea        interfaces.ActionExecutionAccess
 	rta        interfaces.RelationTypeAccess
 	ots        interfaces.ObjectTypeService
 	ps         interfaces.PermissionService
+	modelWriter ModelActionWriter
 }
 
 func NewRuleService(appSetting *common.AppSetting) interfaces.RuleService {
@@ -62,7 +64,6 @@ func NewRuleService(appSetting *common.AppSetting) interfaces.RuleService {
 			vba:        logics.VBA,
 			ata:        logics.ATA,
 			aoa:        logics.AOA,
-			aea:        logics.AEA,
 			rta:        logics.RTA,
 			ots:        object_type.NewObjectTypeService(appSetting),
 			ps:         permission.NewPermissionService(appSetting),
@@ -313,6 +314,51 @@ func (rs *ruleService) validateRuleActionReferences(ctx context.Context, knID st
 		}
 
 		action := branchDef.Action
+		if op, _ := fixedOperation(action.ActionTypeID); op != "" {
+			schema, resolveErr := rs.resolveFixedAction(ctx, knID, branch, action, cache)
+			if resolveErr != nil {
+				return resolveErr
+			}
+			types := make(map[string]string, len(schema.Parameters))
+			for _, p := range schema.Parameters {
+				if schema.ObjectTypeID != "" || p.Type == "string" {
+					types[p.Name] = p.Type
+				}
+			}
+			leaves := collectRuleConditionLeaves(branchDef.Condition)
+			for _, entry := range action.Parameters {
+				source := entry.Value
+				if source.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_BRANCH_INSTANCE {
+					if !branchHasInstance(leaves, branchDef.ObjectTypeID, source.Scope) {
+						return invalid("FixedEndpointInvalid", map[string]any{"name": entry.Name})
+					}
+					continue
+				}
+				if source.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY {
+					// A same-object update or delete may bind its own key without a key predicate.
+					boundKey := (op == updateInstance || op == deleteInstance) && schema.ObjectTypeID == branchDef.ObjectTypeID &&
+						source.Scope == nil && source.Property == entry.Name && slices.Contains(objectType.PrimaryKeys, entry.Name)
+					if !boundKey && !branchHasActionProperty(leaves, branchDef.ObjectTypeID, source) {
+						return invalid("ActionBranchFieldInvalid", map[string]any{"property": source.Property})
+					}
+					// Every condition field was checked against its own object type above.
+					continue
+				}
+				if source.Scope != nil {
+					return invalid("ActionValueSourceInvalid", nil)
+				}
+				if err = validateRuleActionValue(ctx, source, properties, nil, types[entry.Name]); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		// Keep legacy definitions readable and allow an administrator to disable them.
+		if _, importing := ctx.Value(importModelKey{}).(*interfaces.KN); importing {
+			rule.Status = interfaces.RULE_STATUS_DISABLED
+		} else {
+			return invalid("FixedActionRequired", nil)
+		}
 		switch action.Kind {
 		case interfaces.RULE_ACTION_KIND_TEXT:
 			if err = validateRuleActionTemplate(ctx, action.Template, properties); err != nil {
@@ -905,9 +951,11 @@ func (rs *ruleService) UpdateRule(ctx context.Context, tx *sql.Tx, rule *interfa
 	if err = applyRuleDefaults(ctx, rule); err != nil {
 		return err
 	}
-	if err = rs.validateRuleActionReferences(ctx, rule.KNID, rule.Branch, rule,
-		newRuleValidationCache()); err != nil {
-		return err
+	if rule.Status != interfaces.RULE_STATUS_DISABLED || !reflect.DeepEqual(existing.Branches, rule.Branches) {
+		if err = rs.validateRuleActionReferences(ctx, rule.KNID, rule.Branch, rule,
+			newRuleValidationCache()); err != nil {
+			return err
+		}
 	}
 	if existing.RuleName != rule.RuleName {
 		if _, exist, nameErr := rs.ra.CheckRuleExistByName(ctx, rule.KNID, rule.Branch, rule.RuleName); nameErr != nil {

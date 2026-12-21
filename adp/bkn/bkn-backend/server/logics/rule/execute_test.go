@@ -29,9 +29,6 @@ type ruleExecuteTestEnv struct {
 	objectTypeAccess  *mock.MockObjectTypeAccess
 	openSearchAccess  *mock.MockOpenSearchAccess
 	vegaBackendAccess *mock.MockVegaBackendAccess
-	ata               *mock.MockActionTypeAccess
-	aoa               *mock.MockAgentOperatorAccess
-	aea               *mock.MockActionExecutionAccess
 	ots               *mock.MockObjectTypeService
 	ps                *mock.MockPermissionService
 }
@@ -47,9 +44,6 @@ func newRuleExecuteTestEnv(t *testing.T, rule *interfaces.RuleDefinition,
 		objectTypeAccess:  mock.NewMockObjectTypeAccess(ctrl),
 		openSearchAccess:  mock.NewMockOpenSearchAccess(ctrl),
 		vegaBackendAccess: mock.NewMockVegaBackendAccess(ctrl),
-		ata:               mock.NewMockActionTypeAccess(ctrl),
-		aoa:               mock.NewMockAgentOperatorAccess(ctrl),
-		aea:               mock.NewMockActionExecutionAccess(ctrl),
 		ots:               mock.NewMockObjectTypeService(ctrl),
 		ps:                mock.NewMockPermissionService(ctrl),
 	}
@@ -100,272 +94,113 @@ func orderHit(orderID string, amount int) interfaces.Hit {
 	return interfaces.Hit{Source: map[string]any{"order_id": orderID, "amount": amount}}
 }
 
-func Test_ExecuteRule_UpdatePropertyWritesSubject(t *testing.T) {
-	rule := newSingleActionRule(&interfaces.RuleAction{
-		Kind:               interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY,
-		UpdateTargetTypeID: "ot1",
-		Properties: []*interfaces.RuleActionPropertyValue{{
-			Property: "amount",
-			Value: &interfaces.RuleActionValueSource{
-				Kind:  interfaces.RULE_ACTION_VALUE_SOURCE_CONST,
-				Value: 2000,
-			},
-		}},
-	})
-	env := newRuleExecuteTestEnv(t, rule, []interfaces.Hit{orderHit("o1", 1500)}, []interfaces.Hit{orderHit("o1", 1500)})
-	service := env.service()
-	service.ots = env.ots
-	env.ots.EXPECT().UpdateObjectInstanceProperties(gomock.Any(), "kn1", "main", "ot1", gomock.Any()).
-		DoAndReturn(func(_ context.Context, _ string, _ string, _ string,
-			request *interfaces.ObjectInstancePropertyUpdateRequest) (*interfaces.ObjectInstancePropertyUpdateResult, error) {
-			assert.Equal(t, map[string]any{"order_id": "o1"}, request.PrimaryKeyValues)
-			assert.Equal(t, map[string]any{"amount": 2000}, request.Properties)
-			assert.Equal(t, map[string]any{"amount": 1500}, request.ExpectedCurrentValues)
-			return &interfaces.ObjectInstancePropertyUpdateResult{InstanceID: "o1"}, nil
-		})
-
-	result, err := service.ExecuteRule(context.Background(), "kn1", "rule-exec", interfaces.RuleExecuteRequest{
-		InstanceIdentities: []map[string]any{{"order_id": "o1"}},
-	})
-
-	require.NoError(t, err)
-	assert.Equal(t, interfaces.RULE_RUN_MODE_SINGLE, result.Mode)
-	assert.Equal(t, 1, result.Scanned)
-	assert.Equal(t, 1, result.Matched)
-	assert.Equal(t, 1, result.Succeeded)
-	require.Len(t, result.Results, 1)
-	action := result.Results[0].Action
-	require.NotNil(t, action)
-	assert.Equal(t, interfaces.RULE_EXECUTE_STATUS_SUCCEEDED, action.Status)
-	assert.Equal(t, 1, action.UpdateTotal)
-	require.Len(t, action.Updates, 1)
-	assert.Equal(t, interfaces.RULE_EXECUTE_STATUS_SUCCEEDED, action.Updates[0].Status)
-	require.Len(t, action.Updates[0].Properties, 1)
-	assert.Equal(t, 1500, action.Updates[0].Properties[0].Previous)
-	assert.Equal(t, 2000, action.Updates[0].Properties[0].Value)
-}
-
-func Test_ExecuteRule_UpdatePropertyPartialWhenValueUnresolved(t *testing.T) {
-	rule := newSingleActionRule(&interfaces.RuleAction{
-		Kind:               interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY,
-		UpdateTargetTypeID: "ot1",
-		Properties: []*interfaces.RuleActionPropertyValue{
-			{
-				Property: "amount",
-				Value: &interfaces.RuleActionValueSource{
-					Kind:  interfaces.RULE_ACTION_VALUE_SOURCE_CONST,
-					Value: 3000,
-				},
-			},
-			{
-				Property: "missing",
-				Value: &interfaces.RuleActionValueSource{
-					Kind:     interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY,
-					Property: "no_such_property",
-				},
-			},
-		},
-	})
-	env := newRuleExecuteTestEnv(t, rule, []interfaces.Hit{orderHit("o1", 1500)}, []interfaces.Hit{orderHit("o1", 1500)})
-	service := env.service()
-	service.ots = env.ots
-	env.ots.EXPECT().UpdateObjectInstanceProperties(gomock.Any(), "kn1", "main", "ot1", gomock.Any()).
-		DoAndReturn(func(_ context.Context, _ string, _ string, _ string,
-			request *interfaces.ObjectInstancePropertyUpdateRequest) (*interfaces.ObjectInstancePropertyUpdateResult, error) {
-			// The unresolved property must not be written as null.
-			assert.Equal(t, map[string]any{"amount": 3000}, request.Properties)
-			return &interfaces.ObjectInstancePropertyUpdateResult{InstanceID: "o1"}, nil
-		})
-
-	result, err := service.ExecuteRule(context.Background(), "kn1", "rule-exec", interfaces.RuleExecuteRequest{
-		InstanceIdentities: []map[string]any{{"order_id": "o1"}},
-	})
-
-	require.NoError(t, err)
-	assert.Equal(t, 1, result.Partial)
-	action := result.Results[0].Action
-	require.NotNil(t, action)
-	assert.Equal(t, interfaces.RULE_EXECUTE_STATUS_PARTIAL, action.Status)
-	require.Len(t, action.Updates, 1)
-	assert.Equal(t, interfaces.RULE_EXECUTE_STATUS_PARTIAL, action.Updates[0].Status)
-	require.Len(t, action.Updates[0].Properties, 2)
-	assert.Equal(t, "no_such_property", action.Updates[0].Properties[1].Warning)
-}
-
-func Test_ExecuteRule_TextActionIsSkipped(t *testing.T) {
-	rule := newSingleActionRule(&interfaces.RuleAction{
-		Kind:     interfaces.RULE_ACTION_KIND_TEXT,
-		Template: "高风险订单 {{order_id}}",
-	})
-	env := newRuleExecuteTestEnv(t, rule, []interfaces.Hit{orderHit("o1", 1500)}, []interfaces.Hit{orderHit("o1", 1500)})
-
-	result, err := env.service().ExecuteRule(context.Background(), "kn1", "rule-exec",
-		interfaces.RuleExecuteRequest{InstanceIdentities: []map[string]any{{"order_id": "o1"}}})
-
-	require.NoError(t, err)
-	assert.Equal(t, 1, result.Skipped)
-	assert.Equal(t, 0, result.Succeeded)
-	action := result.Results[0].Action
-	require.NotNil(t, action)
-	assert.Equal(t, interfaces.RULE_EXECUTE_STATUS_SKIPPED, action.Status)
-}
-
-func Test_ExecuteRule_CreateObjectCreatesInstance(t *testing.T) {
-	rule := newSingleActionRule(&interfaces.RuleAction{
-		Kind:         interfaces.RULE_ACTION_KIND_CREATE_OBJECT,
-		ObjectTypeID: "ot2",
-		Properties: []*interfaces.RuleActionPropertyValue{{
-			Property: "order_id",
-			Value: &interfaces.RuleActionValueSource{
-				Kind:     interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY,
-				Property: "order_id",
-			},
-		}},
-	})
-	env := newRuleExecuteTestEnv(t, rule, []interfaces.Hit{orderHit("o1", 1500)}, []interfaces.Hit{orderHit("o1", 1500)})
-	service := env.service()
-	service.ots = env.ots
-	env.ots.EXPECT().CreateObjectInstance(gomock.Any(), "kn1", "main", "ot2", gomock.Any()).
-		DoAndReturn(func(_ context.Context, _ string, _ string, _ string,
-			request *interfaces.ObjectInstanceCreateRequest) (*interfaces.ObjectInstanceCreateResult, error) {
-			assert.Equal(t, map[string]any{"order_id": "o1"}, request.Properties)
-			return &interfaces.ObjectInstanceCreateResult{
-				InstanceID:       "doc-1",
-				PrimaryKeyValues: map[string]any{"order_id": "o1"},
-			}, nil
-		})
-
-	result, err := service.ExecuteRule(context.Background(), "kn1", "rule-exec",
-		interfaces.RuleExecuteRequest{InstanceIdentities: []map[string]any{{"order_id": "o1"}}})
-
-	require.NoError(t, err)
-	assert.Equal(t, 1, result.Succeeded)
-	action := result.Results[0].Action
-	require.NotNil(t, action)
-	assert.Equal(t, interfaces.RULE_EXECUTE_STATUS_SUCCEEDED, action.Status)
-	require.NotNil(t, action.Created)
-	assert.Equal(t, "doc-1", action.Created.InstanceID)
-	assert.Equal(t, "ot2", action.Created.ObjectTypeID)
-}
-
-func Test_ExecuteRule_CreateObjectFailureIsReported(t *testing.T) {
-	rule := newSingleActionRule(&interfaces.RuleAction{
-		Kind:         interfaces.RULE_ACTION_KIND_CREATE_OBJECT,
-		ObjectTypeID: "ot2",
-		Properties: []*interfaces.RuleActionPropertyValue{{
-			Property: "order_id",
-			Value: &interfaces.RuleActionValueSource{
-				Kind:     interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY,
-				Property: "order_id",
-			},
-		}},
-	})
-	env := newRuleExecuteTestEnv(t, rule, []interfaces.Hit{orderHit("o1", 1500)}, []interfaces.Hit{orderHit("o1", 1500)})
-	service := env.service()
-	service.ots = env.ots
-	env.ots.EXPECT().CreateObjectInstance(gomock.Any(), "kn1", "main", "ot2", gomock.Any()).
-		Return(nil, errors.New("primary key already exists"))
-
-	result, err := service.ExecuteRule(context.Background(), "kn1", "rule-exec",
-		interfaces.RuleExecuteRequest{InstanceIdentities: []map[string]any{{"order_id": "o1"}}})
-
-	require.NoError(t, err)
-	assert.Equal(t, 1, result.Failed)
-	action := result.Results[0].Action
-	require.NotNil(t, action)
-	assert.Equal(t, interfaces.RULE_EXECUTE_STATUS_FAILED, action.Status)
-	assert.Contains(t, action.Error, "primary key already exists")
-}
-
-func Test_ExecuteRule_ActionTypeExecutionIsAccepted(t *testing.T) {
-	rule := newSingleActionRule(&interfaces.RuleAction{
-		Kind:         interfaces.RULE_ACTION_KIND_EXECUTE_OPERATION,
-		ActionTypeID: "at1",
+func fixedOrderAction(id string) *interfaces.RuleAction {
+	return &interfaces.RuleAction{
+		Kind: interfaces.RULE_ACTION_KIND_EXECUTE_OPERATION,
+		TargetType: interfaces.RULE_ACTION_TARGET_ACTION_TYPE,
+		ActionTypeID: id,
 		Parameters: []*interfaces.RuleActionParameterValue{{
-			Name: "reason",
-			Value: &interfaces.RuleActionValueSource{
-				Kind:  interfaces.RULE_ACTION_VALUE_SOURCE_CONST,
-				Value: "risk",
-			},
+			Name: "order_id",
+			Value: &interfaces.RuleActionValueSource{Kind: interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY, Property: "order_id"},
 		}},
-	})
-	env := newRuleExecuteTestEnv(t, rule, []interfaces.Hit{orderHit("o1", 1500)}, []interfaces.Hit{orderHit("o1", 1500)})
-	service := env.service()
-	service.ata = env.ata
-	service.aea = env.aea
-	env.ata.EXPECT().GetActionTypesByIDs(gomock.Any(), "kn1", "main", []string{"at1"}).
-		Return([]*interfaces.ActionType{{}}, nil)
-	env.aea.EXPECT().ExecuteAction(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(_ context.Context, request interfaces.ActionExecutionRequest) (*interfaces.ActionExecutionResult, error) {
-			assert.Equal(t, "kn1", request.KNID)
-			assert.Equal(t, "at1", request.ActionTypeID)
-			assert.Equal(t, interfaces.RULE_EXECUTE_TRIGGER_TYPE, request.TriggerType)
-			assert.Equal(t, []map[string]any{{"order_id": "o1"}}, request.InstanceIdentities)
-			assert.Equal(t, map[string]any{"reason": "risk"}, request.DynamicParams)
-			return &interfaces.ActionExecutionResult{ExecutionID: "exec-1"}, nil
-		})
-
-	result, err := service.ExecuteRule(context.Background(), "kn1", "rule-exec",
-		interfaces.RuleExecuteRequest{InstanceIdentities: []map[string]any{{"order_id": "o1"}}})
-
-	require.NoError(t, err)
-	assert.Equal(t, 1, result.Accepted)
-	action := result.Results[0].Action
-	require.NotNil(t, action)
-	assert.Equal(t, interfaces.RULE_EXECUTE_STATUS_ACCEPTED, action.Status)
-	assert.Equal(t, "exec-1", action.ExecutionID)
+	}
 }
 
-func Test_ExecuteRule_FunctionExitCodeFails(t *testing.T) {
-	rule := newSingleActionRule(&interfaces.RuleAction{
-		Kind:       interfaces.RULE_ACTION_KIND_EXECUTE_OPERATION,
-		TargetType: interfaces.RULE_ACTION_TARGET_FUNCTION,
-		Function:   &interfaces.RuleActionFunctionRef{BoxID: "box1", ToolID: "tool1"},
-		Parameters: []*interfaces.RuleActionParameterValue{{Name: "reason", Value: &interfaces.RuleActionValueSource{Kind: interfaces.RULE_ACTION_VALUE_SOURCE_CONST, Value: "risk"}}},
+func fixedOrderUpdate() *interfaces.RuleAction {
+	action := fixedOrderAction(updateInstance + ":ot1")
+	action.Parameters = append(action.Parameters, &interfaces.RuleActionParameterValue{
+		Name: "amount", Value: &interfaces.RuleActionValueSource{Kind: interfaces.RULE_ACTION_VALUE_SOURCE_CONST, Value: 2000},
 	})
-	env := newRuleExecuteTestEnv(t, rule, []interfaces.Hit{orderHit("o1", 1500)}, []interfaces.Hit{orderHit("o1", 1500)})
-	service := env.service()
-	service.aoa = env.aoa
-	env.aoa.EXPECT().GetToolByID(gomock.Any(), "box1", "tool1").Return(nil)
-	env.aoa.EXPECT().ExecuteTool(gomock.Any(), "box1", "tool1", gomock.Any()).
-		DoAndReturn(func(_ context.Context, _ string, _ string,
-			request interfaces.ToolExecutionRequest) (any, error) {
-			assert.Equal(t, map[string]any{"reason": "risk"}, request.Body)
-			assert.EqualValues(t, ruleFunctionExecutionTimeoutSeconds, request.Timeout)
-			return map[string]any{"exit_code": 1}, nil
-		})
-
-	result, err := service.ExecuteRule(context.Background(), "kn1", "rule-exec",
-		interfaces.RuleExecuteRequest{InstanceIdentities: []map[string]any{{"order_id": "o1"}}})
-
-	require.NoError(t, err)
-	assert.Equal(t, 1, result.Failed)
-	action := result.Results[0].Action
-	require.NotNil(t, action)
-	assert.Equal(t, interfaces.RULE_EXECUTE_STATUS_FAILED, action.Status)
-	assert.Equal(t, "function exited with code 1", action.Error)
+	return action
 }
 
-func Test_ExecuteRule_FunctionSucceeds(t *testing.T) {
-	rule := newSingleActionRule(&interfaces.RuleAction{
-		Kind:       interfaces.RULE_ACTION_KIND_EXECUTE_OPERATION,
-		TargetType: interfaces.RULE_ACTION_TARGET_FUNCTION,
-		Function:   &interfaces.RuleActionFunctionRef{BoxID: "box1", ToolID: "tool1"},
-		Parameters: []*interfaces.RuleActionParameterValue{{Name: "reason", Value: &interfaces.RuleActionValueSource{Kind: interfaces.RULE_ACTION_VALUE_SOURCE_CONST, Value: "risk"}}},
-	})
-	env := newRuleExecuteTestEnv(t, rule, []interfaces.Hit{orderHit("o1", 1500)}, []interfaces.Hit{orderHit("o1", 1500)})
-	service := env.service()
-	service.aoa = env.aoa
-	env.aoa.EXPECT().GetToolByID(gomock.Any(), "box1", "tool1").Return(nil)
-	env.aoa.EXPECT().ExecuteTool(gomock.Any(), "box1", "tool1", gomock.Any()).
-		Return(map[string]any{"exit_code": 0}, nil)
+func TestExecuteFixedInstanceAction(t *testing.T) {
+	for _, op := range []string{createInstance, deleteInstance, updateInstance} {
+		t.Run(op, func(t *testing.T) {
+			action := fixedOrderAction(op + ":ot1")
+			if op == updateInstance {
+				action = fixedOrderUpdate()
+			}
+			hits := []interfaces.Hit{orderHit("o1", 1500)}
+			env := newRuleExecuteTestEnv(t, newSingleActionRule(action), hits, hits)
+			env.objectTypeAccess.EXPECT().GetObjectTypesByIDs(gomock.Any(), nil, "kn1", "main", []string{"ot1"}).
+				Return([]*interfaces.ObjectType{newRiskyOrderObjectType()}, nil)
+			service := env.service()
+			service.ots = env.ots
+			keys := map[string]any{"order_id": "o1"}
+			switch op {
+			case createInstance:
+				env.ots.EXPECT().CreateObjectInstance(gomock.Any(), "kn1", "main", "ot1",
+					&interfaces.ObjectInstanceCreateRequest{Branch: "main", Properties: keys}).
+					Return(&interfaces.ObjectInstanceCreateResult{InstanceID: "new"}, nil)
+			case deleteInstance:
+				env.ots.EXPECT().DeleteObjectInstance(gomock.Any(), "kn1", "main", "ot1",
+					&interfaces.ObjectInstanceDeleteRequest{Branch: "main", PrimaryKeyValues: keys}).
+					Return(&interfaces.ObjectInstanceDeleteResult{}, nil)
+			case updateInstance:
+				env.ots.EXPECT().UpdateObjectInstanceProperties(gomock.Any(), "kn1", "main", "ot1",
+					&interfaces.ObjectInstancePropertyUpdateRequest{Branch: "main", PrimaryKeyValues: keys, Properties: map[string]any{"amount": 2000}, ExpectedCurrentValues: map[string]any{"amount": 1500}}).
+					Return(&interfaces.ObjectInstancePropertyUpdateResult{}, nil)
+			}
+			result, err := service.ExecuteRule(context.Background(), "kn1", "rule-exec",
+				interfaces.RuleExecuteRequest{InstanceIdentities: []map[string]any{keys}})
+			require.NoError(t, err)
+			require.Equal(t, 1, result.Succeeded)
+			assert.Equal(t, action.ActionTypeID, result.Results[0].Action.ActionTypeID)
+		})
+	}
+}
 
-	result, err := service.ExecuteRule(context.Background(), "kn1", "rule-exec",
-		interfaces.RuleExecuteRequest{InstanceIdentities: []map[string]any{{"order_id": "o1"}}})
+func TestFixedSchemaRejectsLegacyAndInvalidMappings(t *testing.T) {
+	cache := newRuleValidationCache()
+	cache.objectTypes["ot1"] = newRiskyOrderObjectType()
+	service := &ruleService{}
+	require.Len(t, FixedActions([]*interfaces.ObjectType{cache.objectTypes["ot1"]}), 6)
+	for _, a := range []*interfaces.RuleAction{
+		{Kind: interfaces.RULE_ACTION_KIND_TEXT},
+		{Kind: interfaces.RULE_ACTION_KIND_EXECUTE_OPERATION, TargetType: interfaces.RULE_ACTION_TARGET_FUNCTION, ActionTypeID: deleteInstance + ":ot1"},
+		fixedOrderAction("custom"),
+		fixedOrderAction(updateInstance + ":ot1"),
+		{Kind: interfaces.RULE_ACTION_KIND_EXECUTE_OPERATION, ActionTypeID: deleteInstance + ":ot1"},
+	} {
+		_, err := service.resolveFixedAction(context.Background(), "kn1", "main", a, cache)
+		require.Error(t, err)
+	}
+}
 
-	require.NoError(t, err)
-	assert.Equal(t, 1, result.Succeeded)
-	assert.Equal(t, interfaces.RULE_EXECUTE_STATUS_SUCCEEDED, result.Results[0].Action.Status)
+func TestBranchActionInputsUseOnlyTheSelectedPath(t *testing.T) {
+	scope := interfaces.RuleScope{ObjectTypeID: "invoice", RelationTypeID: "invoices", RelationDirection: "forward"}
+	source := &interfaces.RuleActionValueSource{
+		Kind: interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY, Property: "amount", Scope: &scope,
+	}
+	leaves := []*interfaces.RuleCondition{{
+		Field: "amount", ObjectTypeID: "invoice", RelationTypeID: "invoices", RelationDirection: "forward",
+	}}
+	require.True(t, branchHasActionProperty(leaves, "order", source))
+	scope.RelationDirection = "backward"
+	require.False(t, branchHasActionProperty(leaves, "order", source))
+	scope.RelationDirection = "forward"
+	require.False(t, branchHasActionProperty(leaves, "order", &interfaces.RuleActionValueSource{Property: "amount"}))
+
+	witnesses := map[string]map[string]*ruleRelatedInstance{
+		scope.Key(): {"one": {
+			ObjectTypeID: "invoice", Mapping: map[string]string{"amount": "total"},
+			Source: map[string]any{"total": 200},
+		}},
+	}
+	subject := map[string]any{"amount": 100}
+	action := fixedOrderUpdate()
+	action.Parameters[1].Value = source
+	preview := buildRuleActionPreviewWithWitnesses(action, nil, subject, witnesses, nil)
+	require.Equal(t, 200, preview.Parameters[1].Value)
+	value, warning := resolveBranchActionValue(source, subject, nil, witnesses, nil)
+	require.Empty(t, warning)
+	require.Equal(t, 200, value)
+	witnesses[scope.Key()]["two"] = &ruleRelatedInstance{ObjectTypeID: "invoice"}
+	_, warning = resolveBranchActionValue(source, subject, nil, witnesses, nil)
+	require.NotEmpty(t, warning)
+	_, warning = resolveBranchActionValue(source, subject, nil, nil, nil)
+	require.NotEmpty(t, warning)
 }
 
 func Test_ExecuteRule_MissingInstanceReturnsNotFound(t *testing.T) {
@@ -387,15 +222,10 @@ func Test_ExecuteRule_MissingInstanceReturnsNotFound(t *testing.T) {
 }
 
 func Test_ExecuteRule_PermissionDeniedStopsBeforeWrites(t *testing.T) {
-	rule := newSingleActionRule(&interfaces.RuleAction{
-		Kind:               interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY,
-		UpdateTargetTypeID: "ot1",
-		Properties: []*interfaces.RuleActionPropertyValue{{
-			Property: "amount",
-			Value:    &interfaces.RuleActionValueSource{Kind: interfaces.RULE_ACTION_VALUE_SOURCE_CONST, Value: 2000},
-		}},
-	})
+	rule := newSingleActionRule(fixedOrderUpdate())
 	env := newRuleExecuteTestEnv(t, rule, []interfaces.Hit{orderHit("o1", 1500)}, []interfaces.Hit{orderHit("o1", 1500)})
+	env.objectTypeAccess.EXPECT().GetObjectTypesByIDs(gomock.Any(), nil, "kn1", "main", []string{"ot1"}).
+		Return([]*interfaces.ObjectType{newRiskyOrderObjectType()}, nil)
 	service := env.service()
 	service.ots = env.ots
 	service.ps = env.ps
@@ -423,17 +253,11 @@ func TestExecuteRuleUsesDeletedInstanceSnapshot(t *testing.T) {
 	ots := mock.NewMockObjectTypeService(ctrl)
 	// No search or resource access is wired. A reused primary key must never be queried.
 	service := &ruleService{ra: ra, ota: ota, ots: ots}
-	rule := newSingleActionRule(&interfaces.RuleAction{
-		Kind:         interfaces.RULE_ACTION_KIND_CREATE_OBJECT,
-		ObjectTypeID: "ot2",
-		Properties: []*interfaces.RuleActionPropertyValue{{
-			Property: "order_id",
-			Value: &interfaces.RuleActionValueSource{
-				Kind:     interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY,
-				Property: "order_id",
-			},
-		}},
-	})
+	rule := newSingleActionRule(fixedOrderAction(createInstance + ":ot2"))
+	target := newRiskyOrderObjectType()
+	target.OTID = "ot2"
+	ota.EXPECT().GetObjectTypesByIDs(gomock.Any(), nil, "kn1", "main", []string{"ot2"}).
+		Return([]*interfaces.ObjectType{target}, nil)
 	rule.Branches[0].TriggerEvent = interfaces.RULE_TRIGGER_EVENT_DELETE
 	ra.EXPECT().GetRulesByIDs(gomock.Any(), "kn1", "main", []string{rule.RuleID}).
 		Return([]*interfaces.RuleDefinition{rule}, nil)
@@ -450,4 +274,175 @@ func TestExecuteRuleUsesDeletedInstanceSnapshot(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, 1, result.Succeeded)
+}
+
+type recordingModelWriter struct {
+	object *interfaces.ObjectType
+	relation *interfaces.RelationType
+}
+
+func (w *recordingModelWriter) CreateActionObjectType(_ context.Context, ot *interfaces.ObjectType) error {
+	w.object = ot
+	return nil
+}
+
+func (w *recordingModelWriter) CreateActionRelationType(_ context.Context, rt *interfaces.RelationType) error {
+	w.relation = rt
+	return nil
+}
+
+func TestGlobalActionsUseRuleNetworkAndBranch(t *testing.T) {
+	writer := &recordingModelWriter{}
+	rs := &ruleService{modelWriter: writer}
+	result := &interfaces.RuleActionExecution{}
+	for _, schema := range FixedActions(nil) {
+		switch schema.ID {
+		case createObjectType:
+			err := rs.executeFixed(context.Background(), "kn1", "branch1", &schema, map[string]any{
+				"id": "customer", "name": "Customer", "primary_keys": `["id"]`, "display_key": "id",
+				"data_properties": `[{"name":"id","display_name":"ID","type":"string"}]`,
+			}, nil, result)
+			require.NoError(t, err)
+			require.NotNil(t, writer.object)
+			assert.Equal(t, "kn1", writer.object.KNID)
+			assert.Equal(t, "branch1", writer.object.Branch)
+			assert.Equal(t, []string{"id"}, writer.object.PrimaryKeys)
+		case createRelationType:
+			err := rs.executeFixed(context.Background(), "kn1", "branch1", &schema, map[string]any{
+				"id": "buyer", "name": "Buyer", "source_object_type_id": "order",
+				"target_object_type_id": "customer", "type": "direct",
+				"mapping_rules": `[{"source_property":{"name":"buyer_id"},"target_property":{"name":"id"}}]`,
+			}, nil, result)
+			require.NoError(t, err)
+			require.NotNil(t, writer.relation)
+			assert.Equal(t, "kn1", writer.relation.KNID)
+			assert.Equal(t, "branch1", writer.relation.Branch)
+			assert.Equal(t, "buyer", writer.relation.RTID)
+		}
+	}
+}
+
+func testLinkMapping(from, to string) interfaces.Mapping {
+	return interfaces.Mapping{
+		SourceProp: interfaces.SimpleProperty{Name: from}, TargetProp: interfaces.SimpleProperty{Name: to},
+	}
+}
+
+func TestDirectLinkReplacesMappedValueAndProtectsKeys(t *testing.T) {
+	ctx := context.Background()
+	source := &linkEndpoint{model: newRiskyOrderObjectType(), values: map[string]any{"buyer_id": "old"}}
+	target := &linkEndpoint{model: newRiskyOrderObjectType(), values: map[string]any{"order_id": "new"}}
+	plan := &relationPlan{left: []interfaces.Mapping{testLinkMapping("buyer_id", "order_id")}}
+	owner, patch, expected, err := directLinkPatch(ctx, plan, source, target)
+	require.NoError(t, err)
+	require.Same(t, source, owner)
+	assert.Equal(t, map[string]any{"buyer_id": "new"}, patch)
+	assert.Equal(t, map[string]any{"buyer_id": "old"}, expected)
+	plan.side = "target"
+	_, _, _, err = directLinkPatch(ctx, plan, source, target)
+	require.Error(t, err)
+	source.values["buyer_id"] = "new"
+	owner, _, _, err = directLinkPatch(ctx, plan, source, target)
+	require.NoError(t, err)
+	assert.Nil(t, owner)
+}
+
+func TestDirectLinkRequiresDirectionForTwoPopulatedNonKeys(t *testing.T) {
+	source := &linkEndpoint{model: newRiskyOrderObjectType(), values: map[string]any{"code": "a"}}
+	target := &linkEndpoint{model: newRiskyOrderObjectType(), values: map[string]any{"ref": "b"}}
+	plan := &relationPlan{left: []interfaces.Mapping{testLinkMapping("code", "ref")}}
+	_, _, _, err := directLinkPatch(context.Background(), plan, source, target)
+	require.Error(t, err)
+	plan.side = "target"
+	owner, patch, _, err := directLinkPatch(context.Background(), plan, source, target)
+	require.NoError(t, err)
+	require.Same(t, target, owner)
+	assert.Equal(t, map[string]any{"ref": "a"}, patch)
+}
+
+func TestIndirectLinkInsertsOnlyMissingRows(t *testing.T) {
+	ctx := context.Background()
+	vega := mock.NewMockVegaBackendAccess(gomock.NewController(t))
+	rs := &ruleService{vba: vega}
+	plan := &relationPlan{
+		resource: "bridge",
+		left: []interfaces.Mapping{testLinkMapping("order_id", "order_ref")},
+		right: []interfaces.Mapping{testLinkMapping("buyer_ref", "customer_id")},
+	}
+	source := &linkEndpoint{values: map[string]any{"order_id": "o1"}}
+	target := &linkEndpoint{values: map[string]any{"customer_id": "c1"}}
+	row := map[string]any{"order_ref": "o1", "buyer_ref": "c1"}
+	vega.EXPECT().GetResourceSchema(ctx, "bridge", interfaces.OPERATION_TYPE_QUERY_DATA).
+		Return(&interfaces.VegaResource{Category: "table"}, nil).Times(2)
+	vega.EXPECT().QueryResourceDataAs(ctx, gomock.Any(), "bridge", gomock.Any()).
+		Return(&interfaces.DatasetQueryResponse{}, nil)
+	vega.EXPECT().CreateTableRow(ctx, "bridge", &interfaces.TableRowCreateRequest{Values: row}).
+		Return(&interfaces.TableRowWriteResult{}, nil)
+	require.NoError(t, rs.insertLinkRow(ctx, plan, source, target))
+	vega.EXPECT().QueryResourceDataAs(ctx, gomock.Any(), "bridge", gomock.Any()).
+		Return(&interfaces.DatasetQueryResponse{Entries: []map[string]any{row}}, nil)
+	require.NoError(t, rs.insertLinkRow(ctx, plan, source, target))
+}
+
+func TestBranchInstanceResolvesCompositeKeys(t *testing.T) {
+	keys := map[string]any{"org": "acme", "id": "42"}
+	value := &interfaces.RuleActionValueSource{
+		Kind: interfaces.RULE_ACTION_VALUE_SOURCE_BRANCH_INSTANCE,
+		Scope: &interfaces.RuleScope{ObjectTypeID: "order"},
+	}
+	got, warning := resolveBranchActionValue(value, nil, nil, nil, keys)
+	require.Empty(t, warning)
+	assert.Equal(t, keys, got)
+	value.Scope.RelationTypeID = "orders"
+	value.Scope.RelationDirection = "forward"
+	_, warning = resolveBranchActionValue(value, nil, nil, nil, keys)
+	assert.NotEmpty(t, warning)
+}
+
+func TestRelationActionUpdatesTheExistingSourceThroughObjectService(t *testing.T) {
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	vega := mock.NewMockVegaBackendAccess(ctrl)
+	ots := mock.NewMockObjectTypeService(ctrl)
+	ps := mock.NewMockPermissionService(ctrl)
+	rs := &ruleService{vba: vega, ots: ots, ps: ps}
+	order := newRiskyOrderObjectType()
+	order.DataProperties = append(order.DataProperties, &interfaces.DataProperty{Name: "buyer_id", Type: "string"})
+	buyer := &interfaces.ObjectType{ObjectTypeWithKeyField: interfaces.ObjectTypeWithKeyField{
+		OTID: "customer", PrimaryKeys: []string{"id"}, DataProperties: []*interfaces.DataProperty{{Name: "id", Type: "string"}},
+		DataSource: &interfaces.ResourceInfo{ID: "customers"},
+	}}
+	cache := newRuleValidationCache()
+	cache.objectTypes["ot1"], cache.objectTypes["customer"] = order, buyer
+	cache.relations["buyer"] = &interfaces.RelationType{RelationTypeWithKeyField: interfaces.RelationTypeWithKeyField{
+		RTID: "buyer", Type: interfaces.RELATION_TYPE_DIRECT, SourceObjectTypeID: "ot1", TargetObjectTypeID: "customer",
+		MappingRules: []interfaces.Mapping{testLinkMapping("buyer_id", "id")},
+	}}
+	action := &interfaces.RuleAction{
+		Kind: interfaces.RULE_ACTION_KIND_EXECUTE_OPERATION, ActionTypeID: createRelationInstance,
+		Parameters: []*interfaces.RuleActionParameterValue{
+			{Name: "relation_type_id", Value: &interfaces.RuleActionValueSource{Kind: "const", Value: "buyer"}},
+			{Name: "source_instance", Value: &interfaces.RuleActionValueSource{Kind: "branch_instance", Scope: &interfaces.RuleScope{ObjectTypeID: "ot1"}}},
+			{Name: "target_instance", Value: &interfaces.RuleActionValueSource{Kind: "const", Value: `{"id":"new"}`}},
+		},
+	}
+	schema, err := rs.resolveFixedAction(ctx, "kn1", "main", action, cache)
+	require.NoError(t, err)
+	ots.EXPECT().FilterObjectTypesForRead(ctx, "kn1", []*interfaces.ObjectType{order}).Return([]*interfaces.ObjectType{order}, nil)
+	ots.EXPECT().FilterObjectTypesForRead(ctx, "kn1", []*interfaces.ObjectType{buyer}).Return([]*interfaces.ObjectType{buyer}, nil)
+	vega.EXPECT().QueryResourceDataAs(ctx, gomock.Any(), "res1", gomock.Any()).Return(
+		&interfaces.DatasetQueryResponse{Entries: []map[string]any{{"order_id": "o1", "buyer_id": "old"}}}, nil)
+	vega.EXPECT().QueryResourceDataAs(ctx, gomock.Any(), "customers", gomock.Any()).Return(
+		&interfaces.DatasetQueryResponse{Entries: []map[string]any{{"id": "new"}}}, nil)
+	ps.EXPECT().CheckPermission(ctx, gomock.Any(), []string{interfaces.OPERATION_TYPE_MODIFY}).Return(nil)
+	keys := map[string]any{"order_id": "o1"}
+	ots.EXPECT().UpdateObjectInstanceProperties(ctx, "kn1", "main", "ot1", &interfaces.ObjectInstancePropertyUpdateRequest{
+		Branch: "main", PrimaryKeyValues: keys, Properties: map[string]any{"buyer_id": "new"},
+		ExpectedCurrentValues: map[string]any{"buyer_id": "old"},
+	}).Return(&interfaces.ObjectInstancePropertyUpdateResult{}, nil)
+	result := rs.applyRuleAction(ctx, "kn1", "main", &ruleExecutionPlan{
+		instance: &ruleInstanceResult{PrimaryKeyValues: keys}, fixed: schema, action: action, subject: "ot1",
+	}, nil)
+	require.Equal(t, interfaces.RULE_EXECUTE_STATUS_SUCCEEDED, result.Status)
+	require.Equal(t, 1, result.UpdateTotal)
 }

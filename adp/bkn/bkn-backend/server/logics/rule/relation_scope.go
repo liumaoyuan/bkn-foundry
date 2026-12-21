@@ -49,6 +49,7 @@ type ruleRelationScope struct {
 // ruleRelatedInstance is one related instance that participates in a match. It is kept in memory so
 // action previews can read its values without querying again.
 type ruleRelatedInstance struct {
+	Mapping           map[string]string
 	InstanceID        string
 	Display           string
 	PrimaryKeyValues  map[string]any
@@ -335,6 +336,7 @@ func (resolver *ruleRelationResolver) relatedInstances(scope *ruleRelationScope,
 			continue
 		}
 		related := &ruleRelatedInstance{
+			Mapping:           scope.RelatedMapping,
 			InstanceID:        instanceID,
 			Display:           ruleRelatedInstanceDisplay(scope.RelatedObjectType, source, scope.RelatedMapping),
 			PrimaryKeyValues:  rulePrimaryKeyValues(scope.RelatedObjectType, source, scope.RelatedMapping),

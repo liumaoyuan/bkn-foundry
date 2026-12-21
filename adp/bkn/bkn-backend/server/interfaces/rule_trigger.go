@@ -43,6 +43,8 @@ const (
 // branch subject is the written object type. It is persisted in the trigger outbox so a process
 // restart does not lose the evaluation.
 type RuleTriggerEvent struct {
+	// CleanupOnly keeps mount cleanup retryable without cascading automatic rule deletions.
+	CleanupOnly bool `json:"-"`
 	// Before holds the deleted object's logical properties. Never re-read an identity after deletion.
 	Before map[string]any `json:"before,omitempty"`
 

@@ -24,8 +24,11 @@ func WithAutomaticRule(ctx context.Context) context.Context {
 
 // EnqueueInstanceChange accepts the logical instance identity and, for deletes, a snapshot.
 func EnqueueInstanceChange(ctx context.Context, queue interfaces.RuleTriggerAccess, event interfaces.RuleTriggerEvent) error {
-	if ctx.Value(automaticRuleKey{}) == true && event.Event != interfaces.RULE_TRIGGER_EVENT_DELETE {
-		return nil
+	if ctx.Value(automaticRuleKey{}) == true {
+		if event.Event != interfaces.RULE_TRIGGER_EVENT_DELETE {
+			return nil
+		}
+		event.CleanupOnly = true
 	}
 	if queue == nil || len(event.InstanceIdentity) == 0 {
 		return errors.New("instance event queue or identity missing")
