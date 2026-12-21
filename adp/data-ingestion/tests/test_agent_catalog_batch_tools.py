@@ -103,6 +103,10 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
         tool_names = {tool["name"] for tool in MCP_TOOLS}
         self.assertTrue(expected.issubset(tool_names))
         self.assertTrue(expected.issubset(TOOL_INPUT_DETAILS))
+        for removed in ("create_ingestion_pipeline", "run_user_pipeline"):
+            self.assertNotIn(removed, tool_names)
+            self.assertNotIn(removed, TOOL_INPUT_DETAILS)
+            self.assertNotIn(removed, WRITE_TOOLS)
 
     def test_report_storage_target_identifies_database_and_graph_library(self) -> None:
         def request(_method, path, **_kwargs):
@@ -301,6 +305,10 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
         self.assertIn("ingest_batch", ingestion_tools)
         self.assertIn("ingest_report_file", report_tools)
         self.assertTrue(get_skill_content(agent_key=REPORT_AGENT_KEY)["loaded"])
+        ingestion_skill = get_skill_content()["content"]
+        self.assertNotIn("create_ingestion_pipeline", ingestion_skill)
+        self.assertNotIn("run_user_pipeline", ingestion_skill)
+        self.assertNotIn("用户管线", ingestion_skill)
 
     def test_report_skill_stays_within_extraction_scope(self) -> None:
         skill = get_skill_content(agent_key=REPORT_AGENT_KEY)["content"]

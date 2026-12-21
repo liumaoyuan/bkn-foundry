@@ -7,29 +7,24 @@ from __future__ import annotations
 import unittest
 from uuid import uuid4
 
-from fastapi import HTTPException
 from sqlalchemy import select
 
+from app.capability_api import router
 from app.capability_api import (
     create_mcp_tool,
-    create_pipeline,
     create_skill,
     delete_mcp_tool,
-    delete_pipeline,
-    delete_pipeline_execution,
     delete_skill,
     update_skill,
 )
-from app.database import SessionLocal, init_database
+from app.database import SessionLocal, init_database, load_pipeline_template
 from app.models import (
     McpToolDefinition,
-    PipelineExecution,
     PipelineTemplate,
     SkillDefinition,
 )
 from app.schemas import (
     McpToolCreate,
-    PipelineTemplateCreate,
     SkillCreate,
     SkillUpdate,
 )
@@ -95,65 +90,31 @@ class CapabilityApiTest(unittest.TestCase):
         delete_skill(skill["id"], self.db)
         self.assertIsNone(self.db.get(SkillDefinition, skill["id"]))
 
-    def test_custom_pipeline_can_combine_builtin_tools(self) -> None:
+    def test_user_pipeline_routes_are_removed(self) -> None:
+        paths = {getattr(route, "path", "") for route in router.routes}
+        self.assertNotIn("/api/capabilities/pipelines", paths)
+        self.assertFalse(
+            any("pipeline-executions" in path for path in paths),
+            paths,
+        )
+
+    def test_legacy_user_pipeline_template_is_not_loadable(self) -> None:
         code = f"user-{uuid4().hex[:8]}"
-        pipeline = create_pipeline(
-            PipelineTemplateCreate(
-                code=code,
-                name="User pipeline",
-                supported_types=["csv"],
-                steps=[
-                    {"tool_name": "list_datasets"},
-                    {"tool_name": "inspect_local_file"},
-                ],
-            ),
-            self.db,
+        pipeline = PipelineTemplate(
+            code=code,
+            name="Legacy user pipeline",
+            description="",
+            supported_types=["csv"],
+            steps=[{"tool_name": "list_datasets"}],
+            enabled=True,
         )
-        self.assertFalse(pipeline["built_in"])
-        self.assertEqual(pipeline["steps"][0]["name"], "数据集目录")
-        self.assertEqual(pipeline["steps"][0]["kind"], "mcp_tool")
-        delete_pipeline(pipeline["id"], self.db)
-        self.assertIsNone(self.db.get(PipelineTemplate, pipeline["id"]))
-
-    def test_builtin_pipeline_cannot_be_deleted(self) -> None:
-        builtin = self.db.scalar(
-            select(PipelineTemplate).where(PipelineTemplate.code == "tabular_standard")
-        )
-        if builtin is None:
-            builtin = PipelineTemplate(
-                code="tabular_standard",
-                name="Built-in pipeline",
-                description="test fixture",
-                supported_types=["csv"],
-                steps=[{"tool_name": "list_datasets"}],
-                enabled=True,
-            )
-            self.db.add(builtin)
+        self.db.add(pipeline)
+        self.db.commit()
+        try:
+            self.assertIsNone(load_pipeline_template(code, enabled_only=False))
+        finally:
+            self.db.delete(pipeline)
             self.db.commit()
-            self.db.refresh(builtin)
-        with self.assertRaises(HTTPException) as caught:
-            delete_pipeline(builtin.id, self.db)
-        self.assertEqual(caught.exception.status_code, 409)
-
-    def test_running_pipeline_execution_cannot_be_deleted(self) -> None:
-        execution = PipelineExecution(
-            pipeline_code="user-test",
-            pipeline_name="User pipeline",
-            space_id="default",
-            status="running",
-        )
-        self.db.add(execution)
-        self.db.commit()
-        self.db.refresh(execution)
-
-        with self.assertRaises(HTTPException) as caught:
-            delete_pipeline_execution(execution.id, self.db)
-        self.assertEqual(caught.exception.status_code, 409)
-
-        execution.status = "success"
-        self.db.commit()
-        delete_pipeline_execution(execution.id, self.db)
-        self.assertIsNone(self.db.get(PipelineExecution, execution.id))
 
 
 if __name__ == "__main__":

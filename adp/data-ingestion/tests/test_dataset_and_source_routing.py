@@ -384,7 +384,7 @@ class SourceRoutingTest(unittest.TestCase):
         route = SourceRouteSpec(
             match={"file_type": "csv"},
             target_dataset_id=self.dataset.id,
-            template_code="user-missing-pipeline",
+            template_code="missing-pipeline",
         )
         with patch(
             "app.source_routing.load_pipeline_template",
@@ -405,7 +405,7 @@ class SourceRoutingTest(unittest.TestCase):
             ),
         ):
             details = route_template_details(
-                "user-disabled-pipeline",
+                "disabled-pipeline",
                 file_type="csv",
                 dataset=self.dataset,
             )

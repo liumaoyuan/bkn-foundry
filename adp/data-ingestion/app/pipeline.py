@@ -6,7 +6,6 @@ import json
 import logging
 import math
 import re
-import shutil
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,7 +14,6 @@ from typing import Any, Callable
 from sqlalchemy import func, select
 
 from .config import (
-    DATA_DIR,
     INGESTION_INSERT_BATCH_SIZE,
     MAX_DOCUMENT_TEXT_CHARS,
     MAX_TABULAR_ROWS,
@@ -40,7 +38,6 @@ from .cleaning import (
     resolve_cleaning_rules,
 )
 from .tabular_plan import SheetParsePlan, parse_tabular_rows
-from .database import load_pipeline_template
 from .models import (
     DataAsset,
     Dataset,
@@ -48,7 +45,6 @@ from .models import (
     DatasetRecordRevision,
     DatasetTable,
     IngestionRun,
-    PipelineTemplate,
     StageRun,
 )
 from .record_storage import (
@@ -559,16 +555,6 @@ def record_source_locator(
     return {"kind": "record", "row_number": index + 1}
 
 
-def _bounded_json(value: Any, limit: int = 12000) -> str:
-    try:
-        rendered = json.dumps(value, ensure_ascii=False, default=str)
-    except (TypeError, ValueError):
-        rendered = str(value)
-    if len(rendered) <= limit:
-        return rendered
-    return rendered[:limit] + "..."
-
-
 def _save_raw_rows_snapshot(
     rows: list[dict[str, Any]],
     *,
@@ -606,32 +592,6 @@ def _save_raw_rows_snapshot(
             space_id=space_id,
         )
     return path, digest.hexdigest()
-
-
-def _excel_with_selected_sheets(
-    content: bytes,
-    sheet_names: set[str],
-) -> bytes:
-    from openpyxl import load_workbook
-
-    source = None
-    output = io.BytesIO()
-    try:
-        source = load_workbook(
-            io.BytesIO(content),
-            read_only=False,
-            data_only=False,
-        )
-        for sheet in list(source.worksheets):
-            if sheet.title not in sheet_names:
-                source.remove(sheet)
-        if not source.worksheets:
-            raise ValueError("选中的工作表不存在或为空")
-        source.save(output)
-        return output.getvalue()
-    finally:
-        if source is not None:
-            source.close()
 
 
 def _inspection_for_selected_sheet(
@@ -694,33 +654,6 @@ def _inspection_for_selected_sheet(
         ),
         "parse_plan": selected.get("parse_plan"),
     }
-
-
-def _result_count(value: Any) -> int:
-    if isinstance(value, list):
-        return len(value)
-    if isinstance(value, dict):
-        for key in ("inserted_count", "output_count", "record_count"):
-            if isinstance(value.get(key), int):
-                return int(value[key])
-        for key in ("records", "rows", "items", "results"):
-            if isinstance(value.get(key), list):
-                return len(value[key])
-        return 1 if value else 0
-    return 1 if value is not None else 0
-
-
-def _max_result_metric(value: Any, metric: str) -> int:
-    if isinstance(value, dict):
-        own = value.get(metric)
-        own_value = own if isinstance(own, int) else 0
-        return max(
-            own_value,
-            *(_max_result_metric(item, metric) for item in value.values()),
-        )
-    if isinstance(value, list):
-        return max((_max_result_metric(item, metric) for item in value), default=0)
-    return 0
 
 
 def set_stage(
@@ -969,146 +902,6 @@ def extract_rows(
         return [], {"description": "视频原始文件已接收"}, ""
 
     return [], {}, ""
-
-
-def _run_configured_pipeline(
-    db,
-    run: IngestionRun,
-    template: PipelineTemplate,
-    content: bytes,
-    stages: dict[str, StageRun],
-    set_active_stage,
-) -> tuple[int, int, int]:
-    from .mcp_server import _execute_user_pipeline
-
-    input_dir = DATA_DIR / "pipeline-inputs" / run.id
-    input_dir.mkdir(parents=True, exist_ok=True)
-    input_path = input_dir / Path(run.original_name).name
-    input_path.write_bytes(content)
-    dataset = db.get(Dataset, run.dataset_id)
-    before_count = (
-        count_dedicated_records(db.connection(), dataset.physical_table)
-        if dataset is not None and dataset.physical_table
-        else (
-            db.scalar(
-                select(func.count(DatasetRecord.id)).where(
-                    DatasetRecord.dataset_id == run.dataset_id
-                )
-            )
-            or 0
-        )
-    )
-
-    def on_step_start(
-        step: dict[str, Any],
-        arguments: dict[str, Any],
-        index: int,
-    ) -> None:
-        stage = stages.get(str(step.get("key") or f"step-{index}"))
-        if stage is None:
-            stage = next(
-                (item for item in stages.values() if item.sequence == index),
-                None,
-            )
-        set_active_stage(stage)
-        if stage is not None:
-            set_stage(
-                db,
-                stage,
-                status="running",
-                input_count=1,
-                summary={
-                    "tool_name": step.get("tool_name", ""),
-                    "arguments": arguments,
-                },
-                logs=[f"正在调用 MCP 工具：{step.get('tool_name', '')}"],
-            )
-
-    def on_step_result(result: dict[str, Any], _index: int) -> None:
-        stage = stages.get(str(result.get("key") or ""))
-        if stage is not None:
-            set_stage(
-                db,
-                stage,
-                status="success",
-                input_count=1,
-                output_count=_result_count(result.get("result")),
-                summary={
-                    "tool_name": result.get("tool_name", ""),
-                    "arguments": result.get("arguments", {}),
-                    "result_preview": _bounded_json(result.get("result")),
-                },
-                logs=[f"MCP 工具执行完成：{result.get('tool_name', '')}"],
-            )
-
-    try:
-        execution_results = _execute_user_pipeline(
-            template.code,
-            {
-                "code": template.code,
-                "name": template.name,
-                "steps": template.steps,
-            },
-            inputs={
-                "file_path": str(input_path),
-                "filename": run.original_name,
-                "file_type": run.file_type,
-                "media_type": run.media_type,
-                "dataset_id": run.dataset_id,
-                "source_id": run.source_id or "",
-                "run_id": run.id,
-                "ingestion_template": "auto",
-            },
-            step_inputs={},
-            on_step_start=on_step_start,
-            on_step_result=on_step_result,
-        )
-    finally:
-        shutil.rmtree(input_dir, ignore_errors=True)
-
-    db.expire_all()
-    dataset = db.get(Dataset, run.dataset_id)
-    after_count = (
-        count_dedicated_records(db.connection(), dataset.physical_table)
-        if dataset is not None and dataset.physical_table
-        else (
-            db.scalar(
-                select(func.count(DatasetRecord.id)).where(
-                    DatasetRecord.dataset_id == run.dataset_id
-                )
-            )
-            or 0
-        )
-    )
-    inserted = max(
-        max(
-            (
-                _max_result_metric(item.get("result"), "inserted_count")
-                for item in execution_results
-            ),
-            default=0,
-        ),
-        after_count - before_count,
-    )
-    duplicates = max(
-        (
-            _max_result_metric(item.get("result"), "duplicate_count")
-            for item in execution_results
-        ),
-        default=0,
-    )
-    updated = max(
-        (
-            _max_result_metric(item.get("result"), "updated_count")
-            for item in execution_results
-        ),
-        default=0,
-    )
-    if dataset is not None:
-        dataset.record_count = after_count
-        if inserted > 0:
-            dataset.last_ingested_at = utc_now()
-    return inserted, updated, duplicates
 
 
 def _media_derivatives(
@@ -1954,7 +1747,6 @@ def _run_pipeline(
 
         stages = {stage.stage_key: stage for stage in run.stages}
         file_type = run.file_type
-        template = load_pipeline_template(run.template_code)
 
         def activate_stage(stage: StageRun | None) -> None:
             nonlocal active_stage
@@ -1980,16 +1772,6 @@ def _run_pipeline(
         }
         if not selected_sheet_names and source_context.get("sheet_name"):
             selected_sheet_names = {str(source_context["sheet_name"])}
-        filtered_sheet_content = content
-        if (
-            file_type == "excel"
-            and selected_sheet_names
-            and run.template_code.startswith("user-")
-        ):
-            filtered_sheet_content = _excel_with_selected_sheets(
-                content,
-                selected_sheet_names,
-            )
 
         active_stage = stages.get("fingerprint")
         if active_stage:
@@ -2011,50 +1793,6 @@ def _run_pipeline(
                 stages,
                 space_id=space_id,
             )
-            return None
-
-        if run.template_code.startswith("user-"):
-            if template is None or not template.enabled:
-                raise ValueError("用户管线不存在或已停用")
-            inserted, updated, duplicates = _run_configured_pipeline(
-                db,
-                run,
-                template,
-                filtered_sheet_content,
-                stages,
-                activate_stage,
-            )
-            asset_exists = db.scalar(
-                select(DataAsset.id).where(
-                    DataAsset.run_id == run.id,
-                    DataAsset.sha256 == run.fingerprint,
-                )
-            )
-            if not asset_exists:
-                db.add(
-                    DataAsset(
-                        run_id=run.id,
-                        original_name=run.original_name,
-                        stored_path=run.source_path,
-                        media_type=run.media_type,
-                        size=run.file_size,
-                        sha256=run.fingerprint,
-                        kind="source",
-                    )
-                )
-            run.fetched_count = 1
-            run.inserted_count = inserted
-            run.updated_count = updated
-            run.duplicate_count = duplicates
-            run.error_count = 0
-            run.status = "success"
-            run.finished_at = utc_now()
-            activate_dataset_version(db, run)
-            refresh_ingestion_batch_status(db, run.batch_id)
-            with db_write_slot():
-                db.commit()
-            observe_throughput("ingestion_files", 1)
-            observe_throughput("ingestion_rows", inserted)
             return None
 
         active_stage = stages.get("receive")

@@ -2146,10 +2146,14 @@ def dataset_record_changes(
 
 @app.get("/api/templates", response_model=list[TemplateOut])
 def templates(db: Session = Depends(get_control_db)) -> list[PipelineTemplate]:
+    builtin_codes = {item["code"] for item in TEMPLATES}
     return list(
         db.scalars(
             select(PipelineTemplate)
-            .where(PipelineTemplate.enabled.is_(True))
+            .where(
+                PipelineTemplate.enabled.is_(True),
+                PipelineTemplate.code.in_(builtin_codes),
+            )
             .order_by(PipelineTemplate.created_at.asc())
         ).all()
     )
@@ -2160,6 +2164,8 @@ def template_detail(
     template_code: str,
     db: Session = Depends(get_control_db),
 ) -> PipelineTemplate:
+    if template_code not in {item["code"] for item in TEMPLATES}:
+        raise HTTPException(status_code=404, detail="入库管线不存在")
     template = db.scalar(
         select(PipelineTemplate).where(PipelineTemplate.code == template_code)
     )
@@ -2961,6 +2967,8 @@ def retry_run(
         ) from error
     if not previous.source_path or not storage.exists(previous.source_path):
         raise HTTPException(status_code=409, detail="原始文件已丢失，无法重试")
+    if previous.template_code not in {item["code"] for item in TEMPLATES}:
+        raise HTTPException(status_code=409, detail="原任务使用的管线已移除或停用")
     template = control_db.scalar(
         select(PipelineTemplate).where(
             PipelineTemplate.code == previous.template_code,

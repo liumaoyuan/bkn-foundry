@@ -99,12 +99,10 @@ description: 通过 MCP 批量检查并导入 CSV、Excel、PDF、DOCX、图片�
 
 ## 自定义能力
 
-- 使用 `capability_catalog` 查看工具、Skill 和管线详情。
+- 使用 `capability_catalog` 查看内置入库管线、工具和 Skill 详情。
 - 使用 `create_mcp_tool` 注册用户 HTTP API。
 - 使用 `call_custom_mcp_tool` 调用用户工具。
 - 使用 `create_skill` 和 `update_skill` 管理用户 Skill。
-- 使用 `create_ingestion_pipeline` 组合内置或用户 MCP 工具。
-- 用户管线代码必须以 `user-` 开头，不得覆盖内置能力。
 
 ## 结果核验
 
@@ -122,9 +120,9 @@ description: 通过 MCP 批量检查并导入 CSV、Excel、PDF、DOCX、图片�
 ## 安全与审批
 
 - 入库、创建或更新数据集、创建或更新数据源、保存路由、创建扫描计划、
-  执行扫描、创建自定义 MCP、Skill 和管线都属于写入操作。
+  执行扫描、创建自定义 MCP 和 Skill 都属于写入操作。
 - 写入操作必须经过人工审批和后端权限检查。
-- 不得猜测文件路径、数据集 ID、数据源 ID、工具 ID、Skill ID 或管线代码。
+- 不得猜测文件路径、数据集 ID、数据源 ID、工具 ID 或 Skill ID。
 - 不得自动创建 Schema 或本体类型。
 - 不得未经批准创建数据集、直接写入数据源或自动猜测写入位置。
 - 返回结果应包含稳定 ID、结构化状态和可理解的错误信息。

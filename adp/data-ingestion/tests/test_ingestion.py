@@ -24,7 +24,7 @@ from app.ingestion_service import (
 )
 from app.main import cancel_run, create_dataset, create_run
 from app.record_storage import drop_dedicated_table, persist_shared_records
-from app.models import Dataset, DatasetRecord, IngestionRun, PipelineTemplate
+from app.models import Dataset, DatasetRecord, IngestionRun
 from app.pipeline import build_document_payload, run_pipeline
 from app.seed import seed_database
 from app.storage import storage
@@ -338,66 +338,6 @@ class IngestionServiceTest(unittest.TestCase):
                 drop_dedicated_table(db.get_bind(), dataset.physical_table)
                 db.delete(dataset)
                 db.commit()
-            db.close()
-
-    def test_user_pipeline_is_executed_and_updates_its_stages(self) -> None:
-        db = SessionLocal()
-        try:
-            suffix = str(time_ns())
-            dataset = Dataset(
-                name=f"User pipeline test {suffix}",
-                slug=f"user-pipeline-test-{suffix}",
-                description="Automated user pipeline test",
-                data_type="tabular",
-                target_table="user_pipeline_test",
-            )
-            pipeline = PipelineTemplate(
-                code=f"user-test-{suffix}",
-                name="Test user pipeline",
-                description="",
-                supported_types=["csv"],
-                steps=[
-                    {
-                        "key": "step-1",
-                        "name": "Audit tool",
-                        "kind": "mcp_tool",
-                        "tool_name": "audit_tool",
-                        "parameters": {"file_path": "${inputs.file_path}"},
-                    }
-                ],
-            )
-            db.add_all([dataset, pipeline])
-            db.commit()
-            db.refresh(dataset)
-            run = create_ingestion_run(
-                db,
-                filename="pipeline.csv",
-                content=b"name,value\nalpha,1\n",
-                dataset_id=dataset.id,
-                template_code=pipeline.code,
-            )
-
-            def execute(_code, _pipeline, *, on_step_start, on_step_result, **_kwargs):
-                step = pipeline.steps[0]
-                on_step_start(step, {"file_path": "/tmp/pipeline.csv"}, 1)
-                result = {
-                    "step": 1,
-                    "key": "step-1",
-                    "tool_name": "audit_tool",
-                    "arguments": {"file_path": "/tmp/pipeline.csv"},
-                    "result": {"status": "ok"},
-                }
-                on_step_result(result, 1)
-                return [result]
-
-            with patch("app.mcp_server._execute_user_pipeline", side_effect=execute):
-                run_pipeline(run.id, "default")
-            db.expire_all()
-            stored_run = db.get(IngestionRun, run.id)
-            self.assertIsNotNone(stored_run)
-            self.assertEqual(stored_run.status, "success")
-            self.assertEqual([stage.status for stage in stored_run.stages], ["success"])
-        finally:
             db.close()
 
     def test_document_payload_keeps_recognized_text_and_metadata(self) -> None:

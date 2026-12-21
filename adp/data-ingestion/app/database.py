@@ -347,6 +347,10 @@ def load_pipeline_template(
     *,
     enabled_only: bool = False,
 ) -> PipelineTemplate | None:
+    from .seed import TEMPLATES
+
+    if template_code not in {item["code"] for item in TEMPLATES}:
+        return None
     db = SessionLocal()
     try:
         query = select(PipelineTemplate).where(PipelineTemplate.code == template_code)
@@ -451,7 +455,6 @@ def init_database() -> None:
             )
             from .models import (
                 AgentSession,
-                PipelineExecution,
                 utc_now,
             )
             from .agent_batch_service import (
@@ -472,16 +475,6 @@ def init_database() -> None:
             try:
                 migrate_plaintext_source_headers(space_db)
                 migrate_rule_profile_modes(space_db, space_id=space.id)
-                space_db.query(PipelineExecution).filter(
-                    PipelineExecution.status == "running"
-                ).update(
-                    {
-                        PipelineExecution.status: "failed",
-                        PipelineExecution.error_message: "服务重启导致管线执行中断",
-                        PipelineExecution.finished_at: utc_now(),
-                    },
-                    synchronize_session=False,
-                )
                 recover_interrupted_batch_plans(space_db)
                 recover_interrupted_extraction_runs(space_db)
                 repair_informational_report_statuses(space_db)
@@ -654,11 +647,17 @@ def initialize_space_database(space: DataSpace) -> Engine:
 def _migrate_legacy_platform_metadata() -> None:
     """Move platform definitions out of legacy per-space schemas into control."""
     from .models import InstanceMount, InstanceMountSource
+    from .seed import TEMPLATES
 
     control_db = SessionLocal()
     try:
+        builtin_template_codes = {item["code"] for item in TEMPLATES}
         existing_template_codes = set(
-            control_db.scalars(select(PipelineTemplate.code)).all()
+            control_db.scalars(
+                select(PipelineTemplate.code).where(
+                    PipelineTemplate.code.in_(builtin_template_codes)
+                )
+            ).all()
         )
         existing_tool_names = set(
             control_db.scalars(select(McpToolDefinition.name)).all()
@@ -675,7 +674,10 @@ def _migrate_legacy_platform_metadata() -> None:
             try:
                 if "pipeline_templates" in names:
                     for item in space_db.scalars(select(PipelineTemplate)).all():
-                        if item.code in existing_template_codes:
+                        if (
+                            item.code not in builtin_template_codes
+                            or item.code in existing_template_codes
+                        ):
                             continue
                         control_db.add(
                             PipelineTemplate(

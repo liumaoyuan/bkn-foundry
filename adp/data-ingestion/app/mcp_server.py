@@ -22,7 +22,6 @@ from .config import (
     MCP_RESOURCE_URL,
     OAUTH_ISSUER_URL,
 )
-from .pipeline_runtime import PipelineRuntimeError, execute_pipeline_steps
 from .schemas import BatchGroupSpec, SourceRouteSpec
 
 
@@ -30,8 +29,8 @@ SERVER_INSTRUCTIONS = """
 本服务把多源数据接入平台暴露为 MCP 工具。处理入库请求时，先检查全部附件，
 按表格、文档和媒体分组，并为每组解析用户明确指定的目标数据集。多文件请求
 必须先生成批量计划并等待用户确认，再执行批次。Excel 必须按 Sheet 拆分。
-所有写入工具都需要人工批准。不要自行猜测文件路径、数据集 ID、数据源 ID
-或管线代码，也不要在无匹配路由时把混合文件写入同一数据集。
+所有写入工具都需要人工批准。不要自行猜测文件路径、数据集 ID 或数据源 ID，
+也不要在无匹配路由时把混合文件写入同一数据集。
 报文图谱只向用户展示数据空间、物理数据库和图谱库名称，不展示或索要内部 graph_id。
 存储位置由 Agent 页面选择并确认；写工具调用后由系统审批卡完成人工批准。
 """.strip()
@@ -879,92 +878,6 @@ def update_skill(
 
 
 @mcp.tool()
-def create_ingestion_pipeline(
-    code: str,
-    name: str,
-    description: str,
-    supported_types: list[str],
-    steps: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """
-    创建用户管线。code 必须以 user- 开头；每步使用 tool_name 和 parameters
-    引用内置或用户 MCP 工具。parameters 可包含 ${inputs.x} 与
-    ${steps.step-1.result.x} 引用。
-    """
-    return _request(
-        "POST",
-        "/api/capabilities/pipelines",
-        json={
-            "code": code,
-            "name": name,
-            "description": description,
-            "supported_types": supported_types,
-            "steps": steps,
-            "enabled": True,
-        },
-        timeout=30,
-    )
-
-
-@mcp.tool()
-def run_user_pipeline(
-    pipeline_code: str,
-    inputs: dict[str, Any] | None = None,
-    step_inputs: dict[str, dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """
-    执行用户管线。inputs 提供管线级输入，step_inputs 可按步骤序号或 key 覆盖参数。
-    步骤参数支持 ${inputs.xxx} 和 ${steps.step-1.result.xxx} 引用。
-    """
-    pipeline = _request(
-        "GET",
-        f"/api/templates/{pipeline_code}",
-        timeout=20,
-    )
-    execution = _request(
-        "POST",
-        "/api/capabilities/pipeline-executions",
-        json={
-            "pipeline_code": pipeline_code,
-            "pipeline_name": pipeline.get("name") or pipeline_code,
-            "inputs": inputs or {},
-            "step_inputs": step_inputs or {},
-        },
-        timeout=20,
-    )
-    try:
-        results = _execute_user_pipeline(
-            pipeline_code,
-            pipeline,
-            inputs=inputs,
-            step_inputs=step_inputs,
-        )
-    except Exception as error:
-        _request(
-            "PATCH",
-            f"/api/capabilities/pipeline-executions/{execution['id']}",
-            json={
-                "status": "failed",
-                "error_message": f"{type(error).__name__}: {error}",
-            },
-            timeout=20,
-        )
-        raise
-    _request(
-        "PATCH",
-        f"/api/capabilities/pipeline-executions/{execution['id']}",
-        json={"status": "success", "results": results},
-        timeout=20,
-    )
-    return {
-        "execution_id": execution["id"],
-        "pipeline_code": pipeline_code,
-        "status": "success",
-        "results": results,
-    }
-
-
-@mcp.tool()
 def get_report_graph_storage_target() -> dict[str, Any]:
     """读取本次 Agent 会话将写入的数据空间、物理数据库和图谱库。"""
     space_id = os.getenv("DATA_INGESTION_SPACE_ID", "default").strip() or "default"
@@ -1298,43 +1211,6 @@ def review_report_graph(
             "correction": {},
         },
         timeout=60,
-    )
-
-
-def _execute_user_pipeline(
-    pipeline_code: str,
-    pipeline: dict[str, Any],
-    *,
-    inputs: dict[str, Any] | None = None,
-    step_inputs: dict[str, dict[str, Any]] | None = None,
-    on_step_start=None,
-    on_step_result=None,
-) -> list[dict[str, Any]]:
-    def call_tool(tool_name: str, arguments: dict[str, Any]) -> Any:
-        implementation = globals().get(tool_name)
-        if tool_name.startswith("_") or (
-            not callable(implementation)
-            and tool_name
-            not in {
-                item["name"]
-                for item in _request("GET", "/api/capabilities/mcp-tools", timeout=20)
-                if item.get("enabled")
-            }
-        ):
-            raise PipelineRuntimeError(f"管线引用的 MCP 工具不可执行：{tool_name}")
-        if callable(implementation):
-            return implementation(**arguments)
-        custom_tools = _request("GET", "/api/capabilities/mcp-tools", timeout=20)
-        custom = next(item for item in custom_tools if item.get("name") == tool_name)
-        return call_custom_mcp_tool(custom["id"], arguments)
-
-    return execute_pipeline_steps(
-        pipeline.get("steps") or [],
-        inputs=inputs,
-        step_inputs=step_inputs,
-        call_tool=call_tool,
-        on_step_start=on_step_start,
-        on_step_result=on_step_result,
     )
 
 

@@ -347,27 +347,6 @@ class PipelineTemplate(Base):
     )
 
 
-class PipelineExecution(Base):
-    __tablename__ = "pipeline_executions"
-
-    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
-    pipeline_code: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-    pipeline_name: Mapped[str] = mapped_column(String(120), nullable=False)
-    space_id: Mapped[str] = mapped_column(String(64), default="default", index=True)
-    status: Mapped[str] = mapped_column(String(24), default="running", index=True)
-    inputs: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
-    step_inputs: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
-    results: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
-    error_message: Mapped[str] = mapped_column(Text, default="")
-    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
-    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
-    created_at: Mapped[datetime] = mapped_column(
-        UTCDateTime(),
-        default=utc_now,
-        index=True,
-    )
-
-
 class McpToolDefinition(Base):
     __tablename__ = "mcp_tool_definitions"
 

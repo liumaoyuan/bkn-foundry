@@ -331,7 +331,7 @@ MCP_TOOLS = [
     {
         "name": "capability_catalog",
         "display_name": "能力目录",
-        "description": "读取全部 MCP 工具、Skill 和管线的完整定义。",
+        "description": "读取 MCP 工具、Skill 和内置入库管线的完整定义。",
         "read_only": True,
         "requires_approval": False,
     },
@@ -360,20 +360,6 @@ MCP_TOOLS = [
         "name": "update_skill",
         "display_name": "编辑 Skill",
         "description": "修改用户 Skill 的 Markdown 内容、名称或说明。",
-        "read_only": False,
-        "requires_approval": True,
-    },
-    {
-        "name": "create_ingestion_pipeline",
-        "display_name": "创建数据管线",
-        "description": "使用内置或用户 MCP 工具组合用户数据管线，并为每一步配置参数。",
-        "read_only": False,
-        "requires_approval": True,
-    },
-    {
-        "name": "run_user_pipeline",
-        "display_name": "执行用户管线",
-        "description": "按步骤执行用户管线，支持运行输入和前置步骤结果传递。",
         "read_only": False,
         "requires_approval": True,
     },
@@ -846,7 +832,10 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
         "arguments": [{"name": "job_id", "type": "string", "required": True}],
         "returns": "扫描后的计划状态",
     },
-    "capability_catalog": {"arguments": [], "returns": "自定义 MCP、Skill 和全部管线"},
+    "capability_catalog": {
+        "arguments": [],
+        "returns": "自定义 MCP、Skill 和内置入库管线",
+    },
     "create_mcp_tool": {
         "arguments": [
             {"name": "name", "type": "string", "required": True},
@@ -882,24 +871,6 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
             {"name": "content", "type": "string", "required": True},
         ],
         "returns": "更新后的 Skill",
-    },
-    "create_ingestion_pipeline": {
-        "arguments": [
-            {"name": "code", "type": "string", "required": True},
-            {"name": "name", "type": "string", "required": True},
-            {"name": "description", "type": "string", "required": True},
-            {"name": "supported_types", "type": "array", "required": True},
-            {"name": "steps", "type": "array", "required": True},
-        ],
-        "returns": "新用户管线定义",
-    },
-    "run_user_pipeline": {
-        "arguments": [
-            {"name": "pipeline_code", "type": "string", "required": True},
-            {"name": "inputs", "type": "object", "required": False},
-            {"name": "step_inputs", "type": "object", "required": False},
-        ],
-        "returns": "每个管线步骤的执行结果",
     },
 }
 

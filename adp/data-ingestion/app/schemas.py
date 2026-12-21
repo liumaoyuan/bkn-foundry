@@ -358,45 +358,6 @@ class TemplateOut(ORMModel):
     enabled: bool
 
 
-class PipelineTemplateCreate(BaseModel):
-    code: str = Field(
-        min_length=3,
-        max_length=64,
-        pattern=r"^user-[a-zA-Z0-9][a-zA-Z0-9_-]*$",
-    )
-    name: str = Field(min_length=1, max_length=120)
-    description: str = Field(default="", max_length=4000)
-    supported_types: list[str] = Field(default_factory=lambda: ["csv", "excel"])
-    steps: list[dict[str, Any]] = Field(min_length=1, max_length=50)
-    enabled: bool = True
-
-
-class PipelineTemplateUpdate(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=120)
-    description: str | None = Field(default=None, max_length=4000)
-    supported_types: list[str] | None = None
-    steps: list[dict[str, Any]] | None = Field(default=None, min_length=1, max_length=50)
-    enabled: bool | None = None
-
-
-class PipelineRunRequest(BaseModel):
-    inputs: dict[str, Any] = Field(default_factory=dict)
-    step_inputs: dict[str, dict[str, Any]] = Field(default_factory=dict)
-
-
-class PipelineExecutionCreate(BaseModel):
-    pipeline_code: str = Field(min_length=1, max_length=64)
-    pipeline_name: str = Field(min_length=1, max_length=120)
-    inputs: dict[str, Any] = Field(default_factory=dict)
-    step_inputs: dict[str, dict[str, Any]] = Field(default_factory=dict)
-
-
-class PipelineExecutionUpdate(BaseModel):
-    status: str | None = None
-    results: list[dict[str, Any]] | None = None
-    error_message: str | None = None
-
-
 class StageOut(ORMModel):
     id: str
     sequence: int
