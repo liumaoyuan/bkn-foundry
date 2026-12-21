@@ -111,6 +111,7 @@ from .models import (
     utc_now,
 )
 from .pipeline import run_pipeline
+from .publication_context import publication_context_from_request
 from .instance_mount_service import (
     mark_dataset_mounts_stale,
     mark_run_mounts_stale,
@@ -2773,12 +2774,19 @@ async def create_run(
             detail=str(error),
         ) from error
     try:
+        publication_context = publication_context_from_request(request)
+        publication_kwargs = (
+            {"publish_context": publication_context}
+            if publication_context is not None
+            else {}
+        )
         submit_pipeline_task(
             run_pipeline,
             run.id,
             current_space_id(request),
             task_key=f"dataset:{dataset_id}",
             priority=0,
+            **publication_kwargs,
         )
     except QueueCapacityError as error:
         run.status = "failed"
@@ -2889,12 +2897,19 @@ async def create_excel_sheet_runs(
     for plan in plans:
         if not plan.duplicate:
             try:
+                publication_context = publication_context_from_request(request)
+                publication_kwargs = (
+                    {"publish_context": publication_context}
+                    if publication_context is not None
+                    else {}
+                )
                 submit_pipeline_task(
                     run_pipeline,
                     plan.run.id,
                     current_space_id(request),
                     task_key=f"dataset:{plan.dataset.id}",
                     priority=0,
+                    **publication_kwargs,
                 )
             except QueueCapacityError as error:
                 plan.run.status = "failed"
@@ -2986,12 +3001,19 @@ def retry_run(
     add_stages(db, new_run, template.steps)
     db.commit()
     try:
+        publication_context = publication_context_from_request(request)
+        publication_kwargs = (
+            {"publish_context": publication_context}
+            if publication_context is not None
+            else {}
+        )
         submit_pipeline_task(
             run_pipeline,
             new_run.id,
             current_space_id(request),
             task_key=f"dataset:{previous.dataset_id}",
             priority=20,
+            **publication_kwargs,
         )
     except QueueCapacityError as error:
         new_run.status = "failed"

@@ -52,6 +52,7 @@ from .models import (
     utc_now,
 )
 from .pipeline import run_pipeline
+from .publication_context import PublicationContext
 from .record_storage import lock_dataset_for_write
 
 
@@ -1075,7 +1076,25 @@ def _upsert_batch_run(
     return batch_run
 
 
-def _execute_item(item_id: str, space_id: str) -> str:
+def _run_pipeline_with_publication_context(
+    run_id: str,
+    space_id: str,
+    publish_context: PublicationContext | None,
+):
+    if publish_context is not None:
+        return run_pipeline(
+            run_id,
+            space_id,
+            publish_context=publish_context,
+        )
+    return run_pipeline(run_id, space_id)
+
+
+def _execute_item(
+    item_id: str,
+    space_id: str,
+    publish_context: PublicationContext | None = None,
+) -> str:
     from .database import session_for_space
 
     db = session_for_space(space_id)
@@ -1188,7 +1207,11 @@ def _execute_item(item_id: str, space_id: str) -> str:
             batch_run = _upsert_batch_run(db, item, run)
             batch_run.status = "running"
             db.commit()
-            run_pipeline(run.id, space_id)
+            _run_pipeline_with_publication_context(
+                run.id,
+                space_id,
+                publish_context,
+            )
             db.expire_all()
             run = db.get(IngestionRun, run.id)
             _upsert_batch_run(db, item, run)
@@ -1276,7 +1299,11 @@ def _execute_item(item_id: str, space_id: str) -> str:
                 if not sheet_plan.duplicate:
                     batch_run.status = "running"
                     db.commit()
-                    run_pipeline(run.id, space_id)
+                    _run_pipeline_with_publication_context(
+                        run.id,
+                        space_id,
+                        publish_context,
+                    )
                     db.expire_all()
                     run = db.get(IngestionRun, run.id)
                 _upsert_batch_run(
@@ -1415,7 +1442,12 @@ def _refresh_plan_summary(plan: AgentBatchPlan) -> None:
     }
 
 
-def execute_batch_plan(db: Session, plan: AgentBatchPlan) -> AgentBatchPlan:
+def execute_batch_plan(
+    db: Session,
+    plan: AgentBatchPlan,
+    *,
+    publish_context: PublicationContext | None = None,
+) -> AgentBatchPlan:
     if plan.status == "draft":
         plan.status = "approved"
         plan.approved_at = utc_now()
@@ -1448,11 +1480,16 @@ def execute_batch_plan(db: Session, plan: AgentBatchPlan) -> AgentBatchPlan:
     if APP_ENV == "test":
         threading.Thread(
             target=run_batch_plan_job,
-            args=(plan.id, space_id),
+            args=(plan.id, space_id, publish_context),
             name=f"agent-batch-{plan.id}",
             daemon=True,
         ).start()
     else:
+        worker_env = {**os.environ, "PYTHONUTF8": "1"}
+        if publish_context is not None and publish_context.access_token:
+            worker_env["DATA_INGESTION_AUTO_PUBLISH_TOKEN"] = (
+                publish_context.access_token
+            )
         subprocess.Popen(
             [
                 sys.executable,
@@ -1461,7 +1498,7 @@ def execute_batch_plan(db: Session, plan: AgentBatchPlan) -> AgentBatchPlan:
                 plan.id,
                 space_id,
             ],
-            env={**os.environ, "PYTHONUTF8": "1"},
+            env=worker_env,
             stdin=subprocess.DEVNULL,
             start_new_session=True,
             close_fds=True,
@@ -1471,7 +1508,11 @@ def execute_batch_plan(db: Session, plan: AgentBatchPlan) -> AgentBatchPlan:
     return load_batch_plan(db, plan.id)
 
 
-def run_batch_plan_job(plan_id: str, space_id: str) -> None:
+def run_batch_plan_job(
+    plan_id: str,
+    space_id: str,
+    publish_context: PublicationContext | None = None,
+) -> None:
     from .database import session_for_space
 
     executor_failed = False
@@ -1489,7 +1530,12 @@ def run_batch_plan_job(plan_id: str, space_id: str) -> None:
             finally:
                 item_db.close()
             futures = [
-                executor.submit(_execute_item, item_id, space_id)
+                executor.submit(
+                    _execute_item,
+                    item_id,
+                    space_id,
+                    publish_context,
+                )
                 for item_id in item_ids
             ]
             for future in as_completed(futures):
@@ -1522,6 +1568,8 @@ def retry_batch_items(
     db: Session,
     plan: AgentBatchPlan,
     item_ids: list[str],
+    *,
+    publish_context: PublicationContext | None = None,
 ) -> AgentBatchPlan:
     if plan.status == "running":
         raise ValueError("批次正在执行，不能重试")
@@ -1560,7 +1608,13 @@ def retry_batch_items(
     plan.status = "approved"
     _refresh_plan_summary(plan)
     db.commit()
-    return execute_batch_plan(db, plan)
+    if publish_context is None:
+        return execute_batch_plan(db, plan)
+    return execute_batch_plan(
+        db,
+        plan,
+        publish_context=publish_context,
+    )
 
 
 def cancel_batch_plan(db: Session, plan: AgentBatchPlan) -> AgentBatchPlan:

@@ -78,6 +78,7 @@ from .table_record_service import (
 from .seed import TEMPLATES
 from .storage import storage
 from .media_inspection import image_previews, video_browser_preview, video_cover_frame
+from .publication_context import PublicationContext
 from .runtime_metrics import (
     increment,
     observe_ms,
@@ -1904,11 +1905,29 @@ def _run_report_graph_pipeline(
 def run_pipeline(
     run_id: str,
     space_id: str,
+    *,
+    publish_context: PublicationContext | None = None,
 ) -> set[str] | None:
     from .task_executors import db_work_slot, ingestion_total_slot
 
     with ingestion_total_slot(), db_work_slot():
-        return _run_pipeline(run_id, space_id)
+        result = _run_pipeline(run_id, space_id)
+    try:
+        from .auto_publish import auto_publish_completed_run
+
+        auto_publish_completed_run(
+            run_id,
+            space_id,
+            publish_context=publish_context,
+        )
+    except Exception:
+        # Ingestion has already committed successfully. Publication failures
+        # must not turn the ingestion run into a failed task.
+        logger.exception(
+            "Automatic publication dispatch failed for run %s",
+            run_id,
+        )
+    return result
 
 
 def _run_pipeline(
