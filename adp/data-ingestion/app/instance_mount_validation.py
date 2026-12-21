@@ -9,7 +9,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .downstream_contract import stable_record_id
-from .dataset_table_service import stable_record_id_for_table
+from .dataset_table_service import (
+    stable_record_id_for_table,
+    tables_for_dataset,
+)
 from .models import Dataset, DatasetRecord, DatasetTable
 from .record_storage import (
     dedicated_record_identity,
@@ -68,31 +71,28 @@ def load_source_record_snapshot(
     stable_record_id_value: str,
     table_id: str = "",
 ) -> SourceRecordSnapshot | None:
+    available_tables = tables_for_dataset(
+        db,
+        dataset.id,
+        create_default=False,
+    )
     candidate_tables: list[DatasetTable] = []
     if table_id:
-        target = db.get(DatasetTable, table_id)
-        if target is None or target.dataset_id != dataset.id:
+        target = next(
+            (table for table in available_tables if table.id == table_id),
+            None,
+        )
+        if target is None:
             return None
         candidate_tables = [target]
     else:
-        default = db.scalar(
-            select(DatasetTable)
-            .where(
-                DatasetTable.dataset_id == dataset.id,
-                DatasetTable.is_default.is_(True),
-            )
-            .limit(1)
-        )
-        if default is not None:
-            candidate_tables.append(default)
-        candidate_tables.extend(
-            table
-            for table in db.scalars(
-                select(DatasetTable).where(
-                    DatasetTable.dataset_id == dataset.id
-                )
-            )
-            if table.id not in {item.id for item in candidate_tables}
+        candidate_tables = sorted(
+            available_tables,
+            key=lambda table: (
+                not table.is_default,
+                table.created_at,
+                table.id,
+            ),
         )
 
     for table in candidate_tables:

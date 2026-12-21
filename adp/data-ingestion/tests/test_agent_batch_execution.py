@@ -18,6 +18,7 @@ from starlette.requests import Request
 
 from app.agent_batch_api import _owned_plan, create_plan_dataset_records
 from app.agent_batch_service import (
+    _dataset_accepts_group,
     _execute_item,
     _refresh_plan_summary,
     cancel_batch_plan,
@@ -104,6 +105,29 @@ class AgentBatchExecutionTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.db.close()
         self.engine.dispose()
+
+    def test_ocr_dataset_accepts_document_and_media_groups(self) -> None:
+        self.assertTrue(
+            _dataset_accepts_group(
+                data_type_group="document_group",
+                data_type="ocr",
+                allow_mixed_data_types=False,
+            )
+        )
+        self.assertTrue(
+            _dataset_accepts_group(
+                data_type_group="media_group",
+                data_type="ocr",
+                allow_mixed_data_types=False,
+            )
+        )
+        self.assertFalse(
+            _dataset_accepts_group(
+                data_type_group="tabular_group",
+                data_type="ocr",
+                allow_mixed_data_types=False,
+            )
+        )
 
     def _plan(self, attachment: dict, *, file_type: str, filename: str) -> AgentBatchItem:
         plan = AgentBatchPlan(

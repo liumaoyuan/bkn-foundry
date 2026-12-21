@@ -47,7 +47,6 @@ from .models import (
     AgentSession,
     DataSource,
     Dataset,
-    DatasetTable,
     IngestionRun,
     new_id,
     utc_now,
@@ -107,7 +106,11 @@ def _normalize_dataset_create_spec(
     requested_type = str(spec.get("data_type") or "").strip().lower()
     requested_type = requested_type or data_type_for_group(data_type_group)
     requested_group = data_type_group_for_dataset(requested_type)
-    if requested_group not in {"mixed_group", data_type_group}:
+    ocr_dataset = requested_type == "ocr" and data_type_group in {
+        "document_group",
+        "media_group",
+    }
+    if requested_group not in {"mixed_group", data_type_group} and not ocr_dataset:
         raise ValueError(
             f"{data_type_group} 不能创建类型为 {requested_type} 的数据集"
         )
@@ -155,6 +158,8 @@ def _dataset_accepts_group(
     data_type: str,
     allow_mixed_data_types: bool,
 ) -> bool:
+    if data_type == "ocr":
+        return data_type_group in {"document_group", "media_group"}
     dataset_group = data_type_group_for_dataset(data_type)
     if dataset_group in {"mixed_group", data_type_group}:
         return (
@@ -339,8 +344,19 @@ def _resolve_target(
             resolved_table_id = ""
             resolved_table_name = ""
             if target_table_id:
-                table = db.get(DatasetTable, target_table_id)
-                if table is None or table.dataset_id != dataset.id:
+                table = next(
+                    (
+                        item
+                        for item in tables_for_dataset(
+                            db,
+                            dataset.id,
+                            create_default=False,
+                        )
+                        if item.id == target_table_id
+                    ),
+                    None,
+                )
+                if table is None:
                     raise ValueError("目标表不存在或不属于目标数据集")
                 resolved_table_id = table.id
                 resolved_table_name = table.display_name
@@ -425,6 +441,11 @@ def _dataset_type_warning(
         return ""
     dataset = db.get(Dataset, target_dataset_id)
     if dataset is None:
+        return ""
+    if dataset.data_type == "ocr" and data_type_group in {
+        "document_group",
+        "media_group",
+    }:
         return ""
     dataset_group = data_type_group_for_dataset(dataset.data_type)
     if dataset_group in {"mixed_group", data_type_group}:

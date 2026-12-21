@@ -17,6 +17,14 @@ from .config import (
     RAPID_OCR_ENABLED,
 )
 from .pdf_ocr import ocr_pdf_pages
+from .ocr_preprocessing import (
+    analyze_image_quality,
+    choose_better_ocr_lines,
+    extract_ocr_fields,
+    line_confidence,
+    preprocess_ocr_image,
+    reconstruct_ocr_tables,
+)
 from .report_graph.image_ocr import rapidocr_lines
 from .task_executors import ocr_call_slot
 
@@ -84,13 +92,7 @@ def _tesseract_lines(image: Any, language: str) -> tuple[list[dict[str, Any]], s
 
 
 def _lines_confidence(lines: list[dict[str, Any]]) -> float | None:
-    scores = []
-    for line in lines:
-        try:
-            scores.append(float(line.get("score")))
-        except (TypeError, ValueError):
-            continue
-    return round(sum(scores) / len(scores), 4) if scores else None
+    return line_confidence(lines)
 
 
 def _bounded_blocks(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -128,8 +130,26 @@ def _page_payload(
     language: str,
     page_warnings: list[str],
     failed: bool = False,
+    preprocessing: dict[str, Any] | None = None,
+    coordinate_width: int = 0,
+    coordinate_height: int = 0,
 ) -> dict[str, Any]:
-    cleaned_text, text_stats = clean_extracted_text(raw_text)
+    cleaned_text, text_stats = clean_extracted_text(
+        raw_text,
+        config={
+            "normalize_dates": True,
+            "deduplicate_paragraphs": False,
+            "deduplicate_lines": False,
+            "drop_noise_lines": True,
+            "normalize_markdown_tables": True,
+        },
+    )
+    table_layout = reconstruct_ocr_tables(
+        lines,
+        width=coordinate_width or width,
+        height=coordinate_height or height,
+    )
+    ocr_fields = extract_ocr_fields(lines)
     confidence = _lines_confidence(lines)
     warnings = list(page_warnings)
     if failed:
@@ -142,6 +162,24 @@ def _page_payload(
         warnings.append(f"OCR 平均置信度较低：{confidence:.2f}")
     else:
         status = "success"
+    preprocessing_info = dict(preprocessing or {})
+    quality_before = preprocessing_info.get("quality_before") or {}
+    quality_after = preprocessing_info.get("quality_after") or {}
+    image_issues = list(
+        quality_before.get("issues")
+        or quality_after.get("issues")
+        or []
+    )
+    if (
+        image_issues
+        and (confidence is None or confidence < 0.85)
+        and "图像质量提示：" not in " ".join(warnings)
+    ):
+        warnings.append(
+            "图像质量提示："
+            + "、".join(image_issues)
+            + "，已进行预处理并建议复核关键字段。"
+        )
     bounded_text = cleaned_text[:MAX_DOCUMENT_TEXT_CHARS]
     return {
         "record_type": "ocr_page",
@@ -163,6 +201,10 @@ def _page_payload(
         "ocr_status": status,
         "ocr_warnings": warnings,
         "blocks": _bounded_blocks(lines),
+        "fields": ocr_fields,
+        "tables": table_layout["tables"],
+        "table_markdown": table_layout["markdown"],
+        "ocr_preprocessing": preprocessing_info,
         "source_uri": source_uri,
         "file_type": file_type,
         "file_size": size,
@@ -186,6 +228,14 @@ def ocr_image_content(
     lines: list[dict[str, Any]] = []
     engine = ""
     warnings: list[str] = []
+    quality_before = analyze_image_quality(image)
+    preprocessing: dict[str, Any] = {
+        "applied": False,
+        "steps": [],
+        "quality_before": quality_before,
+    }
+    prepared_image = image
+    coordinate_width, coordinate_height = width, height
     if RAPID_OCR_ENABLED:
         try:
             lines = rapidocr_lines(image.convert("RGB"))
@@ -193,16 +243,53 @@ def ocr_image_content(
                 engine = "rapidocr"
         except Exception as error:
             warnings.append(f"RapidOCR 不可用，已尝试 Tesseract：{error}")
+    initial_confidence = line_confidence(lines)
+    should_enhance = (
+        not lines
+        or initial_confidence is None
+        or initial_confidence < 0.9
+        or bool(quality_before.get("needs_enhancement"))
+    )
+    if should_enhance:
+        try:
+            enhanced_image, preprocessing_details = preprocess_ocr_image(image)
+            prepared_image = enhanced_image
+            preprocessing = preprocessing_details
+            enhanced_lines: list[dict[str, Any]] = []
+            if RAPID_OCR_ENABLED:
+                try:
+                    enhanced_lines = rapidocr_lines(enhanced_image)
+                except Exception as error:
+                    warnings.append(
+                        f"增强图像 RapidOCR 失败：{type(error).__name__}: {error}"
+                    )
+            selected_lines, selected_from = choose_better_ocr_lines(
+                lines,
+                enhanced_lines,
+            )
+            if selected_from == "enhanced":
+                lines = selected_lines
+                engine = "rapidocr"
+                coordinate_width, coordinate_height = enhanced_image.size
+            preprocessing["selection"] = selected_from
+            preprocessing["quality_after"] = (
+                preprocessing_details.get("quality_after") or {}
+            )
+        except Exception as error:
+            warnings.append(
+                f"OCR 图像预处理失败，已使用原图：{type(error).__name__}: {error}"
+            )
     language = PDF_OCR_LANGUAGE
     if not lines:
         try:
             lines, selected_language = _tesseract_lines(
-                image.convert("L"),
+                prepared_image.convert("L"),
                 PDF_OCR_LANGUAGE,
             )
             if lines:
                 engine = "tesseract"
                 language = selected_language or PDF_OCR_LANGUAGE
+                coordinate_width, coordinate_height = prepared_image.size
             else:
                 engine = engine or "unavailable"
                 warnings.append("未识别出 OCR 文本。")
@@ -236,6 +323,9 @@ def ocr_image_content(
         language=language,
         page_warnings=warnings,
         failed=engine == "unavailable" and not raw_text.strip(),
+        preprocessing=preprocessing,
+        coordinate_width=coordinate_width,
+        coordinate_height=coordinate_height,
     )
     status = "warning" if payload["ocr_status"] != "success" else "success"
     metadata = {
@@ -246,6 +336,16 @@ def ocr_image_content(
             "engine": engine,
             "language": language,
             "confidence": payload["ocr_confidence"],
+            "preprocessing": {
+                key: preprocessing.get(key)
+                for key in (
+                    "applied",
+                    "steps",
+                    "selection",
+                    "quality_before",
+                    "quality_after",
+                )
+            },
         },
         "extraction_status": status,
         "warnings": payload["ocr_warnings"],
@@ -296,6 +396,7 @@ def ocr_pdf_content(
     engine = str(result.metadata.get("engine") or "unavailable")
     language = "+".join(result.metadata.get("languages") or []) or PDF_OCR_LANGUAGE
     payloads: list[dict[str, Any]] = []
+    image_sizes = result.metadata.get("image_sizes") or {}
     for page_number in selected_pages:
         try:
             box = reader.pages[page_number - 1].mediabox
@@ -306,6 +407,12 @@ def ocr_pdf_content(
             height = 0
         lines = list((result.lines_by_page or {}).get(page_number) or [])
         raw_text = result.text_by_page.get(page_number) or ""
+        preprocessing = (
+            result.metadata.get("preprocessing_by_page") or {}
+        ).get(page_number)
+        image_size = image_sizes.get(page_number) or image_sizes.get(
+            str(page_number)
+        )
         page_warnings = [
             warning
             for warning in result.warnings
@@ -329,6 +436,9 @@ def ocr_pdf_content(
                 language=language,
                 page_warnings=page_warnings,
                 failed=page_number in failed_pages,
+                preprocessing=preprocessing,
+                coordinate_width=int(image_size[0]) if image_size else 0,
+                coordinate_height=int(image_size[1]) if image_size else 0,
             )
         )
     warning_count = sum(
@@ -345,6 +455,13 @@ def ocr_pdf_content(
             "engine": engine,
             "languages": result.metadata.get("languages") or [],
             "dpi": result.metadata.get("dpi"),
+            "preprocessing_pages": sorted(
+                page_number
+                for page_number, detail in (
+                    result.metadata.get("preprocessing_by_page") or {}
+                ).items()
+                if isinstance(detail, dict) and detail.get("applied")
+            ),
         },
         "extraction_status": status,
         "warnings": list(result.warnings),

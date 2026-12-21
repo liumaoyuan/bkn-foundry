@@ -17,6 +17,12 @@ from .config import (
     PDF_OCR_LANGUAGE,
     RAPID_OCR_ENABLED,
 )
+from .ocr_preprocessing import (
+    analyze_image_quality,
+    choose_better_ocr_lines,
+    line_confidence,
+    preprocess_ocr_image,
+)
 from .report_graph.image_ocr import rapidocr_lines
 
 
@@ -64,6 +70,8 @@ def ocr_pdf_pages(
     processed_pages: list[int] = []
     failed_pages: list[int] = []
     engines: set[str] = set()
+    preprocessing_by_page: dict[int, dict[str, Any]] = {}
+    image_sizes: dict[int, list[int]] = {}
     started = time.monotonic()
     document = pypdfium2.PdfDocument(BytesIO(content))
     selected_languages: list[str] = []
@@ -161,25 +169,70 @@ def ocr_pdf_pages(
             page = None
             bitmap = None
             image = None
+            enhanced_image = None
             gray_image = None
             try:
                 page = document[page_number - 1]
                 bitmap = page.render(scale=max(1.0, dpi / 72.0))
                 image = bitmap.to_pil().convert("RGB")
+                image_sizes[page_number] = [
+                    int(image.width),
+                    int(image.height),
+                ]
                 page_lines: list[dict[str, Any]] = []
                 page_engine = ""
                 rapid_error = ""
+                quality_before = analyze_image_quality(image)
+                preprocessing: dict[str, Any] = {
+                    "applied": False,
+                    "steps": [],
+                    "quality_before": quality_before,
+                }
                 if RAPID_OCR_ENABLED:
                     try:
                         page_lines = rapidocr_lines(image)
                     except Exception as error:  # noqa: BLE001
                         rapid_error = f"{type(error).__name__}: {error}"
+                initial_confidence = line_confidence(page_lines)
+                should_enhance = (
+                    not page_lines
+                    or initial_confidence is None
+                    or initial_confidence < 0.9
+                    or bool(quality_before.get("needs_enhancement"))
+                )
+                if should_enhance:
+                    try:
+                        enhanced_image, preprocessing = preprocess_ocr_image(image)
+                        enhanced_lines: list[dict[str, Any]] = []
+                        if RAPID_OCR_ENABLED:
+                            try:
+                                enhanced_lines = rapidocr_lines(enhanced_image)
+                            except Exception as error:  # noqa: BLE001
+                                warnings.append(
+                                    f"第 {page_number} 页增强图像 RapidOCR 失败："
+                                    f"{type(error).__name__}: {error}"
+                                )
+                        selected_lines, selected_from = choose_better_ocr_lines(
+                            page_lines,
+                            enhanced_lines,
+                        )
+                        if selected_from == "enhanced":
+                            page_lines = selected_lines
+                            page_engine = "rapidocr"
+                        preprocessing["selection"] = selected_from
+                    except Exception as error:  # noqa: BLE001
+                        warnings.append(
+                            f"第 {page_number} 页 OCR 预处理失败，已使用原图："
+                            f"{type(error).__name__}: {error}"
+                        )
                 if page_lines:
-                    page_engine = "rapidocr"
+                    page_engine = page_engine or "rapidocr"
                 else:
-                    gray_image = ImageOps.autocontrast(image.convert("L"))
+                    source_image = enhanced_image or image
+                    gray_image = ImageOps.autocontrast(source_image.convert("L"))
                     page_lines = tesseract_lines(gray_image)
                     page_engine = "tesseract"
+                preprocessing_by_page[page_number] = preprocessing
                 normalized = _normalize_ocr_text(
                     "\n".join(
                         str(line.get("text") or "")
@@ -213,6 +266,8 @@ def ocr_pdf_pages(
             finally:
                 if image is not None:
                     image.close()
+                if enhanced_image is not None:
+                    enhanced_image.close()
                 if gray_image is not None:
                     gray_image.close()
                 if bitmap is not None:
@@ -233,6 +288,8 @@ def ocr_pdf_pages(
             "processed_pages": processed_pages,
             "failed_pages": failed_pages,
             "recognized_pages": sorted(text_by_page),
+            "preprocessing_by_page": preprocessing_by_page,
+            "image_sizes": image_sizes,
             "processing_ms": int((time.monotonic() - started) * 1000),
         },
         warnings=tuple(warnings),

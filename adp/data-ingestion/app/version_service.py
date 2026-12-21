@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import func, select
 
+from .dataset_table_service import recalculate_dataset_record_count
 from .ingestion_service import activate_dataset_version
 from .models import (
     Dataset,
@@ -269,8 +270,10 @@ def restore_table_version(
             "summary": comparison,
         }
     }
-    locked_table.record_count = len(target_records)
     activate_dataset_version(db, restore_run)
+    # activate_dataset_version refreshes and may re-read the table row, so set
+    # the restored count after activation and before the final commit.
+    locked_table.record_count = len(target_records)
     create_version_snapshot(
         db,
         table=locked_table,
@@ -279,13 +282,10 @@ def restore_table_version(
     )
     dataset = db.get(Dataset, locked_table.dataset_id)
     if dataset is not None:
-        db.flush()
-        dataset.record_count = int(
-            db.scalar(
-                select(func.coalesce(func.sum(DatasetTable.record_count), 0))
-                .where(DatasetTable.dataset_id == dataset.id)
-            )
-            or 0
+        recalculate_dataset_record_count(
+            db,
+            dataset,
+            create_default=False,
         )
         dataset.last_ingested_at = restore_run.finished_at
     batch.status = "success"

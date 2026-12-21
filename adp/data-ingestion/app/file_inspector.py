@@ -23,6 +23,9 @@ from .tabular_plan import (
 
 READ_ONLY_EXCEL_THRESHOLD_BYTES = 8 * 1024 * 1024
 INSPECTION_SAMPLE_ROWS = HEADER_SCAN_LIMIT + 20
+MULTI_SHEET_INFORMATIONAL_WARNING = (
+    "文件包含多个工作表；全部工作表可预览，入库时按勾选的工作表拆分。"
+)
 _INSPECTION_CACHE_LIMIT = 32
 _INSPECTION_CACHE: OrderedDict[
     tuple[str, str, str],
@@ -428,7 +431,7 @@ def inspect_excel(
     warnings = list(active_preview["warnings"])
     if len(sheet_previews) > 1:
         warnings.append(
-            "文件包含多个工作表；全部工作表可预览，入库时按勾选的工作表拆分。"
+            MULTI_SHEET_INFORMATIONAL_WARNING
         )
     return {
         "preview_type": "table",

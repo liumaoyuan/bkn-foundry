@@ -10,9 +10,13 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .database import load_pipeline_template
-from .file_inspector import inspect_file
+from .file_inspector import (
+    MULTI_SHEET_INFORMATIONAL_WARNING,
+    inspect_file,
+)
 from .models import (
     Dataset,
+    DatasetRecord,
     DatasetTable,
     IngestionBatch,
     IngestionRun,
@@ -37,6 +41,7 @@ DATASET_TYPE_LABELS = {
     "tabular": "结构化数据",
     "document": "文档数据",
     "media": "媒体资产",
+    "ocr": "OCR 识别数据",
 }
 
 
@@ -408,6 +413,107 @@ def backfill_dataset_versions(db: Session) -> int:
     return changed
 
 
+def repair_excel_sheet_informational_warnings(db: Session) -> int:
+    """Remove workbook-wide multi-sheet notices from per-sheet run warnings."""
+    changed = 0
+    runs = list(
+        db.scalars(
+            select(IngestionRun).where(IngestionRun.file_type == "excel")
+        ).all()
+    )
+    for run in runs:
+        context = (
+            dict(run.source_context or {})
+            if isinstance(run.source_context, dict)
+            else {}
+        )
+        selected_names = context.get("sheet_names")
+        selected_sheet = str(context.get("sheet_name") or "").strip()
+        if (
+            not selected_sheet
+            and isinstance(selected_names, list)
+            and len(selected_names) == 1
+        ):
+            selected_sheet = str(selected_names[0] or "").strip()
+        if not selected_sheet:
+            continue
+        quality = (
+            dict(run.quality_metadata or {})
+            if isinstance(run.quality_metadata, dict)
+            else {}
+        )
+        raw_warnings = quality.get("warnings")
+        if not isinstance(raw_warnings, list):
+            continue
+        remaining = [
+            warning
+            for warning in raw_warnings
+            if warning != MULTI_SHEET_INFORMATIONAL_WARNING
+        ]
+        if len(remaining) == len(raw_warnings):
+            continue
+        quality["warnings"] = remaining
+        cleaning = (
+            quality.get("cleaning")
+            if isinstance(quality.get("cleaning"), dict)
+            else {}
+        )
+        if (
+            not remaining
+            and run.extraction_status == "warning"
+            and int(cleaning.get("rejected_count") or 0) == 0
+        ):
+            run.extraction_status = "success"
+            quality["extraction_status"] = "success"
+        run.quality_metadata = quality
+
+        validate_stage = db.scalar(
+            select(StageRun).where(
+                StageRun.run_id == run.id,
+                StageRun.stage_key == "validate",
+            )
+        )
+        if validate_stage is not None:
+            summary = (
+                dict(validate_stage.summary or {})
+                if isinstance(validate_stage.summary, dict)
+                else {}
+            )
+            stage_warnings = summary.get("warnings")
+            if isinstance(stage_warnings, list):
+                stage_remaining = [
+                    warning
+                    for warning in stage_warnings
+                    if warning != MULTI_SHEET_INFORMATIONAL_WARNING
+                ]
+                if len(stage_remaining) != len(stage_warnings):
+                    summary["warnings"] = stage_remaining
+                    validate_stage.summary = summary
+                if (
+                    validate_stage.status == "warning"
+                    and not stage_remaining
+                ):
+                    validate_stage.status = "success"
+                    validate_stage.warning_count = 0
+                    validate_stage.logs = [
+                        "文件格式与内容校验通过。"
+                    ]
+                    validate_stage.error_message = ""
+                else:
+                    current_logs = list(validate_stage.logs or [])
+                    filtered_logs = [
+                        log
+                        for log in current_logs
+                        if log != MULTI_SHEET_INFORMATIONAL_WARNING
+                    ]
+                    if filtered_logs != current_logs:
+                        validate_stage.logs = filtered_logs
+        changed += 1
+    if changed:
+        db.commit()
+    return changed
+
+
 class IngestionValidationError(RuntimeError):
     def __init__(self, status_code: int, message: str) -> None:
         super().__init__(message)
@@ -418,15 +524,35 @@ def required_dataset_type(file_type: str) -> str:
     return DATASET_TYPE_BY_FILE_TYPE.get(file_type, "mixed")
 
 
-def dataset_type_is_compatible(dataset: Dataset, file_type: str) -> bool:
+def dataset_type_is_compatible(
+    dataset: Dataset,
+    file_type: str,
+    template_code: str = "",
+) -> bool:
     if dataset.data_type in {"", "mixed"}:
         return True
+    if dataset.data_type == "ocr":
+        return file_type in {"image", "pdf"} and template_code in {
+            "",
+            "ocr_standard",
+        }
     return dataset.data_type == required_dataset_type(file_type)
 
 
-def validate_dataset_file_type(dataset: Dataset, file_type: str) -> None:
-    if dataset_type_is_compatible(dataset, file_type):
+def validate_dataset_file_type(
+    dataset: Dataset,
+    file_type: str,
+    template_code: str = "",
+) -> None:
+    if dataset_type_is_compatible(dataset, file_type, template_code):
         return
+    if dataset.data_type == "ocr":
+        raise IngestionValidationError(
+            400,
+            f"目标数据集“{dataset.name}”的类型为"
+            "OCR 识别数据，只能使用 OCR 识别入库管线处理图片或扫描 PDF；"
+            "请改用混合数据集或选择 OCR 识别入库管线。",
+        )
     required = required_dataset_type(file_type)
     raise IngestionValidationError(
         400,
@@ -472,7 +598,11 @@ def create_ingestion_run(
                 f"文件无法识别：{type(error).__name__}: {error}",
             ) from error
 
-    validate_dataset_file_type(dataset, str(inspection["file_type"]))
+    validate_dataset_file_type(
+        dataset,
+        str(inspection["file_type"]),
+        template_code,
+    )
     template = load_pipeline_template(template_code, enabled_only=True)
     if template is None:
         raise IngestionValidationError(404, "入库管线不存在或已停用")
@@ -502,8 +632,15 @@ def create_ingestion_run(
     if template_code == "report_graph_standard":
         target_table = None
     elif table_id:
-        target_table = db.get(DatasetTable, table_id)
-        if target_table is None or target_table.dataset_id != dataset_id:
+        from .dataset_table_service import resolve_dataset_table
+
+        target_table, _tables, _error = resolve_dataset_table(
+            db,
+            dataset_id=dataset_id,
+            table_id=table_id,
+            create_default=False,
+        )
+        if target_table is None:
             raise IngestionValidationError(
                 400,
                 "目标表不存在或不属于当前数据集",

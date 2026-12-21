@@ -8,12 +8,12 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 from sqlalchemy import select
 
-from app.auto_scan import AutoScanScheduler
+from app.auto_scan import AutoScanScheduler, mark_source_mounts_stale
 from app.database import SessionLocal, init_database
 from app.dataset_service import create_dataset_record
 from app.models import (
@@ -313,6 +313,7 @@ class ScanReliabilityTest(unittest.TestCase):
         ):
             scheduler._scan_local(self.db, job, source, "default", scan_run=fourth)
         mark_mounts_stale.assert_called_once()
+        self.assertIsNot(mark_mounts_stale.call_args.args[0], self.db)
         self.db.expire_all()
         self.assertEqual(
             count_dedicated_records(
@@ -321,6 +322,129 @@ class ScanReliabilityTest(unittest.TestCase):
             ),
             0,
         )
+
+    def test_rename_in_same_timestamp_keeps_table_metadata_and_state(self) -> None:
+        original = self.root / "original.csv"
+        original.write_text("id,value\n1,same\n", encoding="utf-8")
+        dataset = self._dataset("rename-same-second")
+        source, job = self._local_job(dataset)
+        scheduler = AutoScanScheduler()
+
+        first = scheduler._begin_scan_run(self.db, job, str(self.root))
+        assert first is not None
+        with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(self.root)]):
+            scheduler._scan_local(self.db, job, source, "default", scan_run=first)
+        scheduler._finish_scan_run(self.db, first)
+        first_run = self.db.scalar(
+            select(IngestionRun).where(
+                IngestionRun.source_id == source.id,
+                IngestionRun.source_object == str(original.resolve()),
+            )
+        )
+        assert first_run is not None
+
+        renamed = self.root / "renamed.csv"
+        original.rename(renamed)
+        second = scheduler._begin_scan_run(self.db, job, str(self.root))
+        assert second is not None
+        second.started_at = first_run.created_at
+        self.db.commit()
+        with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(self.root)]):
+            scheduler._scan_local(self.db, job, source, "default", scan_run=second)
+        scheduler._finish_scan_run(self.db, second)
+
+        rename_event = self.db.scalar(
+            select(AutoScanEvent).where(
+                AutoScanEvent.scan_run_id == second.id,
+                AutoScanEvent.item_name == "renamed.csv",
+            )
+        )
+        assert rename_event is not None
+        self.assertEqual(rename_event.change_type, "renamed")
+        self.assertEqual(rename_event.status, "skipped")
+        self.assertEqual(rename_event.table_id, first_run.table_id)
+        self.assertEqual(
+            rename_event.table_name,
+            first_run.table.display_name if first_run.table else "",
+        )
+
+        self.db.expire_all()
+        refreshed = self.db.get(AutoScanJob, job.id)
+        assert refreshed is not None
+        source_tables = (refreshed.scan_state or {}).get("source_tables") or {}
+        self.assertIn(str(renamed.resolve()), source_tables)
+        self.assertNotIn(str(original.resolve()), source_tables)
+
+        third = scheduler._begin_scan_run(self.db, refreshed, str(self.root))
+        assert third is not None
+        with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(self.root)]):
+            scheduler._scan_local(
+                self.db,
+                refreshed,
+                source,
+                "default",
+                scan_run=third,
+            )
+        deleted = self.db.scalars(
+            select(AutoScanEvent).where(
+                AutoScanEvent.scan_run_id == third.id,
+                AutoScanEvent.change_type == "deleted",
+            )
+        ).all()
+        self.assertEqual(deleted, [])
+
+    def test_mount_cleanup_uses_control_session_and_is_best_effort(self) -> None:
+        control_session = MagicMock()
+        with (
+            patch(
+                "app.auto_scan.SessionLocal",
+                return_value=control_session,
+            ),
+            patch(
+                "app.auto_scan.mark_source_object_mounts_stale",
+                return_value=2,
+            ) as update_mounts,
+        ):
+            changed = mark_source_mounts_stale(
+                source_space_id="space-1",
+                dataset_id="dataset-1",
+                source_object="/data/file.csv",
+                actor="auto-scan",
+                table_id="table-1",
+            )
+        self.assertEqual(changed, 2)
+        update_mounts.assert_called_once_with(
+            control_session,
+            source_space_id="space-1",
+            dataset_id="dataset-1",
+            source_object="/data/file.csv",
+            actor="auto-scan",
+            table_id="table-1",
+        )
+        control_session.commit.assert_called_once()
+        control_session.close.assert_called_once()
+
+        failing_session = MagicMock()
+        with (
+            patch(
+                "app.auto_scan.SessionLocal",
+                return_value=failing_session,
+            ),
+            patch(
+                "app.auto_scan.mark_source_object_mounts_stale",
+                side_effect=RuntimeError("mount registry unavailable"),
+            ),
+            self.assertLogs("app.auto_scan", level="WARNING"),
+        ):
+            changed = mark_source_mounts_stale(
+                source_space_id="space-1",
+                dataset_id="dataset-1",
+                source_object="/data/file.csv",
+                actor="auto-scan",
+            )
+        self.assertEqual(changed, 0)
+        failing_session.rollback.assert_called_once()
+        failing_session.close.assert_called_once()
 
     def test_database_multi_table_maps_each_table_independently(self) -> None:
         source_path = self.root / "source.db"
