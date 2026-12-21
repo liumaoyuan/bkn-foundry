@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, selectinload
 from .auto_scan import auto_scan_scheduler, next_scan_at
 from .config import AUTO_SCAN_ENABLED
 from .database import current_space_id, get_db, session_for_space
+from .dataset_table_service import tables_for_dataset
 from .models import (
     AutoScanEvent,
     AutoScanJob,
@@ -16,7 +17,6 @@ from .models import (
     DataSource,
     DataSourceRoute,
     Dataset,
-    DatasetTable,
     utc_now,
 )
 from .schemas import (
@@ -277,8 +277,19 @@ def create_job(
         if db.get(Dataset, payload.dataset_id) is None:
             raise HTTPException(status_code=404, detail="目标数据集不存在")
         if payload.target_table_id:
-            table = db.get(DatasetTable, payload.target_table_id)
-            if table is None or table.dataset_id != payload.dataset_id:
+            table = next(
+                (
+                    item
+                    for item in tables_for_dataset(
+                        db,
+                        payload.dataset_id,
+                        create_default=False,
+                    )
+                    if item.id == payload.target_table_id
+                ),
+                None,
+            )
+            if table is None:
                 raise HTTPException(
                     status_code=400,
                     detail="固定目标表不存在或不属于目标数据集",
@@ -357,8 +368,19 @@ def update_job(
         if db.get(Dataset, job.dataset_id) is None:
             raise HTTPException(status_code=404, detail="目标数据集不存在")
         if job.target_table_id:
-            table = db.get(DatasetTable, job.target_table_id)
-            if table is None or table.dataset_id != job.dataset_id:
+            table = next(
+                (
+                    item
+                    for item in tables_for_dataset(
+                        db,
+                        job.dataset_id,
+                        create_default=False,
+                    )
+                    if item.id == job.target_table_id
+                ),
+                None,
+            )
+            if table is None:
                 raise HTTPException(
                     status_code=400,
                     detail="固定目标表不存在或不属于目标数据集",

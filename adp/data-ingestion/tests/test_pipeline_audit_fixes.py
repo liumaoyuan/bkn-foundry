@@ -94,6 +94,51 @@ class PipelineAuditFixTest(unittest.TestCase):
                     db.commit()
             db.close()
 
+    def test_ocr_dataset_only_accepts_ocr_images_and_scanned_pdfs(self) -> None:
+        db = SessionLocal()
+        dataset = None
+        try:
+            dataset = create_dataset_record(
+                db,
+                name=f"Type test OCR {uuid4().hex[:8]}",
+                description="",
+                data_type="ocr",
+            )
+            validate_dataset_file_type(
+                dataset,
+                "image",
+                "ocr_standard",
+            )
+            validate_dataset_file_type(
+                dataset,
+                "pdf",
+                "ocr_standard",
+            )
+            with self.assertRaises(IngestionValidationError):
+                validate_dataset_file_type(
+                    dataset,
+                    "csv",
+                    "ocr_standard",
+                )
+            with self.assertRaises(IngestionValidationError):
+                validate_dataset_file_type(
+                    dataset,
+                    "image",
+                    "media_standard",
+                )
+        finally:
+            if dataset is not None:
+                refreshed = db.get(Dataset, dataset.id)
+                if refreshed is not None:
+                    db.rollback()
+                    drop_dedicated_table(
+                        db.get_bind(),
+                        refreshed.physical_table,
+                    )
+                    db.delete(refreshed)
+                    db.commit()
+            db.close()
+
     def test_create_run_api_rejects_incompatible_dataset_before_dedupe(self) -> None:
         db = SessionLocal()
         dataset = None

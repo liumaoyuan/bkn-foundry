@@ -24,7 +24,7 @@ from app.data_asset_batch_service import (
     prepare_resume_no_agent_task,
 )
 from app.database import get_db
-from app.models import Base, Dataset, IngestionRun
+from app.models import Base, Dataset, DatasetTable, IngestionRun
 from app.report_graph import models as _report_graph_models  # noqa: F401
 from app.report_graph.adapter_rules import adapter_rule_example, compile_adapter_rule
 from app.report_graph.models import (
@@ -187,6 +187,64 @@ class DataAssetApiTest(unittest.TestCase):
             by_type["dataset"]["id"],
             by_type["dataset"]["asset_key"].split(":", 1)[1],
         )
+
+    def test_hides_legacy_alias_dataset_from_assets(self) -> None:
+        parent = Dataset(
+            name="Excel 父数据集",
+            slug="excel-parent-assets",
+            description="多 Sheet 入库",
+            data_type="tabular",
+            target_table="excel_parent_assets",
+            physical_table="excel_parent_records",
+            record_count=19,
+        )
+        self.db.add(parent)
+        self.db.flush()
+        child = Dataset(
+            name="Excel 父数据集 / Orders",
+            slug="excel-child-assets",
+            description="旧 Sheet 派生数据集",
+            data_type="tabular",
+            target_table="orders",
+            source_metadata={
+                "kind": "excel_sheet",
+                "base_dataset_id": parent.id,
+                "sheet_name": "Orders",
+            },
+        )
+        self.db.add(child)
+        self.db.flush()
+        self.db.add(
+            DatasetTable(
+                dataset_id=parent.id,
+                display_name="Orders",
+                slug="orders",
+                is_default=False,
+                physical_table="excel_child_orders_records",
+                legacy_dataset_id=child.id,
+                record_count=7,
+            )
+        )
+        self.db.commit()
+
+        with patch(
+            "app.data_asset_api.resolve_data_space",
+            return_value=SimpleNamespace(
+                id=SPACE_ID,
+                name="资产测试空间",
+                database_label="sqlite:///test.db",
+            ),
+        ):
+            response = self.client().get(
+                "/api/data-assets",
+                params={"asset_type": "dataset"},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        assets = {item["id"]: item for item in response.json()["items"]}
+        self.assertIn(parent.id, assets)
+        self.assertNotIn(child.id, assets)
+        self.assertEqual(assets[parent.id]["metrics"]["records"], 19)
 
     def test_exposes_unified_ingestion_and_report_extraction_tasks(self) -> None:
         response = self.client().get("/api/data-assets/tasks")

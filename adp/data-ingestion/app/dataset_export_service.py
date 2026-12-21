@@ -23,6 +23,7 @@ from .dataset_table_service import (
     shared_record_conditions,
     stable_record_id_for_table,
     table_uses_physical_storage,
+    tables_for_dataset,
 )
 from .models import (
     Dataset,
@@ -602,15 +603,17 @@ def run_dataset_export_task(export_id: str, space_id: str) -> None:
             dataset = db.get(Dataset, task.dataset_id)
             if dataset is None:
                 raise LookupError("数据集不存在")
-            tables = list(
-                db.scalars(
-                    select(DatasetTable)
-                    .where(DatasetTable.dataset_id == dataset.id)
-                    .order_by(
-                        DatasetTable.is_default.desc(),
-                        DatasetTable.created_at.asc(),
-                    )
-                ).all()
+            tables = sorted(
+                tables_for_dataset(
+                    db,
+                    dataset.id,
+                    create_default=False,
+                ),
+                key=lambda table: (
+                    not table.is_default,
+                    table.created_at,
+                    table.id,
+                ),
             )
             if task.table_ids:
                 allowed = set(task.table_ids)

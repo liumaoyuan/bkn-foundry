@@ -9,6 +9,7 @@ from sqlalchemy import case, func, literal, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from .config import INGESTION_PIPELINE_WORKERS, REPORT_EXTRACTION_TASK_WORKERS
+from .dataset_service import hidden_catalog_dataset_ids
 from .models import Dataset, DatasetPublication, IngestionRun
 from .report_graph.models import (
     Assertion,
@@ -144,7 +145,10 @@ def list_data_assets(
     like = f"%{keyword}%"
     selects = []
     if not asset_type or asset_type == "dataset":
-        filters = []
+        hidden_dataset_ids = hidden_catalog_dataset_ids(db)
+        filters = [
+            Dataset.id.notin_(hidden_dataset_ids),
+        ] if hidden_dataset_ids else []
         if keyword:
             filters.append(
                 or_(

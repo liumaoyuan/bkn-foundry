@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import unittest
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 from pathlib import Path
@@ -15,6 +17,7 @@ from sqlalchemy import text
 from app.database import SessionLocal, init_database
 from app.main import app
 from app.models import DataAsset, Dataset, IngestionRun
+from app.schemas import RunListItem, RunOut
 
 
 class RunResponseCompatibilityTest(unittest.TestCase):
@@ -87,6 +90,59 @@ class RunResponseCompatibilityTest(unittest.TestCase):
             db.delete(dataset)
             db.commit()
             db.close()
+
+    def test_legacy_null_run_fields_serialize_in_overview_and_detail(self) -> None:
+        now = datetime.now(UTC)
+        legacy = SimpleNamespace(
+            id="legacy-run",
+            dataset_id="legacy-dataset",
+            table_id=None,
+            batch_id=None,
+            source_id=None,
+            template_code="tabular_standard",
+            status="success",
+            original_name="legacy.csv",
+            file_type="csv",
+            media_type="text/csv",
+            source_object="legacy.csv",
+            source_context=None,
+            file_size=10,
+            fingerprint="f" * 64,
+            pipeline_signature=None,
+            resource_key=None,
+            member_key=None,
+            version_number=0,
+            is_current=False,
+            activated_at=None,
+            fetched_count=0,
+            inserted_count=0,
+            updated_count=0,
+            duplicate_count=0,
+            error_count=0,
+            extraction_status=None,
+            quality_metadata=None,
+            incremental_cursor_before=None,
+            incremental_cursor_after=None,
+            raw_snapshot_path=None,
+            raw_snapshot_sha256=None,
+            raw_row_count=0,
+            raw_snapshot_status=None,
+            restored_from_run_id=None,
+            restore_mode=None,
+            cancel_requested=False,
+            error_message=None,
+            started_at=None,
+            finished_at=None,
+            created_at=now,
+            stages=[],
+            assets=[],
+        )
+        list_item = RunListItem.model_validate(legacy)
+        detail = RunOut.model_validate(legacy)
+        self.assertEqual(list_item.raw_snapshot_path, "")
+        self.assertEqual(list_item.error_message, "")
+        self.assertEqual(detail.raw_snapshot_path, "")
+        self.assertEqual(detail.error_message, "")
 
     def test_reliability_migration_contract_contains_required_fields(self) -> None:
         sql = (

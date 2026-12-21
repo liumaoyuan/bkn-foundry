@@ -22,10 +22,14 @@ from app.dataset_table_service import (
     match_or_create_dataset_table,
     table_schema_signature,
 )
-from app.file_inspector import inspect_file
+from app.file_inspector import (
+    MULTI_SHEET_INFORMATIONAL_WARNING,
+    inspect_file,
+)
 from app.ingestion_service import (
     create_ingestion_run,
     find_duplicate_ingestion_run,
+    repair_excel_sheet_informational_warnings,
 )
 from app.main import download_cleaning_rejected
 from app.models import (
@@ -34,6 +38,7 @@ from app.models import (
     DatasetTable,
     IngestionBatch,
     IngestionRun,
+    StageRun,
 )
 from app.pipeline import run_pipeline
 from app.record_storage import (
@@ -183,6 +188,13 @@ class TableIngestionV2Test(unittest.TestCase):
         items_run = db.get(IngestionRun, plans[1].run.id)
         self.assertEqual(orders_run.version_number, 1)
         self.assertEqual(items_run.version_number, 1)
+        for sheet_run in (orders_run, items_run):
+            self.assertEqual(sheet_run.status, "success")
+            self.assertEqual(sheet_run.extraction_status, "success")
+            self.assertEqual(
+                list((sheet_run.quality_metadata or {}).get("warnings") or []),
+                [],
+            )
 
         repeated = prepare_excel_sheet_runs(
             db,
@@ -223,6 +235,96 @@ class TableIngestionV2Test(unittest.TestCase):
                 .where(IngestionRun.id == items.current_run_id)
             ),
             1,
+        )
+        db.close()
+
+    def test_repair_removes_workbook_notice_from_sheet_tasks(self) -> None:
+        db, dataset = self._dataset(name="Excel sheet warning repair")
+        content = _workbook_bytes(
+            {
+                "Orders": [["id", "value"], [1, "a"]],
+                "Items": [["id", "value"], [2, "b"]],
+            }
+        )
+        clean_run = create_ingestion_run(
+            db,
+            filename="repair.xlsx",
+            content=content,
+            dataset_id=dataset.id,
+            template_code="tabular_standard",
+            source_context={
+                "sheet_mode": "table",
+                "sheet_name": "Orders",
+                "sheet_names": ["Orders"],
+            },
+        )
+        clean_run.status = "success"
+        clean_run.extraction_status = "warning"
+        clean_run.quality_metadata = {
+            "extraction_status": "warning",
+            "warnings": [MULTI_SHEET_INFORMATIONAL_WARNING],
+            "cleaning": {"rejected_count": 0},
+        }
+        clean_validate = db.scalar(
+            select(StageRun).where(
+                StageRun.run_id == clean_run.id,
+                StageRun.stage_key == "validate",
+            )
+        )
+        clean_validate.status = "warning"
+        clean_validate.summary = {
+            "warnings": [MULTI_SHEET_INFORMATIONAL_WARNING],
+        }
+        clean_validate.logs = [MULTI_SHEET_INFORMATIONAL_WARNING]
+
+        real_warning_run = create_ingestion_run(
+            db,
+            filename="repair.xlsx",
+            content=content,
+            dataset_id=dataset.id,
+            template_code="tabular_standard",
+            source_context={
+                "sheet_mode": "table",
+                "sheet_name": "Items",
+                "sheet_names": ["Items"],
+            },
+        )
+        real_warning_run.status = "success"
+        real_warning_run.extraction_status = "warning"
+        real_warning_run.quality_metadata = {
+            "extraction_status": "warning",
+            "warnings": [
+                MULTI_SHEET_INFORMATIONAL_WARNING,
+                "工作表为空或未检测到表头。",
+            ],
+            "cleaning": {"rejected_count": 0},
+        }
+        db.commit()
+
+        repaired = repair_excel_sheet_informational_warnings(db)
+        db.expire_all()
+
+        self.assertGreaterEqual(repaired, 2)
+        clean_result = db.get(IngestionRun, clean_run.id)
+        self.assertEqual(clean_result.extraction_status, "success")
+        self.assertEqual(
+            (clean_result.quality_metadata or {}).get("warnings"),
+            [],
+        )
+        clean_stage = db.scalar(
+            select(StageRun).where(
+                StageRun.run_id == clean_run.id,
+                StageRun.stage_key == "validate",
+            )
+        )
+        self.assertEqual(clean_stage.status, "success")
+        self.assertEqual(clean_stage.logs, ["文件格式与内容校验通过。"])
+
+        real_result = db.get(IngestionRun, real_warning_run.id)
+        self.assertEqual(real_result.extraction_status, "warning")
+        self.assertEqual(
+            (real_result.quality_metadata or {}).get("warnings"),
+            ["工作表为空或未检测到表头。"],
         )
         db.close()
 
@@ -369,6 +471,46 @@ class TableIngestionV2Test(unittest.TestCase):
                 )
             ),
             2,
+        )
+        db.close()
+
+    def test_restore_to_smaller_snapshot_updates_table_record_count(self) -> None:
+        db, dataset = self._dataset(
+            name="Restore smaller snapshot",
+            upsert_keys=["id"],
+        )
+        table, run_one = self._ingest(
+            db,
+            dataset,
+            filename="snapshot.csv",
+            content=b"id,value\n1,one\n",
+        )
+        table, run_two = self._ingest(
+            db,
+            dataset,
+            filename="snapshot.csv",
+            content=b"id,value\n1,one\n2,two\n",
+        )
+        self.assertEqual(table.record_count, 2)
+        restored = restore_table_version(
+            db,
+            table=table,
+            target_run=run_one,
+            expected_current_run_id=run_two.id,
+            reason="恢复到一条记录的版本",
+            confirm=True,
+            actor="tester",
+        )
+        self.assertEqual(restored["new_version_number"], 3)
+        db.expire_all()
+        current_table = db.get(DatasetTable, table.id)
+        self.assertEqual(current_table.record_count, 1)
+        self.assertEqual(
+            count_dedicated_records(
+                db.get_bind(),
+                current_table.physical_table,
+            ),
+            1,
         )
         db.close()
 
@@ -708,6 +850,164 @@ class TableIngestionV2Test(unittest.TestCase):
             ),
             None,
         )
+        db.close()
+
+    def test_cleaning_uses_semantic_reference_without_fk_on_natural_key(
+        self,
+    ) -> None:
+        db, dataset = self._dataset(name="Semantic cleaning reference")
+        self._ingest(
+            db,
+            dataset,
+            filename="customers.csv",
+            content=b"customer_id,customer_name\nC1,Alice\n",
+        )
+        orders, order_run = self._ingest(
+            db,
+            dataset,
+            filename="orders.csv",
+            content=(
+                b"order_id,order_no,customer_id,order_amount,status,created_at\n"
+                b"O1,SO1,C1,10.00,\xe5\xb7\xb2\xe6\x94\xaf\xe4\xbb\x98,"
+                b"2026-12-01 10:00:00\n"
+                b"O2,SO2,C1,20.00,\xe5\xb7\xb2\xe7\xad\xbe\xe6\x94\xb6,"
+                b"2026-12-01 11:00:00\n"
+            ),
+        )
+        self.assertEqual(order_run.status, "success")
+        summary_lines = [
+            "order_no,customer_id,customer_name,order_amount,status,created_at"
+        ]
+        for index in range(10):
+            summary_lines.append(
+                f"SO{index + 10},C1,Alice,{index + 30}.00,"
+                "已支付,2026-12-02 10:00:00"
+            )
+        summary_lines.extend(
+            [
+                "SO20,C404,Unknown,10.00,已支付,2026-12-02 10:00:00",
+                "SO21,C1,Alice,10.00,派送中,2026-12-02 10:00:00",
+                "SO22,C1,Alice,不是数字,已支付,2026-12-02 10:00:00",
+                "SO23,C1,Alice,10.00,已支付,2026-13-40 08:00:00",
+                "SO10,C1,Alice,999.00,已支付,2026-12-02 10:00:00",
+            ]
+        )
+        summary, summary_run = self._ingest(
+            db,
+            dataset,
+            filename="order_summary.csv",
+            content=("\n".join(summary_lines) + "\n").encode("utf-8"),
+        )
+
+        self.assertNotEqual(summary.id, orders.id)
+        self.assertEqual(summary_run.status, "success")
+        cleaning = summary_run.quality_metadata["cleaning"]
+        self.assertEqual(cleaning["rejected_count"], 5)
+        self.assertEqual(summary_run.inserted_count, 10)
+        profile = cleaning["reference_profile"]
+        self.assertEqual(profile["foreign_key_fields"], ["customer_id"])
+        self.assertIn(orders.id, profile["semantic_reference_table_ids"])
+        codes = {
+            error["code"]
+            for rejected in cleaning["rejected_preview"]
+            for error in rejected["errors"]
+        }
+        self.assertTrue(
+            {
+                "foreign_key_violation",
+                "enum_value_invalid",
+                "type_conversion_failed",
+                "unique_key_conflict",
+            }.issubset(codes)
+        )
+        db.close()
+
+    def test_exception_table_does_not_inherit_order_status_enum(self) -> None:
+        db, dataset = self._dataset(name="Exception enum domain")
+        self._ingest(
+            db,
+            dataset,
+            filename="customers.csv",
+            content=b"customer_id,customer_name\nC1,Alice\n",
+        )
+        self._ingest(
+            db,
+            dataset,
+            filename="orders.csv",
+            content=(
+                b"order_id,order_no,customer_id,order_amount,status,created_at\n"
+                b"O1,SO1,C1,10.00,\xe5\xb7\xb2\xe6\x94\xaf\xe4\xbb\x98,"
+                b"2026-12-01 10:00:00\n"
+                b"O2,SO2,C1,20.00,\xe5\xb7\xb2\xe6\x94\xaf\xe4\xbb\x98,"
+                b"2026-12-01 11:00:00\n"
+            ),
+        )
+        _, exception_run = self._ingest(
+            db,
+            dataset,
+            filename="exceptions.csv",
+            content=(
+                b"exception_id,order_no,exception_type,status,owner,"
+                b"created_at,resolved_at\n"
+                b"EX1,SO1,\xe7\x89\xa9\xe6\xb5\x81,\xe6\x89\xa7\xe8\xa1\x8c"
+                b"\xe4\xb8\xad,Wang,2026-12-01 12:00:00,\n"
+                b"EX2,SO2,\xe5\x9c\xb0\xe5\x9d\x80,\xe6\x96\xb0\xe5\xbb\xba,"
+                b"Li,2026-12-01 12:10:00,\n"
+            ),
+        )
+
+        self.assertEqual(exception_run.status, "success")
+        cleaning = exception_run.quality_metadata["cleaning"]
+        self.assertEqual(cleaning["rejected_count"], 0)
+        self.assertEqual(exception_run.inserted_count, 2)
+        self.assertEqual(
+            cleaning["reference_profile"]["semantic_reference_table_ids"],
+            [],
+        )
+        db.close()
+
+    def test_excel_sheet_reuses_table_without_scoped_duplicates(self) -> None:
+        db, dataset = self._dataset(name="Excel cross-file dedupe")
+        existing, existing_run = self._ingest(
+            db,
+            dataset,
+            filename="customer.csv",
+            content=(
+                b"customer_id,customer_name,level,status\n"
+                b"C1,Alice,normal,active\n"
+            ),
+        )
+        content = _workbook_bytes(
+            {
+                "客户档案": [
+                    ["customer_id", "customer_name", "level", "status"],
+                    ["C1", "Alice", "normal", "active"],
+                    ["C1", "Alice", "normal", "active"],
+                    ["C2", "Bob", "vip", "active"],
+                ]
+            }
+        )
+        plans = prepare_excel_sheet_runs(
+            db,
+            base_dataset=dataset,
+            filename="customers.xlsx",
+            content=content,
+            template_code="tabular_standard",
+            source_id=None,
+            space_id="default",
+        )
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0].table.id, existing.id)
+        run_pipeline(plans[0].run.id, "default")
+        db.expire_all()
+
+        refreshed = db.get(DatasetTable, existing.id)
+        sheet_run = db.get(IngestionRun, plans[0].run.id)
+        self.assertEqual(existing_run.status, "success")
+        self.assertEqual(sheet_run.status, "success")
+        self.assertEqual(sheet_run.inserted_count, 1)
+        self.assertEqual(sheet_run.duplicate_count, 2)
+        self.assertEqual(refreshed.record_count, 2)
         db.close()
 
 

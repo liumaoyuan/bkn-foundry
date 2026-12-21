@@ -117,6 +117,25 @@ def targetable_dataset_ids(db: Session) -> set[str]:
     return dataset_ids - invalid_ids
 
 
+def legacy_alias_dataset_ids(db: Session) -> set[str]:
+    """Return legacy dataset IDs that are represented as compatibility tables."""
+    return {
+        str(dataset_id)
+        for dataset_id in db.scalars(
+            select(DatasetTable.legacy_dataset_id).where(
+                DatasetTable.legacy_dataset_id.is_not(None)
+            )
+        ).all()
+        if dataset_id
+    }
+
+
+def hidden_catalog_dataset_ids(db: Session) -> set[str]:
+    """Datasets that should be folded into a parent or hidden as orphans."""
+    all_ids = set(db.scalars(select(Dataset.id)).all())
+    return (all_ids - targetable_dataset_ids(db)) | legacy_alias_dataset_ids(db)
+
+
 def dataset_is_targetable(dataset: Dataset, allowed_ids: set[str]) -> bool:
     return dataset.id in allowed_ids
 
@@ -602,11 +621,6 @@ def prepare_excel_sheet_runs(
     try:
         for sheet in sheets:
             sheet_name = str(sheet.get("name") or "")
-            sheet_source_object = (
-                f"{source_object} / {sheet_name}"
-                if source_object
-                else f"{filename} / {sheet_name}"
-            )
             metadata = (
                 sheet.get("metadata")
                 if isinstance(sheet.get("metadata"), dict)
@@ -623,7 +637,24 @@ def prepare_excel_sheet_runs(
                 "columns": list(sheet.get("columns") or []),
                 "rows": list(sheet.get("rows") or []),
                 "metadata": metadata,
+                "warnings": list(sheet.get("warnings") or []),
                 "sheet_name": sheet_name,
+                "header_mode": sheet.get("header_mode"),
+                "header_row": sheet.get("header_row"),
+                "data_start_row": sheet.get("data_start_row"),
+                "sheet_title": sheet.get("sheet_title") or "",
+                "preamble_text": list(sheet.get("preamble_text") or []),
+                "header_candidates": list(
+                    sheet.get("header_candidates") or []
+                ),
+                "recommended_header_row": sheet.get(
+                    "recommended_header_row"
+                ),
+                "header_confidence": sheet.get("header_confidence"),
+                "requires_header_confirmation": bool(
+                    sheet.get("requires_header_confirmation")
+                ),
+                "parse_plan": sheet.get("parse_plan"),
             }
             dataset = base_dataset
             table, table_action, table_reason = match_or_create_dataset_table(
@@ -696,7 +727,6 @@ def prepare_excel_sheet_runs(
                 "workbook_name": filename,
                 "base_dataset_id": base_dataset.id,
                 "workbook_sheet_count": workbook_sheet_count,
-                "dedupe_scope": sheet_source_object,
                 "header_mode": parse_plan.header_mode,
                 "header_row": parse_plan.header_row,
                 "data_start_row": parse_plan.data_start_row,
@@ -723,7 +753,7 @@ def prepare_excel_sheet_runs(
                     f"{member_key}/{sheet_name}" if member_key else ""
                 ),
                 source_context=context,
-                inspection_override=inspection,
+                inspection_override=sheet_inspection,
                 source_path_override=shared_source_path,
                 dedupe_fingerprint=dedupe_fingerprint,
             )

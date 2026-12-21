@@ -28,7 +28,7 @@ from app.dataset_table_service import (
     table_schema_signature,
 )
 from app.dataset_service import create_dataset_record
-from app.main import dataset_schema, delete_dataset
+from app.main import dataset_schema, datasets as list_datasets, delete_dataset, overview
 from app.models import (
     Dataset,
     DatasetRecord,
@@ -214,6 +214,7 @@ class DatasetTableModelMigrationTest(unittest.TestCase):
     def test_legacy_excel_child_maps_to_parent_table_and_old_id(self) -> None:
         suffix = str(time_ns())
         db = SessionLocal()
+        before_overview_records = overview(db)["records"]
         parent_id = f"parent-{suffix[-20:]}"
         child_id = f"child-{suffix[-20:]}"
         child_physical = f"di_excel_legacy_{suffix[-12:]}"
@@ -265,6 +266,24 @@ class DatasetTableModelMigrationTest(unittest.TestCase):
                 )
             )
             db.commit()
+            insert_dedicated_records(
+                db.get_bind(),
+                child_physical,
+                [
+                    {
+                        "id": f"legacy-{suffix[-12:]}",
+                        "table_id": "",
+                        "run_id": run.id,
+                        "fingerprint": f"legacy-fp-{suffix}",
+                        "record_key": "",
+                        "data_type": "row",
+                        "asset_path": "",
+                        "row_index": 0,
+                        "payload": {"id": 1},
+                        "created_at": datetime.now(UTC),
+                    }
+                ],
+            )
 
             backfill_dataset_tables(db)
             db.expire_all()
@@ -276,6 +295,16 @@ class DatasetTableModelMigrationTest(unittest.TestCase):
             self.assertIsNotNone(alias)
             self.assertEqual(alias.dataset_id, parent_id)
             self.assertEqual(alias.physical_table, child_physical)
+            self.assertEqual(alias.record_count, 1)
+            self.assertEqual(db.get(Dataset, parent_id).record_count, 1)
+            self.assertEqual(db.get(Dataset, child_id).record_count, 1)
+            self.assertEqual(overview(db)["records"], before_overview_records + 1)
+            visible = list_datasets(
+                q=str(suffix),
+                targetable=False,
+                db=db,
+            )
+            self.assertEqual([item.id for item in visible], [parent_id])
             resolved, _, error = resolve_dataset_table(
                 db,
                 dataset_id=child_id,

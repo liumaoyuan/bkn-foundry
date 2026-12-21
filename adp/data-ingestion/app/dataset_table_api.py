@@ -18,6 +18,7 @@ from .dataset_table_service import (
     create_dataset_table_record,
     delete_dataset_table,
     normalize_table_display_name,
+    recalculate_dataset_record_count,
     resolve_dataset_table,
     shared_record_conditions,
     stable_record_id_for_table,
@@ -683,12 +684,10 @@ def remove_dataset_table(
     deleted_table_id = table.id
     paths = delete_dataset_table(db, table)
     if dataset_row is not None:
-        dataset_row.record_count = int(
-            db.scalar(
-                select(func.coalesce(func.sum(DatasetTable.record_count), 0))
-                .where(DatasetTable.dataset_id == dataset_row.id)
-            )
-            or 0
+        recalculate_dataset_record_count(
+            db,
+            dataset_row,
+            create_default=False,
         )
     write_audit_log(
         db,

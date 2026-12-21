@@ -47,12 +47,12 @@ from .models import (
     AgentSession,
     DataSource,
     Dataset,
-    DatasetTable,
     IngestionRun,
     new_id,
     utc_now,
 )
 from .pipeline import run_pipeline
+from .publication_context import PublicationContext
 from .record_storage import lock_dataset_for_write
 
 
@@ -107,7 +107,11 @@ def _normalize_dataset_create_spec(
     requested_type = str(spec.get("data_type") or "").strip().lower()
     requested_type = requested_type or data_type_for_group(data_type_group)
     requested_group = data_type_group_for_dataset(requested_type)
-    if requested_group not in {"mixed_group", data_type_group}:
+    ocr_dataset = requested_type == "ocr" and data_type_group in {
+        "document_group",
+        "media_group",
+    }
+    if requested_group not in {"mixed_group", data_type_group} and not ocr_dataset:
         raise ValueError(
             f"{data_type_group} 不能创建类型为 {requested_type} 的数据集"
         )
@@ -155,6 +159,8 @@ def _dataset_accepts_group(
     data_type: str,
     allow_mixed_data_types: bool,
 ) -> bool:
+    if data_type == "ocr":
+        return data_type_group in {"document_group", "media_group"}
     dataset_group = data_type_group_for_dataset(data_type)
     if dataset_group in {"mixed_group", data_type_group}:
         return (
@@ -339,8 +345,19 @@ def _resolve_target(
             resolved_table_id = ""
             resolved_table_name = ""
             if target_table_id:
-                table = db.get(DatasetTable, target_table_id)
-                if table is None or table.dataset_id != dataset.id:
+                table = next(
+                    (
+                        item
+                        for item in tables_for_dataset(
+                            db,
+                            dataset.id,
+                            create_default=False,
+                        )
+                        if item.id == target_table_id
+                    ),
+                    None,
+                )
+                if table is None:
                     raise ValueError("目标表不存在或不属于目标数据集")
                 resolved_table_id = table.id
                 resolved_table_name = table.display_name
@@ -425,6 +442,11 @@ def _dataset_type_warning(
         return ""
     dataset = db.get(Dataset, target_dataset_id)
     if dataset is None:
+        return ""
+    if dataset.data_type == "ocr" and data_type_group in {
+        "document_group",
+        "media_group",
+    }:
         return ""
     dataset_group = data_type_group_for_dataset(dataset.data_type)
     if dataset_group in {"mixed_group", data_type_group}:
@@ -1054,7 +1076,25 @@ def _upsert_batch_run(
     return batch_run
 
 
-def _execute_item(item_id: str, space_id: str) -> str:
+def _run_pipeline_with_publication_context(
+    run_id: str,
+    space_id: str,
+    publish_context: PublicationContext | None,
+):
+    if publish_context is not None:
+        return run_pipeline(
+            run_id,
+            space_id,
+            publish_context=publish_context,
+        )
+    return run_pipeline(run_id, space_id)
+
+
+def _execute_item(
+    item_id: str,
+    space_id: str,
+    publish_context: PublicationContext | None = None,
+) -> str:
     from .database import session_for_space
 
     db = session_for_space(space_id)
@@ -1167,7 +1207,11 @@ def _execute_item(item_id: str, space_id: str) -> str:
             batch_run = _upsert_batch_run(db, item, run)
             batch_run.status = "running"
             db.commit()
-            run_pipeline(run.id, space_id)
+            _run_pipeline_with_publication_context(
+                run.id,
+                space_id,
+                publish_context,
+            )
             db.expire_all()
             run = db.get(IngestionRun, run.id)
             _upsert_batch_run(db, item, run)
@@ -1255,7 +1299,11 @@ def _execute_item(item_id: str, space_id: str) -> str:
                 if not sheet_plan.duplicate:
                     batch_run.status = "running"
                     db.commit()
-                    run_pipeline(run.id, space_id)
+                    _run_pipeline_with_publication_context(
+                        run.id,
+                        space_id,
+                        publish_context,
+                    )
                     db.expire_all()
                     run = db.get(IngestionRun, run.id)
                 _upsert_batch_run(
@@ -1394,7 +1442,12 @@ def _refresh_plan_summary(plan: AgentBatchPlan) -> None:
     }
 
 
-def execute_batch_plan(db: Session, plan: AgentBatchPlan) -> AgentBatchPlan:
+def execute_batch_plan(
+    db: Session,
+    plan: AgentBatchPlan,
+    *,
+    publish_context: PublicationContext | None = None,
+) -> AgentBatchPlan:
     if plan.status == "draft":
         plan.status = "approved"
         plan.approved_at = utc_now()
@@ -1427,11 +1480,16 @@ def execute_batch_plan(db: Session, plan: AgentBatchPlan) -> AgentBatchPlan:
     if APP_ENV == "test":
         threading.Thread(
             target=run_batch_plan_job,
-            args=(plan.id, space_id),
+            args=(plan.id, space_id, publish_context),
             name=f"agent-batch-{plan.id}",
             daemon=True,
         ).start()
     else:
+        worker_env = {**os.environ, "PYTHONUTF8": "1"}
+        if publish_context is not None and publish_context.access_token:
+            worker_env["DATA_INGESTION_AUTO_PUBLISH_TOKEN"] = (
+                publish_context.access_token
+            )
         subprocess.Popen(
             [
                 sys.executable,
@@ -1440,7 +1498,7 @@ def execute_batch_plan(db: Session, plan: AgentBatchPlan) -> AgentBatchPlan:
                 plan.id,
                 space_id,
             ],
-            env={**os.environ, "PYTHONUTF8": "1"},
+            env=worker_env,
             stdin=subprocess.DEVNULL,
             start_new_session=True,
             close_fds=True,
@@ -1450,7 +1508,11 @@ def execute_batch_plan(db: Session, plan: AgentBatchPlan) -> AgentBatchPlan:
     return load_batch_plan(db, plan.id)
 
 
-def run_batch_plan_job(plan_id: str, space_id: str) -> None:
+def run_batch_plan_job(
+    plan_id: str,
+    space_id: str,
+    publish_context: PublicationContext | None = None,
+) -> None:
     from .database import session_for_space
 
     executor_failed = False
@@ -1468,7 +1530,12 @@ def run_batch_plan_job(plan_id: str, space_id: str) -> None:
             finally:
                 item_db.close()
             futures = [
-                executor.submit(_execute_item, item_id, space_id)
+                executor.submit(
+                    _execute_item,
+                    item_id,
+                    space_id,
+                    publish_context,
+                )
                 for item_id in item_ids
             ]
             for future in as_completed(futures):
@@ -1501,6 +1568,8 @@ def retry_batch_items(
     db: Session,
     plan: AgentBatchPlan,
     item_ids: list[str],
+    *,
+    publish_context: PublicationContext | None = None,
 ) -> AgentBatchPlan:
     if plan.status == "running":
         raise ValueError("批次正在执行，不能重试")
@@ -1539,7 +1608,13 @@ def retry_batch_items(
     plan.status = "approved"
     _refresh_plan_summary(plan)
     db.commit()
-    return execute_batch_plan(db, plan)
+    if publish_context is None:
+        return execute_batch_plan(db, plan)
+    return execute_batch_plan(
+        db,
+        plan,
+        publish_context=publish_context,
+    )
 
 
 def cancel_batch_plan(db: Session, plan: AgentBatchPlan) -> AgentBatchPlan:

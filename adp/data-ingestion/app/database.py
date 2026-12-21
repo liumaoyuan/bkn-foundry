@@ -39,6 +39,7 @@ from .models import (
     new_id,
     utc_now,
 )
+from .publication_context import remember_publication_context_from_request
 from .runtime_metrics import increment, observe_ms
 from .secret_store import decrypt_secret, encrypt_secret
 
@@ -462,7 +463,10 @@ def init_database() -> None:
                 repair_legacy_iso_range_assertion_times,
             )
             from .report_graph.rules import migrate_rule_profile_modes
-            from .ingestion_service import backfill_dataset_versions
+            from .ingestion_service import (
+                backfill_dataset_versions,
+                repair_excel_sheet_informational_warnings,
+            )
 
             space_db = session_factory_for_space(space.id)()
             try:
@@ -483,6 +487,7 @@ def init_database() -> None:
                 repair_informational_report_statuses(space_db)
                 repair_legacy_iso_range_assertion_times(space_db)
                 backfill_dataset_versions(space_db)
+                repair_excel_sheet_informational_warnings(space_db)
                 space_db.query(AgentSession).filter(
                     AgentSession.status == "running"
                 ).update(
@@ -2547,6 +2552,7 @@ def get_db(request: Request) -> Generator[Session, None, None]:
         space = resolve_data_space(space_reference)
         request.state.data_space_id = space.id
         request.state.data_space_slug = space.slug
+        remember_publication_context_from_request(request, space.id)
         factory = session_factory_for_space(space.id)
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error

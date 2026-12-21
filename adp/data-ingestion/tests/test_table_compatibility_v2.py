@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import unittest
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -29,6 +30,7 @@ from app.instance_mount_service import (
 from app.main import (
     _refresh_dataset_publication_aggregate,
     create_table_quality_check,
+    publish_dataset,
     publish_dataset_table,
 )
 from app.models import (
@@ -42,7 +44,7 @@ from app.models import (
     InstanceMountSource,
 )
 from app.record_storage import drop_dedicated_table
-from app.schemas import InstanceMountCreate
+from app.schemas import DatasetOut, InstanceMountCreate
 
 
 def request_for_space(space_id: str = "default") -> Request:
@@ -219,6 +221,64 @@ class TableCompatibilityV2Test(unittest.TestCase):
         }
         self.assertIn("table_publish", audit_actions)
         self.assertIn("table_publish_failed", audit_actions)
+
+    def test_dataset_publish_publishes_all_tables_for_compatibility(self) -> None:
+        request = request_for_space()
+
+        async def sync(space, *, access_token, resource_name):
+            return {
+                "catalog_id": "catalog-1",
+                "discovery_started": True,
+                "resource_id": f"resource-{resource_name}",
+            }
+
+        with (
+            patch(
+                "app.main.resolve_data_space",
+                return_value=SimpleNamespace(id="default"),
+            ),
+            patch(
+                "app.main.sync_catalog_serialized",
+                new=AsyncMock(side_effect=sync),
+            ),
+        ):
+            result = asyncio.run(
+                publish_dataset(
+                    self.dataset.id,
+                    request,
+                    self.db,
+                )
+            )
+
+        self.db.expire_all()
+        self.assertEqual(result["status"], "ready")
+        self.assertTrue(result["resource_id"])
+        for table_id in (self.orders.id, self.items.id):
+            publication = self.db.get(DatasetTablePublication, table_id)
+            table = self.db.get(DatasetTable, table_id)
+            self.assertIsNotNone(publication)
+            self.assertEqual(publication.status, "ready")
+            self.assertEqual(table.publication_status, "ready")
+        dataset_publication = self.db.get(DatasetPublication, self.dataset.id)
+        self.assertIsNotNone(dataset_publication)
+        self.assertEqual(dataset_publication.status, "ready")
+
+    def test_dataset_out_exposes_catalog_summary_fields(self) -> None:
+        ingested_at = datetime(2026, 12, 20, 10, 30, tzinfo=UTC)
+        publication = DatasetPublication(
+            dataset_id=self.dataset.id,
+            status="ready",
+        )
+        self.db.add(publication)
+        self.dataset.last_ingested_at = ingested_at
+        self.db.commit()
+        self.db.refresh(self.dataset)
+
+        payload = DatasetOut.model_validate(self.dataset).model_dump(mode="json")
+
+        self.assertEqual(payload["publication_status"], "ready")
+        self.assertEqual(payload["last_ingested_at"], "2026-12-20T10:30:00Z")
+        self.assertTrue(payload["created_at"])
 
     def test_quality_check_api_carries_table_context(self) -> None:
         request = request_for_space()
