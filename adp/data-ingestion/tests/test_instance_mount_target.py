@@ -24,12 +24,13 @@ class InstanceMountTargetTest(unittest.TestCase):
         *,
         target_scope: str = "instance",
         target_instance_key=None,
+        target_object_type_id: str = "device",
     ):
         client = self._client(handler)
         try:
             return verify_mount_target(
                 target_kn_id="kn-1",
-                target_object_type_id="device",
+                target_object_type_id=target_object_type_id,
                 target_scope=target_scope,
                 target_instance_key=target_instance_key
                 or {"device_code": "EQ-001"},
@@ -117,6 +118,57 @@ class InstanceMountTargetTest(unittest.TestCase):
         self.assertTrue(result.exists)
         self.assertEqual(result.object_type_name, "设备")
         self.assertEqual(result.instance_display, "device_code=EQ-001")
+
+    def test_existing_instance_accepts_entries_object_type_envelope(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/properties"):
+                body = json.loads(request.content)
+                self.assertEqual(
+                    body["_instance_identities"],
+                    [{"order_id": "NORD001"}],
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "datas": [
+                            {
+                                "order_id": "NORD001",
+                                "order_no": "NORD001",
+                            }
+                        ]
+                    },
+                    request=request,
+                )
+            if request.url.path.endswith("/object-types/order"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "entries": [
+                            {
+                                "name": "订单",
+                                "primary_keys": ["order_id"],
+                                "display_key": "order_no",
+                            }
+                        ]
+                    },
+                    request=request,
+                )
+            return httpx.Response(
+                200,
+                json={"entry": {"name": "电商订单履约知识网络"}},
+                request=request,
+            )
+
+        result = self._verify(
+            handler,
+            target_instance_key={"order_id": "NORD001"},
+            target_object_type_id="order",
+        )
+
+        self.assertTrue(result.exists)
+        self.assertEqual(result.object_type_name, "订单")
+        self.assertEqual(result.primary_keys, ("order_id",))
+        self.assertEqual(result.instance_display, "NORD001")
 
     def test_proxy_sync_pending_retries_until_ready(self) -> None:
         property_calls = 0

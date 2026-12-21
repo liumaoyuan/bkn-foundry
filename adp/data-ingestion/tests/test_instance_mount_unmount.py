@@ -34,6 +34,40 @@ class FakeSession:
 
 
 class InstanceMountUnmountTest(unittest.TestCase):
+    def test_explicit_mount_can_skip_media_evidence_ontology_sync(self) -> None:
+        mount = InstanceMount(
+            id="mount-1",
+            status="active",
+            media_sync_status="not_applicable",
+        )
+        db = FakeSession()
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/instance-mounts",
+                "headers": [],
+            }
+        )
+
+        with (
+            patch("app.instance_mount_api.MEDIA_EVIDENCE_SYNC_ENABLED", True),
+            patch(
+                "app.instance_mount_api.sync_media_evidence",
+            ) as sync,
+        ):
+            updated = _sync_mount_media(
+                db,
+                mount,
+                request,
+                sync_to_ontology=False,
+            )
+
+        sync.assert_not_called()
+        self.assertEqual(updated.media_sync_status, "disabled")
+        self.assertEqual(updated.media_instance_id, "")
+        self.assertEqual(db.commit_count, 1)
+
     def test_media_sync_failure_preserves_previous_evidence_identity(self) -> None:
         mount = InstanceMount(
             id="mount-1",

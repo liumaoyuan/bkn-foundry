@@ -98,6 +98,7 @@ import {
   listRelationMappings,
   updateRelationMapping,
   ensureRelationMapping,
+  resolveDatasetTableId,
   watermarkCandidates,
   type ImportMapping,
   type ImportOptions,
@@ -561,9 +562,10 @@ export async function copilotRoutes(app: FastifyInstance) {
         dataset.tables?.length
           ? dataset.tables
           : await listDatasetTables(token, spaceId, dataset.id).catch(() => []);
-      const requestedTableId = String(
-        (request.query as { tableId?: string }).tableId ?? "",
-      ).trim();
+      const requestedTableId = resolveDatasetTableId(
+        dataset.id,
+        (request.query as { tableId?: string }).tableId,
+      );
       const table = requestedTableId
         ? tables.find((item) => item.id === requestedTableId)
         : tables.length === 1
@@ -664,6 +666,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       networkId?: string;
       mapping?: ImportMapping;
       sheetName?: string;
+      allowFallback?: boolean;
     };
     if (!body.datasetId || !body.networkId) {
       return reply
@@ -681,7 +684,7 @@ export async function copilotRoutes(app: FastifyInstance) {
         dataset.tables?.length
           ? dataset.tables
           : await listDatasetTables(token, spaceId, dataset.id).catch(() => []);
-      const requestedTableId = String(body.tableId ?? "").trim();
+      const requestedTableId = resolveDatasetTableId(dataset.id, body.tableId);
       const table = requestedTableId
         ? tables.find((item) => item.id === requestedTableId)
         : tables.length === 1
@@ -734,6 +737,7 @@ export async function copilotRoutes(app: FastifyInstance) {
         token,
         body.networkId,
         profile,
+        { allowFallback: body.allowFallback === true },
       );
       const resolvedMapping =
         mapping && mapping.objects.length > 0 ? mapping : suggestion.mapping;

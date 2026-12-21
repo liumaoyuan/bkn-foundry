@@ -476,13 +476,20 @@ def verify_mount_targets_same_object_type(
             client.close()
 
 
-def _entry_payload(payload: object) -> dict[str, object]:
-    if not isinstance(payload, dict):
+def _entry_payload(payload: object, *, depth: int = 0) -> dict[str, object]:
+    if not isinstance(payload, dict) or depth > 2:
         return {}
     for key in ("entry", "data"):
         nested = payload.get(key)
         if isinstance(nested, dict):
-            return nested
+            return _entry_payload(nested, depth=depth + 1)
+    entries = payload.get("entries")
+    if (
+        isinstance(entries, list)
+        and entries
+        and isinstance(entries[0], dict)
+    ):
+        return entries[0]
     return payload
 
 

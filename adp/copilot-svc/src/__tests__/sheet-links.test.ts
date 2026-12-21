@@ -140,4 +140,34 @@ describe("detectSheetLinks", () => {
       matchRate: 1,
     });
   });
+
+  it("prefers the unique key of the parent table over another shared foreign key", () => {
+    const links = detectSheetLinks([
+      {
+        datasetId: "copies",
+        label: "馆藏副本",
+        rows: [
+          { 副本ID: "CP001", 馆点ID: "BR001", 书架ID: "SH001" },
+          { 副本ID: "CP002", 馆点ID: "BR002", 书架ID: "SH003" },
+          { 副本ID: "CP003", 馆点ID: "BR001", 书架ID: "SH002" },
+        ],
+      },
+      {
+        datasetId: "shelves",
+        label: "书架区域",
+        rows: [
+          { 书架ID: "SH001", 馆点ID: "BR001" },
+          { 书架ID: "SH002", 馆点ID: "BR001" },
+          { 书架ID: "SH003", 馆点ID: "BR002" },
+        ],
+      },
+    ]);
+
+    expect(links[0]).toMatchObject({
+      column: "书架ID",
+      leftColumn: "书架ID",
+      rightColumn: "书架ID",
+      matchRate: 1,
+    });
+  });
 });

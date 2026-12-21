@@ -590,6 +590,7 @@ class InstanceMountCreate(BaseModel):
         pattern=r"^(evidence|supporting_data|source_attachment|reference)$",
     )
     origin: str = Field(default="manual", pattern=r"^(manual|auto|ai)$")
+    sync_media_evidence: bool = True
     confidence: float = Field(default=1.0, ge=0, le=1)
     reason: str = ""
 
