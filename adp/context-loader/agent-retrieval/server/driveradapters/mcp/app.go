@@ -67,6 +67,7 @@ const (
 	toolKeyExecuteSkill             = "execute_skill"
 	toolKeySearchCapabilities       = "search_capabilities"
 	toolKeyExecuteTool              = "execute_tool"
+	toolKeyExecuteFunction          = "execute_function"
 	toolKeyListRules                = "list_rules"
 	toolKeyGetRule                  = "get_rule"
 	toolKeyRunRule                  = "run_rule"
@@ -257,6 +258,7 @@ func newMCPServerForProfile(
 	// with types pinned and were removed once callers moved (#1401).
 	b.add(toolKeySearchCapabilities, handleSearchCapabilities(toolsService))
 	b.add(toolKeyExecuteTool, handleExecuteTool(toolsService))
+	b.add(toolKeyExecuteFunction, handleExecuteFunction(toolsService))
 
 	// The lifecycle tools are registered straight onto the server by the tracing
 	// adapter rather than through the builder. Claim their advertised names all

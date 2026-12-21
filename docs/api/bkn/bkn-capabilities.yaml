@@ -423,6 +423,18 @@ paths:
         - Capabilities
 components:
   schemas:
+    FunctionParameter:
+      type: object
+      required: [name, required]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        type:
+          type: string
+        required:
+          type: boolean
     CapabilityBinding:
       description: One capability bound to a knowledge network branch
       type: object
@@ -503,6 +515,16 @@ components:
         description:
           description: Capability description, backfilled from the execution factory
           type: string
+        input_parameter_details:
+          description: Function inputs in declaration order when with_detail is enabled.
+          type: array
+          items:
+            $ref: '#/components/schemas/FunctionParameter'
+        output_parameter_details:
+          description: Function outputs in declaration order when with_detail is enabled.
+          type: array
+          items:
+            $ref: '#/components/schemas/FunctionParameter'
         input_parameters:
           description: >-
             Function input parameter names in declaration order, backfilled with `with_detail`.

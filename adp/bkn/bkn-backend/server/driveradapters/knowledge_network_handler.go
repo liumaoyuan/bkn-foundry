@@ -34,7 +34,7 @@ const projectionGrantHeader = "X-BKN-Projection-Grant"
 func knowledgeNetworkMutationSummary(kn *interfaces.KN, mode, bindingPolicy string, requestBytes int64) string {
 	operationKind := "knowledge_network_create"
 	if len(kn.ConceptGroups)+len(kn.ObjectTypes)+len(kn.RelationTypes)+len(kn.ActionTypes)+
-		len(kn.RiskTypes)+len(kn.ObjectMetrics) > 0 {
+		len(kn.RiskTypes)+len(kn.ObjectMetrics)+len(kn.Rules)+len(kn.Functions) > 0 {
 		operationKind = "knowledge_network_import"
 	}
 	branch := kn.Branch
@@ -449,6 +449,9 @@ func (r *restHandler) CreateKN(c *gin.Context, visitor hydra.Visitor) {
 	persistenceStrictMode := strictMode && bindingPolicy != bknBindingPolicyDetach
 
 	// Create the knowledge network.
+	if len(kn.Functions) > 0 {
+		ctx = interfaces.WithFunctionArchiveAuth(ctx, visitor.TokenID)
+	}
 	knID, err := r.kns.CreateKN(ctx, &kn, mode, persistenceStrictMode)
 	if err != nil {
 		httpErr := err.(*rest.HTTPError)
@@ -465,7 +468,12 @@ func (r *restHandler) CreateKN(c *gin.Context, visitor hydra.Visitor) {
 
 	logger.Debug("Handler CreateKN Success")
 	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
-	rest.ReplyOK(c, http.StatusCreated, map[string]any{"id": knID})
+	response := map[string]any{"id": knID}
+	if !kn.ImportSkipped && len(kn.FunctionMounts)+len(kn.SkippedFunctionMounts) > 0 {
+		report, _, _ := r.importNetworkCapabilities(ctx, knID, kn.Branch, nil, &kn)
+		response["capabilities"] = report
+	}
+	rest.ReplyOK(c, http.StatusCreated, response)
 }
 
 // ValidateKNByIn validates knowledge network dependencies without persistence (internal).
@@ -1090,6 +1098,9 @@ func (r *restHandler) GetKN(c *gin.Context, visitor hydra.Visitor) {
 	}
 
 	// Get knowledge network details.
+	if mode == interfaces.Mode_Export {
+		ctx = interfaces.WithAutomationExport(interfaces.WithFunctionArchiveAuth(ctx, visitor.TokenID))
+	}
 	kn, err := r.kns.GetKNByID(ctx, knID, branch, mode)
 	if err != nil {
 		httpErr := err.(*rest.HTTPError)

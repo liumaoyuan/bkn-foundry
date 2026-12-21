@@ -129,6 +129,7 @@ var toolAnnotations = map[string]func() mcp.ToolAnnotation{
 	// Retrieval only: it ranks what the network already mounted and writes nothing.
 	toolKeySearchCapabilities: readOnlyTool,
 	toolKeyExecuteTool:        arbitraryEffectTool,
+	toolKeyExecuteFunction:    arbitraryEffectTool,
 
 	// Compact gateway: search and describe read the catalogue. The executor runs
 	// whatever target it is given, actions and mounted functions included, so it

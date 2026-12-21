@@ -6,6 +6,7 @@ package agent_operator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"testing"
@@ -17,6 +18,84 @@ import (
 
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 )
+
+func TestLegacyFunctionImportCreatesWithoutLookingUpExistingFunctions(t *testing.T) {
+	client := rmock.NewMockHTTPClient(gomock.NewController(t))
+	access := &agentOperatorAccess{agentOperatorURL: "http://execution/internal-v1", httpClient: client}
+	ctx := interfaces.WithFunctionArchiveAuth(t.Context(), "Bearer example")
+	client.EXPECT().PostNoUnmarshal(gomock.Any(), "http://execution/internal-v1/function-archives/import",
+		access.execFactoryHeaders(ctx), gomock.Any()).Return(404, []byte("404 page not found"), nil)
+	client.EXPECT().PostNoUnmarshal(gomock.Any(), "http://execution/v1/impex/import/toolbox",
+		gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, _ string, headers map[string]string, body any) (int, []byte, error) {
+		assert.Equal(t, "Bearer example", headers["Authorization"])
+		assert.Contains(t, headers["Content-Type"], "multipart/form-data")
+		form := string(body.([]byte))
+		assert.Contains(t, form, "name=\"mode\"\r\n\r\ncreate")
+		assert.Contains(t, form, `name="data"; filename="functions.adp"`)
+		assert.Contains(t, form, `"tool_id":"new-tool"`)
+		assert.NotContains(t, form, "untrusted")
+		return http.StatusCreated, nil, nil
+	})
+	err := access.ImportFunctions(ctx, []interfaces.FunctionArchive{{
+		BoxID: "new-box", Definition: json.RawMessage(`{"box_id":"new-box","metadata_type":"function","tools":[{
+			"tool_id":"new-tool","metadata_type":"function","source_type":"function","code":"return 1",
+			"source_id":"v","metadata":{"version":"v","api_spec":{},"server_url":"untrusted"},
+			"script_type":"python","dependencies_url":"untrusted","global_parameters":{"secret":"untrusted"}
+		}]}`),
+	}})
+	require.NoError(t, err)
+}
+
+func TestFunctionExportLegacyRoute(t *testing.T) {
+	client := rmock.NewMockHTTPClient(gomock.NewController(t))
+	access := &agentOperatorAccess{agentOperatorURL: "http://execution/internal-v1", httpClient: client}
+	ctx := interfaces.WithFunctionArchiveAuth(t.Context(), "Bearer example")
+	client.EXPECT().PostNoUnmarshal(gomock.Any(), "http://execution/internal-v1/function-archives/export",
+		access.execFactoryHeaders(ctx), gomock.Any()).Return(404, []byte("404 page not found"), nil)
+	client.EXPECT().GetNoUnmarshal(gomock.Any(), "http://execution/v1/impex/export/toolbox/box",
+		nil, map[string]string{"Authorization": "Bearer example"}).Return(200, []byte(`{
+		"toolbox":{"configs":[{"box_id":"box","metadata_type":"function","tools":[
+			{"tool_id":"other","code":"unrelated"},
+			{"tool_id":"fn","code":"return 1","source_type":"function","metadata_type":"function",
+			 "script_type":"python","source_id":"v","metadata":{"version":"v","api_spec":{},
+			 "function_content":{"inputs":[{"name":"a"}],"dependencies_url":"private"}},
+			 "global_parameters":{"key":"secret"},"extend_info":{"key":"secret"},"dependencies_url":"private"}
+		]}]}}`), nil)
+
+	data, err := access.ExportFunctions(ctx, "box", []string{"fn"})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"box_id":"box","metadata_type":"function","tools":[
+		{"tool_id":"fn","code":"return 1","source_type":"function","metadata_type":"function",
+		 "script_type":"python","source_id":"v","metadata":{"version":"v","api_spec":{}},
+		 "inputs":[{"name":"a"}]}]}`, string(data))
+}
+
+func TestFunctionExportDoesNotRetryResourceErrors(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		auth   string
+	}{
+		{403, "forbidden", "Bearer example"},
+		{404, `{"error":"missing toolbox"}`, "Bearer example"},
+		{404, "404 page not found", ""},
+	} {
+		client := rmock.NewMockHTTPClient(gomock.NewController(t))
+		access := &agentOperatorAccess{agentOperatorURL: "http://execution/internal-v1", httpClient: client}
+		client.EXPECT().PostNoUnmarshal(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(tc.status, []byte(tc.body), nil)
+		ctx := interfaces.WithFunctionArchiveAuth(t.Context(), tc.auth)
+		_, err := access.ExportFunctions(ctx, "box", []string{"fn"})
+		require.Error(t, err)
+	}
+}
+
+func TestLegacyExportRequiresAllReferencedFunctions(t *testing.T) {
+	data := []byte(`{"toolbox":{"configs":[{"box_id":"box","metadata_type":"function","tools":[]}]}}`)
+	got, err := selectArchivedTools(data, "box", []string{"missing"})
+	require.Error(t, err)
+	require.Empty(t, got)
+}
 
 func TestGetToolByIDClassifiesSafeDependencyErrors(t *testing.T) {
 	tests := []struct {
@@ -99,8 +178,8 @@ func TestListBoxToolsReadsFunctionParameters(t *testing.T) {
 					"name": "query_stock",
 					"status": "enabled",
 					"metadata": {"function_content": {
-						"inputs": [{"name": "sku"}, {"name": ""}, {"name": "warehouse"}],
-						"outputs": [{"name": "count"}]
+						"inputs": [{"name": "sku", "description": "Product code", "type": "string", "required": true}, {"name": ""}, {"name": "warehouse"}],
+						"outputs": [{"name": "count", "description": "Stock count"}]
 					}}
 				},
 				{"tool_id": "t2", "name": "legacy", "status": "enabled"}
@@ -114,6 +193,11 @@ func TestListBoxToolsReadsFunctionParameters(t *testing.T) {
 	require.Len(t, tools, 2)
 	assert.Equal(t, []string{"sku", "warehouse"}, tools[0].InputParameters)
 	assert.Equal(t, []string{"count"}, tools[0].OutputParameters)
+	require.Len(t, tools[0].InputParameterDetails, 2)
+	assert.Equal(t, "Product code", tools[0].InputParameterDetails[0].Description)
+	assert.True(t, tools[0].InputParameterDetails[0].Required)
+	require.Len(t, tools[0].OutputParameterDetails, 1)
+	assert.Equal(t, "Stock count", tools[0].OutputParameterDetails[0].Description)
 	// A legacy function carries no function content; the parameter lists stay empty rather than
 	// gaining a blank entry from the missing metadata.
 	assert.Empty(t, tools[1].InputParameters)

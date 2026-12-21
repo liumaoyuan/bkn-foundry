@@ -1246,3 +1246,24 @@ func TestExecuteRefusesAWithdrawnBoxAndADisabledTool(t *testing.T) {
 		}
 	}
 }
+
+func TestExecuteFunctionRestrictsMountedTarget(t *testing.T) {
+	for _, kind := range []string{"function", "openapi", ""} {
+		bkn := &fakeBkn{refs: functionRefs("box-1/t1")}
+		op := &fakeOperator{
+			toolsByBox:      map[string]*interfaces.ListPublishedToolsResponse{"box-1": tools("box-1", "t1")},
+			execResp:        map[string]any{"ok": true},
+			boxMetadataType: map[string]string{"box-1": kind},
+		}
+		_, err := newService(bkn, op).ExecuteTool(context.Background(), &ExecuteToolReq{
+			KnID: "kn1", ToolboxID: "box-1", ToolID: "t1", FunctionOnly: true, Arguments: map[string]any{},
+		})
+		if kind == "function" {
+			if err != nil || op.gotProxy == nil || op.gotProxy.Binding.TargetType != interfaces.KNProxyTargetTypeFunction {
+				t.Fatalf("expected managed function execution, got %v", err)
+			}
+		} else if err == nil || op.gotProxy != nil {
+			t.Fatalf("non-function target %q was dispatched", kind)
+		}
+	}
+}

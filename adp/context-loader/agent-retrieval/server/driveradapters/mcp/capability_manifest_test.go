@@ -44,6 +44,7 @@ func TestCapabilityManifestClassifiesEvidenceBoundaries(t *testing.T) {
 		toolKeyRunCypher:           {"semantic_query", "semantic_query_descriptor/v1", "cover_physical_descendants"},
 		toolKeyQueryObjectInstance: {"semantic_query", "ontology_result/v1", "cover_physical_descendants"},
 		toolKeyQueryMetric:         {"semantic_query", "ontology_metric_result/v1", "cover_physical_descendants"},
+		toolKeyExecuteFunction:     {"business_function", "execution_only", "managed_children_only"},
 		toolKeyExecuteTool:         {"business_function", "execution_only", "managed_children_only"},
 		toolKeyRunCode:             {"orchestrator", "execution_only", "managed_children_only"},
 		toolKeySearchSchema:        {"discovery", "execution_only", "none"},

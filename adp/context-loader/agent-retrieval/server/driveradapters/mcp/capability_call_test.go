@@ -18,7 +18,7 @@ import (
 func TestSearchCapabilitiesCarriesTheCallToMake(t *testing.T) {
 	view := withCapabilityCalls(&kntools.SearchCapabilitiesResp{
 		Capabilities: []kntools.CapabilityEntry{
-			{CapabilityType: interfaces.CapabilityTypeFunction, OwnerID: "box-1", CapabilityID: "fn-1", Name: "sellable"},
+			{CapabilityType: interfaces.CapabilityTypeFunction, MetadataType: "function", OwnerID: "box-1", CapabilityID: "fn-1", Name: "sellable"},
 			{CapabilityType: interfaces.CapabilityTypeMCPTool, OwnerID: "srv-1", CapabilityID: "search_reports"},
 			{CapabilityType: interfaces.CapabilityTypeSkill, CapabilityID: "skill-1"},
 			{CapabilityType: "unknown", CapabilityID: "x"},
@@ -47,7 +47,7 @@ func TestSearchCapabilitiesCarriesTheCallToMake(t *testing.T) {
 		t.Fatalf("view dropped fields: %s", raw)
 	}
 	fn := decoded.Capabilities[0].Call
-	if fn == nil || fn.Tool != toolKeyExecuteTool || fn.Arguments["kn_id"] != "kn_demo" ||
+	if fn == nil || fn.Tool != toolKeyExecuteFunction || fn.Arguments["kn_id"] != "kn_demo" ||
 		fn.Arguments["toolbox_id"] != "box-1" || fn.Arguments["tool_id"] != "fn-1" {
 		t.Errorf("function call = %+v", fn)
 	}

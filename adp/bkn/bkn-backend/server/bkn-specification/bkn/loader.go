@@ -20,6 +20,7 @@ const (
 	RootFileName     = "network.bkn"
 	ChecksumFileName = "CHECKSUM"
 	SkillFileName    = "SKILL.md"
+	AutomationFileName = "automation.json"
 	ExtensionBkn     = ".bkn"
 )
 
@@ -72,6 +73,11 @@ func LoadNetworkWithFS(fsys FileSystem, rootPath string) (*BknNetwork, error) {
 		// CHECKSUM exists, validate it
 		ok, errMsgs := VerifyChecksumFileWithFS(fsys, absRoot)
 		checksumValid = ok
+		for _, message := range errMsgs {
+			if message == "Missing definition: "+AutomationFileName {
+				return nil, fmt.Errorf("missing %s declared by CHECKSUM", AutomationFileName)
+			}
+		}
 		if !ok {
 			// Report mismatches now; object metric V1 archives fail after loading.
 			fmt.Fprintf(os.Stderr, "[WARN] CHECKSUM validation failed for %s:\n", absRoot)
@@ -95,6 +101,17 @@ func LoadNetworkWithFS(fsys FileSystem, rootPath string) (*BknNetwork, error) {
 	bknDoc, err := ParseNetworkFile(string(data), absRoot)
 	if err != nil {
 		return nil, fmt.Errorf("load network.bkn: %w", err)
+	}
+
+	automation := fsys.Join(absRoot, AutomationFileName)
+	if _, err := fsys.Stat(automation); err == nil {
+		if !checksumValid {
+			return nil, fmt.Errorf("invalid CHECKSUM for network automation")
+		}
+		bknDoc.Automation, err = fsys.ReadFile(automation)
+		if err != nil || len(bknDoc.Automation) == 0 {
+			return nil, fmt.Errorf("cannot read network automation file")
+		}
 	}
 
 	// Step 3: Load SKILL.md if exists

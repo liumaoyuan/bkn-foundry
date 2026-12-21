@@ -50,6 +50,7 @@ var communityTools = []string{
 	"delete_object_instance",
 	"drill_through_metric",
 	"execute_action",
+	"execute_function",
 	"execute_tool",
 	"explore_subgraph",
 	"get_action_execution",

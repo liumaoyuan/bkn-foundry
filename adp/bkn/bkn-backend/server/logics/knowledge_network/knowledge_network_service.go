@@ -38,6 +38,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/permission"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/relation_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/risk_type"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/rule"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/user_mgmt"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/value_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/vega_backend"
@@ -59,6 +60,7 @@ type knowledgeNetworkService struct {
 	aoa        interfaces.AgentOperatorAccess
 	cba        interfaces.CapabilityBindingAccess
 	cbs        interfaces.CapabilityBindingService
+	rules      interfaces.RuleService
 	ats        interfaces.ActionTypeService
 	cga        interfaces.ConceptGroupAccess
 	cgs        interfaces.ConceptGroupService
@@ -87,6 +89,7 @@ func NewKNService(appSetting *common.AppSetting) interfaces.KNServiceWithProxyMu
 			aoa:        logics.AOA,
 			cba:        logics.CBA,
 			cbs:        capability_binding.NewCapabilityBindingService(appSetting),
+			rules:      rule.NewRuleService(appSetting),
 			ats:        action_type.NewActionTypeService(appSetting),
 			cga:        logics.CGA,
 			cgs:        concept_group.NewConceptGroupService(appSetting),
@@ -213,6 +216,18 @@ func (kns *knowledgeNetworkService) CreateKN(ctx context.Context, kn *interfaces
 		kn.ImportSkipped = true
 		return kn.KNID, nil
 	}
+	if isUpdate && (len(kn.Functions) > 0 || len(kn.Rules) > 0) {
+		if err = kns.ps.CheckPermission(ctx, interfaces.PermissionResource{
+			Type: interfaces.RESOURCE_TYPE_KN, ID: kn.KNID,
+		}, []string{interfaces.OPERATION_TYPE_MODIFY}); err != nil {
+			return "", err
+		}
+	}
+	if len(kn.Functions) > 0 {
+		if err = kns.prepareFunctionCopies(ctx, kn, isUpdate); err != nil {
+			return "", err
+		}
+	}
 	importPlan, err := normalizeImportPlan(ctx, kn)
 	if err != nil {
 		return "", rest.NewHTTPError(ctx, http.StatusBadRequest,
@@ -279,6 +294,12 @@ func (kns *knowledgeNetworkService) CreateKN(ctx context.Context, kn *interfaces
 			return "", err
 		}
 		span.SetAttributes(attr.Int("invalid_member_count", importPlan.InvalidMemberCount))
+	}
+	// Restore function identities before validating action sources and proxy grants.
+	if len(kn.Functions) > 0 {
+		if err = kns.restoreFunctions(ctx, kn.Functions); err != nil {
+			return "", err
+		}
 	}
 	var proxyPlan *proxyPublishPlan
 	if isCreate || isUpdate {
@@ -352,6 +373,20 @@ func (kns *knowledgeNetworkService) CreateKN(ctx context.Context, kn *interfaces
 		}
 
 		if err = kns.persistNormalizedImportPlan(ctx, tx, importPlan, mode, strictMode); err != nil {
+			return "", err
+		}
+	}
+
+	if len(kn.Rules) > 0 {
+		for _, def := range kn.Rules {
+			if def == nil {
+				return "", rest.NewHTTPError(ctx, http.StatusBadRequest,
+					berrors.BknBackend_KnowledgeNetwork_InvalidParameter).WithErrorDetails("empty rule definition")
+			}
+			def.KNID, def.Branch = kn.KNID, kn.Branch
+			def.RuleVersion = 0
+		}
+		if _, err = kns.rules.CreateRules(rule.WithImportModel(ctx, importView), tx, kn.Rules, mode); err != nil {
 			return "", err
 		}
 	}
@@ -861,6 +896,11 @@ func (kns *knowledgeNetworkService) getKNByID(ctx context.Context, knID string, 
 	if mode == interfaces.Mode_Export {
 		if err := kns.loadExportResources(ctx, kn); err != nil {
 			return nil, err
+		}
+		if interfaces.AutomationExportRequested(ctx) {
+			if err := kns.exportNetworkAutomation(ctx, kn); err != nil {
+				return nil, err
+			}
 		}
 	}
 

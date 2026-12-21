@@ -459,6 +459,10 @@ func TestBackfillFunctionParameters(t *testing.T) {
 					BoxID: "box-1", BoxName: "库存函数箱", ToolID: "t1", Name: "查库存",
 					Status:          interfaces.EXEC_TOOL_STATUS_ENABLED,
 					InputParameters: []string{"sku", "warehouse"}, OutputParameters: []string{"count"},
+					InputParameterDetails: []interfaces.FunctionParameter{
+						{Name: "sku", Description: "Product code", Required: true}, {Name: "warehouse"},
+					},
+					OutputParameterDetails: []interfaces.FunctionParameter{{Name: "count", Description: "Stock"}},
 				},
 				// A legacy function predates function_content inputs/outputs.
 				{BoxID: "box-1", BoxName: "库存函数箱", ToolID: "t2", Name: "旧函数",
@@ -472,6 +476,9 @@ func TestBackfillFunctionParameters(t *testing.T) {
 			So(err, ShouldBeNil)
 			So(list.Entries[0].InputParameters, ShouldResemble, []string{"sku", "warehouse"})
 			So(list.Entries[0].OutputParameters, ShouldResemble, []string{"count"})
+			So(list.Entries[0].InputParameterDetails[0].Description, ShouldEqual, "Product code")
+			So(list.Entries[0].InputParameterDetails[0].Required, ShouldBeTrue)
+			So(list.Entries[0].OutputParameterDetails[0].Description, ShouldEqual, "Stock")
 			// Absent rather than an empty-strings entry: the list renders "-" for both cases, and
 			// a fake parameter name would be worse than none.
 			So(list.Entries[1].InputParameters, ShouldBeEmpty)

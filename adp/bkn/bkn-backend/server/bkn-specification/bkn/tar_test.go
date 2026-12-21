@@ -751,3 +751,19 @@ func TestGenerateSkillMd_EmptyNetwork(t *testing.T) {
 	assert.Contains(t, skill, "# Empty Network")
 	assert.Contains(t, skill, "empty")
 }
+
+func TestNetworkAutomationArchiveRoundTrip(t *testing.T) {
+	original := &BknNetwork{
+		BknNetworkFrontmatter: BknNetworkFrontmatter{Type: "network", ID: "orders", Name: "Orders", Version: "1.0.0"},
+		Automation: []byte(`{"rules":[{"id":"stock"}],"functions":[{"box_id":"inventory"}]}`),
+	}
+	var buf bytes.Buffer
+	require.NoError(t, WriteNetworkToTar(original, &buf))
+	loaded, err := LoadNetworkFromArchive(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+	assert.Equal(t, original.Automation, loaded.Automation)
+
+	changed := bytes.Replace(buf.Bytes(), []byte(`"id":"stock"`), []byte(`"id":"other"`), 1)
+	_, err = LoadNetworkFromArchive(bytes.NewReader(changed))
+	require.Error(t, err)
+}

@@ -269,6 +269,7 @@ func capabilitySpecs() []capabilitySpec {
 		{toolKeyExecuteSkill, "orchestrator", "execution_only", "managed_children_only", "none"},
 		{toolKeySearchCapabilities, "discovery", "execution_only", "none", "none"},
 		{toolKeyExecuteTool, "business_function", "execution_only", "managed_children_only", "none"},
+		{toolKeyExecuteFunction, "business_function", "execution_only", "managed_children_only", "none"},
 		{toolKeyRunCode, "orchestrator", "execution_only", "managed_children_only", "none"},
 		{toolKeyRunShell, "orchestrator", "execution_only", "managed_children_only", "none"},
 		// The compact gateway. search and describe read this service's own

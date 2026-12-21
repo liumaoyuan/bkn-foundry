@@ -1,3 +1,18 @@
+[BknBackend.CapabilityBinding.FunctionImportInvalid]
+Description = "无法创建知识网络函数，函数定义或参数不完整"
+Solution = "请检查导入文件中的函数代码、参数和依赖。"
+ErrorLink = ""
+
+[BknBackend.CapabilityBinding.FunctionImportDenied]
+Description = "当前账号无法创建知识网络函数"
+Solution = "请检查登录状态和执行工厂的函数创建权限。"
+ErrorLink = ""
+
+[BknBackend.CapabilityBinding.FunctionImportUnavailable]
+Description = "执行工厂未能创建知识网络函数"
+Solution = "请检查执行工厂的服务状态和导入接口版本。"
+ErrorLink = ""
+
 [BknBackend.CapabilityBinding.InvalidParameter]
 Description = "能力绑定参数不合法"
 Solution = "请检查请求体中的能力类型与标识。"
@@ -72,4 +87,19 @@ ErrorLink = ""
 [BknBackend.CapabilityBinding.ExportMetadataUnavailable]
 Description = "能力名称不可用，本次导出已被拒绝"
 Solution = "请在执行工厂恢复后重试；本次未导出任何内容，也未改动数据。"
+ErrorLink = ""
+
+[BknBackend.CapabilityBinding.FunctionExportUnavailable]
+Description = "无法获取完整的函数定义或引用关系，知识网络导出已停止"
+Solution = "请检查执行工厂的服务状态和函数导出接口版本。"
+ErrorLink = ""
+
+[BknBackend.CapabilityBinding.FunctionExportDenied]
+Description = "当前账号无法导出函数箱 {{.boxID}} 中的函数"
+Solution = "请确认登录状态和函数箱的查看权限。"
+ErrorLink = ""
+
+[BknBackend.CapabilityBinding.FunctionExportMissing]
+Description = "找不到函数箱 {{.boxID}} 或其中引用的函数定义"
+Solution = "请检查函数挂载和规则、对象属性、行动类中的函数引用。"
 ErrorLink = ""

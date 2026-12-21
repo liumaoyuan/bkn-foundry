@@ -16,7 +16,10 @@ info:
     `list_action_executions`、`list_knowledge_networks`、
     `get_kn_detail`、`get_object_types`、`get_relation_types`、
     `list_skills`、`get_skill_content`、`read_skill_file`、
-    `search_capabilities`、`execute_tool`。
+    `search_capabilities`、`execute_function`、`execute_tool`。
+    `execute_function` 仅调用指定网络已挂载、已发布且已启用的代码函数，要求网络执行权限。
+    从 `search_capabilities` 结果中取 `owner_id` 和 `capability_id` 分别作为
+    `toolbox_id` 和 `tool_id`，并传入同一 `kn_id` 与业务参数对象 `arguments`。
     `run_sql`、`list_resources`、`describe_resource` 已从 MCP 面下线：它们按调用者
     自己的数据资源授权返回物理列，绕开知识网络的属性级规则，因此只保留 REST
     入口（`POST /kn/run_sql`、`POST /kn/list_resources`、`POST /kn/describe_resource`），
@@ -249,7 +252,7 @@ paths:
         - 按需网关：`search_native_tools`、`describe_native_tool`、`execute_native_tool`。
 
         **按需网关**：`/mcp` 上的其余业务工具（含 `explore_subgraph`、
-        `execute_action`、`search_capabilities`、`execute_tool`、技能工具、沙箱执行工具
+        `execute_action`、`search_capabilities`、`execute_function`、`execute_tool`、技能工具、沙箱执行工具
         `run_code` / `run_shell`，以及许可证覆盖的企业版工具）不出现在 `tools/list`，
         经网关使用：
 

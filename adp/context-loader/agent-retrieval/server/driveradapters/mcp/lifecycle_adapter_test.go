@@ -904,15 +904,17 @@ func TestNormalizedBusinessInputForManagedExecuteToolExcludesFunctionArguments(t
 		},
 		"bkn_context": map[string]any{"conversation_id": "conv-1", "interaction_id": "int-1"},
 	}
-	var got map[string]any
-	if err := json.Unmarshal(normalizedBusinessInputForTool(toolKeyExecuteTool, "kn_supply_chain", input), &got); err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]any{
-		"kn_id": "kn_supply_chain", "toolbox_id": "box_warehouse", "tool_id": "tool_reconcile_inventory",
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("stored execute_tool input=%#v, want %v", got, want)
+	for _, name := range []string{toolKeyExecuteTool, toolKeyExecuteFunction} {
+		var got map[string]any
+		if err := json.Unmarshal(normalizedBusinessInputForTool(name, "kn_supply_chain", input), &got); err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]any{
+			"kn_id": "kn_supply_chain", "toolbox_id": "box_warehouse", "tool_id": "tool_reconcile_inventory",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("stored %s input=%#v, want %v", name, got, want)
+		}
 	}
 }
 

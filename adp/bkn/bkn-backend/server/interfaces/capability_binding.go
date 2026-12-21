@@ -72,6 +72,8 @@ type CapabilityBinding struct {
 	// was written before function content carried parameter names.
 	InputParameters  []string `json:"input_parameters,omitempty" mapstructure:"-"`
 	OutputParameters []string `json:"output_parameters,omitempty" mapstructure:"-"`
+	InputParameterDetails  []FunctionParameter `json:"input_parameter_details,omitempty" mapstructure:"-"`
+	OutputParameterDetails []FunctionParameter `json:"output_parameter_details,omitempty" mapstructure:"-"`
 	Status           string   `json:"status,omitempty" mapstructure:"-"`
 	OwnerName        string   `json:"owner_name,omitempty" mapstructure:"-"`
 

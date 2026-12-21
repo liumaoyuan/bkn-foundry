@@ -72,7 +72,7 @@ func (bs *bknService) ExportToTar(ctx context.Context, knID string, branch strin
 
 	logger.Debugf("BKN ExportToTar Start: kn_id=%s", knID)
 
-	bknNetwork, err := bs.buildNetwork(ctx, knID, branch)
+	bknNetwork, err := bs.buildNetwork(interfaces.WithAutomationExport(ctx), knID, branch)
 	if err != nil {
 		return nil, err
 	}
@@ -177,6 +177,13 @@ func (bs *bknService) buildNetwork(ctx context.Context, knID string, branch stri
 	}
 
 	bknNetwork := logics.ToBKNNetWork(kn)
+	if len(kn.Rules) > 0 || len(kn.Functions) > 0 {
+		bknNetwork.Automation, err = json.Marshal(kn.NetworkAutomation)
+		if err != nil {
+			return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
+				berrors.BknBackend_KnowledgeNetwork_InternalError).WithErrorDetails("encode network automation")
+		}
+	}
 	for _, ot := range kn.ObjectTypes {
 		bknNetwork.ObjectTypes = append(bknNetwork.ObjectTypes, logics.ToBKNObjectType(ot))
 	}

@@ -216,6 +216,13 @@ type ruleValidationCache struct {
 	relations   map[string]*interfaces.RelationType
 }
 
+type importModelKey struct{}
+
+// WithImportModel makes pending definitions visible before the network transaction commits.
+func WithImportModel(ctx context.Context, kn *interfaces.KN) context.Context {
+	return context.WithValue(ctx, importModelKey{}, kn)
+}
+
 func newRuleValidationCache() *ruleValidationCache {
 	return &ruleValidationCache{
 		objectTypes: map[string]*interfaces.ObjectType{},
@@ -699,7 +706,8 @@ func (rs *ruleService) CreateRules(ctx context.Context, tx *sql.Tx,
 		return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_InvalidParameter_ImportMode).
 			WithErrorDetails(i18n.Translate(rest.GetLanguageByCtx(ctx), "BknBackend.Validation.Detail.ImportMode", nil))
 	}
-	if len(ruleDefs) > 0 {
+	model, _ := ctx.Value(importModelKey{}).(*interfaces.KN)
+	if len(ruleDefs) > 0 && (model == nil || !permission.KNImportPermissionPrechecked(ctx)) {
 		if err = rs.checkKNPermission(ctx, ruleDefs[0].KNID, interfaces.OPERATION_TYPE_MODIFY); err != nil {
 			return nil, err
 		}
@@ -708,6 +716,17 @@ func (rs *ruleService) CreateRules(ctx context.Context, tx *sql.Tx,
 	currentTime := time.Now().UnixMilli()
 	accountInfo := ruleAccountInfo(ctx)
 	validationCache := newRuleValidationCache()
+	if model != nil {
+		for _, object := range model.ObjectTypes {
+			validationCache.objectTypes[object.OTID] = object
+		}
+		for _, relation := range model.RelationTypes {
+			validationCache.relations[relation.RTID] = relation
+		}
+		for _, action := range model.ActionTypes {
+			validationCache.actionTypes[action.ATID] = action
+		}
+	}
 
 	overwriteIDs := map[string]bool{}
 	for _, rule := range ruleDefs {
@@ -746,6 +765,11 @@ func (rs *ruleService) CreateRules(ctx context.Context, tx *sql.Tx,
 				rule.RuleVersion = -1 // marked as skipped
 				continue
 			case interfaces.ImportMode_Overwrite:
+				if model != nil && idExist && nameExist && existNameID != rule.RuleID {
+					return nil, rest.NewHTTPError(ctx, http.StatusConflict, berrors.BknBackend_Rule_RuleNameExisted).
+						WithDescription(map[string]any{"name": rule.RuleName}).
+						WithErrorDetails("rule name and id identify different rules")
+				}
 				existingID := existNameID
 				if existingID == "" {
 					existingID = rule.RuleID

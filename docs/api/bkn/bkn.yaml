@@ -51,7 +51,13 @@ paths:
       tags:
         - BKN Import/Export
       summary: Upload and import a BKN tar archive
-      description: Upload a BKN tar archive and import it as a business knowledge network. For the archive format, see docs/design/bkn/features/bkn_docs/SPECIFICATION.md
+      description: |
+        Upload a BKN archive and import it as a business knowledge network.
+        The optional automation.json contains rules and code functions in the same format as the
+        JSON export. Both binding policies create independent functions in the target network.
+        Rule, property and action references use the new IDs. Detach skips external mounts.
+        Check capabilities.skipped for unresolved bindings.
+        For the archive format, see docs/design/bkn/features/bkn_docs/SPECIFICATION.md
       operationId: uploadBKN
       security:
         - OAuth2: []
@@ -80,8 +86,9 @@ paths:
           in: query
           description: |
             Controls how environment-local bindings in the archive are imported.
-            preserve keeps resource, Tool Box, and MCP identifiers and subjects them to proxy permission checks.
+            preserve keeps external resource, Tool Box, and MCP identifiers and subjects them to proxy permission checks.
             detach removes those identifiers, including indirect-relation backing resources, while preserving the knowledge model topology so targets can be bound later through incremental APIs.
+            Both policies mount enabled functions copied from published toolboxes. Inactive functions are reported in capabilities.skipped.
           schema:
             type: string
             enum: [preserve, detach]
@@ -143,6 +150,12 @@ paths:
           description: Invalid request parameters
         '401':
           description: Unauthorized
+        '403':
+          description: Insufficient permission to import the network or create its functions
+        '409':
+          description: A network or function identifier conflicts with an existing resource
+        '503':
+          description: Function creation service unavailable
 
   /api/bkn-backend/v1/bkns/{kn_id}:
     get:
@@ -192,8 +205,14 @@ paths:
           description: Invalid request parameters, or a 3.0 export refused by the network check
         '401':
           description: Unauthorized
+        '403':
+          description: Access denied to the network or a required function toolbox
         '404':
           description: Knowledge network not found
+        '409':
+          description: A referenced function or toolbox is missing
+        '503':
+          description: Required capability metadata, function definitions or references are unavailable
   /api/bkn-backend/v1/bkns/{kn_id}/check:
     get:
       tags:

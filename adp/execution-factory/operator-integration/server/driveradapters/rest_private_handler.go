@@ -83,6 +83,8 @@ func (r *restPrivateHandler) RegisterRouter(engine *gin.RouterGroup) {
 	engine.GET("/upgrade/v5003/migrate-history", r.UpgradeHandler.MigrateHistoryData)
 	// V0.6.0 -> V0.7.0 upgrade interface.
 	engine.POST("/upgrade/v070/migrate-history", r.UpgradeHandler.UpgradeSkillV070)
+	engine.POST("/function-archives/export", r.ImpexHandler.ExportNetworkFunctions)
+	engine.POST("/function-archives/import", r.ImpexHandler.ImportNetworkFunctions)
 	// Function sandbox execution.
 	engine.POST("/function/exec/:version", r.UnifiedProxyHandler.FunctionExecuteProxy)
 }

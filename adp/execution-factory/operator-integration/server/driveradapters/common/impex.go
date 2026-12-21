@@ -22,6 +22,8 @@ import (
 )
 
 type ImpexHandler interface {
+	ExportNetworkFunctions(c *gin.Context)
+	ImportNetworkFunctions(c *gin.Context)
 	Export(c *gin.Context)
 	Import(c *gin.Context)
 }

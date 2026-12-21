@@ -45,6 +45,13 @@ func WriteNetworkToTar(doc *BknNetwork, w io.Writer) error {
 		return err
 	}
 
+	if len(doc.Automation) > 0 {
+		mfs.AddFile(AutomationFileName, doc.Automation)
+		if err := writeTarEntry(tw, AutomationFileName, doc.Automation, now); err != nil {
+			return err
+		}
+	}
+
 	// Write ObjectTypes
 	for _, ot := range doc.ObjectTypes {
 		content := serializeObjectType(ot, opts)

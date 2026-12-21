@@ -138,6 +138,13 @@ func (r *restHandler) UploadBKN(c *gin.Context) {
 
 	// Import the network.
 	kn := logics.ToADPNetWork(bknNetwork)
+	if len(bknNetwork.Automation) > 0 {
+		if err := json.Unmarshal(bknNetwork.Automation, &kn.NetworkAutomation); err != nil {
+			rest.ReplyError(c, rest.NewHTTPError(ctx, http.StatusBadRequest,
+				berrors.BknBackend_KnowledgeNetwork_InvalidParameter).WithErrorDetails("invalid automation.json"))
+			return
+		}
+	}
 	kn.ObjectMetrics = make([]*interfaces.ObjectMetricRecordV1, 0, len(bknNetwork.ObjectMetrics))
 	otMap := make(map[string]*interfaces.ObjectType)
 	for _, bknObj := range bknNetwork.ObjectTypes {
@@ -250,6 +257,11 @@ func (r *restHandler) UploadBKN(c *gin.Context) {
 	persistenceStrictMode := strictMode && bindingPolicy != bknBindingPolicyDetach
 
 	// Create the knowledge network.
+	if len(kn.Functions) > 0 {
+		ctx = interfaces.WithFunctionArchiveAuth(ctx, visitor.TokenID)
+	}
+	// Remove the source declarations before CreateKN assigns independent target IDs.
+	declaredCapabilities := externalCapabilities(bknNetwork.Capabilities, kn.Functions)
 	knID, err := r.kns.CreateKN(ctx, kn, mode, persistenceStrictMode)
 	if err != nil {
 		httpErr := err.(*rest.HTTPError)
@@ -265,31 +277,11 @@ func (r *restHandler) UploadBKN(c *gin.Context) {
 	// What could not be resolved travels back in the response — a skip that is only logged makes
 	// an import look complete while the SKILLs list is quietly empty.
 	//
-	// detach asks for the topology without this environment's local identifiers, and a Skill or
-	// tool id is exactly that. Mounting them anyway would leave the one binding kind the caller
-	// asked to drop.
-	declaredCapabilities := bknNetwork.Capabilities
+	// Detach applies to external dependencies. Bundled functions now belong to the target.
 	if bindingPolicy == bknBindingPolicyDetach {
 		declaredCapabilities = nil
 	}
-	var capabilityReport *interfaces.CapabilityImportReport
-	capResult, capErr := r.publishKNCapabilityMutation(ctx, knID, branch, nil,
-		func(mutationCtx context.Context, tx *sql.Tx) (*interfaces.KNCapabilityMutationResult, error) {
-			var bindings []*interfaces.CapabilityBinding
-			var importErr error
-			capabilityReport, bindings, importErr = r.cbs.ImportCapabilitiesTx(
-				mutationCtx, tx, knID, branch, declaredCapabilities)
-			return &interfaces.KNCapabilityMutationResult{Bindings: bindings}, importErr
-		})
-	if capErr != nil {
-		logger.Errorf("Upload BKN: capability import failed: kn_id=%s, err=%v", knID, capErr)
-		capabilityReport = &interfaces.CapabilityImportReport{
-			Skipped: []*interfaces.CapabilitySkip{{
-				Reason: capability_binding.CapabilitySkipUnreachable,
-				Detail: capErr.Error(),
-			}},
-		}
-	}
+	capabilityReport, capResult, capErr := r.importNetworkCapabilities(ctx, knID, branch, declaredCapabilities, kn)
 
 	if r.auditRecorder != nil {
 		name := kn.KNName
@@ -322,12 +314,86 @@ func (r *restHandler) UploadBKN(c *gin.Context) {
 	rest.ReplyOK(c, http.StatusOK, map[string]any{"kn_id": knID, "capabilities": capabilityReport})
 }
 
+func (r *restHandler) importNetworkCapabilities(ctx context.Context, knID, branch string,
+	declaredCapabilities *bknsdk.BknCapabilities, kn *interfaces.KN,
+) (*interfaces.CapabilityImportReport, *interfaces.KNCapabilityMutationResult, error) {
+	var capabilityReport *interfaces.CapabilityImportReport
+	capResult, capErr := r.publishKNCapabilityMutation(ctx, knID, branch, kn.ReplacedFunctionBindings,
+		func(mutationCtx context.Context, tx *sql.Tx) (*interfaces.KNCapabilityMutationResult, error) {
+			var bindings []*interfaces.CapabilityBinding
+			var importErr error
+			if len(kn.FunctionMounts) > 0 {
+				bindings, importErr = r.cbs.AttachCapabilities(mutationCtx, tx, knID, branch, kn.FunctionMounts)
+				if importErr != nil {
+					return nil, importErr
+				}
+				if len(kn.ReplacedFunctionBindings) > 0 {
+					if _, err := r.cbs.DetachCapabilities(mutationCtx, tx, knID, branch, kn.ReplacedFunctionBindings); err != nil {
+						return nil, err
+					}
+				}
+			}
+			var external []*interfaces.CapabilityBinding
+			capabilityReport, external, importErr = r.cbs.ImportCapabilitiesTx(mutationCtx, tx, knID, branch, declaredCapabilities)
+			if capabilityReport != nil {
+				capabilityReport.Bound += len(bindings)
+			}
+			return &interfaces.KNCapabilityMutationResult{Bindings: append(bindings, external...)}, importErr
+		})
+	if capErr != nil {
+		logger.Errorf("Network capability import failed: kn_id=%s, err=%v", knID, capErr)
+		capabilityReport = &interfaces.CapabilityImportReport{
+			Skipped: []*interfaces.CapabilitySkip{{
+				Reason: capability_binding.CapabilitySkipUnreachable,
+				Detail: capErr.Error(),
+			}},
+		}
+	}
+	if capabilityReport != nil {
+		capabilityReport.Skipped = append(capabilityReport.Skipped, kn.SkippedFunctionMounts...)
+	}
+	return capabilityReport, capResult, capErr
+}
+
+// Bundled functions are attached using their new identities, never resolved
+// by name against the source environment. Other declarations stay portable.
+func externalCapabilities(declared *bknsdk.BknCapabilities, boxes []interfaces.FunctionArchive) *bknsdk.BknCapabilities {
+	if declared == nil || len(boxes) == 0 {
+		return declared
+	}
+	bundled := make(map[string]bool)
+	for _, box := range boxes {
+		bundled[box.BoxID] = true
+	}
+	out := *declared
+	out.Functions = nil
+	for _, ref := range declared.Functions {
+		if ref != nil && !bundled[ref.BoxID] {
+			out.Functions = append(out.Functions, ref)
+		}
+	}
+	return &out
+}
+
 // detachBKNExternalBindings keeps the portable model topology while removing
 // environment-local resource, toolbox, and MCP identifiers. The existing
 // incremental APIs can bind targets later and publish proxy grants atomically.
 func detachBKNExternalBindings(kn *interfaces.KN) {
 	if kn == nil {
 		return
+	}
+	bundled := make(map[[2]string]bool)
+	for _, box := range kn.Functions {
+		var definition struct {
+			Tools []struct {
+				ID string `json:"tool_id"`
+			} `json:"tools"`
+		}
+		if json.Unmarshal(box.Definition, &definition) == nil {
+			for _, tool := range definition.Tools {
+				bundled[[2]string{box.BoxID, tool.ID}] = true
+			}
+		}
 	}
 	detachObjectTypes := func(objectTypes []*interfaces.ObjectType) {
 		for _, objectType := range objectTypes {
@@ -336,7 +402,7 @@ func detachBKNExternalBindings(kn *interfaces.KN) {
 			}
 			objectType.DataSource = nil
 			for _, property := range objectType.LogicProperties {
-				if property != nil {
+				if property != nil && property.DataSource != nil && !bundled[[2]string{property.DataSource.BoxID, property.DataSource.ToolID}] {
 					property.DataSource = nil
 				}
 			}
@@ -344,7 +410,7 @@ func detachBKNExternalBindings(kn *interfaces.KN) {
 	}
 	detachActionTypes := func(actionTypes []*interfaces.ActionType) {
 		for _, actionType := range actionTypes {
-			if actionType != nil {
+			if actionType != nil && !bundled[[2]string{actionType.ActionSource.BoxID, actionType.ActionSource.ToolID}] {
 				actionType.ActionSource = interfaces.ActionSource{}
 			}
 		}
@@ -430,6 +496,7 @@ func (r *restHandler) DownloadBKN(c *gin.Context) {
 	logger.Debugf("Download BKN: kn_id=%s, branch=%s, bkn_spec=%s", kn_id, branch, spec)
 
 	// Export a tar archive through the service.
+	ctx = interfaces.WithFunctionArchiveAuth(ctx, visitor.TokenID)
 	tarData, err := r.bs.ExportToTar(ctx, kn_id, branch, spec)
 	if err != nil {
 		logger.Errorf("Download BKN failed: %s", err.Error())

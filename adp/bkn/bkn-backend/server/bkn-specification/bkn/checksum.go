@@ -169,7 +169,7 @@ func GenerateChecksumFileWithFS(fsys FileSystem, root string) (string, error) {
 		name := fsys.Base(path)
 		ext := fsys.Ext(path)
 
-		if name == "SKILL.md" {
+		if name == "SKILL.md" || name == AutomationFileName {
 			line := computeSkillChecksumWithFS(fsys, path, rel)
 			if line != "" {
 				entries = append(entries, line)
@@ -294,7 +294,7 @@ func VerifyChecksumFileWithFS(fsys FileSystem, root string) (bool, []string) {
 		name := fsys.Base(path)
 		ext := fsys.Ext(path)
 
-		if name == "SKILL.md" {
+		if name == "SKILL.md" || name == AutomationFileName {
 			// Verify SKILL.md checksum too (consistent with generation)
 			rel, _ := fsys.Rel(abs, path)
 			line := computeSkillChecksumWithFS(fsys, path, rel)

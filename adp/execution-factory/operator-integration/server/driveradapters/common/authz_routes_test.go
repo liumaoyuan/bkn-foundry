@@ -17,7 +17,7 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
-// newGatedPublicEngine registers three public faces protected by access control according to the wiring method of rest_public_handler.go.
+// newGatedPublicEngine registers public routes with the same gates as rest_public_handler.go.
 // route, and emulates the output of middlewareIntrospectVerify (exposed face tag + verified identity).
 //
 // Leave the remaining dependencies of the processor blank: when authorization is denied, it should return before touching any business logic, so if the access control call is accidentally deleted,
@@ -40,6 +40,7 @@ func newGatedPublicEngine(authService interfaces.IAuthorizationService) *gin.Eng
 
 	group := engine.Group("/api/agent-operator-integration/v1")
 	group.POST("/function/execute", proxy.FunctionExecute)
+	group.POST("/function/sandbox", proxy.FunctionSandbox)
 	group.POST("/ai_generate/function/:type", aiGen.FunctionAIGeneration)
 	group.GET("/ai_generate/prompt/:type", aiGen.GetPromptTemplate)
 	return engine
@@ -58,16 +59,17 @@ func TestGatedPublicRoutesRejectUnauthorized(t *testing.T) {
 	}
 	routes := []route{
 		{http.MethodPost, "/api/agent-operator-integration/v1/function/execute", `{"code":"print(1)","language":"python"}`},
+		{http.MethodPost, "/api/agent-operator-integration/v1/function/sandbox", `{"code":"print(1)","event":{}}`},
 		{http.MethodPost, "/api/agent-operator-integration/v1/ai_generate/function/code", `{}`},
 		{http.MethodGet, "/api/agent-operator-integration/v1/ai_generate/prompt/code", ""},
 	}
 
-	Convey("缺权限时三条公开面路由一律拒绝", t, func() {
+	Convey("缺权限时公开面路由一律拒绝", t, func() {
 		for _, r := range routes {
 			ctrl := gomock.NewController(t)
 			authService := mocks.NewMockIAuthorizationService(ctrl)
 			resourceID := interfaces.ResourceIDAll
-			if strings.HasSuffix(r.path, "/function/execute") {
+			if strings.HasSuffix(r.path, "/function/execute") || strings.HasSuffix(r.path, "/function/sandbox") {
 				resourceID = "adhoc"
 			}
 			authService.EXPECT().

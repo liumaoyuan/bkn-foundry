@@ -212,23 +212,20 @@ func (aoa *agentOperatorAccess) GetSkillByID(ctx context.Context, skillID string
 	}, nil
 }
 
-// functionParameter is the part of a function input/output declaration the binding list shows.
-// The declaration also carries type, description and a required flag, which belong to the
-// execution factory's own UI and are not copied into a knowledge network's binding list.
-type functionParameter struct {
-	Name string `json:"name"`
-}
-
-// functionParameterNames keeps declaration order and drops blank names, which would otherwise
-// render as an empty slot between commas in the list.
-func functionParameterNames(parameters []functionParameter) []string {
-	names := make([]string, 0, len(parameters))
+// Keep legacy name lists and rich signatures in the same declaration order.
+func functionParameters(parameters []interfaces.FunctionParameter) ([]string, []interfaces.FunctionParameter) {
+	var names []string
+	var details []interfaces.FunctionParameter
 	for _, parameter := range parameters {
-		if name := strings.TrimSpace(parameter.Name); name != "" {
-			names = append(names, name)
+		parameter.Name = strings.TrimSpace(parameter.Name)
+		if parameter.Name == "" {
+			continue
 		}
+		parameter.Description = strings.TrimSpace(parameter.Description)
+		names = append(names, parameter.Name)
+		details = append(details, parameter)
 	}
-	return names
+	return names, details
 }
 
 // ListBoxTools reads a tool box and its inlined tools (GET .../tool-box/{box_id}).
@@ -281,8 +278,8 @@ func (aoa *agentOperatorAccess) ListBoxTools(ctx context.Context, boxID string) 
 			// inputs/outputs entirely, in which case both parameter lists stay empty.
 			Metadata struct {
 				FunctionContent struct {
-					Inputs  []functionParameter `json:"inputs"`
-					Outputs []functionParameter `json:"outputs"`
+					Inputs  []interfaces.FunctionParameter `json:"inputs"`
+					Outputs []interfaces.FunctionParameter `json:"outputs"`
 				} `json:"function_content"`
 			} `json:"metadata"`
 		} `json:"tools"`
@@ -294,6 +291,8 @@ func (aoa *agentOperatorAccess) ListBoxTools(ctx context.Context, boxID string) 
 
 	tools := make([]*interfaces.ToolBrief, 0, len(payload.Tools))
 	for _, tool := range payload.Tools {
+		inputs, inputDetails := functionParameters(tool.Metadata.FunctionContent.Inputs)
+		outputs, outputDetails := functionParameters(tool.Metadata.FunctionContent.Outputs)
 		tools = append(tools, &interfaces.ToolBrief{
 			BoxID:            payload.BoxID,
 			BoxName:          payload.BoxName,
@@ -304,8 +303,10 @@ func (aoa *agentOperatorAccess) ListBoxTools(ctx context.Context, boxID string) 
 			Name:             tool.Name,
 			Description:      tool.Description,
 			Status:           tool.Status,
-			InputParameters:  functionParameterNames(tool.Metadata.FunctionContent.Inputs),
-			OutputParameters: functionParameterNames(tool.Metadata.FunctionContent.Outputs),
+			InputParameters:  inputs,
+			OutputParameters: outputs,
+			InputParameterDetails: inputDetails,
+			OutputParameterDetails: outputDetails,
 		})
 	}
 	// make() above keeps this non-nil even for a box with no tools, which matters: nil is
@@ -690,4 +691,46 @@ func (aoa *agentOperatorAccess) FindMCPServersByName(ctx context.Context, name s
 		}
 	}
 	return ids, nil
+}
+
+func (aoa *agentOperatorAccess) ExportFunctions(ctx context.Context, boxID string, toolIDs []string) (json.RawMessage, error) {
+	code, data, err := aoa.httpClient.PostNoUnmarshal(ctx, aoa.agentOperatorURL+"/function-archives/export",
+		aoa.execFactoryHeaders(ctx), map[string]any{"box_id": boxID, "tool_ids": toolIDs})
+	if err != nil {
+		return nil, executionDependencyTransportError("export_functions", code, err)
+	}
+	// Only Gin's missing route response indicates a pre-archive server. A structured
+	// 404 denotes a missing resource, and permission failures must never be retried.
+	if code == http.StatusNotFound && strings.TrimSpace(string(data)) == "404 page not found" {
+		return aoa.exportLegacyFunctions(ctx, boxID, toolIDs)
+	}
+	if code != http.StatusOK {
+		return nil, interfaces.NewDependencyError("execution-factory", "export_functions",
+			executionDependencyKindForStatus(code), code)
+	}
+	var result struct {
+		BoxID    string `json:"box_id"`
+		External bool   `json:"external"`
+	}
+	if json.Unmarshal(data, &result) != nil || (!result.External && result.BoxID != boxID) {
+		return nil, interfaces.NewDependencyError("execution-factory", "export_functions",
+			interfaces.DependencyInvalidResponse, code)
+	}
+	if result.External {
+		return nil, nil
+	}
+	return json.RawMessage(data), nil
+}
+
+func (aoa *agentOperatorAccess) ImportFunctions(ctx context.Context, boxes []interfaces.FunctionArchive) error {
+	definitions := make([]json.RawMessage, 0, len(boxes))
+	for _, box := range boxes {
+		definitions = append(definitions, box.Definition)
+	}
+	code, data, err := aoa.httpClient.PostNoUnmarshal(ctx, aoa.agentOperatorURL+"/function-archives/import",
+		aoa.execFactoryHeaders(ctx), definitions)
+	if err == nil && code == http.StatusNotFound && strings.TrimSpace(string(data)) == "404 page not found" {
+		return aoa.importLegacyFunctions(ctx, boxes)
+	}
+	return functionImportResult(code, http.StatusOK, err)
 }

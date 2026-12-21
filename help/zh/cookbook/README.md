@@ -10,6 +10,7 @@ BKN Foundry 的 **场景化操作手册**：每篇是一段「**一目标 / 一�
 | --- | --- |
 | [从 CSV 一键建知识网络](./cookbook_example.md) | 用 `openbkn bkn create-from-csv` 把若干 CSV 一次性变成可查询的 KN |
 | [对象实例后端接口接入指南](./对象实例后端接口接入指南.md) | 通过 BKN API 单条或批量写入对象实例，处理失败项并查询规则运行结果 |
+| [通过 MCP 调用知识网络函数](./通过MCP调用知识网络函数.md) | 查找代码函数，用 `execute_function` 调用并判断执行结果 |
 
 ## 写一篇新 Recipe 的模版
 

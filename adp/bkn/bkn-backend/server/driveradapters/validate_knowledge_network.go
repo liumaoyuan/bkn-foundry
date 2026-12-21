@@ -8,6 +8,7 @@ package driveradapters
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -53,6 +54,53 @@ func ValidateKN(ctx context.Context, kn *interfaces.KN) error {
 			WithErrorDetails(knowledgeNetworkInvalidDetail(ctx, "BranchRequired", nil))
 	}
 
+	return validateNetworkAutomation(ctx, kn)
+}
+
+func validateNetworkAutomation(ctx context.Context, kn *interfaces.KN) error {
+	invalidFunction := func(detail string) error {
+		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_CapabilityBinding_FunctionImportInvalid).
+			WithErrorDetails(detail)
+	}
+	for _, def := range kn.Rules {
+		if def == nil {
+			return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_KnowledgeNetwork_InvalidParameter).
+				WithErrorDetails("empty rule definition")
+		}
+		def.Branch = kn.Branch
+	}
+	if err := ValidateRules(ctx, kn.KNID, kn.Rules); err != nil {
+		return err
+	}
+	seen := make(map[string]bool)
+	for _, archive := range kn.Functions {
+		var box struct {
+			BoxID        string `json:"box_id"`
+			MetadataType string `json:"metadata_type"`
+			Tools        []struct {
+				ToolID string `json:"tool_id"`
+				Code   string `json:"code"`
+			} `json:"tools"`
+		}
+		if json.Unmarshal(archive.Definition, &box) != nil || box.BoxID == "" || box.BoxID != archive.BoxID ||
+			seen[box.BoxID] || box.MetadataType != interfaces.EXEC_BOX_METADATA_TYPE_FUNCTION || len(box.Tools) == 0 {
+			return invalidFunction("invalid or duplicate function box")
+		}
+		seen[box.BoxID] = true
+		ids := make(map[string]bool)
+		for _, tool := range box.Tools {
+			if tool.ToolID == "" || ids[tool.ToolID] || strings.TrimSpace(tool.Code) == "" {
+				return invalidFunction("invalid or duplicate code function")
+			}
+			ids[tool.ToolID] = true
+		}
+		for _, toolID := range archive.MountedToolIDs {
+			if !ids[toolID] {
+				return invalidFunction("mounted function missing from its archive")
+			}
+			delete(ids, toolID)
+		}
+	}
 	return nil
 }
 
