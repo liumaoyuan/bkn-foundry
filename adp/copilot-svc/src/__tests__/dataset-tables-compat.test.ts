@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { mapDataDataset } from "../data-import.js";
+import { mapDataDataset, resolveDatasetTableId } from "../data-import.js";
 
 describe("mapDataDataset", () => {
   it("exposes one implicit table for legacy single-table datasets", () => {
@@ -57,5 +57,16 @@ describe("mapDataDataset", () => {
       "汇总",
       "明细",
     ]);
+  });
+});
+
+describe("resolveDatasetTableId", () => {
+  it("treats the implicit legacy table id as no table id", () => {
+    expect(resolveDatasetTableId("ds-orders", "ds-orders")).toBe("");
+  });
+
+  it("preserves real table ids", () => {
+    expect(resolveDatasetTableId("ds-excel", "tbl-2")).toBe("tbl-2");
+    expect(resolveDatasetTableId("ds-excel", "")).toBe("");
   });
 });

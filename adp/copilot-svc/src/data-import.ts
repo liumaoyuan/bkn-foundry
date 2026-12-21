@@ -382,6 +382,18 @@ export async function listDatasetTables(
   }));
 }
 
+/**
+ * 旧版单表数据集没有原生 table id；兼容映射会用 datasetId 充当隐式 table id。
+ * 数据接口只接受真实 table id，因此这种隐式 id 应回退到数据集级记录接口。
+ */
+export function resolveDatasetTableId(
+  datasetId: string,
+  tableId?: string,
+): string {
+  const requested = String(tableId ?? "").trim();
+  return requested && requested !== datasetId ? requested : "";
+}
+
 function normalizeRecord(
   raw: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -415,8 +427,9 @@ export async function fetchDatasetRecords(
   pageSize = 200,
   tableId = "",
 ): Promise<{ total: number; items: Array<Record<string, unknown>> }> {
-  const url = tableId
-    ? `${DATA_BASE}/api/datasets/${encodeURIComponent(datasetId)}/tables/${encodeURIComponent(tableId)}/records?space_id=${encodeURIComponent(spaceId)}&page=${page}&page_size=${Math.min(pageSize, 200)}`
+  const effectiveTableId = resolveDatasetTableId(datasetId, tableId);
+  const url = effectiveTableId
+    ? `${DATA_BASE}/api/datasets/${encodeURIComponent(datasetId)}/tables/${encodeURIComponent(effectiveTableId)}/records?space_id=${encodeURIComponent(spaceId)}&page=${page}&page_size=${Math.min(pageSize, 200)}`
     : `${DATA_BASE}/api/datasets/${encodeURIComponent(datasetId)}/records?space_id=${encodeURIComponent(
         spaceId,
       )}&page=${page}&page_size=${Math.min(pageSize, 200)}`;
@@ -1300,7 +1313,7 @@ export async function suggestMappingByProfile(
   const picked = selectSuggestedMappingCandidates(candidates);
 
   if (picked.length === 0) {
-    if (options.allowFallback === false) {
+    if (!options.allowFallback) {
       warnings.push(
         "该工作表未匹配到对象类型，请手动选择字段映射或跳过此工作表",
       );
@@ -1779,6 +1792,7 @@ type SheetLinkCandidate = {
   rightColumn: string;
   matchRate: number;
   sameName: boolean;
+  uniqueness: number;
 };
 
 function normalizedLinkValue(value: unknown): string {
@@ -1861,6 +1875,14 @@ function columnMatchRate(leftValues: string[], rightValues: string[]): number {
   return Math.min(1, matched / Math.min(leftValues.length, rightValues.length));
 }
 
+function columnUniqueRatio(
+  rows: Array<Record<string, unknown>>,
+  column: string,
+): number {
+  if (rows.length === 0) return 0;
+  return columnValues(rows, column).length / rows.length;
+}
+
 function bestSheetLinkCandidate(
   leftRows: Array<Record<string, unknown>>,
   rightRows: Array<Record<string, unknown>>,
@@ -1889,16 +1911,31 @@ function bestSheetLinkCandidate(
       const matchRate = columnMatchRate(leftValues, columnValues(rightRows, rightColumn));
       const threshold = sameName ? 0.4 : 0.6;
       if (matchRate < threshold) continue;
-      const candidate = { leftColumn, rightColumn, matchRate, sameName };
+      const uniqueness = Math.max(
+        columnUniqueRatio(leftRows, leftColumn),
+        columnUniqueRatio(rightRows, rightColumn),
+      );
+      const candidate = {
+        leftColumn,
+        rightColumn,
+        matchRate,
+        sameName,
+        uniqueness,
+      };
       if (
         !best ||
         (candidate.sameName && !best.sameName) ||
         (candidate.sameName === best.sameName && candidate.matchRate > best.matchRate) ||
         (candidate.sameName === best.sameName &&
           candidate.matchRate === best.matchRate &&
+          candidate.uniqueness > best.uniqueness) ||
+        (candidate.sameName === best.sameName &&
+          candidate.matchRate === best.matchRate &&
+          candidate.uniqueness === best.uniqueness &&
           linkColumnPriority(candidate.leftColumn) > linkColumnPriority(best.leftColumn)) ||
         (candidate.sameName === best.sameName &&
           candidate.matchRate === best.matchRate &&
+          candidate.uniqueness === best.uniqueness &&
           linkColumnPriority(candidate.leftColumn) === linkColumnPriority(best.leftColumn) &&
           candidate.leftColumn.localeCompare(best.leftColumn, "zh-CN") < 0)
       ) {

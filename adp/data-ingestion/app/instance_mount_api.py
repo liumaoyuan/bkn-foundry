@@ -177,8 +177,18 @@ def _sync_mount_media(
     db,
     mount: InstanceMount,
     request: Request,
+    *,
+    sync_to_ontology: bool = True,
 ) -> InstanceMount:
-    if not MEDIA_EVIDENCE_SYNC_ENABLED:
+    if not sync_to_ontology:
+        result = MediaEvidenceSyncResult(
+            status="disabled",
+            media_instance_id=mount.media_instance_id or "",
+            media_object_type_id=mount.media_object_type_id or "",
+            relation_type_id=mount.media_relation_type_id or "",
+            synced_at=mount.media_synced_at,
+        )
+    elif not MEDIA_EVIDENCE_SYNC_ENABLED:
         result = MediaEvidenceSyncResult(
             status="disabled",
             media_instance_id=mount.media_instance_id,
@@ -315,7 +325,12 @@ def mount_instance(
                 authoritative_payload,
                 created_by=_actor(request),
             )
-            return _sync_mount_media(db, mount, request)
+            return _sync_mount_media(
+                db,
+                mount,
+                request,
+                sync_to_ontology=payload.sync_media_evidence,
+            )
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
     finally:
@@ -1002,7 +1017,12 @@ def mount_instances_batch(
                     created_by=_actor(request),
                 )
                 results[index].mount = InstanceMountOut.model_validate(
-                    _sync_mount_media(db, mount, request)
+                    _sync_mount_media(
+                        db,
+                        mount,
+                        request,
+                        sync_to_ontology=item.sync_media_evidence,
+                    )
                 )
             except HTTPException as error:
                 results[index].error = str(error.detail)
