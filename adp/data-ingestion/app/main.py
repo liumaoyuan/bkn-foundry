@@ -26,6 +26,9 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import (
     DisconnectionError,
     InterfaceError,
@@ -427,6 +430,12 @@ def _refresh_dataset_publication_aggregate(
     db: Session,
     dataset_id: str,
 ) -> str:
+    publication = _ensure_dataset_publication(db, dataset_id)
+    publication = db.scalar(
+        select(DatasetPublication)
+        .where(DatasetPublication.dataset_id == dataset_id)
+        .with_for_update()
+    ) or publication
     tables = tables_for_dataset(
         db,
         dataset_id,
@@ -454,10 +463,6 @@ def _refresh_dataset_publication_aggregate(
         status = "pending"
     else:
         status = "not_published"
-    publication = db.get(DatasetPublication, dataset_id)
-    if publication is None:
-        publication = DatasetPublication(dataset_id=dataset_id)
-        db.add(publication)
     publication.status = status
     publication.last_error = "；".join(
         item.last_error
@@ -470,6 +475,78 @@ def _refresh_dataset_publication_aggregate(
             item.status if item is not None else "not_published"
         )
     return status
+
+
+def _ensure_dataset_publication(
+    db: Session,
+    dataset_id: str,
+) -> DatasetPublication:
+    dialect = db.get_bind().dialect.name
+    values = {
+        "dataset_id": dataset_id,
+        "catalog_id": "",
+        "resource_id": "",
+        "status": "not_published",
+        "discovery_started": False,
+        "last_error": "",
+        "last_published_at": None,
+        "updated_at": utc_now(),
+    }
+    if dialect in {"mysql", "mariadb"}:
+        statement = mysql_insert(DatasetPublication).values(**values)
+        db.execute(
+            statement.on_duplicate_key_update(
+                dataset_id=statement.inserted.dataset_id,
+            )
+        )
+    elif dialect == "postgresql":
+        db.execute(
+            postgresql_insert(DatasetPublication)
+            .values(**values)
+            .on_conflict_do_nothing(index_elements=["dataset_id"])
+        )
+    elif dialect == "sqlite":
+        db.execute(
+            sqlite_insert(DatasetPublication)
+            .values(**values)
+            .on_conflict_do_nothing(index_elements=["dataset_id"])
+        )
+    else:
+        publication = db.get(DatasetPublication, dataset_id)
+        if publication is None:
+            db.add(DatasetPublication(dataset_id=dataset_id))
+            db.flush()
+    publication = db.get(DatasetPublication, dataset_id)
+    if publication is None:
+        publication = db.scalar(
+            select(DatasetPublication)
+            .where(DatasetPublication.dataset_id == dataset_id)
+            .with_for_update()
+        )
+    if publication is None:
+        raise RuntimeError("数据集发布记录创建失败")
+    return publication
+
+
+def _refresh_dataset_publication_aggregate_safely(
+    db: Session,
+    dataset_id: str,
+) -> str:
+    last_error: Exception | None = None
+    for _attempt in range(3):
+        try:
+            status = _refresh_dataset_publication_aggregate(db, dataset_id)
+            db.commit()
+            return status
+        except Exception as error:
+            db.rollback()
+            last_error = error
+    logger.warning(
+        "Dataset publication aggregate refresh failed dataset_id=%s: %s",
+        dataset_id,
+        last_error,
+    )
+    return ""
 
 
 async def refresh_dataset_publication(
@@ -1831,10 +1908,8 @@ async def publish_dataset(
     access_token = (
         authorization[7:].strip() if authorization.startswith("Bearer ") else ""
     )
-    publication = db.get(DatasetPublication, dataset_id)
-    if publication is None:
-        publication = DatasetPublication(dataset_id=dataset_id)
-        db.add(publication)
+    publication = _ensure_dataset_publication(db, dataset_id)
+    db.commit()
     try:
         result = await sync_catalog_serialized(
             space,
@@ -1857,10 +1932,7 @@ async def publish_dataset(
         db.refresh(publication)
     except Exception as error:
         db.rollback()
-        publication = db.get(DatasetPublication, dataset_id)
-        if publication is None:
-            publication = DatasetPublication(dataset_id=dataset_id)
-            db.add(publication)
+        publication = _ensure_dataset_publication(db, dataset_id)
         publication.status = "failed"
         publication.last_error = f"{type(error).__name__}: {error}"
         publication.last_published_at = utc_now()
@@ -1894,17 +1966,15 @@ async def publish_dataset(
                 f"{table.display_name}: {error.detail}"
             )
 
-    db.expire_all()
-    dataset_publication = db.get(DatasetPublication, dataset_id)
-    if dataset_publication is None:
-        dataset_publication = DatasetPublication(dataset_id=dataset_id)
-        db.add(dataset_publication)
-    aggregate_status = _refresh_dataset_publication_aggregate(
-        db,
-        dataset_id,
-    )
-    db.commit()
-    db.refresh(dataset_publication)
+    async with _publication_lock(f"dataset-publication:{dataset_id}"):
+        db.expire_all()
+        dataset_publication = _ensure_dataset_publication(db, dataset_id)
+        aggregate_status = _refresh_dataset_publication_aggregate(
+            db,
+            dataset_id,
+        )
+        db.commit()
+        db.refresh(dataset_publication)
 
     table_publications = [
         db.get(DatasetTablePublication, table.id)
@@ -1935,6 +2005,21 @@ async def publish_dataset(
 
 @app.post("/api/datasets/{dataset_id}/tables/{table_id}/publish")
 async def publish_dataset_table(
+    dataset_id: str,
+    table_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    async with _publication_lock(f"dataset-publication:{dataset_id}"):
+        return await _publish_dataset_table_locked(
+            dataset_id,
+            table_id,
+            request,
+            db,
+        )
+
+
+async def _publish_dataset_table_locked(
     dataset_id: str,
     table_id: str,
     request: Request,
@@ -1994,7 +2079,6 @@ async def publish_dataset_table(
         publication.last_published_at = utc_now()
         table.publication_status = publication.status
         db.flush()
-        _refresh_dataset_publication_aggregate(db, dataset_id)
         write_audit_log(
             db,
             dataset_id=dataset_id,
@@ -2011,6 +2095,7 @@ async def publish_dataset_table(
         )
         db.commit()
         db.refresh(publication)
+        _refresh_dataset_publication_aggregate_safely(db, dataset_id)
         return serialize_table_publication(publication, table)
     except Exception as error:
         db.rollback()
@@ -2031,7 +2116,6 @@ async def publish_dataset_table(
         if table is not None:
             table.publication_status = "failed"
         db.flush()
-        _refresh_dataset_publication_aggregate(db, dataset_id)
         write_audit_log(
             db,
             dataset_id=dataset_id,
@@ -2043,6 +2127,7 @@ async def publish_dataset_table(
             details={"error": publication.last_error[:1000]},
         )
         db.commit()
+        _refresh_dataset_publication_aggregate_safely(db, dataset_id)
         raise HTTPException(status_code=502, detail=publication.last_error) from error
 
 

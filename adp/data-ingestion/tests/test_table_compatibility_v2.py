@@ -222,6 +222,70 @@ class TableCompatibilityV2Test(unittest.TestCase):
         self.assertIn("table_publish", audit_actions)
         self.assertIn("table_publish_failed", audit_actions)
 
+    def test_concurrent_table_publish_serializes_dataset_aggregation(self) -> None:
+        request = request_for_space()
+        active_calls = 0
+        peak_calls = 0
+
+        async def sync(space, *, access_token, resource_name):
+            nonlocal active_calls, peak_calls
+            active_calls += 1
+            peak_calls = max(peak_calls, active_calls)
+            try:
+                await asyncio.sleep(0.05)
+                return {
+                    "catalog_id": "catalog-1",
+                    "discovery_started": True,
+                    "resource_id": f"resource-{resource_name}",
+                }
+            finally:
+                active_calls -= 1
+
+        async def publish_both() -> None:
+            first_db = SessionLocal()
+            second_db = SessionLocal()
+            try:
+                await asyncio.gather(
+                    publish_dataset_table(
+                        self.dataset.id,
+                        self.orders.id,
+                        request,
+                        first_db,
+                    ),
+                    publish_dataset_table(
+                        self.dataset.id,
+                        self.items.id,
+                        request,
+                        second_db,
+                    ),
+                )
+            finally:
+                first_db.close()
+                second_db.close()
+
+        with (
+            patch(
+                "app.main.resolve_data_space",
+                return_value=SimpleNamespace(id="default"),
+            ),
+            patch(
+                "app.main.sync_catalog_serialized",
+                new=AsyncMock(side_effect=sync),
+            ),
+        ):
+            asyncio.run(publish_both())
+
+        self.assertEqual(peak_calls, 1)
+        self.db.expire_all()
+        dataset_publication = self.db.get(DatasetPublication, self.dataset.id)
+        self.assertIsNotNone(dataset_publication)
+        self.assertEqual(dataset_publication.status, "ready")
+        self.assertEqual(dataset_publication.last_error, "")
+        for table_id in (self.orders.id, self.items.id):
+            publication = self.db.get(DatasetTablePublication, table_id)
+            self.assertIsNotNone(publication)
+            self.assertEqual(publication.status, "ready")
+
     def test_dataset_publish_publishes_all_tables_for_compatibility(self) -> None:
         request = request_for_space()
 
