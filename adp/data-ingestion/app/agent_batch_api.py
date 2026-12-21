@@ -21,6 +21,7 @@ from .agent_batch_service import (
 )
 from .database import current_space_id, get_db
 from .models import AgentBatchPlan, AgentSession
+from .publication_context import publication_context_from_request
 from .schemas import (
     AgentBatchPlanCreate,
     AgentBatchPlanUpdate,
@@ -216,7 +217,13 @@ def execute_plan(
 ) -> dict[str, Any]:
     plan = _owned_plan(request, db, plan_id)
     try:
-        return serialize_batch_plan(execute_batch_plan(db, plan))
+        return serialize_batch_plan(
+            execute_batch_plan(
+                db,
+                plan,
+                publish_context=publication_context_from_request(request),
+            )
+        )
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
@@ -240,7 +247,12 @@ def retry_plan_items(
     plan = _owned_plan(request, db, plan_id)
     try:
         return serialize_batch_plan(
-            retry_batch_items(db, plan, payload.item_ids)
+            retry_batch_items(
+                db,
+                plan,
+                payload.item_ids,
+                publish_context=publication_context_from_request(request),
+            )
         )
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error

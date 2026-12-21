@@ -39,6 +39,7 @@ from .models import (
     new_id,
     utc_now,
 )
+from .publication_context import remember_publication_context_from_request
 from .runtime_metrics import increment, observe_ms
 from .secret_store import decrypt_secret, encrypt_secret
 
@@ -2551,6 +2552,7 @@ def get_db(request: Request) -> Generator[Session, None, None]:
         space = resolve_data_space(space_reference)
         request.state.data_space_id = space.id
         request.state.data_space_slug = space.slug
+        remember_publication_context_from_request(request, space.id)
         factory = session_factory_for_space(space.id)
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
