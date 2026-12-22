@@ -15,6 +15,7 @@ from .config import MAX_DOCUMENT_TEXT_CHARS, TEXT_PREVIEW_MAX_CHARS
 from .dataset_table_service import (
     stable_record_id_for_table,
     recalculate_dataset_record_count,
+    table_schema_signature,
 )
 from .ingestion_service import activate_dataset_version
 from .models import (
@@ -34,6 +35,14 @@ from .models import (
     utc_now,
 )
 from .record_storage import business_record_key
+from .record_contract import (
+    RecordValidationError,
+    apply_table_contract,
+    field_schema_diff,
+    resolve_field_contract,
+    validate_business_key_uniqueness,
+    validate_table_record_payload,
+)
 from .storage import storage
 from .table_record_service import (
     compare_record_sets,
@@ -53,6 +62,128 @@ _TABLE_SYSTEM_FIELDS = frozenset({"__sheet_name", "__sheet_index"})
 
 def _is_table_system_field(key: str) -> bool:
     return key.startswith("__") or key in _TABLE_SYSTEM_FIELDS
+
+
+def _summary_names(values: list[str], limit: int = 8) -> str:
+    names = list(dict.fromkeys(item for item in values if item))
+    if len(names) <= limit:
+        return "、".join(names)
+    return "、".join([*names[:limit], f"等 {len(names)} 项"])
+
+
+def _auto_edit_reason(
+    *,
+    requested_reason: str,
+    pipeline_code: str,
+    outcomes: list[dict[str, Any]],
+    changed_count: int,
+    contract_changed: bool,
+    previous_schema: list[dict[str, Any]],
+    effective_schema: list[dict[str, Any]],
+    field_mappings: dict[str, str],
+) -> str:
+    explicit = requested_reason.strip()
+    if explicit:
+        return explicit[:1000]
+    if contract_changed:
+        parts: list[str] = []
+        if field_mappings:
+            parts.append(
+                "字段改名 "
+                + _summary_names(
+                    [
+                        f"{old}→{new}"
+                        for old, new in field_mappings.items()
+                    ]
+                )
+            )
+        diff = field_schema_diff(previous_schema, effective_schema)
+        mapping_sources = set(field_mappings)
+        mapping_targets = set(field_mappings.values())
+        added = [
+            name
+            for name in diff.get("added", [])
+            if name not in mapping_targets
+        ]
+        removed = [
+            name
+            for name in diff.get("removed", [])
+            if name not in mapping_sources
+        ]
+        if added:
+            parts.append("新增字段 " + _summary_names(added))
+        if removed:
+            parts.append("删除字段 " + _summary_names(removed))
+        type_changes = [
+            f"{item.get('name')}: {item.get('previous_type')}→{item.get('current_type')}"
+            for item in diff.get("type_changed", [])
+            if isinstance(item, dict) and item.get("name")
+        ]
+        if type_changes:
+            parts.append("类型变化 " + _summary_names(type_changes))
+        if not parts:
+            parts.append("字段约束调整")
+        reason = "人工调整字段契约：" + "；".join(parts)
+        if changed_count:
+            reason += f"；同步修改 {changed_count} 条记录"
+        return reason[:1000]
+
+    changed_fields: list[str] = []
+    for outcome in outcomes:
+        before = (outcome.get("before") or {}).get("payload") or {}
+        after = (outcome.get("after") or {}).get("payload") or {}
+        for key in set(before) | set(after):
+            if _is_table_system_field(str(key)):
+                continue
+            if before.get(key) != after.get(key):
+                changed_fields.append(str(key))
+    count = max(changed_count, len(outcomes))
+    if pipeline_code == "document_standard":
+        base = "人工编辑文档内容"
+    elif pipeline_code == "ocr_standard":
+        base = "人工编辑 OCR 识别文字"
+    else:
+        base = "人工编辑"
+    field_note = (
+        f"，字段 {_summary_names(changed_fields)}"
+        if changed_fields
+        else ""
+    )
+    return f"{base}：修改 {count} 条记录{field_note}"[:1000]
+
+
+def _auto_delete_reason(
+    *,
+    requested_reason: str,
+    pipeline_code: str,
+    count: int,
+    permanent: bool,
+) -> str:
+    explicit = requested_reason.strip()
+    if explicit:
+        return explicit[:1000]
+    action = "永久删除" if permanent else "人工删除"
+    if pipeline_code == "document_standard":
+        return f"{action}整篇文档：删除 {count} 条记录"[:1000]
+    if pipeline_code == "ocr_standard":
+        return f"{action}整份 OCR：删除 {count} 条记录"[:1000]
+    return f"{action}数据：删除 {count} 条记录"[:1000]
+
+
+def _auto_restore_reason(
+    *,
+    requested_reason: str,
+    target_run: IngestionRun,
+) -> str:
+    explicit = requested_reason.strip()
+    if explicit:
+        return explicit[:1000]
+    version = (
+        f"v{target_run.version_number}"
+        if int(target_run.version_number or 0) > 0
+        else target_run.id[:8]
+    )
+    return f"恢复版本：恢复至 {version}"
 
 
 def _table_pipeline_code(db, table: DatasetTable) -> str:
@@ -293,8 +424,6 @@ def restore_table_version(
 ) -> dict[str, Any]:
     if not confirm:
         raise ValueError("恢复历史版本需要明确确认")
-    if not reason.strip():
-        raise ValueError("恢复历史版本必须填写恢复原因")
     locked_table = db.scalar(
         select(DatasetTable)
         .where(DatasetTable.id == table.id)
@@ -323,6 +452,10 @@ def restore_table_version(
     )
     if target_run.id != locked_table.current_run_id and snapshot_count == 0:
         raise ValueError("目标历史版本缺少完整数据快照，不能恢复")
+    effective_reason = _auto_restore_reason(
+        requested_reason=reason,
+        target_run=target_run,
+    )
     current_records = current_table_records(db, locked_table)
     target_records = load_version_snapshot(db, locked_table, target_run.id)
     comparison = compare_record_sets(current_records, target_records)
@@ -386,7 +519,7 @@ def restore_table_version(
         restored_from_run_id=target_run.id,
         restore_mode="restore",
         operation_type="restore",
-        change_reason=reason.strip(),
+        change_reason=effective_reason,
         started_at=now,
         created_at=now,
     )
@@ -440,7 +573,7 @@ def restore_table_version(
         "restore": {
             "restored_from_run_id": target_run.id,
             "restored_from_version": target_run.version_number,
-            "reason": reason.strip(),
+            "reason": effective_reason,
             "actor": actor,
             "summary": comparison,
         }
@@ -478,7 +611,7 @@ def restore_table_version(
             "restored_from_run_id": target_run.id,
             "restored_from_version": target_run.version_number,
             "new_version": restore_run.version_number,
-            "reason": reason.strip(),
+            "reason": effective_reason,
             "added": comparison["added_count"],
             "modified": comparison["modified_count"],
             "deleted": comparison["deleted_count"],
@@ -771,11 +904,11 @@ def update_table_records(
     replace_payload: bool = False,
     replace_editable_payload: bool = False,
     action: str = "edit",
+    field_schema: list[dict[str, Any]] | None = None,
+    field_mappings: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     if not confirm:
         raise ValueError("修改数据需要明确确认")
-    if not reason.strip():
-        raise ValueError("修改数据必须填写原因")
     if not updates:
         raise ValueError("没有需要修改的记录")
     locked = _lock_version_table(
@@ -784,29 +917,137 @@ def update_table_records(
         expected_current_run_id=expected_current_run_id,
     )
     current_records = current_table_records(db, locked)
-    next_records = [deepcopy(item) for item in current_records]
+    original_by_id = {
+        str(item.get("id") or ""): deepcopy(item)
+        for item in current_records
+        if str(item.get("id") or "")
+    }
     pipeline_code = _table_pipeline_code(db, locked)
-    outcomes: list[dict[str, Any]] = []
-    changed = 0
+    updates_by_record_id: dict[str, dict[str, Any]] = {}
     for update in updates:
-        identifier = str(
-            update.get("record_id")
-            or update.get("stable_record_id")
-            or ""
-        ).strip()
-        target = _find_current_record(locked, next_records, identifier)
+        record_id = str(update.get("record_id") or "").strip()
+        stable_record_id = str(update.get("stable_record_id") or "").strip()
+        identifier = record_id or stable_record_id
+        target = _find_current_record(locked, current_records, identifier)
         if target is None:
-            raise ValueError(f"记录不存在或不属于当前表：{identifier or '<empty>'}")
-        patch = update.get("payload") or update.get("patch") or {}
-        if not isinstance(patch, dict):
-            raise ValueError("记录修改内容必须是 JSON 对象")
-        before = deepcopy(target)
+            raise RecordValidationError(
+                {
+                    "field": "record_id",
+                    "value": identifier,
+                    "expected_type": "record_id",
+                    "message": f"记录不存在或不属于当前表：{identifier or '<empty>'}",
+                    "code": "record_not_found",
+                }
+            )
+        actual_record_id = str(target.get("id") or "")
+        actual_stable_id = str(
+            target.get("stable_record_id")
+            or stable_record_id_for_table(
+                dataset_id=locked.dataset_id,
+                table=locked,
+                fingerprint=str(target.get("fingerprint") or ""),
+                record_key=str(target.get("record_key") or ""),
+            )
+        )
+        identity_errors: list[dict[str, Any]] = []
+        if record_id and record_id != actual_record_id:
+            identity_errors.append(
+                {
+                    "field": "record_id",
+                    "value": record_id,
+                    "expected_type": "server_record_id",
+                    "message": "record_id 是只读系统字段，不能篡改",
+                    "code": "system_field_readonly",
+                }
+            )
+        if stable_record_id and stable_record_id != actual_stable_id:
+            identity_errors.append(
+                {
+                    "field": "stable_record_id",
+                    "value": stable_record_id,
+                    "expected_type": "server_stable_record_id",
+                    "message": "stable_record_id 是只读系统字段，不能篡改",
+                    "code": "system_field_readonly",
+                }
+            )
+        if not record_id and not stable_record_id:
+            identity_errors.append(
+                {
+                    "field": "record_id",
+                    "value": "",
+                    "expected_type": "record_id",
+                    "message": "必须提供服务端记录 ID",
+                    "code": "record_id_required",
+                }
+            )
         if (
             update.get("asset_path") is not None
             and str(update.get("asset_path") or "")
             != str(target.get("asset_path") or "")
         ):
-            raise ValueError("文件路径等系统字段不可修改")
+            identity_errors.append(
+                {
+                    "field": "asset_path",
+                    "value": update.get("asset_path"),
+                    "expected_type": "server_asset_path",
+                    "message": "文件路径等系统字段不可修改",
+                    "code": "system_field_readonly",
+                }
+            )
+        if identity_errors:
+            raise RecordValidationError(identity_errors)
+        if actual_record_id in updates_by_record_id:
+            raise RecordValidationError(
+                {
+                    "field": "record_id",
+                    "value": actual_record_id,
+                    "expected_type": "unique_update",
+                    "message": f"同一条记录被重复提交：{actual_record_id}",
+                    "code": "record_update_duplicate",
+                }
+            )
+        updates_by_record_id[actual_record_id] = update
+
+    previous_schema = list(locked.field_schema or [])
+    effective_schema, contract_changed, primary_keys, contract_mappings = (
+        resolve_field_contract(
+            current_schema=previous_schema,
+            requested_schema=field_schema,
+            field_mappings=field_mappings,
+            current_primary_keys=list(locked.upsert_keys or []),
+        )
+    )
+    if contract_changed:
+        working_records = apply_table_contract(
+            current_records,
+            previous_schema=list(locked.field_schema or []),
+            schema=effective_schema,
+            field_mappings=contract_mappings,
+            contract_changed=True,
+        )
+    else:
+        working_records = [deepcopy(item) for item in current_records]
+    working_by_id = {
+        str(item.get("id") or ""): item
+        for item in working_records
+        if str(item.get("id") or "")
+    }
+
+    for record_id, update in updates_by_record_id.items():
+        target = working_by_id.get(record_id)
+        if target is None:
+            raise RecordValidationError(
+                {
+                    "field": "record_id",
+                    "value": record_id,
+                    "expected_type": "record_id",
+                    "message": f"记录不存在或不属于当前表：{record_id}",
+                    "code": "record_not_found",
+                }
+            )
+        patch = update.get("payload") or update.get("patch") or {}
+        if not isinstance(patch, dict):
+            raise ValueError("记录修改内容必须是 JSON 对象")
         after_payload = _updated_record_payload(
             pipeline_code=pipeline_code,
             target=target,
@@ -821,77 +1062,168 @@ def update_table_records(
                 )
             ),
         )
-        if after_payload == (target.get("payload") or {}):
-            continue
-        data_type = str(target.get("data_type") or "row")
-        fingerprint = _manual_payload_fingerprint(data_type, after_payload)
-        collision = next(
-            (
-                item
-                for item in next_records
-                if item is not target
-                and (
-                    str(item.get("fingerprint") or "") == fingerprint
-                    or (
-                        str(item.get("data_type") or "row") == data_type
-                        and (item.get("payload") or {}) == after_payload
+        if _record_edit_mode(pipeline_code, target) == "table":
+            validated_payload = validate_table_record_payload(
+                after_payload,
+                effective_schema,
+            )
+            if not (
+                replace_payload
+                or replace_editable_payload
+                or bool(
+                    update.get("replace_payload", replace_payload)
+                )
+                or bool(
+                    update.get(
+                        "replace_editable_payload",
+                        replace_editable_payload,
                     )
                 )
-            ),
-            None,
+                or contract_changed
+            ):
+                preserved = deepcopy(validated_payload)
+                prior_payload = target.get("payload") or {}
+                for key, value in prior_payload.items():
+                    if key not in patch:
+                        preserved[key] = value
+                after_payload = preserved
+            else:
+                after_payload = validated_payload
+        target["payload"] = after_payload
+
+    outcomes: list[dict[str, Any]] = []
+    changed_record_ids: set[str] = set()
+    for item in working_records:
+        record_id = str(item.get("id") or "")
+        before = original_by_id.get(record_id, {})
+        payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+        data_type = str(item.get("data_type") or before.get("data_type") or "row")
+        before_payload = before.get("payload") if isinstance(before.get("payload"), dict) else {}
+        payload_changed = payload != before_payload
+        fingerprint = (
+            _manual_payload_fingerprint(data_type, payload)
+            if payload_changed
+            else str(before.get("fingerprint") or "")
+            or _manual_payload_fingerprint(data_type, payload)
         )
-        if collision is not None:
-            raise ValueError("修改后的内容与当前表中其他记录重复")
-        before_fingerprint = str(target.get("fingerprint") or "")
-        before_key = str(target.get("record_key") or "")
-        if locked.upsert_keys:
-            next_business_key = business_record_key(
-                list(locked.upsert_keys or []),
-                after_payload,
-            )
+        mode = _record_edit_mode(pipeline_code, item)
+        if mode == "table" and primary_keys:
+            next_business_key = business_record_key(primary_keys, payload)
             if not next_business_key:
-                raise ValueError(
-                    "修改后的业务主键为空："
-                    + ", ".join(locked.upsert_keys or [])
+                raise RecordValidationError(
+                    {
+                        "field": primary_keys[0],
+                        "value": None,
+                        "expected_type": "primary_key",
+                        "message": "修改后的业务主键为空：" + ", ".join(primary_keys),
+                        "code": "primary_key_empty",
+                    }
                 )
             previous_business_key = business_record_key(
-                list(locked.upsert_keys or []),
-                target.get("payload") or {},
+                primary_keys,
+                before_payload,
             )
-            if next_business_key != previous_business_key:
-                record_key = next_business_key
-            else:
-                record_key = before_key or before_fingerprint
+            record_key = (
+                next_business_key
+                if next_business_key != previous_business_key
+                else str(
+                    item.get("record_key")
+                    or before.get("record_key")
+                    or before.get("fingerprint")
+                    or fingerprint
+                )
+            )
         else:
-            record_key = before_key or before_fingerprint
-        target.update(
+            record_key = str(item.get("record_key") or before.get("record_key") or fingerprint)
+        item.update(
             {
                 "fingerprint": fingerprint,
                 "record_key": record_key,
-                "payload": after_payload,
+                "payload": payload,
                 "data_type": data_type,
             }
         )
-        outcomes.append(
-            {
-                "change_type": "modified",
-                "before": before,
-                "after": deepcopy(target),
-            }
+        if payload_changed:
+            changed_record_ids.add(record_id)
+            outcomes.append(
+                {
+                    "change_type": "modified",
+                    "before": deepcopy(before),
+                    "after": deepcopy(item),
+                }
+            )
+
+    if changed_record_ids:
+        for record_id in changed_record_ids:
+            item = working_by_id[record_id]
+            data_type = str(item.get("data_type") or "row")
+            fingerprint = str(item.get("fingerprint") or "")
+            payload = item.get("payload") or {}
+            collision = next(
+                (
+                    other
+                    for other in working_records
+                    if str(other.get("id") or "") != record_id
+                    and (
+                        str(other.get("fingerprint") or "") == fingerprint
+                        or (
+                            str(other.get("data_type") or "row") == data_type
+                            and (other.get("payload") or {}) == payload
+                        )
+                    )
+                ),
+                None,
+            )
+            if collision is not None:
+                raise RecordValidationError(
+                    {
+                        "field": "payload",
+                        "value": payload,
+                        "expected_type": "unique_record",
+                        "message": "修改后的内容与当前表中其他记录重复",
+                        "code": "record_duplicate",
+                    }
+                )
+    if _record_edit_mode(pipeline_code, {"payload": {}, "data_type": "row"}) == "table":
+        validate_business_key_uniqueness(
+            working_records,
+            primary_keys,
+            business_key=business_record_key,
         )
-        changed += 1
-    if not changed:
+
+    if contract_changed:
+        locked.field_schema = effective_schema
+        metadata = dict(locked.source_metadata or {})
+        locked.schema_signature = table_schema_signature(
+            effective_schema,
+            table_type=str(locked.table_type or "tabular"),
+            media_kind=str(metadata.get("media_kind") or ""),
+        )
+        locked.upsert_keys = list(primary_keys)
+        _mark_manual_override(locked)
+
+    if not changed_record_ids and not contract_changed:
         return {
             "no_change": True,
             "message": "修改内容与当前版本一致，未生成新版本",
             "current_version_number": locked.current_version_number,
             "current_run_id": locked.current_run_id,
         }
+    effective_reason = _auto_edit_reason(
+        requested_reason=reason,
+        pipeline_code=pipeline_code,
+        outcomes=outcomes,
+        changed_count=len(changed_record_ids),
+        contract_changed=contract_changed,
+        previous_schema=previous_schema,
+        effective_schema=effective_schema,
+        field_mappings=contract_mappings,
+    )
     batch, run = _create_manual_version_run(
         db,
         table=locked,
         action=action,
-        reason=reason,
+        reason=effective_reason,
         actor=actor,
     )
     _finish_manual_version_run(
@@ -899,10 +1231,10 @@ def update_table_records(
         table=locked,
         batch=batch,
         run=run,
-        records=next_records,
+        records=working_records,
         outcomes=outcomes,
         action=action,
-        reason=reason,
+        reason=effective_reason,
         actor=actor,
     )
     db.commit()
@@ -913,7 +1245,9 @@ def update_table_records(
         "run_id": run.id,
         "new_version_number": run.version_number,
         "dataset_version_number": run.dataset_version_number,
-        "updated_count": changed,
+        "updated_count": len(changed_record_ids),
+        "contract_changed": contract_changed,
+        "field_schema": list(locked.field_schema or []),
     }
 
 
@@ -930,8 +1264,6 @@ def delete_table_records(
 ) -> dict[str, Any]:
     if not confirm:
         raise ValueError("删除数据需要明确确认")
-    if not reason.strip():
-        raise ValueError("删除数据必须填写原因")
     if not identifiers:
         raise ValueError("请选择需要删除的记录")
     locked = _lock_version_table(
@@ -956,11 +1288,18 @@ def delete_table_records(
     target_fingerprints = {
         str(item.get("fingerprint") or "") for item in targets
     }
+    pipeline_code = _table_pipeline_code(db, locked)
     _validate_document_delete_groups(
-        pipeline_code=_table_pipeline_code(db, locked),
+        pipeline_code=pipeline_code,
         current_records=current_records,
         targets=targets,
         target_ids=target_ids,
+    )
+    effective_reason = _auto_delete_reason(
+        requested_reason=reason,
+        pipeline_code=pipeline_code,
+        count=len(targets),
+        permanent=permanent,
     )
     _mark_manual_override(locked)
     outcomes = [
@@ -1020,7 +1359,7 @@ def delete_table_records(
         db,
         table=locked,
         action="permanent_delete" if permanent else "delete",
-        reason=reason,
+        reason=effective_reason,
         actor=actor,
         deleted_count=len(targets),
     )
@@ -1032,7 +1371,7 @@ def delete_table_records(
         records=remaining,
         outcomes=outcomes,
         action="permanent_delete" if permanent else "delete",
-        reason=reason,
+        reason=effective_reason,
         actor=actor,
     )
     if permanent:

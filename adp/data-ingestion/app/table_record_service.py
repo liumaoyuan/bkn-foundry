@@ -331,7 +331,7 @@ def write_table_records(
 
     with nullcontext(db.connection()) as connection:
         if to_write:
-            if upsert_keys:
+            if upsert_keys or revisions:
                 upsert_dedicated_records(
                     connection,
                     table.physical_table,

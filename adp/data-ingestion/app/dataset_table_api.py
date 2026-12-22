@@ -62,8 +62,9 @@ from .models import (
     IngestionRun,
     new_id,
 )
-from .pipeline import run_pipeline
+from .pipeline import preview_replacement_pipeline, run_pipeline
 from .query_safety import ordered_models
+from .record_contract import RecordValidationError
 from .record_storage import (
     count_dedicated_records,
     dedicated_record_by_id,
@@ -109,6 +110,62 @@ def _actor(request: Request) -> str:
     caller = getattr(request.state, "caller", None)
     subject = str(getattr(caller, "subject", "") or "").strip()
     return subject or "system:data-ingestion"
+
+
+def _inspect_replacement_file(
+    filename: str,
+    content: bytes,
+    sheet_name: str = "",
+) -> tuple[dict[str, Any], str]:
+    try:
+        inspection = inspect_file(filename, content)
+    except Exception as error:
+        raise HTTPException(
+            status_code=422,
+            detail=f"替换文件无法识别：{type(error).__name__}: {error}",
+        ) from error
+    effective = inspection
+    selected_sheet = sheet_name.strip()
+    if inspection.get("file_type") == "excel":
+        sheets = [
+            item
+            for item in (inspection.get("sheets") or [])
+            if isinstance(item, dict)
+        ]
+        visible = [
+            item
+            for item in sheets
+            if str(item.get("state") or "visible") == "visible"
+        ]
+        if not selected_sheet and len(visible) == 1:
+            selected_sheet = str(visible[0].get("name") or "")
+        if not selected_sheet and len(visible) > 1:
+            raise HTTPException(
+                status_code=409,
+                detail="工作簿包含多个工作表，覆盖单张表时必须指定 sheet_name",
+            )
+        selected = next(
+            (
+                item
+                for item in sheets
+                if str(item.get("name") or "") == selected_sheet
+            ),
+            None,
+        )
+        if selected is None:
+            raise HTTPException(status_code=400, detail="指定的工作表不存在")
+        effective = {
+            **inspection,
+            "columns": list(selected.get("columns") or []),
+            "rows": list(selected.get("rows") or []),
+            "metadata": (
+                selected.get("metadata")
+                if isinstance(selected.get("metadata"), dict)
+                else {}
+            ),
+            "sheet_name": selected_sheet,
+        }
+    return effective, selected_sheet
 
 
 def _require_dataset(
@@ -682,12 +739,12 @@ def list_versions(
                 "version_number": run.version_number,
                 "dataset_version_number": run.dataset_version_number,
                 "is_current": group_is_current(group),
-                "resource_key": run.resource_key,
-                "member_key": run.member_key,
+                "resource_key": str(run.resource_key or ""),
+                "member_key": str(run.member_key or ""),
                 "template_code": run.template_code,
-                "pipeline_signature": run.pipeline_signature,
+                "pipeline_signature": str(run.pipeline_signature or ""),
                 "original_name": run.original_name,
-                "source_object": run.source_object,
+                "source_object": str(run.source_object or ""),
                 "file_names": file_names,
                 "file_count": len(file_names),
                 "source_type": source_kind(run),
@@ -706,12 +763,12 @@ def list_versions(
                 "error_count": sum(
                     int(item.error_count or 0) for item in group_runs
                 ),
-                "operation_type": run.operation_type,
-                "change_reason": run.change_reason,
-                "restored_from_run_id": run.restored_from_run_id,
-                "restore_mode": run.restore_mode,
-                "raw_snapshot_path": run.raw_snapshot_path,
-                "raw_snapshot_status": run.raw_snapshot_status,
+                "operation_type": str(run.operation_type or "ingest"),
+                "change_reason": str(run.change_reason or ""),
+                "restored_from_run_id": str(run.restored_from_run_id or ""),
+                "restore_mode": str(run.restore_mode or ""),
+                "raw_snapshot_path": str(run.raw_snapshot_path or ""),
+                "raw_snapshot_status": str(run.raw_snapshot_status or ""),
                 "created_at": group_runs[0].created_at,
                 "started_at": next(
                     (
@@ -1321,11 +1378,11 @@ def dataset_table_record_detail(
             "status": run.status,
             "version_number": run.version_number,
             "is_current": run_current,
-            "restored_from_run_id": run.restored_from_run_id,
-            "restore_mode": run.restore_mode,
+            "restored_from_run_id": str(run.restored_from_run_id or ""),
+            "restore_mode": str(run.restore_mode or ""),
             "batch_id": run.batch_id,
             "template_code": run.template_code,
-            "pipeline_signature": run.pipeline_signature,
+            "pipeline_signature": str(run.pipeline_signature or ""),
             "created_at": run.created_at,
             "finished_at": run.finished_at,
         }
@@ -1409,9 +1466,13 @@ def dataset_table_records_update(
             replace_payload=payload.replace_payload,
             replace_editable_payload=payload.replace_editable_payload,
             action=payload.action,
+            field_schema=payload.field_schema,
+            field_mappings=payload.field_mappings,
         )
     except VersionConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except RecordValidationError as error:
+        raise HTTPException(status_code=400, detail=error.payload()) from error
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return {
@@ -1455,6 +1516,134 @@ def dataset_table_records_batch_delete(
 
 
 @router.post(
+    "/datasets/{dataset_id}/tables/{table_id}/records/{record_id}/replace-file/preview"
+)
+async def preview_dataset_table_record_file_replacement(
+    dataset_id: str,
+    table_id: str,
+    record_id: str,
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    sheet_name: Annotated[str, Form()] = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    table = _require_table(db, dataset_id, table_id)
+    template_code = _table_pipeline_code(db, table)
+    if template_code not in {
+        "document_standard",
+        "ocr_standard",
+        "media_standard",
+    }:
+        raise HTTPException(
+            status_code=400,
+            detail="单条文件替换仅适用于文档、OCR 和媒体记录；表格部分数据请使用批量修改",
+        )
+    record = _current_record_by_identifier(
+        db,
+        dataset_id=dataset_id,
+        table=table,
+        identifier=record_id,
+    )
+    filename = safe_upload_filename(file.filename or "", "replacement")
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="替换文件为空")
+    inspection, selected_sheet = _inspect_replacement_file(
+        filename,
+        content,
+        sheet_name,
+    )
+    file_type = str(inspection.get("file_type") or "")
+    allowed = (
+        {"document", "pdf", "txt"}
+        if template_code == "document_standard"
+        else {"image", "pdf"}
+        if template_code == "ocr_standard"
+        else {"image", "video"}
+    )
+    if file_type not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"当前表不能替换为 {file_type or '未知'} 文件",
+        )
+    try:
+        preview = preview_replacement_pipeline(
+            db,
+            dataset=_require_dataset(db, dataset_id),
+            target_table=table,
+            filename=filename,
+            content=content,
+            template_code=template_code,
+            source_context={
+                "sheet_name": selected_sheet,
+                "sheet_names": [selected_sheet] if selected_sheet else [],
+            },
+            inspection_override=inspection,
+        )
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return {
+        "dataset_id": dataset_id,
+        "table_id": table.id,
+        "record_id": str(record.get("id") or ""),
+        "stable_record_id": str(record.get("stable_record_id") or ""),
+        "filename": filename,
+        **preview,
+    }
+
+
+@router.post(
+    "/datasets/{dataset_id}/tables/{table_id}/replace-file/preview"
+)
+async def preview_dataset_table_file_replacement(
+    dataset_id: str,
+    table_id: str,
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    sheet_name: Annotated[str, Form()] = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    table = _require_table(db, dataset_id, table_id)
+    filename = safe_upload_filename(file.filename or "", "replacement")
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="替换文件为空")
+    inspection, selected_sheet = _inspect_replacement_file(
+        filename,
+        content,
+        sheet_name,
+    )
+    template_code = _table_pipeline_code(db, table)
+    try:
+        preview = preview_replacement_pipeline(
+            db,
+            dataset=_require_dataset(db, dataset_id),
+            target_table=table,
+            filename=filename,
+            content=content,
+            template_code=template_code,
+            source_context={
+                "sheet_name": selected_sheet,
+                "sheet_names": [selected_sheet] if selected_sheet else [],
+            },
+            inspection_override=inspection,
+        )
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return {
+        "dataset_id": dataset_id,
+        "table_id": table.id,
+        "filename": filename,
+        "sheet_name": selected_sheet,
+        **preview,
+    }
+
+
+@router.post(
     "/datasets/{dataset_id}/tables/{table_id}/records/{record_id}/replace-file"
 )
 async def replace_dataset_table_record_file(
@@ -1463,14 +1652,14 @@ async def replace_dataset_table_record_file(
     record_id: str,
     request: Request,
     file: Annotated[UploadFile, File()],
-    reason: Annotated[str, Form(min_length=1, max_length=1000)] = "替换当前记录",
+    reason: Annotated[str, Form(max_length=1000)] = "",
     expected_current_run_id: Annotated[str, Form()] = "",
     confirm: Annotated[bool, Form()] = True,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     table = _require_table(db, dataset_id, table_id)
-    if not confirm or not reason.strip():
-        raise HTTPException(status_code=400, detail="替换文件需要确认并填写原因")
+    if not confirm:
+        raise HTTPException(status_code=400, detail="替换文件需要明确确认")
     if expected_current_run_id and table.current_run_id != expected_current_run_id:
         raise HTTPException(status_code=409, detail="当前版本已变化，请刷新后重试")
     template_code = _table_pipeline_code(db, table)
@@ -1490,6 +1679,7 @@ async def replace_dataset_table_record_file(
         identifier=record_id,
     )
     filename = safe_upload_filename(file.filename or "", "replacement")
+    effective_reason = reason.strip() or f"上传覆盖：{filename}"[:1000]
     content = await file.read()
     if not content:
         raise HTTPException(status_code=400, detail="替换文件为空")
@@ -1533,6 +1723,7 @@ async def replace_dataset_table_record_file(
         or record_payload.get("document_id")
         or ""
     )
+    group_records: list[dict[str, Any]] = []
     page = 1
     while True:
         existing = _page_table_records(
@@ -1545,14 +1736,20 @@ async def replace_dataset_table_record_file(
             run_id="",
         )
         for item in existing["items"]:
-            if str(item.get("id") or "") == str(record.get("id") or ""):
-                continue
             payload = item.get("payload") or {}
-            if target_document_id and str(
+            item_document_id = str(
                 payload.get("documentId")
                 or payload.get("document_id")
                 or ""
-            ) == target_document_id:
+            )
+            if (
+                str(item.get("id") or "") == str(record.get("id") or "")
+                or (
+                    target_document_id
+                    and item_document_id == target_document_id
+                )
+            ):
+                group_records.append(item)
                 continue
             if new_sha256 in {
                 str(payload.get("fileSha256") or ""),
@@ -1566,6 +1763,43 @@ async def replace_dataset_table_record_file(
         if page * 200 >= int(existing["total"]):
             break
         page += 1
+    if not any(
+        str(item.get("id") or "") == str(record.get("id") or "")
+        for item in group_records
+    ):
+        group_records.append(record)
+
+    def _group_sort_key(item: dict[str, Any]) -> tuple[int, str]:
+        payload = item.get("payload") or {}
+        raw_index = (
+            payload.get("page_number")
+            if template_code == "ocr_standard"
+            else payload.get("chunkIndex")
+        )
+        if raw_index is None and template_code == "ocr_standard":
+            raw_index = payload.get("pageIndex")
+        try:
+            numeric_index = int(raw_index)
+        except (TypeError, ValueError):
+            numeric_index = 0
+        return numeric_index, str(item.get("id") or "")
+
+    group_records.sort(key=_group_sort_key)
+    replace_record_identities = [
+        str(
+            item.get("record_key")
+            or item.get("fingerprint")
+            or item.get("id")
+            or ""
+        )
+        for item in group_records
+        if str(
+            item.get("record_key")
+            or item.get("fingerprint")
+            or item.get("id")
+            or ""
+        )
+    ]
 
     target_run = db.get(IngestionRun, str(record.get("run_id") or ""))
     source_object = str(
@@ -1578,7 +1812,7 @@ async def replace_dataset_table_record_file(
     context = {
         "kind": "version_management",
         "action": "replace_file",
-        "reason": reason,
+        "reason": effective_reason,
         "replace_source_object": True,
         "replace_record_id": str(record.get("id") or ""),
         "replace_source_object_value": source_object,
@@ -1593,6 +1827,7 @@ async def replace_dataset_table_record_file(
             or record_payload.get("media_id")
             or stable_id
         ),
+        "replace_record_identities": replace_record_identities,
     }
     try:
         run = create_ingestion_run(
@@ -1617,7 +1852,7 @@ async def replace_dataset_table_record_file(
     except Exception as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     run.operation_type = "replace"
-    run.change_reason = reason
+    run.change_reason = effective_reason
     if run.batch is not None:
         run.batch.source = "version_management"
     db.commit()
@@ -1661,15 +1896,15 @@ async def replace_dataset_table_file(
     table_id: str,
     request: Request,
     file: Annotated[UploadFile, File()],
-    reason: Annotated[str, Form(min_length=1, max_length=1000)] = "上传覆盖整表",
+    reason: Annotated[str, Form(max_length=1000)] = "",
     expected_current_run_id: Annotated[str, Form()] = "",
     confirm: Annotated[bool, Form()] = True,
     sheet_name: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     table = _require_table(db, dataset_id, table_id)
-    if not confirm or not reason.strip():
-        raise HTTPException(status_code=400, detail="整表覆盖需要确认并填写原因")
+    if not confirm:
+        raise HTTPException(status_code=400, detail="整表覆盖需要明确确认")
     if expected_current_run_id and table.current_run_id != expected_current_run_id:
         raise HTTPException(status_code=409, detail="当前版本已变化，请刷新后重试")
     filename = safe_upload_filename(file.filename or "", "replacement")
@@ -1723,6 +1958,11 @@ async def replace_dataset_table_file(
             ),
             "sheet_name": sheet_name,
         }
+    sheet_suffix = f"（工作表 {sheet_name}）" if sheet_name else ""
+    effective_reason = (
+        reason.strip()
+        or f"上传覆盖整表：{filename}{sheet_suffix}"[:1000]
+    )
     template_code = _table_pipeline_code(db, table)
     try:
         match_or_create_dataset_table(
@@ -1739,7 +1979,7 @@ async def replace_dataset_table_file(
     context = {
         "kind": "version_management",
         "action": "replace_table",
-        "reason": reason,
+        "reason": effective_reason,
         "replace_table_current": True,
         "sheet_name": sheet_name,
         "sheet_names": [sheet_name] if sheet_name else [],
@@ -1760,7 +2000,7 @@ async def replace_dataset_table_file(
     except Exception as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     run.operation_type = "replace"
-    run.change_reason = reason
+    run.change_reason = effective_reason
     if run.batch is not None:
         run.batch.source = "version_management"
     db.commit()
@@ -1884,11 +2124,11 @@ def dataset_table_versions(
                 "version_number": representative.version_number,
                 "dataset_version_number": representative.dataset_version_number,
                 "is_current": is_current,
-                "resource_key": representative.resource_key,
-                "member_key": representative.member_key,
+                "resource_key": str(representative.resource_key or ""),
+                "member_key": str(representative.member_key or ""),
                 "template_code": representative.template_code,
                 "original_name": representative.original_name,
-                "source_object": representative.source_object,
+                "source_object": str(representative.source_object or ""),
                 "file_names": file_names,
                 "file_count": len(file_names),
                 "inserted_count": sum(
@@ -1906,15 +2146,17 @@ def dataset_table_versions(
                 "error_count": sum(
                     int(item.error_count or 0) for item in group_runs
                 ),
-                "operation_type": representative.operation_type,
-                "change_reason": representative.change_reason,
+                "operation_type": str(representative.operation_type or "ingest"),
+                "change_reason": str(representative.change_reason or ""),
                 "snapshot_record_count": snapshot_count,
                 "can_restore": bool(
                     representative.status == "success"
                     and (is_current or snapshot_count > 0)
                 ),
-                "restored_from_run_id": representative.restored_from_run_id,
-                "restore_mode": representative.restore_mode,
+                "restored_from_run_id": str(
+                    representative.restored_from_run_id or ""
+                ),
+                "restore_mode": str(representative.restore_mode or ""),
                 "created_at": group_runs[0].created_at,
                 "started_at": next(
                     (
@@ -2061,24 +2303,24 @@ def dataset_table_version_detail(
         "status": run.status,
         "version_number": run.version_number,
         "is_current": run_current,
-        "resource_key": run.resource_key,
-        "member_key": run.member_key,
+        "resource_key": str(run.resource_key or ""),
+        "member_key": str(run.member_key or ""),
         "template_code": run.template_code,
-        "pipeline_signature": run.pipeline_signature,
+        "pipeline_signature": str(run.pipeline_signature or ""),
         "original_name": run.original_name,
-        "source_object": run.source_object,
+        "source_object": str(run.source_object or ""),
         "inserted_count": run.inserted_count,
         "updated_count": run.updated_count,
         "duplicate_count": run.duplicate_count,
         "error_count": run.error_count,
-        "restored_from_run_id": run.restored_from_run_id,
-        "restore_mode": run.restore_mode,
-        "raw_snapshot_path": run.raw_snapshot_path,
-        "raw_snapshot_status": run.raw_snapshot_status,
+        "restored_from_run_id": str(run.restored_from_run_id or ""),
+        "restore_mode": str(run.restore_mode or ""),
+        "raw_snapshot_path": str(run.raw_snapshot_path or ""),
+        "raw_snapshot_status": str(run.raw_snapshot_status or ""),
         "created_at": run.created_at,
         "started_at": run.started_at,
         "finished_at": run.finished_at,
-        "error_message": run.error_message,
+        "error_message": str(run.error_message or ""),
     }
 
 
@@ -2126,6 +2368,7 @@ def dataset_table_version_records(
             "page_size": page_size,
             "source": "snapshot",
             "table_id": table.id,
+            "table": table_serializable(table),
             "run_id": run.id,
             "items": [
                 {
@@ -2139,7 +2382,7 @@ def dataset_table_version_records(
                     "payload": display_record_payload(item.payload or {}),
                     "raw_locator": item.raw_locator or {},
                     "source_id": item.source_id,
-                    "source_object": item.source_object,
+                    "source_object": str(item.source_object or ""),
                     "source_locator": item.source_locator or {},
                     "asset_path": item.asset_path,
                     "change_type": item.change_type,
@@ -2165,6 +2408,7 @@ def dataset_table_version_records(
     )
     payload["source"] = "legacy_run"
     payload["run_id"] = run.id
+    payload["table"] = table_serializable(table)
     return payload
 
 
@@ -2227,8 +2471,8 @@ def dataset_versions_summary(
                 "duplicate_count": run.duplicate_count,
                 "deleted_count": run.deleted_count,
                 "error_count": run.error_count,
-                "operation_type": run.operation_type,
-                "change_reason": run.change_reason,
+                "operation_type": str(run.operation_type or "ingest"),
+                "change_reason": str(run.change_reason or ""),
                 "created_at": run.created_at,
                 "finished_at": run.finished_at,
             }

@@ -681,6 +681,13 @@ def upsert_dedicated_records(
                 if record.get("record_key")
             }
         )
+        record_ids = sorted(
+            {
+                str(record.get("id") or "")
+                for record in records
+                if record.get("id")
+            }
+        )
         existing_by_key: dict[str, dict[str, Any]] = {}
         for chunk in _chunks(record_keys):
             placeholders = ", ".join(
@@ -697,6 +704,22 @@ def upsert_dedicated_records(
                 },
             ).mappings()
             existing_by_key.update({str(row["record_key"]): dict(row) for row in rows})
+        existing_by_id: dict[str, dict[str, Any]] = {}
+        for chunk in _chunks(record_ids):
+            placeholders = ", ".join(
+                f":record_id_{index}" for index in range(len(chunk))
+            )
+            rows = connection.execute(
+                text(
+                    f"SELECT id, table_id, fingerprint, record_key FROM {quoted} "
+                    f"WHERE id IN ({placeholders})"
+                ),
+                {
+                    f"record_id_{index}": record_id
+                    for index, record_id in enumerate(chunk)
+                },
+            ).mappings()
+            existing_by_id.update({str(row["id"]): dict(row) for row in rows})
 
         fingerprints = sorted({str(record["fingerprint"]) for record in records})
         existing_fingerprints: set[str] = set()
@@ -721,8 +744,13 @@ def upsert_dedicated_records(
         update_rows: list[dict[str, Any]] = []
         for record in records:
             record_key = str(record.get("record_key") or "")
+            record_id = str(record.get("id") or "")
             fingerprint = str(record["fingerprint"])
-            existing_row = existing_by_key.get(record_key) if record_key else None
+            existing_row = (
+                existing_by_key.get(record_key)
+                if record_key
+                else None
+            ) or (existing_by_id.get(record_id) if record_id else None)
             if existing_row:
                 if existing_row["fingerprint"] == fingerprint:
                     duplicates += 1
@@ -748,6 +776,9 @@ def upsert_dedicated_records(
                         "payload": record["payload"],
                     }
                 )
+                existing_by_id[existing_id] = existing_row
+                if record_key:
+                    existing_by_key[record_key] = existing_row
                 update_rows.append(
                     {
                         **record,
@@ -779,6 +810,11 @@ def upsert_dedicated_records(
                 continue
             pending.append(record)
             existing_fingerprints.add(fingerprint)
+            existing_by_id[record_id] = {
+                "id": record_id,
+                "fingerprint": fingerprint,
+                "record_key": record_key,
+            }
             if record_key:
                 existing_by_key[record_key] = {
                     "id": record["id"],

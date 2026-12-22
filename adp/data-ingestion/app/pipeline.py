@@ -62,11 +62,14 @@ from .record_storage import (
 )
 from .dataset_table_service import (
     ensure_default_dataset_table,
+    infer_table_field_schema,
     recalculate_dataset_record_count,
     shared_record_conditions,
+    table_schema_signature,
     table_uses_physical_storage,
     tables_for_dataset,
 )
+from .record_contract import field_schema_diff
 from .structured_ingestion import parse_structured_file
 from .table_record_service import (
     create_version_snapshot,
@@ -1806,6 +1809,13 @@ def _run_ocr_pipeline(
         if isinstance(run.source_context, dict)
         else {}
     )
+    replacement_record_identities = [
+        str(item)
+        for item in (
+            replacement_context.get("replace_record_identities") or []
+        )
+        if str(item).strip()
+    ]
     document_id = str(
         replacement_context.get("replace_document_id")
         or run.fingerprint
@@ -1839,27 +1849,34 @@ def _run_ocr_pipeline(
                 },
             }
         )
-    payloads = [
-        {
-            "data_type": "ocr_page",
-            "fingerprint": payload_fingerprint(
-                "ocr_page",
-                {
-                    key: value
-                    for key, value in page.items()
-                    if key not in {"run_id", "table_id", "source_uri"}
-                },
-                source_object=run.fingerprint,
-            ),
-            "record_key": (
-                f"{document_id}:{max(0, int(page.get('page_number') or 1) - 1)}"
-                if replacement_context.get("replace_document_id")
-                else ""
-            ),
-            "payload": page,
-        }
-        for page in pages
-    ]
+    payloads = []
+    for page_index, page in enumerate(pages):
+        fallback_record_key = (
+            f"{document_id}:{max(0, int(page.get('page_number') or 1) - 1)}"
+            if replacement_context.get("replace_document_id")
+            else ""
+        )
+        record_key = (
+            replacement_record_identities[page_index]
+            if page_index < len(replacement_record_identities)
+            else fallback_record_key
+        )
+        payloads.append(
+            {
+                "data_type": "ocr_page",
+                "fingerprint": payload_fingerprint(
+                    "ocr_page",
+                    {
+                        key: value
+                        for key, value in page.items()
+                        if key not in {"run_id", "table_id", "source_uri"}
+                    },
+                    source_object=run.fingerprint,
+                ),
+                "record_key": record_key,
+                "payload": page,
+            }
+        )
     inserted, updated, duplicates, outcomes, snapshot_fingerprints = _persist_table_payloads(
         db,
         run=run,
@@ -2081,6 +2098,259 @@ def _run_report_graph_pipeline(
         db.commit()
     observe_throughput("ingestion_files", 1)
     observe_throughput("ingestion_rows", run.inserted_count)
+
+
+def preview_replacement_pipeline(
+    db,
+    *,
+    dataset: Dataset | None,
+    target_table: DatasetTable,
+    filename: str,
+    content: bytes,
+    template_code: str,
+    source_context: dict[str, Any] | None = None,
+    inspection_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Parse and clean a replacement file without changing the current version."""
+
+    context = {
+        **dict(source_context or {}),
+        "kind": "version_management",
+        "filename": filename,
+        "preview_only": True,
+    }
+    inspection = (
+        dict(inspection_override)
+        if isinstance(inspection_override, dict)
+        else inspect_file(filename, content)
+    )
+    file_type = str(inspection.get("file_type") or "")
+    warnings = [
+        str(item)
+        for item in (
+            inspection.get("warnings")
+            or (inspection.get("metadata") or {}).get("warnings")
+            or []
+        )
+        if str(item).strip()
+    ]
+    base = {
+        "ok": True,
+        "file_type": file_type,
+        "template_code": template_code,
+        "warnings": warnings,
+        "total_records": 0,
+        "passed_records": 0,
+        "changed_fields": 0,
+        "duplicate_rows": 0,
+        "rejected_count": 0,
+        "rejected_preview": [],
+        "change_samples": [],
+        "cleaning_rule_version": "",
+        "field_diff": {
+            "added": [],
+            "removed": [],
+            "type_changed": [],
+            "changed": False,
+        },
+    }
+    if file_type in {"image", "video"} and template_code != "ocr_standard":
+        validation_status = str(
+            (inspection.get("metadata") or {}).get("validation_status") or "valid"
+        ).lower()
+        passed = 0 if validation_status == "failed" else 1
+        return {
+            **base,
+            "total_records": 1,
+            "passed_records": passed,
+            "rejected_count": 0 if passed else 1,
+            "rejected_preview": (
+                [{"row": 1, "message": "媒体文件解码或类型校验失败"}]
+                if not passed
+                else []
+            ),
+        }
+
+    fingerprint = sha256_bytes(content)
+    if template_code == "ocr_standard":
+        from .ocr_ingestion import ocr_content
+
+        pages, metadata = ocr_content(
+            filename=filename,
+            file_type=file_type,
+            content=content,
+            media_type=str(inspection.get("media_type") or ""),
+            sha256=fingerprint,
+            source_uri=f"preview://{filename}",
+            force_all_pages=bool(context.get("ocr_all_pages")),
+        )
+        rejected = [
+            {
+                "row": int(page.get("page_number") or index),
+                "message": "OCR 页面识别失败",
+            }
+            for index, page in enumerate(pages, start=1)
+            if page.get("ocr_status") == "failed"
+        ]
+        return {
+            **base,
+            "file_type": file_type,
+            "total_records": len(pages),
+            "passed_records": max(0, len(pages) - len(rejected)),
+            "rejected_count": len(rejected),
+            "rejected_preview": rejected[:200],
+            "warnings": [
+                *warnings,
+                *[
+                    str(item)
+                    for item in (metadata.get("warnings") or [])
+                    if str(item).strip()
+                ],
+            ],
+            "ocr": metadata.get("ocr") or {},
+        }
+
+    rows, metadata, extracted_text = extract_rows(
+        file_type,
+        content,
+        source_context=context,
+        include_sheet_markers=False,
+    )
+    if file_type in {"csv", "excel", "structured"}:
+        base_config = resolve_cleaning_rules(
+            table_metadata=dict(target_table.source_metadata or {}),
+            run_context=context,
+        )
+        (
+            cleaning_config,
+            reference_values,
+            _reference_summary,
+            reference_rows,
+        ) = _prepare_cleaning_rules(
+            db,
+            dataset=dataset,
+            target_table=target_table,
+            rows=rows,
+            base_config=base_config,
+        )
+        cleaning_result = clean_records(
+            rows,
+            config=cleaning_config,
+            raw_rows=rows,
+            reference_values=reference_values,
+            reference_rows=reference_rows,
+        )
+        columns = [
+            str(item)
+            for item in (inspection.get("columns") or [])
+            if str(item).strip()
+        ]
+        for row in cleaning_result.rows:
+            for key in row:
+                name = str(key)
+                if name and not name.startswith("__") and name not in columns:
+                    columns.append(name)
+        inferred_schema = infer_table_field_schema(
+            columns,
+            cleaning_result.rows,
+            primary_keys=list(target_table.upsert_keys or []),
+            media_kind=str((target_table.source_metadata or {}).get("media_kind") or ""),
+            extraction_schema=(
+                (target_table.source_metadata or {}).get("extraction_schema")
+                if isinstance(
+                    (target_table.source_metadata or {}).get("extraction_schema"),
+                    dict,
+                )
+                else None
+            ),
+        )
+        dedupe_upsert_keys = [
+            str(item)
+            for item in (target_table.upsert_keys or [])
+            if str(item).strip()
+        ]
+        seen_fingerprints: set[str] = set()
+        seen_record_keys: set[str] = set()
+        additional_duplicates = 0
+        accepted_records = 0
+        for row in cleaning_result.rows:
+            fingerprint = payload_fingerprint("row", row)
+            record_key = (
+                business_record_key(dedupe_upsert_keys, row)
+                if dedupe_upsert_keys
+                else ""
+            )
+            if fingerprint in seen_fingerprints or (
+                record_key and record_key in seen_record_keys
+            ):
+                additional_duplicates += 1
+                continue
+            seen_fingerprints.add(fingerprint)
+            if record_key:
+                seen_record_keys.add(record_key)
+            accepted_records += 1
+        return {
+            **base,
+            "warnings": [
+                *warnings,
+                *[
+                    str(item)
+                    for item in (metadata.get("warnings") or [])
+                    if str(item).strip()
+                ],
+            ],
+            "total_records": int(cleaning_result.stats.get("input_rows") or 0),
+            "passed_records": accepted_records,
+            "changed_fields": int(
+                cleaning_result.stats.get("changed_fields") or 0
+            ),
+            "duplicate_rows": int(
+                cleaning_result.stats.get("duplicate_rows") or 0
+            )
+            + additional_duplicates,
+            "rejected_count": int(
+                cleaning_result.stats.get("rejected_count") or 0
+            ),
+            "rejected_preview": cleaning_result.rejected_rows[:200],
+            "change_samples": cleaning_result.change_samples[:100],
+            "cleaning_rule_version": cleaning_result.rule_version,
+            "field_diff": field_schema_diff(
+                list(target_table.field_schema or []),
+                inferred_schema,
+            ),
+        }
+
+    if file_type in {"document", "pdf", "txt"}:
+        normalized_text, text_stats = clean_extracted_text(extracted_text)
+        rejected = int(metadata.get("rejected_count") or 0)
+        total = len(rows) if rows else 1
+        passed = (
+            len(rows)
+            if rows
+            else (1 if normalized_text.strip() else 0)
+        )
+        return {
+            **base,
+            "warnings": [
+                *warnings,
+                *[
+                    str(item)
+                    for item in (metadata.get("warnings") or [])
+                    if str(item).strip()
+                ],
+            ],
+            "total_records": total,
+            "passed_records": passed,
+            "rejected_count": rejected,
+            "rejected_preview": list(metadata.get("rejected_rows") or [])[:200],
+            "text_cleaning": text_stats,
+        }
+
+    return {
+        **base,
+        "ok": False,
+        "warnings": [*warnings, f"暂不支持预览文件类型：{file_type or 'unknown'}"],
+    }
 
 
 def run_pipeline(
@@ -2645,6 +2915,13 @@ def _run_pipeline(
             if isinstance(run.source_context, dict)
             else {}
         )
+        replacement_record_identities = [
+            str(item)
+            for item in (
+                replacement_context.get("replace_record_identities") or []
+            )
+            if str(item).strip()
+        ]
         document_payloads: list[dict[str, Any]] = []
         media_payload_items: list[dict[str, Any]] = []
         if not normalized_rows and file_type in {"document", "pdf", "txt"}:
@@ -2733,14 +3010,21 @@ def _run_pipeline(
                                 source_object=fingerprint_scope,
                             ),
                             "record_key": (
-                                f"{payload.get('documentId')}:"
-                                f"{payload.get('chunkIndex')}"
-                                if replacement_context.get("replace_document_id")
-                                else ""
+                                replacement_record_identities[index]
+                                if index
+                                < len(replacement_record_identities)
+                                else (
+                                    f"{payload.get('documentId')}:"
+                                    f"{payload.get('chunkIndex')}"
+                                    if replacement_context.get(
+                                        "replace_document_id"
+                                    )
+                                    else ""
+                                )
                             ),
                             "payload": payload,
                         }
-                        for payload in document_payloads
+                        for index, payload in enumerate(document_payloads)
                     ],
                 )
                 return
@@ -2814,6 +3098,64 @@ def _run_pipeline(
         if target_table is None and dataset is not None:
             target_table = ensure_default_dataset_table(db, dataset)
             run.table_id = target_table.id
+        replace_whole_table = bool(
+            source_context.get("replace_table_current")
+        )
+        replace_source_object = bool(
+            source_context.get("replace_source_object")
+        )
+        if (
+            replace_whole_table
+            and target_table is not None
+            and normalized_rows
+            and file_type in {"csv", "excel", "structured"}
+        ):
+            replacement_columns: list[str] = []
+            for row in normalized_rows:
+                for key in row:
+                    name = str(key)
+                    if (
+                        name
+                        and not name.startswith("__")
+                        and name not in replacement_columns
+                    ):
+                        replacement_columns.append(name)
+            replacement_upsert_keys = [
+                str(item)
+                for item in (target_table.upsert_keys or [])
+                if str(item) in replacement_columns
+            ]
+            metadata = dict(target_table.source_metadata or {})
+            extraction_schema = (
+                dict(metadata.get("extraction_schema") or {})
+                if isinstance(metadata.get("extraction_schema"), dict)
+                else {}
+            )
+            extraction_schema["file_type"] = file_type
+            replacement_schema = infer_table_field_schema(
+                replacement_columns,
+                normalized_rows,
+                primary_keys=replacement_upsert_keys,
+                media_kind=str(metadata.get("media_kind") or ""),
+                extraction_schema=extraction_schema,
+            )
+            target_table.field_schema = replacement_schema
+            target_table.upsert_keys = replacement_upsert_keys
+            target_table.schema_signature = table_schema_signature(
+                replacement_schema,
+                table_type=str(target_table.table_type or "tabular"),
+                media_kind=str(metadata.get("media_kind") or ""),
+            )
+            metadata["pipeline_code"] = run.template_code
+            metadata["extraction_schema"] = extraction_schema
+            if cleaning_result is not None:
+                metadata["cleaning_rules"] = dict(
+                    cleaning_result.config
+                )
+                metadata["cleaning_rule_version"] = (
+                    cleaning_result.rule_version
+                )
+            target_table.source_metadata = metadata
         upsert_keys = (
             list(target_table.upsert_keys or [])
             if target_table is not None
@@ -3147,12 +3489,6 @@ def _run_pipeline(
             )
 
         deleted_count = 0
-        replace_whole_table = bool(
-            source_context.get("replace_table_current")
-        )
-        replace_source_object = bool(
-            source_context.get("replace_source_object")
-        )
         if (
             target_table is not None
             and (replace_whole_table or replace_source_object)
@@ -3245,10 +3581,16 @@ def _run_pipeline(
             dataset.record_count = table_total or total_records
             dataset.last_ingested_at = utc_now()
         content_changed = bool(inserted or updated or deleted_count)
+        forced_version = bool(
+            replace_whole_table
+            or replace_source_object
+            or source_context.get("force_version")
+        )
+        create_version = content_changed or forced_version
         run.status = "success"
         run.finished_at = utc_now()
         run.error_count = 0
-        if target_table is not None and content_changed:
+        if target_table is not None and create_version:
             activate_dataset_version(db, run, content_changed=True)
             create_version_snapshot(
                 db,
@@ -3289,6 +3631,7 @@ def _run_pipeline(
                     "batch_duplicates": duplicates,
                     "batch_deleted": deleted_count,
                     "content_changed": content_changed,
+                    "forced_version": forced_version,
                     "version_number": run.version_number,
                     "table_id": target_table.id if target_table else "",
                     "table_name": (
