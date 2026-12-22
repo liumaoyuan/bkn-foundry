@@ -44,6 +44,7 @@ from .models import (
     Dataset,
     utc_now,
 )
+from .query_safety import ordered_models
 
 
 def business_error_message(error: BaseException) -> str:
@@ -430,15 +431,20 @@ def _latest_report_attachment_manifest(
     db: Session,
     session_id: str,
 ) -> tuple[AgentMessage, dict[str, dict[str, str]]] | None:
-    message = db.scalar(
-        select(AgentMessage)
-        .where(
+    messages = ordered_models(
+        db,
+        select(AgentMessage).where(
             AgentMessage.session_id == session_id,
             AgentMessage.role == "user",
-        )
-        .order_by(AgentMessage.created_at.desc(), AgentMessage.id.desc())
-        .limit(1)
+        ),
+        model=AgentMessage,
+        order_by=(
+            AgentMessage.created_at.desc(),
+            AgentMessage.id.desc(),
+        ),
+        limit=1,
     )
+    message = messages[0] if messages else None
     if message is None:
         return None
     content = message.content or ""
@@ -502,15 +508,16 @@ def _enforce_report_attachment_manifest(
 
 
 def _history_messages(db: Session, session_id: str) -> list[dict[str, Any]]:
-    messages = db.scalars(
-        select(AgentMessage)
-        .where(AgentMessage.session_id == session_id)
-        .order_by(
+    messages = ordered_models(
+        db,
+        select(AgentMessage).where(AgentMessage.session_id == session_id),
+        model=AgentMessage,
+        order_by=(
             AgentMessage.created_at.desc(),
             AgentMessage.id.desc(),
-        )
-        .limit(AGENT_HISTORY_LIMIT)
-    ).all()
+        ),
+        limit=AGENT_HISTORY_LIMIT,
+    )
     messages.reverse()
     tools_by_call_id = {
         message.tool_call_id: message
@@ -650,12 +657,15 @@ def _system_prompt(db: Session, session_id: str) -> str:
 Agent Skill：
 {skill}
 """.strip()
-    recent_plans = db.scalars(
-        select(AgentBatchPlan)
-        .where(AgentBatchPlan.session_id == session_id)
-        .order_by(AgentBatchPlan.created_at.desc())
-        .limit(5)
-    ).all()
+    recent_plans = ordered_models(
+        db,
+        select(AgentBatchPlan).where(
+            AgentBatchPlan.session_id == session_id
+        ),
+        model=AgentBatchPlan,
+        order_by=(AgentBatchPlan.created_at.desc(),),
+        limit=5,
+    )
     batch_state = (
         "\n".join(
             "- plan_id={id}；status={status}；total={total}；"
@@ -1885,6 +1895,20 @@ def get_session_detail(db: Session, session_id: str) -> dict[str, Any]:
     )
     if session is None:
         raise LookupError("会话不存在")
+    messages = sorted(
+        session.messages,
+        key=lambda message: (
+            message.created_at.isoformat() if message.created_at else "",
+            str(message.id or ""),
+        ),
+    )
+    approvals = sorted(
+        session.approvals,
+        key=lambda approval: (
+            approval.created_at.isoformat() if approval.created_at else "",
+            str(approval.id or ""),
+        ),
+    )
     return {
         "id": session.id,
         "agent_key": session.agent_key,
@@ -1907,7 +1931,7 @@ def get_session_detail(db: Session, session_id: str) -> dict[str, Any]:
                 "name": message.name,
                 "created_at": message.created_at.isoformat(),
             }
-            for message in session.messages
+            for message in messages
         ],
         "approvals": [
             {
@@ -1925,7 +1949,7 @@ def get_session_detail(db: Session, session_id: str) -> dict[str, Any]:
                     approval.resolved_at.isoformat() if approval.resolved_at else None
                 ),
             }
-            for approval in session.approvals
+            for approval in approvals
         ],
         "memories": [
             {

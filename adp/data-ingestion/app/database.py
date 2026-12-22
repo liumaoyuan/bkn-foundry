@@ -40,6 +40,7 @@ from .models import (
     utc_now,
 )
 from .publication_context import remember_publication_context_from_request
+from .query_safety import ordered_models
 from .runtime_metrics import increment, observe_ms
 from .secret_store import decrypt_secret, encrypt_secret
 
@@ -1409,13 +1410,12 @@ def _backfill_report_graph_fact_revisions(target_engine: Engine) -> None:
                 continue
             last_id = ""
             while True:
-                rows = list(
-                    db.scalars(
-                        select(model)
-                        .where(model.id > last_id)
-                        .order_by(model.id.asc())
-                        .limit(500)
-                    ).all()
+                rows = ordered_models(
+                    db,
+                    select(model).where(model.id > last_id),
+                    model=model,
+                    order_by=(model.id.asc(),),
+                    limit=500,
                 )
                 if not rows:
                     break

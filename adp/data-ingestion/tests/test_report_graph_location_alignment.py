@@ -88,7 +88,7 @@ class ReportGraphLocationAlignmentTests(unittest.TestCase):
                     select(Entity).where(
                         Entity.space_id == SPACE_ID,
                         Entity.entity_type == "Location",
-                        Entity.status == "active",
+                        Entity.deleted_at.is_(None),
                     )
                 ).all()
             ),
@@ -101,6 +101,41 @@ class ReportGraphLocationAlignmentTests(unittest.TestCase):
         self.db.commit()
         self.assertNotEqual(far.entity.id, first.entity.id)
         self.assertNotEqual(far.method, "location_geometry")
+
+    def test_agent_location_mentions_with_same_identity_reuse_one_entity(self) -> None:
+        first = align_entity(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id=GRAPH_ID,
+            surface="射击区域甲",
+            entity_type="Location",
+            extraction_confidence=0.88,
+            attributes={"location_identity": "agent-selected-zone-1"},
+        )
+        second = align_entity(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id=GRAPH_ID,
+            surface="R-18靶区",
+            entity_type="Location",
+            extraction_confidence=0.92,
+            attributes={"location_identity": "agent-selected-zone-1"},
+        )
+        self.db.commit()
+        self.assertIn(second.method, {"location_identity", "location_geometry"})
+        self.assertEqual(second.entity.id, first.entity.id)
+        self.assertEqual(
+            len(
+                self.db.scalars(
+                    select(Entity).where(
+                        Entity.space_id == SPACE_ID,
+                        Entity.entity_type == "Location",
+                        Entity.deleted_at.is_(None),
+                    )
+                ).all()
+            ),
+            1,
+        )
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ from fastapi import (
     Response,
 )
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from ..config import MAX_UPLOAD_BYTES
@@ -85,6 +86,7 @@ from .model_adapter import (
     PlatformModelUnavailable,
     resolve_platform_model,
 )
+from ..query_safety import ordered_models
 from .models import (
     Assertion,
     Entity,
@@ -103,6 +105,7 @@ from .models import (
 from .repository import (
     create_term,
     compare_extraction_runs,
+    current_report_run,
     assertion_detail,
     create_hard_case,
     create_graph_collection,
@@ -427,6 +430,12 @@ async def _read_upload(file: UploadFile) -> bytes:
 def _lookup_error(error: Exception) -> HTTPException:
     if isinstance(error, HTTPException):
         return error
+    if isinstance(error, OperationalError):
+        logger.warning("report graph database operation failed: %s", error)
+        return HTTPException(
+            status_code=503,
+            detail="图谱数据库查询繁忙，请稍后重试",
+        )
     if isinstance(error, FileNotFoundError):
         return HTTPException(status_code=404, detail="原始报文不存在")
     if isinstance(error, LookupError):
@@ -2898,12 +2907,21 @@ def report_source_text(
         if version is None or version.report_id != report.id:
             raise LookupError("报文版本不存在")
         resolved_version_id = version.id
+        run = current_report_run(
+            db,
+            space_id=current_space_id(request),
+            report_id=report.id,
+            report_version_id=resolved_version_id,
+        )
+        chunk_filters = [
+            ReportChunk.report_id == report.id,
+            ReportChunk.report_version_id == resolved_version_id,
+        ]
+        if run is not None:
+            chunk_filters.append(ReportChunk.extraction_run_id == run.id)
         total_chunks = int(
             db.scalar(
-                select(func.count(ReportChunk.id)).where(
-                    ReportChunk.report_id == report.id,
-                    ReportChunk.report_version_id == resolved_version_id,
-                )
+                select(func.count(ReportChunk.id)).where(*chunk_filters)
             )
             or 0
         )
@@ -2912,17 +2930,13 @@ def report_source_text(
             resolved_limit = min(MAX_SOURCE_TEXT_CHUNKS, total_chunks)
         else:
             resolved_limit = max(1, chunk_limit or 50)
-        chunks = list(
-            db.scalars(
-                select(ReportChunk)
-                .where(
-                    ReportChunk.report_id == report.id,
-                    ReportChunk.report_version_id == resolved_version_id,
-                )
-                .order_by(ReportChunk.chunk_index.asc())
-                .offset(resolved_start)
-                .limit(resolved_limit)
-            ).all()
+        chunks = ordered_models(
+            db,
+            select(ReportChunk).where(*chunk_filters),
+            model=ReportChunk,
+            order_by=(ReportChunk.chunk_index.asc(),),
+            offset=resolved_start,
+            limit=resolved_limit,
         )
         if chunks and char_offset > len(chunks[0].text):
             raise ValueError("char_offset 超出起始分块长度")

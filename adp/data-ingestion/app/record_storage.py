@@ -25,6 +25,7 @@ from .config import (
     TEXT_PREVIEW_MAX_CHARS,
 )
 from .models import Dataset, DatasetRecord, new_id
+from .query_safety import iter_ordered_models
 
 
 _TABLE_NAME = re.compile(r"^di_(?:records|excel|table)_[a-zA-Z0-9_]+$")
@@ -481,11 +482,14 @@ def materialize_dataset(
         "month" if engine.dialect.name in {"mysql", "mariadb"} else ""
     )
     dataset.storage_mode = "dedicated"
-    shared = db.scalars(
-        select(DatasetRecord)
-        .where(DatasetRecord.dataset_id == dataset.id)
-        .order_by(DatasetRecord.created_at.asc(), DatasetRecord.id.asc())
-        .execution_options(yield_per=INGESTION_INSERT_BATCH_SIZE)
+    shared = iter_ordered_models(
+        db,
+        select(DatasetRecord).where(DatasetRecord.dataset_id == dataset.id),
+        model=DatasetRecord,
+        order_by=(
+            DatasetRecord.created_at.asc(),
+            DatasetRecord.id.asc(),
+        ),
     )
     batch: list[dict[str, Any]] = []
     row_index = 0

@@ -63,6 +63,7 @@ from .models import (
     new_id,
 )
 from .pipeline import run_pipeline
+from .query_safety import ordered_models
 from .record_storage import (
     count_dedicated_records,
     dedicated_record_by_id,
@@ -268,13 +269,15 @@ def _sample_table_records(
         *shared_conditions,
         DatasetRecord.is_deleted.is_(False),
     )) or 0)
-    records = list(
-        db.scalars(
-            query.order_by(
-                DatasetRecord.created_at.desc(),
-                DatasetRecord.id.desc(),
-            ).limit(sample_size)
-        ).all()
+    records = ordered_models(
+        db,
+        query,
+        model=DatasetRecord,
+        order_by=(
+            DatasetRecord.created_at.desc(),
+            DatasetRecord.id.desc(),
+        ),
+        limit=sample_size,
     )
     return total, records
 
@@ -462,15 +465,16 @@ def _page_table_records(
             DatasetRecord.run_id == run_id.strip()
         )
     total = int(db.scalar(count_statement) or 0)
-    records = list(
-        db.scalars(
-            statement.order_by(
-                DatasetRecord.created_at.desc(),
-                DatasetRecord.id.desc(),
-            )
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).all()
+    records = ordered_models(
+        db,
+        statement,
+        model=DatasetRecord,
+        order_by=(
+            DatasetRecord.created_at.desc(),
+            DatasetRecord.id.desc(),
+        ),
+        offset=(page - 1) * page_size,
+        limit=page_size,
     )
     items = [
         {
@@ -533,19 +537,23 @@ def list_versions(
     page_size: Annotated[int, Query(ge=1, le=200)] = 20,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    statement = (
-        select(IngestionRun)
-        .outerjoin(DatasetTable, DatasetTable.id == IngestionRun.table_id)
-        .order_by(
-            IngestionRun.created_at.desc(),
-            IngestionRun.id.desc(),
-        )
+    statement = select(IngestionRun).outerjoin(
+        DatasetTable,
+        DatasetTable.id == IngestionRun.table_id,
     )
     if dataset_id:
         statement = statement.where(IngestionRun.dataset_id == dataset_id)
     if table_id:
         statement = statement.where(IngestionRun.table_id == table_id)
-    runs = list(db.scalars(statement).all())
+    runs = ordered_models(
+        db,
+        statement,
+        model=IngestionRun,
+        order_by=(
+            IngestionRun.created_at.desc(),
+            IngestionRun.id.desc(),
+        ),
+    )
     groups = _group_version_runs(runs)
 
     def parse_time(value: str | None) -> datetime | None:
@@ -1179,12 +1187,14 @@ def dataset_table_contract(
         table,
         sample_size=sample_size,
     )
-    latest_run = db.scalar(
-        select(IngestionRun)
-        .where(IngestionRun.table_id == table.id)
-        .order_by(IngestionRun.created_at.desc())
-        .limit(1)
+    latest_run_rows = ordered_models(
+        db,
+        select(IngestionRun).where(IngestionRun.table_id == table.id),
+        model=IngestionRun,
+        order_by=(IngestionRun.created_at.desc(),),
+        limit=1,
     )
+    latest_run = latest_run_rows[0] if latest_run_rows else None
     quality = build_quality_report(
         samples,
         total_records=total,
@@ -1319,15 +1329,14 @@ def dataset_table_record_detail(
             "created_at": run.created_at,
             "finished_at": run.finished_at,
         }
-    revisions = list(
-        db.scalars(
-            select(DatasetRecordRevision)
-            .where(
+    revisions = ordered_models(
+        db,
+        select(DatasetRecordRevision).where(
                 DatasetRecordRevision.table_id == table.id,
                 DatasetRecordRevision.record_id == record_id,
-            )
-            .order_by(DatasetRecordRevision.created_at.desc())
-        ).all()
+        ),
+        model=DatasetRecordRevision,
+        order_by=(DatasetRecordRevision.created_at.desc(),),
     )
     payload["table"] = table_serializable(table)
     payload["revisions"] = [
@@ -1834,15 +1843,14 @@ def dataset_table_versions(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     table = _require_table_history(db, dataset_id, table_id)
-    runs = list(
-        db.scalars(
-            select(IngestionRun)
-            .where(IngestionRun.table_id == table.id)
-            .order_by(
-                IngestionRun.created_at.desc(),
-                IngestionRun.id.desc(),
-            )
-        ).all()
+    runs = ordered_models(
+        db,
+        select(IngestionRun).where(IngestionRun.table_id == table.id),
+        model=IngestionRun,
+        order_by=(
+            IngestionRun.created_at.desc(),
+            IngestionRun.id.desc(),
+        ),
     )
     snapshot_counts = dict(
         db.execute(
@@ -2101,15 +2109,16 @@ def dataset_table_version_records(
         or 0
     )
     if snapshot_total:
-        snapshots = list(
-            db.scalars(
-                snapshot_query.order_by(
-                    DatasetRecordSnapshot.created_at.desc(),
-                    DatasetRecordSnapshot.id.desc(),
-                )
-                .offset((page - 1) * page_size)
-                .limit(page_size)
-            ).all()
+        snapshots = ordered_models(
+            db,
+            snapshot_query,
+            model=DatasetRecordSnapshot,
+            order_by=(
+                DatasetRecordSnapshot.created_at.desc(),
+                DatasetRecordSnapshot.id.desc(),
+            ),
+            offset=(page - 1) * page_size,
+            limit=page_size,
         )
         return {
             "total": snapshot_total,
@@ -2167,22 +2176,21 @@ def dataset_versions_summary(
     dataset = _require_dataset(db, dataset_id)
     tables = tables_for_dataset(db, dataset_id, include_deleted=True)
     table_ids = [table.id for table in tables]
-    runs = list(
-        db.scalars(
-            select(IngestionRun)
-            .where(
+    runs = ordered_models(
+        db,
+        select(IngestionRun).where(
                 IngestionRun.dataset_id == dataset_id,
                 or_(
                     IngestionRun.table_id.is_(None),
                     IngestionRun.table_id == "",
                     IngestionRun.table_id.in_(table_ids),
                 ),
-            )
-            .order_by(
-                IngestionRun.created_at.desc(),
-                IngestionRun.id.desc(),
-            )
-        ).all()
+        ),
+        model=IngestionRun,
+        order_by=(
+            IngestionRun.created_at.desc(),
+            IngestionRun.id.desc(),
+        ),
     )
     by_id = {table.id: table for table in tables}
     current_flags = resolve_version_group_current_flags(db, runs)

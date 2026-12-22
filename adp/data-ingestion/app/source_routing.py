@@ -17,6 +17,7 @@ from .dataset_naming import data_type_group_for_dataset, data_type_group_for_fil
 from .dataset_service import resolve_dataset_reference
 from .dataset_table_service import tables_for_dataset
 from .models import DataSource, DataSourceRoute, Dataset, DatasetTable
+from .query_safety import ordered_models
 from .source_connectors import inspect_database_catalog, load_sftp_private_key
 
 
@@ -397,12 +398,13 @@ def create_source_routes(
 
 
 def source_routes(db: Session, source_id: str) -> list[DataSourceRoute]:
-    return list(
-        db.scalars(
-            select(DataSourceRoute)
-            .where(DataSourceRoute.source_id == source_id)
-            .order_by(DataSourceRoute.created_at.asc())
-        ).all()
+    return ordered_models(
+        db,
+        select(DataSourceRoute).where(
+            DataSourceRoute.source_id == source_id
+        ),
+        model=DataSourceRoute,
+        order_by=(DataSourceRoute.created_at.asc(),),
     )
 
 

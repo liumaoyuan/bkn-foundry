@@ -35,6 +35,7 @@ from .models import (
     ReportVersion,
     ReviewDecision,
 )
+from ..query_safety import ordered_models
 from .warning_policy import visible_report_warnings
 
 
@@ -161,12 +162,11 @@ def _version_rows(
     version_mode: str,
     requested_version_ids: set[str],
 ) -> list[ReportVersion]:
-    versions = list(
-        db.scalars(
-            select(ReportVersion)
-            .where(ReportVersion.report_id == report.id)
-            .order_by(ReportVersion.version_number.asc())
-        ).all()
+    versions = ordered_models(
+        db,
+        select(ReportVersion).where(ReportVersion.report_id == report.id),
+        model=ReportVersion,
+        order_by=(ReportVersion.version_number.asc(),),
     )
     if version_mode == "all":
         return versions
@@ -191,76 +191,86 @@ def _filtered_report_data(
 ) -> dict[str, Any]:
     filters = dict(task.filters or {})
     options = dict(task.options or {})
-    runs = list(
-        db.scalars(
-            select(ExtractionRun)
-            .where(
-                ExtractionRun.space_id == task.space_id,
-                ExtractionRun.report_id == report.id,
-                ExtractionRun.report_version_id == version.id,
-            )
-            .order_by(ExtractionRun.created_at.asc(), ExtractionRun.id.asc())
-        ).all()
+    runs = ordered_models(
+        db,
+        select(ExtractionRun).where(
+            ExtractionRun.space_id == task.space_id,
+            ExtractionRun.report_id == report.id,
+            ExtractionRun.report_version_id == version.id,
+        ),
+        model=ExtractionRun,
+        order_by=(
+            ExtractionRun.created_at.asc(),
+            ExtractionRun.id.asc(),
+        ),
     )
     run_ids = [run.id for run in runs]
-    chunks = list(
-        db.scalars(
-            select(ReportChunk)
-            .where(
-                ReportChunk.space_id == task.space_id,
-                ReportChunk.report_id == report.id,
-                ReportChunk.report_version_id == version.id,
-            )
-            .order_by(ReportChunk.chunk_index.asc(), ReportChunk.id.asc())
-        ).all()
+    chunks = ordered_models(
+        db,
+        select(ReportChunk).where(
+            ReportChunk.space_id == task.space_id,
+            ReportChunk.report_id == report.id,
+            ReportChunk.report_version_id == version.id,
+        ),
+        model=ReportChunk,
+        order_by=(
+            ReportChunk.chunk_index.asc(),
+            ReportChunk.id.asc(),
+        ),
     )
     chunk_ids = [chunk.id for chunk in chunks]
     evidence = (
-        list(
-            db.scalars(
-                select(Evidence)
-                .where(
-                    Evidence.space_id == task.space_id,
-                    Evidence.report_id == report.id,
-                    Evidence.chunk_id.in_(chunk_ids),
-                )
-                .order_by(Evidence.created_at.asc(), Evidence.id.asc())
-            ).all()
+        ordered_models(
+            db,
+            select(Evidence).where(
+                Evidence.space_id == task.space_id,
+                Evidence.report_id == report.id,
+                Evidence.chunk_id.in_(chunk_ids),
+            ),
+            model=Evidence,
+            order_by=(
+                Evidence.created_at.asc(),
+                Evidence.id.asc(),
+            ),
         )
         if chunk_ids
         else []
     )
     evidence_ids = [item.id for item in evidence]
-    mentions = list(
-        db.scalars(
-            select(EntityMention)
-            .where(
-                EntityMention.space_id == task.space_id,
-                EntityMention.report_id == report.id,
-                EntityMention.report_version_id == version.id,
-            )
-            .order_by(EntityMention.created_at.asc(), EntityMention.id.asc())
-        ).all()
+    mentions = ordered_models(
+        db,
+        select(EntityMention).where(
+            EntityMention.space_id == task.space_id,
+            EntityMention.report_id == report.id,
+            EntityMention.report_version_id == version.id,
+        ),
+        model=EntityMention,
+        order_by=(
+            EntityMention.created_at.asc(),
+            EntityMention.id.asc(),
+        ),
     )
     entity_ids = {
         mention.entity_id for mention in mentions if mention.entity_id
     }
     assertions = (
-        list(
-            db.scalars(
-                select(Assertion)
-                .where(
-                    Assertion.space_id == task.space_id,
-                    Assertion.graph_id == task.graph_id,
-                    Assertion.report_version_id == version.id,
-                    *(
-                        [Assertion.extraction_run_id.in_(run_ids)]
-                        if run_ids
-                        else []
-                    ),
-                )
-                .order_by(Assertion.created_at.asc(), Assertion.id.asc())
-            ).all()
+        ordered_models(
+            db,
+            select(Assertion).where(
+                Assertion.space_id == task.space_id,
+                Assertion.graph_id == task.graph_id,
+                Assertion.report_version_id == version.id,
+                *(
+                    [Assertion.extraction_run_id.in_(run_ids)]
+                    if run_ids
+                    else []
+                ),
+            ),
+            model=Assertion,
+            order_by=(
+                Assertion.created_at.asc(),
+                Assertion.id.asc(),
+            ),
         )
         if run_ids
         else []
@@ -281,16 +291,18 @@ def _filtered_report_data(
         ).all()
     } if assertions else {}
     entities = (
-        list(
-            db.scalars(
-                select(Entity)
-                .where(
-                    Entity.space_id == task.space_id,
-                    Entity.graph_id == task.graph_id,
-                    Entity.id.in_(entity_ids),
-                )
-                .order_by(Entity.created_at.asc(), Entity.id.asc())
-            ).all()
+        ordered_models(
+            db,
+            select(Entity).where(
+                Entity.space_id == task.space_id,
+                Entity.graph_id == task.graph_id,
+                Entity.id.in_(entity_ids),
+            ),
+            model=Entity,
+            order_by=(
+                Entity.created_at.asc(),
+                Entity.id.asc(),
+            ),
         )
         if entity_ids
         else []
@@ -306,16 +318,18 @@ def _filtered_report_data(
         ):
             aliases_by_entity[alias.entity_id].append(alias.alias)
     events = (
-        list(
-            db.scalars(
-                select(ReportEvent)
-                .where(
-                    ReportEvent.space_id == task.space_id,
-                    ReportEvent.graph_id == task.graph_id,
-                    ReportEvent.id.in_(event_ids),
-                )
-                .order_by(ReportEvent.asserted_at.asc(), ReportEvent.id.asc())
-            ).all()
+        ordered_models(
+            db,
+            select(ReportEvent).where(
+                ReportEvent.space_id == task.space_id,
+                ReportEvent.graph_id == task.graph_id,
+                ReportEvent.id.in_(event_ids),
+            ),
+            model=ReportEvent,
+            order_by=(
+                ReportEvent.asserted_at.asc(),
+                ReportEvent.id.asc(),
+            ),
         )
         if event_ids
         else []
@@ -327,15 +341,17 @@ def _filtered_report_data(
         *(item.id for item in assertions),
     }
     reviews = (
-        list(
-            db.scalars(
-                select(ReviewDecision)
-                .where(
-                    ReviewDecision.space_id == task.space_id,
-                    ReviewDecision.target_id.in_(review_target_ids),
-                )
-                .order_by(ReviewDecision.reviewed_at.asc(), ReviewDecision.id.asc())
-            ).all()
+        ordered_models(
+            db,
+            select(ReviewDecision).where(
+                ReviewDecision.space_id == task.space_id,
+                ReviewDecision.target_id.in_(review_target_ids),
+            ),
+            model=ReviewDecision,
+            order_by=(
+                ReviewDecision.reviewed_at.asc(),
+                ReviewDecision.id.asc(),
+            ),
         )
         if review_target_ids
         else []

@@ -21,6 +21,7 @@ from .export_service import (
     serialize_report_export,
 )
 from .models import Report, ReportExportTask, ReportVersion
+from ..query_safety import ordered_models
 from .schemas import ReportExportCreate
 from .security import audit, can_export_report, viewer_from_request
 
@@ -228,17 +229,16 @@ def list_report_exports(
     total = int(
         db.scalar(select(func.count(ReportExportTask.id)).where(*filters)) or 0
     )
-    rows = list(
-        db.scalars(
-            select(ReportExportTask)
-            .where(*filters)
-            .order_by(
-                ReportExportTask.created_at.desc(),
-                ReportExportTask.id.desc(),
-            )
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).all()
+    rows = ordered_models(
+        db,
+        select(ReportExportTask).where(*filters),
+        model=ReportExportTask,
+        order_by=(
+            ReportExportTask.created_at.desc(),
+            ReportExportTask.id.desc(),
+        ),
+        offset=(page - 1) * page_size,
+        limit=page_size,
     )
     return {
         "items": [serialize_report_export(item) for item in rows],

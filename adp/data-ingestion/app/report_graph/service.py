@@ -105,6 +105,7 @@ from .models import (
     ReportVersion,
 )
 from .schemas import ReportIngestOptions
+from ..query_safety import ordered_models
 from .security import Viewer, audit, initial_acl
 from .rules import compile_rule_metadata, execution_plan_for_metadata
 from .revisions import record_fact_revision
@@ -117,6 +118,7 @@ from .warning_policy import report_status_for_warnings
 
 REPORT_PIPE_CODE = "report_graph_standard"
 logger = logging.getLogger(__name__)
+ATTRIBUTE_EVIDENCE_PER_ATTRIBUTE_LIMIT = 20
 EXTRACTION_WORKERS = max(
     1,
     min(16, int(os.getenv("REPORT_GRAPH_EXTRACTION_WORKERS", "4"))),
@@ -173,12 +175,17 @@ def repair_informational_report_statuses(db: Session) -> int:
             repaired += 1
     reports = db.scalars(select(Report).where(Report.parse_status == "warning")).all()
     for report in reports:
-        run = db.scalar(
-            select(ExtractionRun)
-            .where(ExtractionRun.report_id == report.id)
-            .order_by(ExtractionRun.created_at.desc(), ExtractionRun.id.desc())
-            .limit(1)
+        run_rows = ordered_models(
+            db,
+            select(ExtractionRun).where(ExtractionRun.report_id == report.id),
+            model=ExtractionRun,
+            order_by=(
+                ExtractionRun.created_at.desc(),
+                ExtractionRun.id.desc(),
+            ),
+            limit=1,
         )
+        run = run_rows[0] if run_rows else None
         if run is None:
             continue
         if report_status_for_warnings(run.warnings or []) == "success":
@@ -624,12 +631,11 @@ def backfill_report_document_keys(db: Session) -> int:
     )
     changed = 0
     for report in reports:
-        versions = list(
-            db.scalars(
-                select(ReportVersion)
-                .where(ReportVersion.report_id == report.id)
-                .order_by(ReportVersion.version_number.desc())
-            ).all()
+        versions = ordered_models(
+            db,
+            select(ReportVersion).where(ReportVersion.report_id == report.id),
+            model=ReportVersion,
+            order_by=(ReportVersion.version_number.desc(),),
         )
         if not report.document_key:
             report.document_key = report_document_key(
@@ -732,15 +738,17 @@ def create_report_run(
         ),
         graph_id=options.graph_id,
     )
-    existing_run = db.scalar(
-        select(ExtractionRun)
-        .where(
+    existing_run_rows = ordered_models(
+        db,
+        select(ExtractionRun).where(
             ExtractionRun.space_id == space_id,
             ExtractionRun.dedupe_key == dedupe_key,
-        )
-        .order_by(ExtractionRun.created_at.desc())
-        .limit(1)
+        ),
+        model=ExtractionRun,
+        order_by=(ExtractionRun.created_at.desc(),),
+        limit=1,
     )
+    existing_run = existing_run_rows[0] if existing_run_rows else None
     if existing_run is not None:
         report = db.get(Report, existing_run.report_id)
         if report is not None:
@@ -900,15 +908,17 @@ def create_report_run(
         report.parse_status = "queued"
         report.parse_error = ""
 
-    version = db.scalar(
-        select(ReportVersion)
-        .where(
+    version_rows = ordered_models(
+        db,
+        select(ReportVersion).where(
             ReportVersion.report_id == report.id,
             ReportVersion.file_fingerprint == fingerprint,
-        )
-        .order_by(ReportVersion.version_number.desc())
-        .limit(1)
+        ),
+        model=ReportVersion,
+        order_by=(ReportVersion.version_number.desc(),),
+        limit=1,
     )
+    version = version_rows[0] if version_rows else None
     created_version = version is None
     if version is None:
         version_number = (
@@ -1397,23 +1407,24 @@ def _activate_latest_successful_version(
     space_id: str,
     report: Report,
 ) -> None:
-    versions = list(
-        db.scalars(
-            select(ReportVersion)
-            .where(ReportVersion.report_id == report.id)
-            .order_by(ReportVersion.version_number.desc())
-        ).all()
+    versions = ordered_models(
+        db,
+        select(ReportVersion).where(ReportVersion.report_id == report.id),
+        model=ReportVersion,
+        order_by=(ReportVersion.version_number.desc(),),
     )
     for version in versions:
-        latest_run = db.scalar(
-            select(ExtractionRun)
-            .where(
+        latest_run_rows = ordered_models(
+            db,
+            select(ExtractionRun).where(
                 ExtractionRun.report_id == report.id,
                 ExtractionRun.report_version_id == version.id,
-            )
-            .order_by(ExtractionRun.created_at.desc())
-            .limit(1)
+            ),
+            model=ExtractionRun,
+            order_by=(ExtractionRun.created_at.desc(),),
+            limit=1,
         )
+        latest_run = latest_run_rows[0] if latest_run_rows else None
         if latest_run is not None and (
             version.status in {"active", "ready"}
             or latest_run.status in {"success", "success_with_warnings"}
@@ -2354,16 +2365,25 @@ def _persist_extraction(
                         merged_attributes[key] = extracted
                     else:
                         merged_attributes[key] = value
-                attribute_evidence = dict(
-                    merged_attributes.get("_attribute_evidence") or {}
+                stored_attribute_evidence = merged_attributes.get(
+                    "_attribute_evidence"
                 )
+                attribute_evidence: dict[str, list[Any]] = {}
+                if isinstance(stored_attribute_evidence, dict):
+                    for attribute_name, entries in stored_attribute_evidence.items():
+                        if isinstance(entries, list):
+                            attribute_evidence[str(attribute_name)] = entries[
+                                -ATTRIBUTE_EVIDENCE_PER_ATTRIBUTE_LIMIT:
+                            ]
                 for attribute_name in public_attributes:
                     if attribute_name in {
                         "_attribute_evidence",
                         "extracted_attributes",
                     }:
                         continue
-                    entries = list(attribute_evidence.get(attribute_name) or [])
+                    entries = list(attribute_evidence.get(attribute_name) or [])[
+                        -ATTRIBUTE_EVIDENCE_PER_ATTRIBUTE_LIMIT:
+                    ]
                     if not any(
                         entry.get("evidence_id") == evidence.id
                         for entry in entries
@@ -2379,6 +2399,8 @@ def _persist_extraction(
                                 "paragraph_number": evidence.paragraph_number,
                             }
                         )
+                    if len(entries) > ATTRIBUTE_EVIDENCE_PER_ATTRIBUTE_LIMIT:
+                        entries = entries[-ATTRIBUTE_EVIDENCE_PER_ATTRIBUTE_LIMIT:]
                     attribute_evidence[attribute_name] = entries
                 if attribute_evidence:
                     merged_attributes["_attribute_evidence"] = attribute_evidence

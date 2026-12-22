@@ -30,6 +30,7 @@ from .models import (
     McpToolDefinition,
     SkillDefinition,
 )
+from .query_safety import ordered_models
 from .schemas import (
     McpToolCreate,
     McpToolExecuteRequest,
@@ -131,9 +132,12 @@ def _resolved_http_config(config: dict[str, Any]) -> dict[str, Any]:
 def list_custom_mcp_tools(
     db: Session = Depends(get_control_db),
 ) -> list[dict[str, Any]]:
-    tools = db.scalars(
-        select(McpToolDefinition).order_by(McpToolDefinition.created_at.asc())
-    ).all()
+    tools = ordered_models(
+        db,
+        select(McpToolDefinition),
+        model=McpToolDefinition,
+        order_by=(McpToolDefinition.created_at.asc(),),
+    )
     return [_custom_tool_dict(tool) for tool in tools]
 
 

@@ -27,6 +27,7 @@ from .models import (
     ReportEvent,
     ReportVersion,
 )
+from ..query_safety import ordered_models
 from .repository import merge_entities
 from .schemas import EntityMergeRequest
 from .security import Viewer, audit
@@ -100,18 +101,20 @@ def repair_duplicate_locations(
     Merges go through the audited entity merge service, which keeps mention and
     assertion references and records merge history for rollback.
     """
-    entities = list(
-        db.scalars(
-            select(Entity)
-            .where(
-                Entity.space_id == space_id,
-                Entity.graph_id == graph_id,
-                Entity.entity_type == "Location",
-                Entity.status == "active",
-                Entity.deleted_at.is_(None),
-            )
-            .order_by(Entity.created_at.asc(), Entity.id.asc())
-        ).all()
+    entities = ordered_models(
+        db,
+        select(Entity).where(
+            Entity.space_id == space_id,
+            Entity.graph_id == graph_id,
+            Entity.entity_type == "Location",
+            Entity.status == "active",
+            Entity.deleted_at.is_(None),
+        ),
+        model=Entity,
+        order_by=(
+            Entity.created_at.asc(),
+            Entity.id.asc(),
+        ),
     )
     groups: list[list[Entity]] = []
     for entity in entities:
@@ -177,18 +180,20 @@ def repair_duplicate_locations(
         for item in planned
         if item.get("source_entity_id")
     }
-    active_entities = list(
-        db.scalars(
-            select(Entity)
-            .where(
-                Entity.space_id == space_id,
-                Entity.graph_id == graph_id,
-                Entity.entity_type == "Location",
-                Entity.status == "active",
-                Entity.deleted_at.is_(None),
-            )
-            .order_by(Entity.created_at.asc(), Entity.id.asc())
-        ).all()
+    active_entities = ordered_models(
+        db,
+        select(Entity).where(
+            Entity.space_id == space_id,
+            Entity.graph_id == graph_id,
+            Entity.entity_type == "Location",
+            Entity.status == "active",
+            Entity.deleted_at.is_(None),
+        ),
+        model=Entity,
+        order_by=(
+            Entity.created_at.asc(),
+            Entity.id.asc(),
+        ),
     )
     if merged_source_ids:
         active_entities = [

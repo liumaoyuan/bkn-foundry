@@ -41,6 +41,7 @@ from .models import (
 )
 from .record_storage import count_dedicated_records, ensure_record_table
 from .cleaning import cleaning_rule_version, resolve_cleaning_rules
+from .query_safety import ordered_models
 
 
 _MAX_TABLE_NAME_LENGTH = 64
@@ -551,14 +552,15 @@ def tables_for_dataset(
                 DatasetTable.lifecycle_status.is_(None),
             )
         )
-    tables = list(
-        db.scalars(
-            statement.order_by(
-                DatasetTable.is_default.desc(),
-                DatasetTable.created_at.asc(),
-                DatasetTable.id.asc(),
-            )
-        ).all()
+    tables = ordered_models(
+        db,
+        statement,
+        model=DatasetTable,
+        order_by=(
+            DatasetTable.is_default.desc(),
+            DatasetTable.created_at.asc(),
+            DatasetTable.id.asc(),
+        ),
     )
     if not tables and create_default:
         tables = [ensure_default_dataset_table(db, dataset)]
@@ -623,7 +625,12 @@ def resolve_dataset_table(
 
 
 def _resolve_legacy_table_map(db: Session) -> tuple[dict[str, str], dict[str, str]]:
-    datasets = list(db.scalars(select(Dataset).order_by(Dataset.created_at.asc())))
+    datasets = ordered_models(
+        db,
+        select(Dataset),
+        model=Dataset,
+        order_by=(Dataset.created_at.asc(),),
+    )
     dataset_by_id = {item.id: item for item in datasets}
     table_by_dataset: dict[str, DatasetTable] = {}
     table_by_legacy: dict[str, DatasetTable] = {}
@@ -645,12 +652,14 @@ def _resolve_legacy_table_map(db: Session) -> tuple[dict[str, str], dict[str, st
 
 
 def _backfill_versions_for_table(db: Session, table: DatasetTable) -> None:
-    runs = list(
-        db.scalars(
-            select(IngestionRun)
-            .where(IngestionRun.table_id == table.id)
-            .order_by(IngestionRun.created_at.asc(), IngestionRun.id.asc())
-        ).all()
+    runs = ordered_models(
+        db,
+        select(IngestionRun).where(IngestionRun.table_id == table.id),
+        model=IngestionRun,
+        order_by=(
+            IngestionRun.created_at.asc(),
+            IngestionRun.id.asc(),
+        ),
     )
     changed_runs: list[IngestionRun] = []
     for run in runs:
@@ -729,7 +738,12 @@ def backfill_dataset_tables(
         "agent_links_backfilled": 0,
     }
     before_tables = set(db.scalars(select(DatasetTable.id)).all())
-    datasets = list(db.scalars(select(Dataset).order_by(Dataset.created_at.asc())))
+    datasets = ordered_models(
+        db,
+        select(Dataset),
+        model=Dataset,
+        order_by=(Dataset.created_at.asc(),),
+    )
     dataset_by_id = {item.id: item for item in datasets}
 
     # First create default tables for every existing logical dataset.
@@ -796,8 +810,11 @@ def backfill_dataset_tables(
     counts["tables_created"] += len(after_tables - before_tables)
 
     # Backfill ingestion runs and batches.
-    runs = list(
-        db.scalars(select(IngestionRun).order_by(IngestionRun.created_at.asc()))
+    runs = ordered_models(
+        db,
+        select(IngestionRun),
+        model=IngestionRun,
+        order_by=(IngestionRun.created_at.asc(),),
     )
     batch_by_run = {}
     for run in runs:

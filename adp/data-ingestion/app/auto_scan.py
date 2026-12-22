@@ -87,6 +87,7 @@ from .models import (
     utc_now,
 )
 from .pipeline import run_pipeline
+from .query_safety import ordered_models
 from .record_storage import (
     count_dedicated_records,
     delete_dedicated_source_records,
@@ -366,9 +367,9 @@ class AutoScanScheduler:
         db = session_for_space(space_id)
         try:
             now = utc_now()
-            jobs = db.scalars(
-                select(AutoScanJob)
-                .where(
+            jobs = ordered_models(
+                db,
+                select(AutoScanJob).where(
                     AutoScanJob.enabled.is_(True),
                     AutoScanJob.status != "running",
                     AutoScanJob.status != "paused",
@@ -376,10 +377,11 @@ class AutoScanScheduler:
                         AutoScanJob.next_scan_at.is_(None),
                         AutoScanJob.next_scan_at <= now,
                     ),
-                )
-                .order_by(AutoScanJob.next_scan_at.asc())
-                .limit(5)
-            ).all()
+                ),
+                model=AutoScanJob,
+                order_by=(AutoScanJob.next_scan_at.asc(),),
+                limit=5,
+            )
             job_ids = [job.id for job in jobs]
             for job in jobs:
                 job.status = "running"
@@ -4258,9 +4260,9 @@ class AutoScanScheduler:
         dataset = db.get(Dataset, target_dataset_id) if target_dataset_id else None
         if dataset is None or int(dataset.record_count or 0) <= 0:
             return False
-        latest_run = db.scalar(
-            select(IngestionRun)
-            .where(
+        latest_run_rows = ordered_models(
+            db,
+            select(IngestionRun).where(
                 IngestionRun.dataset_id == target_dataset_id,
                 IngestionRun.source_id == job.source_id,
                 IngestionRun.source_object == source_object,
@@ -4270,10 +4272,12 @@ class AutoScanScheduler:
                     if table_id
                     else []
                 ),
-            )
-            .order_by(IngestionRun.created_at.desc())
-            .limit(1)
+            ),
+            model=IngestionRun,
+            order_by=(IngestionRun.created_at.desc(),),
+            limit=1,
         )
+        latest_run = latest_run_rows[0] if latest_run_rows else None
         return bool(
             latest_run
             and str((latest_run.source_context or {}).get("table_digest") or "")

@@ -21,6 +21,7 @@ from .dataset_export_service import (
     serialize_dataset_export,
 )
 from .models import Dataset, DatasetExportTask, utc_now
+from .query_safety import ordered_models
 from .schemas import DatasetExportCreate
 from .version_service import write_audit_log
 
@@ -167,15 +168,16 @@ def list_exports(
         filters.append(DatasetExportTask.status == status)
     statement = select(DatasetExportTask).where(*filters)
     count_statement = select(func.count(DatasetExportTask.id)).where(*filters)
-    rows = list(
-        db.scalars(
-            statement.order_by(
-                DatasetExportTask.created_at.desc(),
-                DatasetExportTask.id.desc(),
-            )
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).all()
+    rows = ordered_models(
+        db,
+        statement,
+        model=DatasetExportTask,
+        order_by=(
+            DatasetExportTask.created_at.desc(),
+            DatasetExportTask.id.desc(),
+        ),
+        offset=(page - 1) * page_size,
+        limit=page_size,
     )
     total = int(db.scalar(count_statement) or 0)
     return {

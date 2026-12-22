@@ -16,6 +16,7 @@ import httpx
 from fastapi import HTTPException
 from fastapi import BackgroundTasks, FastAPI
 from sqlalchemy import create_engine, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -358,6 +359,18 @@ class ReportGraphGovernanceTest(unittest.TestCase):
     def test_missing_stored_source_maps_to_not_found(self) -> None:
         error = _lookup_error(FileNotFoundError("missing"))
         self.assertEqual(error.status_code, 404)
+
+    def test_database_busy_error_does_not_expose_sql(self) -> None:
+        error = _lookup_error(
+            OperationalError(
+                "SELECT secret FROM report_graph_entity",
+                {},
+                Exception("(1038, 'Out of sort memory')"),
+            )
+        )
+        self.assertEqual(error.status_code, 503)
+        self.assertEqual(error.detail, "图谱数据库查询繁忙，请稍后重试")
+        self.assertNotIn("SELECT", str(error.detail))
 
     def test_acl_requires_export_permission_for_source_download(self) -> None:
         created, _ = self._ingest()

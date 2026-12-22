@@ -3,8 +3,11 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from sqlalchemy import select
+
 from .config import AGENT_MAX_TOOL_ROUNDS, AGENT_MCP_URL, PROJECT_DIR
 from .data_source_service import public_source_config
+from .query_safety import ordered_models
 
 
 SKILL_DIR = PROJECT_DIR / ".agents" / "skills" / "multisource-ingestion"
@@ -990,9 +993,12 @@ def get_agent_manifest(
                 "built_in": False,
                 "locked": False,
             }
-            for tool in db.query(McpToolDefinition)
-            .order_by(McpToolDefinition.created_at.asc())
-            .all()
+            for tool in ordered_models(
+                db,
+                select(McpToolDefinition),
+                model=McpToolDefinition,
+                order_by=(McpToolDefinition.created_at.asc(),),
+            )
         ]
         custom_skills = [
             {
@@ -1004,9 +1010,12 @@ def get_agent_manifest(
                 "built_in": False,
                 "locked": False,
             }
-            for skill in db.query(SkillDefinition)
-            .order_by(SkillDefinition.created_at.asc())
-            .all()
+            for skill in ordered_models(
+                db,
+                select(SkillDefinition),
+                model=SkillDefinition,
+                order_by=(SkillDefinition.created_at.asc(),),
+            )
         ]
     return {
         "id": AGENT_KEY,
@@ -1140,8 +1149,11 @@ def get_skill_content(
                 "built_in": False,
                 "locked": False,
             }
-            for skill in db.query(SkillDefinition)
-            .order_by(SkillDefinition.created_at.asc())
-            .all()
+            for skill in ordered_models(
+                db,
+                select(SkillDefinition),
+                model=SkillDefinition,
+                order_by=(SkillDefinition.created_at.asc(),),
+            )
         ]
     return result

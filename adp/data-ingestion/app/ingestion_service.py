@@ -23,6 +23,7 @@ from .models import (
     StageRun,
     utc_now,
 )
+from .query_safety import ordered_models
 from .storage import storage
 
 
@@ -267,7 +268,17 @@ def find_duplicate_ingestion_run(
         statement = statement.where(
             IngestionRun.template_code == template_code
         )
-    return db.scalar(statement.order_by(IngestionRun.created_at.desc()).limit(1))
+    rows = ordered_models(
+        db,
+        statement,
+        model=IngestionRun,
+        order_by=(
+            IngestionRun.created_at.desc(),
+            IngestionRun.id.desc(),
+        ),
+        limit=1,
+    )
+    return rows[0] if rows else None
 
 
 def activate_dataset_version(
@@ -470,18 +481,23 @@ def automatic_ingestion_identity(
             explicit_resource_key.strip()[:160],
             explicit_member_key.strip()[:160],
         )
-    same_content = db.scalar(
-        select(IngestionRun)
-        .where(
+    same_content_rows = ordered_models(
+        db,
+        select(IngestionRun).where(
             IngestionRun.dataset_id == dataset_id,
             IngestionRun.table_id == table_id,
             IngestionRun.fingerprint == file_sha256,
             IngestionRun.status == "success",
             IngestionRun.resource_key.not_like("run:%"),
-        )
-        .order_by(IngestionRun.created_at.desc(), IngestionRun.id.desc())
-        .limit(1)
+        ),
+        model=IngestionRun,
+        order_by=(
+            IngestionRun.created_at.desc(),
+            IngestionRun.id.desc(),
+        ),
+        limit=1,
     )
+    same_content = same_content_rows[0] if same_content_rows else None
     normalized_source = (
         str(source_object or "").strip()
         or str(filename or "").strip()
@@ -557,12 +573,14 @@ def backfill_dataset_versions(db: Session) -> int:
     changed = 0
     datasets = list(db.scalars(select(Dataset)).all())
     for dataset in datasets:
-        runs = list(
-            db.scalars(
-                select(IngestionRun)
-                .where(IngestionRun.dataset_id == dataset.id)
-                .order_by(IngestionRun.created_at.asc(), IngestionRun.id.asc())
-            ).all()
+        runs = ordered_models(
+            db,
+            select(IngestionRun).where(IngestionRun.dataset_id == dataset.id),
+            model=IngestionRun,
+            order_by=(
+                IngestionRun.created_at.asc(),
+                IngestionRun.id.asc(),
+            ),
         )
         successful = [
             item

@@ -275,6 +275,31 @@ class DatasetOut(ORMModel):
     last_ingested_at: datetime | None = None
     created_at: datetime
 
+    @field_validator("tables", mode="before")
+    @classmethod
+    def _sort_tables(cls, value: Any) -> list[Any]:
+        if not value:
+            return []
+
+        def sort_key(item: Any) -> tuple[str, str]:
+            created_at = (
+                item.get("created_at")
+                if isinstance(item, dict)
+                else getattr(item, "created_at", None)
+            )
+            if isinstance(created_at, datetime):
+                created_text = created_at.isoformat()
+            else:
+                created_text = str(created_at or "")
+            item_id = (
+                item.get("id")
+                if isinstance(item, dict)
+                else getattr(item, "id", "")
+            )
+            return created_text, str(item_id or "")
+
+        return sorted(value, key=sort_key)
+
 
 class DatasetPageOut(BaseModel):
     items: list[DatasetOut]

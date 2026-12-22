@@ -22,6 +22,7 @@ from .agent_batch_service import (
 from .database import current_space_id, get_db
 from .models import AgentBatchPlan, AgentSession
 from .publication_context import publication_context_from_request
+from .query_safety import ordered_models
 from .schemas import (
     AgentBatchPlanCreate,
     AgentBatchPlanUpdate,
@@ -89,12 +90,15 @@ def list_batch_plans(
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
     session = _session_for_request(request, db, session_id)
-    plans = db.scalars(
-        select(AgentBatchPlan)
-        .where(AgentBatchPlan.session_id == session.id)
-        .order_by(AgentBatchPlan.created_at.desc())
-        .limit(100)
-    ).all()
+    plans = ordered_models(
+        db,
+        select(AgentBatchPlan).where(
+            AgentBatchPlan.session_id == session.id
+        ),
+        model=AgentBatchPlan,
+        order_by=(AgentBatchPlan.created_at.desc(),),
+        limit=100,
+    )
     return [
         serialize_batch_plan(load_batch_plan(db, plan.id))
         for plan in plans

@@ -57,6 +57,7 @@ from .models import (
 )
 from .pipeline import run_pipeline
 from .publication_context import PublicationContext
+from .query_safety import ordered_models
 from .record_storage import lock_dataset_for_write
 
 
@@ -87,11 +88,12 @@ def _attachment_catalog(
 ) -> dict[str, dict[str, Any]]:
     requested = set(attachment_ids or [])
     result: dict[str, dict[str, Any]] = {}
-    messages = db.scalars(
-        select(AgentMessage)
-        .where(AgentMessage.session_id == session.id)
-        .order_by(AgentMessage.created_at.asc())
-    ).all()
+    messages = ordered_models(
+        db,
+        select(AgentMessage).where(AgentMessage.session_id == session.id),
+        model=AgentMessage,
+        order_by=(AgentMessage.created_at.asc(),),
+    )
     for message in messages:
         for attachment in message.attachments or []:
             attachment_id = str(attachment.get("id") or "")
@@ -1683,6 +1685,20 @@ def batch_status(plan: AgentBatchPlan) -> dict[str, Any]:
 def serialize_batch_plan(plan: AgentBatchPlan) -> dict[str, Any]:
     _refresh_plan_summary(plan)
     summary = plan.summary or {}
+    groups = sorted(
+        plan.groups,
+        key=lambda group: (
+            group.created_at.isoformat() if group.created_at else "",
+            str(group.id or ""),
+        ),
+    )
+    items = sorted(
+        plan.items,
+        key=lambda item: (
+            item.created_at.isoformat() if item.created_at else "",
+            str(item.id or ""),
+        ),
+    )
     return {
         "id": plan.id,
         "session_id": plan.session_id,
@@ -1743,7 +1759,7 @@ def serialize_batch_plan(plan: AgentBatchPlan) -> dict[str, Any]:
                 },
                 "status": group.status,
             }
-            for group in plan.groups
+            for group in groups
         ],
         "items": [
             {
@@ -1766,7 +1782,18 @@ def serialize_batch_plan(plan: AgentBatchPlan) -> dict[str, Any]:
                 "dataset_create_spec": item.dataset_create_spec or {},
                 "sheet_names": item.sheet_names or [],
                 "status": item.status,
-                "run_ids": [run.run_id for run in item.runs],
+                "run_ids": [
+                    run.run_id
+                    for run in sorted(
+                        item.runs,
+                        key=lambda run: (
+                            run.created_at.isoformat()
+                            if run.created_at
+                            else "",
+                            str(run.id or ""),
+                        ),
+                    )
+                ],
                 "runs": [
                     {
                         "id": run.id,
@@ -1781,11 +1808,19 @@ def serialize_batch_plan(plan: AgentBatchPlan) -> dict[str, Any]:
                         "duplicate_count": run.duplicate_count,
                         "error": run.error,
                     }
-                    for run in item.runs
+                    for run in sorted(
+                        item.runs,
+                        key=lambda run: (
+                            run.created_at.isoformat()
+                            if run.created_at
+                            else "",
+                            str(run.id or ""),
+                        ),
+                    )
                 ],
                 "error": item.error,
             }
-            for item in plan.items
+            for item in items
         ],
     }
 

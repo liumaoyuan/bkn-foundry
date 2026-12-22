@@ -19,6 +19,7 @@ from .models import (
     Dataset,
     utc_now,
 )
+from .query_safety import ordered_models
 from .schemas import (
     AutoScanConcurrencyUpdate,
     AutoScanJobCreate,
@@ -107,7 +108,16 @@ def serialize_scan_run(
         "created_at": scan_run.created_at.isoformat(),
     }
     if include_events:
-        result["events"] = [serialize_scan_event(event) for event in scan_run.events]
+        ordered_events = sorted(
+            scan_run.events,
+            key=lambda event: (
+                event.created_at.isoformat() if event.created_at else "",
+                str(event.id or ""),
+            ),
+        )
+        result["events"] = [
+            serialize_scan_event(event) for event in ordered_events
+        ]
     return result
 
 
@@ -199,14 +209,15 @@ def scheduler_status(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 @router.get("/jobs")
 def list_jobs(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    jobs = db.scalars(
-        select(AutoScanJob)
-        .options(
+    jobs = ordered_models(
+        db,
+        select(AutoScanJob).options(
             selectinload(AutoScanJob.source),
             selectinload(AutoScanJob.dataset),
-        )
-        .order_by(AutoScanJob.created_at.desc())
-    ).all()
+        ),
+        model=AutoScanJob,
+        order_by=(AutoScanJob.created_at.desc(),),
+    )
     return [serialize_job(job) for job in jobs]
 
 

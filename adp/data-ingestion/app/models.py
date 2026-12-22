@@ -126,7 +126,6 @@ class Dataset(Base):
     tables: Mapped[list[DatasetTable]] = relationship(
         back_populates="dataset",
         cascade="all, delete-orphan",
-        order_by="DatasetTable.created_at",
     )
     publication: Mapped[DatasetPublication | None] = relationship(
         back_populates="dataset",
@@ -581,7 +580,6 @@ class IngestionRun(Base):
     stages: Mapped[list[StageRun]] = relationship(
         back_populates="run",
         cascade="all, delete-orphan",
-        order_by="StageRun.sequence",
     )
     assets: Mapped[list[DataAsset]] = relationship(
         back_populates="run",
@@ -1025,7 +1023,6 @@ class AutoScanRun(Base):
     events: Mapped[list[AutoScanEvent]] = relationship(
         back_populates="scan_run",
         cascade="all, delete-orphan",
-        order_by="AutoScanEvent.created_at",
     )
 
 
@@ -1106,12 +1103,10 @@ class AgentSession(Base):
     messages: Mapped[list[AgentMessage]] = relationship(
         back_populates="session",
         cascade="all, delete-orphan",
-        order_by="AgentMessage.created_at",
     )
     approvals: Mapped[list[AgentApproval]] = relationship(
         back_populates="session",
         cascade="all, delete-orphan",
-        order_by="AgentApproval.created_at",
     )
     memories: Mapped[list[AgentMemory]] = relationship(
         back_populates="session",
@@ -1235,12 +1230,10 @@ class AgentBatchPlan(Base):
     groups: Mapped[list[AgentBatchGroup]] = relationship(
         back_populates="plan",
         cascade="all, delete-orphan",
-        order_by="AgentBatchGroup.created_at",
     )
     items: Mapped[list[AgentBatchItem]] = relationship(
         back_populates="plan",
         cascade="all, delete-orphan",
-        order_by="AgentBatchItem.created_at",
     )
 
 
@@ -1323,7 +1316,6 @@ class AgentBatchItem(Base):
     runs: Mapped[list[AgentBatchRun]] = relationship(
         back_populates="item",
         cascade="all, delete-orphan",
-        order_by="AgentBatchRun.created_at",
     )
 
 

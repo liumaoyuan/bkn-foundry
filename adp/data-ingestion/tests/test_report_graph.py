@@ -20,7 +20,7 @@ import sqlite3
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, event, func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 from starlette.testclient import TestClient
@@ -102,6 +102,7 @@ from app.report_graph.repository import (
     list_reports,
     purge_orphan_graph_records,
     report_detail,
+    report_chunks_page,
     report_events_page,
     subgraph,
     timeline,
@@ -218,6 +219,264 @@ class ReportGraphTest(unittest.TestCase):
             ),
             informational,
         )
+
+    def test_graph_reads_sort_ids_without_large_payload_columns(self) -> None:
+        self.ingest()
+        entity_id = self.db.scalar(select(Entity.id).limit(1))
+        self.assertIsNotNone(entity_id)
+        captured: list[str] = []
+
+        def capture_sql(
+            _connection,
+            _cursor,
+            statement,
+            _parameters,
+            _context,
+            _executemany,
+        ) -> None:
+            captured.append(statement)
+
+        event.listen(self.engine, "before_cursor_execute", capture_sql)
+        try:
+            list_entities(
+                self.db,
+                space_id=SPACE_ID,
+                viewer=VIEWER,
+                page=1,
+                page_size=20,
+                graph_id="default",
+            )
+            list_assertions(
+                self.db,
+                space_id=SPACE_ID,
+                viewer=VIEWER,
+                page=1,
+                page_size=20,
+                graph_id="default",
+            )
+            list_events(
+                self.db,
+                space_id=SPACE_ID,
+                viewer=VIEWER,
+                page=1,
+                page_size=20,
+                graph_id="default",
+            )
+            graph_overview(
+                self.db,
+                space_id=SPACE_ID,
+                viewer=VIEWER,
+                graph_id="default",
+                include_unreviewed=True,
+            )
+            subgraph(
+                self.db,
+                space_id=SPACE_ID,
+                viewer=VIEWER,
+                entity_id=entity_id,
+                graph_id="default",
+                include_unreviewed=True,
+            )
+            timeline(
+                self.db,
+                space_id=SPACE_ID,
+                viewer=VIEWER,
+                graph_id="default",
+                include_history=True,
+                include_superseded=True,
+            )
+        finally:
+            event.remove(self.engine, "before_cursor_execute", capture_sql)
+
+        payload_columns = (
+            "ATTRIBUTES_JSON",
+            "PARTICIPANT_ENTITY_IDS",
+            "AFTER_SNAPSHOT",
+            "BEFORE_SNAPSHOT",
+        )
+        sorted_payload_queries: list[str] = []
+        for statement in captured:
+            normalized = f" {' '.join(statement.split())} ".upper()
+            if " ORDER BY " not in normalized:
+                continue
+            selected_columns = normalized.split(" FROM ", 1)[0]
+            ordered_columns = normalized.split(" ORDER BY ", 1)[1]
+            if any(
+                column in selected_columns or column in ordered_columns
+                for column in payload_columns
+            ):
+                sorted_payload_queries.append(statement)
+        self.assertEqual(sorted_payload_queries, [])
+
+    def test_entity_attribute_evidence_is_bounded_for_large_reports(self) -> None:
+        rows = [
+            "Announce,AnnounceNo,Unit,Date,Start,End,Coords,Height",
+            *[
+                f'实弹射击,R-18,海军司令部,2026-12-{day:02d},'
+                "000000,060000,"
+                '"[[119.2,22.8],[119.3,22.8],[119.3,22.7],'
+                '[119.2,22.7]]",25000呎'
+                for day in range(1, 26)
+            ],
+        ]
+        result = self.ingest(
+            filename="many-shooting-windows.csv",
+            content="\n".join(rows).encode("utf-8"),
+        )
+        self.assertIn(result.run.status, {"success", "success_with_warnings"})
+        location = self.db.scalar(
+            select(Entity).where(
+                Entity.space_id == SPACE_ID,
+                Entity.entity_type == "Location",
+                Entity.deleted_at.is_(None),
+            )
+        )
+        self.assertIsNotNone(location)
+        attribute_evidence = (location.attributes_json or {}).get(
+            "_attribute_evidence"
+        )
+        self.assertIsInstance(attribute_evidence, dict)
+        self.assertTrue(attribute_evidence)
+        self.assertLessEqual(
+            max(len(entries) for entries in attribute_evidence.values()),
+            20,
+        )
+
+    def test_rules_and_agent_runs_show_only_current_run_chunks(self) -> None:
+        text = "2026年12月3日，东海舰队下辖第3驱逐舰支队，驻泊在宁波基地。"
+        rules_result = self.ingest(
+            filename="dual-pipeline.txt",
+            content=text.encode("utf-8"),
+        )
+        start = text.index("东海舰队")
+        payload = {
+            "mentions": [
+                {
+                    "mention_id": "m1",
+                    "surface": "东海舰队",
+                    "candidate_type": "Organization",
+                    "candidate_types": ["Organization"],
+                    "attributes": {},
+                    "evidence": {
+                        "quote": "东海舰队",
+                        "char_start": start,
+                        "char_end": start + len("东海舰队"),
+                    },
+                    "confidence": 0.95,
+                }
+            ],
+            "relations": [],
+            "events": [
+                {
+                    "event_id": "e1",
+                    "event_type": "activity",
+                    "title": "东海舰队驻泊",
+                    "participant_mention_ids": ["m1"],
+                    "relation_ids": [],
+                    "attributes": {},
+                    "confidence": 0.95,
+                }
+            ],
+        }
+
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://{len(self.storage_values) + 1}"
+            self.storage_values[uri] = content
+            return uri
+
+        def runner(_text, _schema):
+            return payload
+
+        with (
+            patch.object(storage, "save_bytes", side_effect=save_bytes),
+            patch.object(
+                storage,
+                "read_bytes",
+                side_effect=lambda uri: self.storage_values[uri],
+            ),
+        ):
+            agent_created = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="dual-pipeline.txt",
+                content=text.encode("utf-8"),
+                options=ReportIngestOptions(
+                    title="东海方向情况通报",
+                    graph_id="default",
+                    report_type="intelligence",
+                    issuer="东海舰队",
+                    issued_at=ANCHOR,
+                    received_at=ANCHOR,
+                    classification="secret",
+                    security_scope="east",
+                    extraction_mode="auto",
+                    model_id="agent-test-model",
+                    model_name="Agent Test",
+                    model_resolution="platform_default",
+                ),
+                viewer=VIEWER,
+            )
+            agent_result = process_extraction_run(
+                self.db,
+                run_id=agent_created.run.id,
+                space_id=SPACE_ID,
+                model_runner=runner,
+            )
+
+        self.assertNotEqual(agent_created.run.id, rules_result.run.id)
+        self.assertEqual(agent_created.report.id, rules_result.report.id)
+        self.assertEqual(
+            agent_created.run.report_version_id,
+            rules_result.run.report_version_id,
+        )
+        self.assertIn(
+            agent_result.run.status,
+            {"success", "success_with_warnings"},
+            agent_result.run.error_message,
+        )
+        current_chunk_ids = list(
+            self.db.scalars(
+                select(ReportChunk.id).where(
+                    ReportChunk.report_version_id
+                    == agent_created.run.report_version_id,
+                    ReportChunk.extraction_run_id == agent_created.run.id,
+                )
+            ).all()
+        )
+        all_chunk_count = int(
+            self.db.scalar(
+                select(func.count(ReportChunk.id)).where(
+                    ReportChunk.report_version_id
+                    == agent_created.run.report_version_id
+                )
+            )
+            or 0
+        )
+        self.assertGreater(all_chunk_count, len(current_chunk_ids))
+
+        detail = report_detail(
+            self.db,
+            space_id=SPACE_ID,
+            report_id=agent_created.report.id,
+            viewer=VIEWER,
+        )
+        chunk_page = report_chunks_page(
+            self.db,
+            space_id=SPACE_ID,
+            report_id=agent_created.report.id,
+            viewer=VIEWER,
+            page=1,
+            page_size=20,
+        )
+        self.assertEqual(
+            {item["id"] for item in detail["chunks"]},
+            set(current_chunk_ids),
+        )
+        self.assertEqual(
+            {item["id"] for item in chunk_page["entries"]},
+            set(current_chunk_ids),
+        )
+        self.assertEqual(chunk_page["total"], len(current_chunk_ids))
 
     def ingest(
         self,

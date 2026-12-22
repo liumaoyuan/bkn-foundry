@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .models import LexiconVersion, Predicate, RelationLexicon, TermLexicon
+from ..query_safety import ordered_models
 
 
 DEFAULT_LEXICON_VERSION = "report-graph-lexicon-v1"
@@ -367,16 +368,18 @@ def active_terms(
     now: datetime | None = None,
 ) -> list[TermLexicon]:
     current = now or datetime.now(UTC)
-    terms = list(
-        db.scalars(
-            select(TermLexicon)
-            .where(
+    terms = ordered_models(
+        db,
+        select(TermLexicon).where(
                 TermLexicon.space_id == space_id,
                 TermLexicon.scope.in_({scope, "default"}),
                 TermLexicon.review_status == "approved",
-            )
-            .order_by(TermLexicon.version.desc(), TermLexicon.surface_form.asc())
-        ).all()
+        ),
+        model=TermLexicon,
+        order_by=(
+            TermLexicon.version.desc(),
+            TermLexicon.surface_form.asc(),
+        ),
     )
     latest_by_surface: dict[tuple[str, str, str], TermLexicon] = {}
     for term in terms:
@@ -435,16 +438,18 @@ def resolve_predicate(
         if clean.startswith(prefix):
             clean = clean[len(prefix) :]
             break
-    relation_entry = db.scalar(
-        select(RelationLexicon)
-        .where(
+    relation_entries = ordered_models(
+        db,
+        select(RelationLexicon).where(
             RelationLexicon.space_id == space_id,
             RelationLexicon.surface_form == clean,
             RelationLexicon.review_status == "approved",
-        )
-        .order_by(RelationLexicon.version.desc())
-        .limit(1)
+        ),
+        model=RelationLexicon,
+        order_by=(RelationLexicon.version.desc(),),
+        limit=1,
     )
+    relation_entry = relation_entries[0] if relation_entries else None
     canonical = (
         relation_entry.canonical_predicate_name
         if relation_entry is not None

@@ -35,6 +35,7 @@ from .models import (
     IngestionRun,
     utc_now,
 )
+from .query_safety import iter_ordered_models, ordered_models
 from .record_storage import page_dedicated_records
 from .storage import storage
 
@@ -140,16 +141,20 @@ def iter_table_current_items(
             page += 1
         return
 
-    records = db.scalars(
-        select(DatasetRecord)
-        .where(
+    records = iter_ordered_models(
+        db,
+        select(DatasetRecord).where(
             *shared_record_conditions(
                 dataset_id=dataset_id,
                 table=table,
             ),
             DatasetRecord.is_deleted.is_(False),
-        )
-        .order_by(DatasetRecord.created_at.asc(), DatasetRecord.id.asc())
+        ),
+        model=DatasetRecord,
+        order_by=(
+            DatasetRecord.created_at.asc(),
+            DatasetRecord.id.asc(),
+        ),
     )
     for record in records:
         yield {
@@ -229,32 +234,33 @@ def iter_table_export_rows(
     if not include_history:
         return
 
-    runs = list(
-        db.scalars(
-            select(IngestionRun)
-            .where(
+    runs = ordered_models(
+        db,
+        select(IngestionRun).where(
                 IngestionRun.table_id == table.id,
                 IngestionRun.status == "success",
-            )
-            .order_by(IngestionRun.created_at.asc(), IngestionRun.id.asc())
-        ).all()
+        ),
+        model=IngestionRun,
+        order_by=(
+            IngestionRun.created_at.asc(),
+            IngestionRun.id.asc(),
+        ),
     )
     current_flags = resolve_version_group_current_flags(db, runs)
     for run in runs:
         if current_flags.get(run.id, bool(run.is_current)):
             continue
-        snapshots = list(
-            db.scalars(
-                select(DatasetRecordSnapshot)
-                .where(
+        snapshots = ordered_models(
+            db,
+            select(DatasetRecordSnapshot).where(
                     DatasetRecordSnapshot.table_id == table.id,
                     DatasetRecordSnapshot.run_id == run.id,
-                )
-                .order_by(
+            ),
+            model=DatasetRecordSnapshot,
+            order_by=(
                     DatasetRecordSnapshot.created_at.asc(),
                     DatasetRecordSnapshot.id.asc(),
-                )
-            ).all()
+            ),
         )
         for snapshot in snapshots:
             item = {

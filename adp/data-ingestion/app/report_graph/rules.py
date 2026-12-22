@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .models import ExtractionRuleProfile, ExtractionRun
+from ..query_safety import ordered_models
 from .agent_rules import (
     AGENT_RULE_FORMAT,
     AgentRuleError,
@@ -1269,12 +1270,13 @@ def rule_catalog(
     mode: str = "",
 ) -> dict[str, Any]:
     requested_mode = normalize_rule_mode(mode) if str(mode or "").strip() else ""
-    profiles = list(
-        db.scalars(
-            select(ExtractionRuleProfile)
-            .where(ExtractionRuleProfile.space_id == space_id)
-            .order_by(ExtractionRuleProfile.updated_at.desc())
-        ).all()
+    profiles = ordered_models(
+        db,
+        select(ExtractionRuleProfile).where(
+            ExtractionRuleProfile.space_id == space_id
+        ),
+        model=ExtractionRuleProfile,
+        order_by=(ExtractionRuleProfile.updated_at.desc(),),
     )
     if requested_mode:
         profiles = [

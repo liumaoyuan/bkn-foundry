@@ -26,6 +26,7 @@ from .models import (
     ReportEvent,
 )
 from .lexicon import resolve_predicate
+from ..query_safety import ordered_models
 from .review_policy import (
     ENTITY_AUTO_THRESHOLD,
     ENTITY_REVIEW_THRESHOLD,
@@ -959,19 +960,18 @@ def align_event(
     )
     db.add(proposed)
     db.flush()
-    candidates = list(
-        db.scalars(
-            select(ReportEvent)
-            .where(
-                ReportEvent.space_id == space_id,
-                ReportEvent.graph_id == graph_id,
-                ReportEvent.event_type == event_type,
-                ReportEvent.id != proposed.id,
-                ReportEvent.deleted_at.is_(None),
-            )
-            .order_by(ReportEvent.time_start.desc())
-            .limit(30)
-        ).all()
+    candidates = ordered_models(
+        db,
+        select(ReportEvent).where(
+            ReportEvent.space_id == space_id,
+            ReportEvent.graph_id == graph_id,
+            ReportEvent.event_type == event_type,
+            ReportEvent.id != proposed.id,
+            ReportEvent.deleted_at.is_(None),
+        ),
+        model=ReportEvent,
+        order_by=(ReportEvent.time_start.desc(),),
+        limit=30,
     )
     participants = set(participant_entity_ids)
     proposed_attributes = dict(attributes or {})

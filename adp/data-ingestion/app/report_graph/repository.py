@@ -63,6 +63,7 @@ from .models import (
     ReviewDecision,
     TermLexicon,
 )
+from ..query_safety import count_models, ordered_models
 from .schemas import (
     CANONICAL_ENTITY_TYPES,
     ENTITY_TYPES,
@@ -132,6 +133,7 @@ GRAPH_TIMELINE_MAX_LIMIT = max(
 )
 GRAPH_HISTORY_PAGE_SIZE = 50
 GRAPH_HISTORY_MAX_PAGE_SIZE = 200
+ENTITY_ATTRIBUTE_EVIDENCE_LIMIT = 20
 GRAPH_TEMPORAL_MAX_WINDOW_DAYS = max(
     1,
     min(
@@ -435,9 +437,12 @@ def _revision_snapshot_as_of(
             )
         )
     snapshots: dict[str, tuple[dict[str, Any], FactRevision]] = {}
-    for revision in db.scalars(
-        statement.order_by(FactRevision.revision_no.desc())
-    ).all():
+    for revision in ordered_models(
+        db,
+        statement,
+        model=FactRevision,
+        order_by=(FactRevision.revision_no.desc(),),
+    ):
         snapshots.setdefault(
             revision.target_id,
             (revision.after_snapshot or {}, revision),
@@ -528,9 +533,12 @@ def _revision_snapshots_for_ids(
         statement = statement.where(FactRevision.graph_id == graph_id)
     return {
         revision.target_id: (revision.after_snapshot or {}, revision)
-        for revision in db.scalars(
-            statement.order_by(FactRevision.revision_no.desc())
-        ).all()
+        for revision in ordered_models(
+            db,
+            statement,
+            model=FactRevision,
+            order_by=(FactRevision.revision_no.desc(),),
+        )
     }
 
 
@@ -564,12 +572,57 @@ def get_report(
 
 
 def _latest_run(db: Session, report_id: str) -> ExtractionRun | None:
-    return db.scalar(
-        select(ExtractionRun)
-        .where(ExtractionRun.report_id == report_id)
-        .order_by(ExtractionRun.created_at.desc())
-        .limit(1)
+    rows = ordered_models(
+        db,
+        select(ExtractionRun).where(ExtractionRun.report_id == report_id),
+        model=ExtractionRun,
+        order_by=(
+            ExtractionRun.created_at.desc(),
+            ExtractionRun.id.desc(),
+        ),
+        limit=1,
     )
+    return rows[0] if rows else None
+
+
+def current_report_run(
+    db: Session,
+    *,
+    space_id: str,
+    report_id: str,
+    report_version_id: str,
+) -> ExtractionRun | None:
+    base_filters = [
+        ExtractionRun.space_id == space_id,
+        ExtractionRun.report_id == report_id,
+        ExtractionRun.report_version_id == report_version_id,
+    ]
+    successful = ordered_models(
+        db,
+        select(ExtractionRun).where(
+            *base_filters,
+            ExtractionRun.status.in_(("success", "success_with_warnings")),
+        ),
+        model=ExtractionRun,
+        order_by=(
+            ExtractionRun.created_at.desc(),
+            ExtractionRun.id.desc(),
+        ),
+        limit=1,
+    )
+    if successful:
+        return successful[0]
+    latest = ordered_models(
+        db,
+        select(ExtractionRun).where(*base_filters),
+        model=ExtractionRun,
+        order_by=(
+            ExtractionRun.created_at.desc(),
+            ExtractionRun.id.desc(),
+        ),
+        limit=1,
+    )
+    return latest[0] if latest else None
 
 
 def _serialize_run(run: ExtractionRun | None) -> dict[str, Any] | None:
@@ -892,16 +945,18 @@ def list_reports(
     entries = []
     for report in reports:
         run = _latest_run(db, report.id)
-        report_sync = db.scalar(
-            select(GraphOutbox)
-            .where(
+        report_sync_rows = ordered_models(
+            db,
+            select(GraphOutbox).where(
                 GraphOutbox.space_id == space_id,
                 GraphOutbox.aggregate_type == "report",
                 GraphOutbox.aggregate_id == report.id,
-            )
-            .order_by(GraphOutbox.created_at.desc())
-            .limit(1)
+            ),
+            model=GraphOutbox,
+            order_by=(GraphOutbox.created_at.desc(),),
+            limit=1,
         )
+        report_sync = report_sync_rows[0] if report_sync_rows else None
         pending_entities = (
             db.scalar(
                 select(func.count(func.distinct(Entity.id)))
@@ -1084,19 +1139,18 @@ def _version_relation_snapshot(
         ).all()
     }
     snapshots: dict[str, dict[str, Any]] = {}
-    revisions = list(
-        db.scalars(
-            select(FactRevision)
-            .where(
-                FactRevision.space_id == report.space_id,
-                FactRevision.target_type == "assertion",
-                FactRevision.report_version_id == version.id,
-            )
-            .order_by(
-                FactRevision.asserted_at.asc(),
-                FactRevision.revision_no.asc(),
-            )
-        ).all()
+    revisions = ordered_models(
+        db,
+        select(FactRevision).where(
+            FactRevision.space_id == report.space_id,
+            FactRevision.target_type == "assertion",
+            FactRevision.report_version_id == version.id,
+        ),
+        model=FactRevision,
+        order_by=(
+            FactRevision.asserted_at.asc(),
+            FactRevision.revision_no.asc(),
+        ),
     )
     for revision in revisions:
         snapshot = dict(revision.after_snapshot or {})
@@ -1247,35 +1301,39 @@ def report_detail(
         if report.current_version_id
         else None
     )
-    runs = list(
-        db.scalars(
-            select(ExtractionRun)
-            .where(ExtractionRun.report_id == report.id)
-            .order_by(ExtractionRun.created_at.desc())
-        ).all()
+    runs = ordered_models(
+        db,
+        select(ExtractionRun).where(ExtractionRun.report_id == report.id),
+        model=ExtractionRun,
+        order_by=(
+            ExtractionRun.created_at.desc(),
+            ExtractionRun.id.desc(),
+        ),
     )
-    versions = list(
-        db.scalars(
-            select(ReportVersion)
-            .where(ReportVersion.report_id == report.id)
-            .order_by(ReportVersion.version_number.desc())
-        ).all()
+    versions = ordered_models(
+        db,
+        select(ReportVersion).where(ReportVersion.report_id == report.id),
+        model=ReportVersion,
+        order_by=(ReportVersion.version_number.desc(),),
     )
-    current_run = next(
-        (item for item in runs if item.report_version_id == report.current_version_id),
-        runs[0] if runs else None,
+    current_run = current_report_run(
+        db,
+        space_id=space_id,
+        report_id=report.id,
+        report_version_id=report.current_version_id,
     )
     chunk_filters = [
         ReportChunk.report_id == report.id,
         ReportChunk.report_version_id == report.current_version_id,
     ]
-    chunks = list(
-        db.scalars(
-            select(ReportChunk)
-            .where(*chunk_filters)
-            .order_by(ReportChunk.chunk_index.asc())
-            .limit(max(1, min(200, page_size)))
-        ).all()
+    if current_run is not None:
+        chunk_filters.append(ReportChunk.extraction_run_id == current_run.id)
+    chunks = ordered_models(
+        db,
+        select(ReportChunk).where(*chunk_filters),
+        model=ReportChunk,
+        order_by=(ReportChunk.chunk_index.asc(),),
+        limit=max(1, min(200, page_size)),
     )
     mention_filters = [
         EntityMention.report_id == report.id,
@@ -1283,67 +1341,66 @@ def report_detail(
     ]
     if current_run is not None:
         mention_filters.append(EntityMention.extraction_run_id == current_run.id)
-    mentions = list(
-        db.scalars(
-            select(EntityMention)
-            .where(*mention_filters)
-            .order_by(EntityMention.created_at.asc())
-            .limit(max(1, min(200, page_size)))
-        ).all()
+    mentions = ordered_models(
+        db,
+        select(EntityMention).where(*mention_filters),
+        model=EntityMention,
+        order_by=(EntityMention.created_at.asc(),),
+        limit=max(1, min(200, page_size)),
     )
     assertion_filters = [
         Assertion.report_version_id == report.current_version_id,
         Assertion.graph_id == report.graph_id,
         Assertion.deleted_at.is_(None),
     ]
-    assertions = list(
-        db.scalars(
-            select(Assertion)
-            .where(*assertion_filters)
-            .order_by(Assertion.occurred_at.desc(), Assertion.created_at.desc())
-            .limit(max(1, min(200, page_size)))
-        ).all()
+    assertions = ordered_models(
+        db,
+        select(Assertion).where(*assertion_filters),
+        model=Assertion,
+        order_by=(
+            Assertion.occurred_at.desc(),
+            Assertion.created_at.desc(),
+        ),
+        limit=max(1, min(200, page_size)),
     )
     assertion_cache = _assertion_serialization_cache(db, assertions)
-    events = list(
-        db.scalars(
-            select(ReportEvent)
-            .where(
-                ReportEvent.id.in_(
-                    _report_event_ids_for_version(
-                        report_id=report.id,
-                        report_version_id=report.current_version_id,
-                    )
-                ),
-                ReportEvent.space_id == space_id,
-                ReportEvent.graph_id == report.graph_id,
-                ReportEvent.deleted_at.is_(None),
-            )
-            .order_by(
-                ReportEvent.time_start.desc(),
-                ReportEvent.created_at.desc(),
-                ReportEvent.id.desc(),
-            )
-            .limit(max(1, min(200, page_size)))
-        ).all()
+    events = ordered_models(
+        db,
+        select(ReportEvent).where(
+            ReportEvent.id.in_(
+                _report_event_ids_for_version(
+                    report_id=report.id,
+                    report_version_id=report.current_version_id,
+                )
+            ),
+            ReportEvent.space_id == space_id,
+            ReportEvent.graph_id == report.graph_id,
+            ReportEvent.deleted_at.is_(None),
+        ),
+        model=ReportEvent,
+        order_by=(
+            ReportEvent.time_start.desc(),
+            ReportEvent.created_at.desc(),
+            ReportEvent.id.desc(),
+        ),
+        limit=max(1, min(200, page_size)),
     )
     event_cache = _event_serialization_cache(db, events)
-    reviews = list(
-        db.scalars(
-            select(ReviewDecision)
-            .where(
-                ReviewDecision.space_id == space_id,
-                ReviewDecision.target_id.in_(
-                    [
-                        *[item.id for item in mentions],
-                        *[item.id for item in assertions],
-                        *[item.id for item in events],
-                    ]
-                ),
-            )
-            .order_by(ReviewDecision.reviewed_at.desc())
-            .limit(100)
-        ).all()
+    reviews = ordered_models(
+        db,
+        select(ReviewDecision).where(
+            ReviewDecision.space_id == space_id,
+            ReviewDecision.target_id.in_(
+                [
+                    *[item.id for item in mentions],
+                    *[item.id for item in assertions],
+                    *[item.id for item in events],
+                ]
+            ),
+        ),
+        model=ReviewDecision,
+        order_by=(ReviewDecision.reviewed_at.desc(),),
+        limit=100,
     )
     pending_entity_count = (
         db.scalar(
@@ -1434,16 +1491,18 @@ def report_detail(
     section_totals["review_items"] = int(
         pending_entity_count + pending_assertion_count + pending_event_count
     )
-    report_sync = db.scalar(
-        select(GraphOutbox)
-        .where(
+    report_sync_rows = ordered_models(
+        db,
+        select(GraphOutbox).where(
             GraphOutbox.space_id == space_id,
             GraphOutbox.aggregate_type == "report",
             GraphOutbox.aggregate_id == report.id,
-        )
-        .order_by(GraphOutbox.created_at.desc())
-        .limit(1)
+        ),
+        model=GraphOutbox,
+        order_by=(GraphOutbox.created_at.desc(),),
+        limit=1,
     )
+    report_sync = report_sync_rows[0] if report_sync_rows else None
     version_history = []
     for item in versions:
         relation_count = int(
@@ -1508,6 +1567,10 @@ def report_detail(
             if version_history
             else 0,
         }
+    )
+    mention_evidence_cache = _load_evidence_cache(
+        db,
+        (mention.evidence_id for mention in mentions),
     )
     return {
         "id": report.id,
@@ -1577,7 +1640,14 @@ def report_detail(
             }
             for item in chunks
         ],
-        "mentions": [_serialize_mention(db, item) for item in mentions],
+        "mentions": [
+            _serialize_mention(
+                db,
+                item,
+                evidence_cache=mention_evidence_cache,
+            )
+            for item in mentions
+        ],
         "assertions": [
             _serialize_assertion(db, item, cache=assertion_cache) for item in assertions
         ],
@@ -1609,11 +1679,27 @@ def report_chunks_page(
     page_size: int,
 ) -> dict[str, Any]:
     report = get_report(db, space_id=space_id, report_id=report_id, viewer=viewer)
+    run = current_report_run(
+        db,
+        space_id=space_id,
+        report_id=report.id,
+        report_version_id=report.current_version_id,
+    )
     filters = [
         ReportChunk.report_id == report.id,
         ReportChunk.report_version_id == report.current_version_id,
     ]
+    if run is not None:
+        filters.append(ReportChunk.extraction_run_id == run.id)
     total = db.scalar(select(func.count(ReportChunk.id)).where(*filters)) or 0
+    chunk_rows = ordered_models(
+        db,
+        select(ReportChunk).where(*filters),
+        model=ReportChunk,
+        order_by=(ReportChunk.chunk_index.asc(),),
+        offset=(page - 1) * page_size,
+        limit=page_size,
+    )
     entries = [
         {
             "id": item.id,
@@ -1627,13 +1713,7 @@ def report_chunks_page(
             "text": item.text,
             "metadata": item.chunk_metadata or {},
         }
-        for item in db.scalars(
-            select(ReportChunk)
-            .where(*filters)
-            .order_by(ReportChunk.chunk_index.asc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).all()
+        for item in chunk_rows
     ]
     return _page_result(entries, page=page, page_size=page_size, total=int(total))
 
@@ -1648,13 +1728,11 @@ def report_mentions_page(
     page_size: int,
 ) -> dict[str, Any]:
     report = get_report(db, space_id=space_id, report_id=report_id, viewer=viewer)
-    run = db.scalar(
-        select(ExtractionRun)
-        .where(
-            ExtractionRun.report_version_id == report.current_version_id,
-        )
-        .order_by(ExtractionRun.created_at.desc())
-        .limit(1)
+    run = current_report_run(
+        db,
+        space_id=space_id,
+        report_id=report.id,
+        report_version_id=report.current_version_id,
     )
     filters = [
         EntityMention.report_id == report.id,
@@ -1663,15 +1741,21 @@ def report_mentions_page(
     if run is not None:
         filters.append(EntityMention.extraction_run_id == run.id)
     total = db.scalar(select(func.count(EntityMention.id)).where(*filters)) or 0
+    mention_rows = ordered_models(
+        db,
+        select(EntityMention).where(*filters),
+        model=EntityMention,
+        order_by=(EntityMention.created_at.asc(),),
+        offset=(page - 1) * page_size,
+        limit=page_size,
+    )
+    evidence_cache = _load_evidence_cache(
+        db,
+        (item.evidence_id for item in mention_rows),
+    )
     entries = [
-        _serialize_mention(db, item)
-        for item in db.scalars(
-            select(EntityMention)
-            .where(*filters)
-            .order_by(EntityMention.created_at.asc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).all()
+        _serialize_mention(db, item, evidence_cache=evidence_cache)
+        for item in mention_rows
     ]
     return _page_result(entries, page=page, page_size=page_size, total=int(total))
 
@@ -1695,14 +1779,16 @@ def report_assertions_page(
     if status:
         filters.append(Assertion.status == status)
     total = db.scalar(select(func.count(Assertion.id)).where(*filters)) or 0
-    rows = list(
-        db.scalars(
-            select(Assertion)
-            .where(*filters)
-            .order_by(Assertion.occurred_at.desc(), Assertion.created_at.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).all()
+    rows = ordered_models(
+        db,
+        select(Assertion).where(*filters),
+        model=Assertion,
+        order_by=(
+            Assertion.occurred_at.desc(),
+            Assertion.created_at.desc(),
+        ),
+        offset=(page - 1) * page_size,
+        limit=page_size,
     )
     serialization_cache = _assertion_serialization_cache(db, rows)
     entries = [
@@ -1738,16 +1824,17 @@ def report_events_page(
         ReportEvent.deleted_at.is_(None),
     )
     total = db.scalar(count_statement) or 0
-    rows = list(
-        db.scalars(
-            statement.order_by(
-                ReportEvent.time_start.desc(),
-                ReportEvent.created_at.desc(),
-                ReportEvent.id.desc(),
-            )
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).all()
+    rows = ordered_models(
+        db,
+        statement,
+        model=ReportEvent,
+        order_by=(
+            ReportEvent.time_start.desc(),
+            ReportEvent.created_at.desc(),
+            ReportEvent.id.desc(),
+        ),
+        offset=(page - 1) * page_size,
+        limit=page_size,
     )
     event_cache = _event_serialization_cache(db, rows)
     entries = [_serialize_event(db, item, cache=event_cache) for item in rows]
@@ -2608,9 +2695,33 @@ def purge_orphan_graph_records(
     }
 
 
-def _serialize_mention(db: Session, mention: EntityMention) -> dict[str, Any]:
+def _load_evidence_cache(
+    db: Session,
+    evidence_ids: Iterable[str],
+) -> dict[str, Evidence | None]:
+    ids = list(dict.fromkeys(item for item in evidence_ids if item))
+    result: dict[str, Evidence | None] = {item: None for item in ids}
+    for start in range(0, len(ids), 500):
+        batch = ids[start : start + 500]
+        for evidence in db.scalars(
+            select(Evidence).where(Evidence.id.in_(batch))
+        ).all():
+            result[evidence.id] = evidence
+    return result
+
+
+def _serialize_mention(
+    db: Session,
+    mention: EntityMention,
+    *,
+    evidence_cache: dict[str, Evidence | None] | None = None,
+) -> dict[str, Any]:
     entity = db.get(Entity, mention.entity_id) if mention.entity_id else None
-    evidence = db.get(Evidence, mention.evidence_id)
+    evidence = (
+        evidence_cache.get(mention.evidence_id)
+        if evidence_cache is not None
+        else db.get(Evidence, mention.evidence_id)
+    )
     report = db.get(Report, mention.report_id)
     return {
         "id": mention.id,
@@ -2659,16 +2770,18 @@ def _latest_revision(
     target_type: str,
     target_id: str,
 ) -> FactRevision | None:
-    return db.scalar(
-        select(FactRevision)
-        .where(
+    rows = ordered_models(
+        db,
+        select(FactRevision).where(
             FactRevision.space_id == space_id,
             FactRevision.target_type == target_type,
             FactRevision.target_id == target_id,
-        )
-        .order_by(FactRevision.revision_no.desc())
-        .limit(1)
+        ),
+        model=FactRevision,
+        order_by=(FactRevision.revision_no.desc(),),
+        limit=1,
     )
+    return rows[0] if rows else None
 
 
 def _latest_revisions_by_target(
@@ -2682,15 +2795,16 @@ def _latest_revisions_by_target(
     if not ids:
         return {}
     revisions: dict[str, FactRevision] = {}
-    for revision in db.scalars(
-        select(FactRevision)
-        .where(
+    for revision in ordered_models(
+        db,
+        select(FactRevision).where(
             FactRevision.space_id == space_id,
             FactRevision.target_type == target_type,
             FactRevision.target_id.in_(ids),
-        )
-        .order_by(FactRevision.revision_no.desc())
-    ).all():
+        ),
+        model=FactRevision,
+        order_by=(FactRevision.revision_no.desc(),),
+    ):
         revisions.setdefault(revision.target_id, revision)
     return revisions
 
@@ -2777,14 +2891,15 @@ def _event_evidence_ids(
     ).all():
         if event_id:
             result.setdefault(str(event_id), []).append(evidence_id)
-    for revision in db.scalars(
-        select(FactRevision)
-        .where(
+    for revision in ordered_models(
+        db,
+        select(FactRevision).where(
             FactRevision.target_type == "event",
             FactRevision.target_id.in_(ids),
-        )
-        .order_by(FactRevision.revision_no.asc())
-    ).all():
+        ),
+        model=FactRevision,
+        order_by=(FactRevision.revision_no.asc(),),
+    ):
         result.setdefault(revision.target_id, []).extend(revision.evidence_ids or [])
     for event_id, values in result.items():
         result[event_id] = list(dict.fromkeys(values))
@@ -3463,16 +3578,17 @@ def list_entities(
                     )
                 )
             )
-    total = db.scalar(select(func.count()).select_from(statement.subquery())) or 0
-    entities = list(
-        db.scalars(
-            statement.order_by(
-                Entity.updated_at.desc(),
-                Entity.canonical_name.asc(),
-            )
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).all()
+    total = count_models(db, statement, model=Entity)
+    entities = ordered_models(
+        db,
+        statement,
+        model=Entity,
+        order_by=(
+            Entity.updated_at.desc(),
+            Entity.canonical_name.asc(),
+        ),
+        offset=(page - 1) * page_size,
+        limit=page_size,
     )
     entries = []
     for entity in entities:
@@ -3597,13 +3713,12 @@ def entity_detail(
     ]
     if visible is not None:
         mention_filters.append(EntityMention.report_id.in_(visible))
-    mentions = list(
-        db.scalars(
-            select(EntityMention)
-            .where(*mention_filters)
-            .order_by(EntityMention.created_at.desc())
-            .limit(200)
-        ).all()
+    mentions = ordered_models(
+        db,
+        select(EntityMention).where(*mention_filters),
+        model=EntityMention,
+        order_by=(EntityMention.created_at.desc(),),
+        limit=200,
     )
     if visible is not None and not mentions and entity.status != "merged":
         raise LookupError("实体不存在")
@@ -3613,26 +3728,41 @@ def entity_detail(
     ]
     if visible is not None:
         provenance_filters.append(EntityMention.report_id.in_(visible))
-    provenance_mentions = list(
-        db.scalars(
-            select(EntityMention)
-            .where(*provenance_filters)
-            .order_by(EntityMention.created_at.desc())
-            .limit(300)
-        ).all()
+    provenance_mentions = ordered_models(
+        db,
+        select(EntityMention).where(*provenance_filters),
+        model=EntityMention,
+        order_by=(EntityMention.created_at.desc(),),
+        limit=300,
     )
     attribute_evidence: dict[str, list[dict[str, Any]]] = {}
     stored_evidence = (entity.attributes_json or {}).get("_attribute_evidence")
+    stored_evidence_ids: list[str] = []
+    if isinstance(stored_evidence, dict):
+        for entries in stored_evidence.values():
+            if not isinstance(entries, list):
+                continue
+            for entry in entries[-ENTITY_ATTRIBUTE_EVIDENCE_LIMIT:]:
+                if isinstance(entry, dict) and entry.get("evidence_id"):
+                    stored_evidence_ids.append(str(entry["evidence_id"]))
+    evidence_cache = _load_evidence_cache(
+        db,
+        (
+            *(item.evidence_id for item in mentions),
+            *(item.evidence_id for item in provenance_mentions),
+            *stored_evidence_ids,
+        ),
+    )
     if isinstance(stored_evidence, dict):
         for attribute_name, entries in stored_evidence.items():
             if not isinstance(entries, list):
                 continue
             values = attribute_evidence.setdefault(str(attribute_name), [])
-            for entry in entries:
+            for entry in entries[-ENTITY_ATTRIBUTE_EVIDENCE_LIMIT:]:
                 evidence_id = (
                     entry.get("evidence_id") if isinstance(entry, dict) else ""
                 )
-                evidence = db.get(Evidence, evidence_id) if evidence_id else None
+                evidence = evidence_cache.get(str(evidence_id))
                 serialized = _serialize_evidence(evidence)
                 if serialized and not any(
                     item.get("id") == serialized["id"] for item in values
@@ -3647,7 +3777,7 @@ def entity_detail(
         "normalized",
     }
     for mention in provenance_mentions:
-        evidence = db.get(Evidence, mention.evidence_id)
+        evidence = evidence_cache.get(mention.evidence_id)
         serialized = _serialize_evidence(evidence)
         if serialized is None:
             continue
@@ -3655,6 +3785,8 @@ def entity_detail(
             if attribute_name in reserved_attributes:
                 continue
             values = attribute_evidence.setdefault(str(attribute_name), [])
+            if len(values) >= ENTITY_ATTRIBUTE_EVIDENCE_LIMIT:
+                continue
             if not any(item.get("id") == serialized["id"] for item in values):
                 values.append(serialized)
     assertion_filters = [
@@ -3671,14 +3803,14 @@ def entity_detail(
                 select(ReportVersion.id).where(ReportVersion.report_id.in_(visible))
             )
         )
-    assertions = list(
-        db.scalars(
-            select(Assertion)
-            .where(*assertion_filters)
-            .order_by(Assertion.occurred_at.desc())
-            .limit(200)
-        ).all()
+    assertions = ordered_models(
+        db,
+        select(Assertion).where(*assertion_filters),
+        model=Assertion,
+        order_by=(Assertion.occurred_at.desc(),),
+        limit=200,
     )
+    assertion_cache = _assertion_serialization_cache(db, assertions)
     aliases = list(
         db.scalars(
             select(EntityAlias)
@@ -3689,32 +3821,30 @@ def entity_detail(
             .order_by(EntityAlias.created_at.asc())
         ).all()
     )
-    decisions = list(
-        db.scalars(
-            select(EntityResolutionDecision)
-            .where(
+    decisions = ordered_models(
+        db,
+        select(EntityResolutionDecision).where(
                 EntityResolutionDecision.source_entity_id == entity.id,
                 EntityResolutionDecision.graph_id == entity.graph_id,
-            )
-            .order_by(EntityResolutionDecision.created_at.desc())
-            .limit(1)
-        ).all()
+        ),
+        model=EntityResolutionDecision,
+        order_by=(EntityResolutionDecision.created_at.desc(),),
+        limit=1,
     )
-    candidate_rows = list(
-        db.scalars(
-            select(EntityResolutionCandidate)
-            .where(
+    candidate_rows = ordered_models(
+        db,
+        select(EntityResolutionCandidate).where(
                 EntityResolutionCandidate.space_id == space_id,
                 EntityResolutionCandidate.graph_id == entity.graph_id,
                 EntityResolutionCandidate.source_entity_id == entity.id,
-            )
-            .order_by(
+        ),
+        model=EntityResolutionCandidate,
+        order_by=(
                 EntityResolutionCandidate.created_at.desc(),
                 EntityResolutionCandidate.rank.asc(),
                 EntityResolutionCandidate.total_score.desc(),
-            )
-            .limit(200)
-        ).all()
+        ),
+        limit=200,
     )
     latest_candidates: dict[str, EntityResolutionCandidate] = {}
     for candidate in candidate_rows:
@@ -3785,8 +3915,18 @@ def entity_detail(
             viewer=viewer,
         ),
         "attribute_evidence": attribute_evidence,
-        "mentions": [_serialize_mention(db, item) for item in mentions],
-        "assertions": [_serialize_assertion(db, item) for item in assertions],
+        "mentions": [
+            _serialize_mention(
+                db,
+                item,
+                evidence_cache=evidence_cache,
+            )
+            for item in mentions
+        ],
+        "assertions": [
+            _serialize_assertion(db, item, cache=assertion_cache)
+            for item in assertions
+        ],
         "resolution_decisions": [
             {
                 "id": item.id,
@@ -3942,18 +4082,19 @@ def list_assertions(
                 ),
             )
         )
-    total = db.scalar(select(func.count()).select_from(statement.subquery())) or 0
+    total = count_models(db, statement, model=Assertion)
     offset = _cursor_offset(cursor, page=page, page_size=page_size)
-    assertions = list(
-        db.scalars(
-            statement.order_by(
-                Assertion.occurred_at.desc(),
-                Assertion.created_at.desc(),
-                Assertion.id.desc(),
-            )
-            .offset(offset)
-            .limit(page_size)
-        ).all()
+    assertions = ordered_models(
+        db,
+        statement,
+        model=Assertion,
+        order_by=(
+            Assertion.occurred_at.desc(),
+            Assertion.created_at.desc(),
+            Assertion.id.desc(),
+        ),
+        offset=offset,
+        limit=page_size,
     )
     if as_of_system_time:
         snapshot_map = _revision_snapshots_for_ids(
@@ -4144,18 +4285,19 @@ def list_events(
                 ),
             )
         )
-    total = db.scalar(select(func.count()).select_from(statement.subquery())) or 0
+    total = count_models(db, statement, model=ReportEvent)
     offset = _cursor_offset(cursor, page=page, page_size=page_size)
-    events = list(
-        db.scalars(
-            statement.order_by(
-                ReportEvent.time_start.desc(),
-                ReportEvent.created_at.desc(),
-                ReportEvent.id.desc(),
-            )
-            .offset(offset)
-            .limit(page_size)
-        ).all()
+    events = ordered_models(
+        db,
+        statement,
+        model=ReportEvent,
+        order_by=(
+            ReportEvent.time_start.desc(),
+            ReportEvent.created_at.desc(),
+            ReportEvent.id.desc(),
+        ),
+        offset=offset,
+        limit=page_size,
     )
     if as_of_system_time:
         snapshot_map = _revision_snapshots_for_ids(
@@ -4331,16 +4473,18 @@ def _ensure_fact_target_visible(
         report_version_id = target.report_version_id if target else ""
     else:
         target = db.get(ReportEvent, target_id)
-        latest_revision = db.scalar(
-            select(FactRevision)
-            .where(
+        latest_rows = ordered_models(
+            db,
+            select(FactRevision).where(
                 FactRevision.space_id == space_id,
                 FactRevision.target_type == "event",
                 FactRevision.target_id == target_id,
-            )
-            .order_by(FactRevision.revision_no.desc())
-            .limit(1)
+            ),
+            model=FactRevision,
+            order_by=(FactRevision.revision_no.desc(),),
+            limit=1,
         )
+        latest_revision = latest_rows[0] if latest_rows else None
         report_version_id = latest_revision.report_version_id if latest_revision else ""
     if (
         target is None
@@ -4386,7 +4530,7 @@ def fact_revisions(
     )
     if graph_id:
         statement = statement.where(FactRevision.graph_id == graph_id)
-    total = db.scalar(select(func.count()).select_from(statement.subquery())) or 0
+    total = count_models(db, statement, model=FactRevision)
     resolved_page_size = max(
         1,
         min(GRAPH_HISTORY_MAX_PAGE_SIZE, page_size),
@@ -4396,12 +4540,13 @@ def fact_revisions(
         page=max(1, page),
         page_size=resolved_page_size,
     )
-    revisions = list(
-        db.scalars(
-            statement.order_by(FactRevision.revision_no.asc())
-            .offset(offset)
-            .limit(resolved_page_size)
-        ).all()
+    revisions = ordered_models(
+        db,
+        statement,
+        model=FactRevision,
+        order_by=(FactRevision.revision_no.asc(),),
+        offset=offset,
+        limit=resolved_page_size,
     )
     entries = []
     for revision in revisions:
@@ -4696,20 +4841,18 @@ def timeline(
             revision_statement = revision_statement.where(
                 FactRevision.status.in_(("published", "approved"))
             )
-        total = int(
-            db.scalar(select(func.count()).select_from(revision_statement.subquery()))
-            or 0
-        )
-        revisions = list(
-            db.scalars(
-                revision_statement.order_by(
-                    FactRevision.asserted_at.asc(),
-                    FactRevision.revision_no.asc(),
-                    FactRevision.id.asc(),
-                )
-                .offset(offset)
-                .limit(resolved_limit + 1)
-            ).all()
+        total = count_models(db, revision_statement, model=FactRevision)
+        revisions = ordered_models(
+            db,
+            revision_statement,
+            model=FactRevision,
+            order_by=(
+                FactRevision.asserted_at.asc(),
+                FactRevision.revision_no.asc(),
+                FactRevision.id.asc(),
+            ),
+            offset=offset,
+            limit=resolved_limit + 1,
         )
         has_more = len(revisions) > resolved_limit
         revisions = revisions[:resolved_limit]
@@ -4863,13 +5006,15 @@ def timeline(
             end_at=end_at,
         )
     )
-    assertions = list(
-        db.scalars(
-            assertion_statement.order_by(
-                Assertion.occurred_at.asc(),
-                Assertion.id.asc(),
-            ).limit(offset + resolved_limit + 1)
-        ).all()
+    assertions = ordered_models(
+        db,
+        assertion_statement,
+        model=Assertion,
+        order_by=(
+            Assertion.occurred_at.asc(),
+            Assertion.id.asc(),
+        ),
+        limit=offset + resolved_limit + 1,
     )
     assertion_subquery = assertion_statement.subquery()
     total_assertions = int(
@@ -4962,19 +5107,20 @@ def timeline(
                 visible_report_ids=report_filter_ids,
             )
         )
-    total_independent_events = int(
-        db.scalar(
-            select(func.count()).select_from(supplemental_event_statement.subquery())
-        )
-        or 0
+    total_independent_events = count_models(
+        db,
+        supplemental_event_statement,
+        model=ReportEvent,
     )
-    supplemental_events = list(
-        db.scalars(
-            supplemental_event_statement.order_by(
-                ReportEvent.time_start.asc(),
-                ReportEvent.id.asc(),
-            ).limit(offset + resolved_limit + 1)
-        ).all()
+    supplemental_events = ordered_models(
+        db,
+        supplemental_event_statement,
+        model=ReportEvent,
+        order_by=(
+            ReportEvent.time_start.asc(),
+            ReportEvent.id.asc(),
+        ),
+        limit=offset + resolved_limit + 1,
     )
     supplemental_event_revisions = _latest_revisions_by_target(
         db,
@@ -5402,13 +5548,12 @@ def subgraph(
                     select(ReportVersion.id).where(ReportVersion.report_id.in_(visible))
                 )
             )
-        edges = list(
-            db.scalars(
-                select(Assertion)
-                .where(*edge_filters)
-                .order_by(Assertion.confidence.desc())
-                .limit(scan_limit)
-            ).all()
+        edges = ordered_models(
+            db,
+            select(Assertion).where(*edge_filters),
+            model=Assertion,
+            order_by=(Assertion.confidence.desc(),),
+            limit=scan_limit,
         )
         if len(edges) >= scan_limit:
             scan_limit_hit = True
@@ -5539,9 +5684,9 @@ def subgraph(
             )
     context_only_event_ids: set[str] = set()
     context_events = (
-        db.scalars(
-            select(ReportEvent)
-            .where(
+        ordered_models(
+            db,
+            select(ReportEvent).where(
                 ReportEvent.space_id == space_id,
                 ReportEvent.graph_id == entity.graph_id,
                 ReportEvent.deleted_at.is_(None),
@@ -5551,10 +5696,14 @@ def subgraph(
                     start_at=start_at,
                     end_at=end_at,
                 ),
-            )
-            .order_by(ReportEvent.updated_at.desc(), ReportEvent.id.asc())
-            .limit(GRAPH_OVERVIEW_EVENT_LIMIT)
-        ).all()
+            ),
+            model=ReportEvent,
+            order_by=(
+                ReportEvent.updated_at.desc(),
+                ReportEvent.id.asc(),
+            ),
+            limit=GRAPH_OVERVIEW_EVENT_LIMIT,
+        )
         if as_of_system_time is None
         else []
     )
@@ -6290,23 +6439,27 @@ def graph_overview(
         EntityMention.report_id.in_(report_ids),
         EntityMention.entity_id.is_not(None),
     )
-    entity_statement = (
-        select(Entity)
-        .where(
-            Entity.space_id == space_id,
-            Entity.graph_id == graph_id,
-            Entity.deleted_at.is_(None),
-            Entity.status.in_(allowed_entity_statuses),
-            Entity.entity_type.in_(GRAPH_ENTITY_TYPES),
-            Entity.canonical_name.notin_(GENERIC_GRAPH_ENTITY_LABELS),
-            Entity.id.in_(entity_mentions),
-        )
-        .order_by(Entity.confidence.desc(), Entity.updated_at.desc())
-        .limit(GRAPH_OVERVIEW_ENTITY_LIMIT + 1)
+    entity_statement = select(Entity).where(
+        Entity.space_id == space_id,
+        Entity.graph_id == graph_id,
+        Entity.deleted_at.is_(None),
+        Entity.status.in_(allowed_entity_statuses),
+        Entity.entity_type.in_(GRAPH_ENTITY_TYPES),
+        Entity.canonical_name.notin_(GENERIC_GRAPH_ENTITY_LABELS),
+        Entity.id.in_(entity_mentions),
     )
     if not include_unreviewed:
         entity_statement = entity_statement.where(Entity.review_status == "approved")
-    entities = list(db.scalars(entity_statement).all())
+    entities = ordered_models(
+        db,
+        entity_statement,
+        model=Entity,
+        order_by=(
+            Entity.confidence.desc(),
+            Entity.updated_at.desc(),
+        ),
+        limit=GRAPH_OVERVIEW_ENTITY_LIMIT + 1,
+    )
     entity_limit_hit = len(entities) > GRAPH_OVERVIEW_ENTITY_LIMIT
     entities = entities[:GRAPH_OVERVIEW_ENTITY_LIMIT]
 
@@ -6357,13 +6510,15 @@ def graph_overview(
                 end_at=end_at,
             )
         )
-    assertions = list(
-        db.scalars(
-            select(Assertion)
-            .where(*assertion_filters)
-            .order_by(Assertion.confidence.desc(), Assertion.created_at.desc())
-            .limit(GRAPH_OVERVIEW_RELATION_LIMIT + 1)
-        ).all()
+    assertions = ordered_models(
+        db,
+        select(Assertion).where(*assertion_filters),
+        model=Assertion,
+        order_by=(
+            Assertion.confidence.desc(),
+            Assertion.created_at.desc(),
+        ),
+        limit=GRAPH_OVERVIEW_RELATION_LIMIT + 1,
     )
     relation_limit_hit = len(assertions) > GRAPH_OVERVIEW_RELATION_LIMIT
     assertions = assertions[:GRAPH_OVERVIEW_RELATION_LIMIT]
@@ -6520,23 +6675,25 @@ def graph_overview(
         }
     context_only_event_ids: set[str] = set()
     context_events = (
-        list(
-            db.scalars(
-                select(ReportEvent)
-                .where(
-                    ReportEvent.space_id == space_id,
-                    ReportEvent.graph_id == graph_id,
-                    ReportEvent.deleted_at.is_(None),
-                    _event_entity_context_clause(nodes_by_id),
-                    *_event_time_clause(
-                        at=at,
-                        start_at=start_at,
-                        end_at=end_at,
-                    ),
-                )
-                .order_by(ReportEvent.updated_at.desc(), ReportEvent.id.asc())
-                .limit(GRAPH_OVERVIEW_EVENT_LIMIT + 1)
-            ).all()
+        ordered_models(
+            db,
+            select(ReportEvent).where(
+                ReportEvent.space_id == space_id,
+                ReportEvent.graph_id == graph_id,
+                ReportEvent.deleted_at.is_(None),
+                _event_entity_context_clause(nodes_by_id),
+                *_event_time_clause(
+                    at=at,
+                    start_at=start_at,
+                    end_at=end_at,
+                ),
+            ),
+            model=ReportEvent,
+            order_by=(
+                ReportEvent.updated_at.desc(),
+                ReportEvent.id.asc(),
+            ),
+            limit=GRAPH_OVERVIEW_EVENT_LIMIT + 1,
         )
         if as_of_system_time is None and include_events
         else []
@@ -7311,36 +7468,37 @@ def list_entity_alignments(
             )
         )
     total = db.scalar(select(func.count(Entity.id)).where(*filters)) or 0
-    sources = list(
-        db.scalars(
-            select(Entity)
-            .where(*filters)
-            .order_by(Entity.created_at.desc(), Entity.id.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).all()
+    sources = ordered_models(
+        db,
+        select(Entity).where(*filters),
+        model=Entity,
+        order_by=(
+            Entity.created_at.desc(),
+            Entity.id.desc(),
+        ),
+        offset=(page - 1) * page_size,
+        limit=page_size,
     )
     entries: list[dict[str, Any]] = []
     for source in sources:
-        candidates = list(
-            db.scalars(
-                select(EntityResolutionCandidate)
-                .where(
+        candidates = ordered_models(
+            db,
+            select(EntityResolutionCandidate).where(
                     EntityResolutionCandidate.space_id == space_id,
                     EntityResolutionCandidate.graph_id == graph_id,
                     EntityResolutionCandidate.source_entity_id == source.id,
                     EntityResolutionCandidate.candidate_entity_id != source.id,
                     EntityResolutionCandidate.total_score >= MEDIUM_THRESHOLD,
-                )
-                .order_by(
-                    EntityResolutionCandidate.rank.asc(),
-                    EntityResolutionCandidate.total_score.desc(),
-                )
-            ).all()
+            ),
+            model=EntityResolutionCandidate,
+            order_by=(
+                EntityResolutionCandidate.rank.asc(),
+                EntityResolutionCandidate.total_score.desc(),
+            ),
         )
-        decision = db.scalar(
-            select(EntityResolutionDecision)
-            .where(
+        decision_rows = ordered_models(
+            db,
+            select(EntityResolutionDecision).where(
                 EntityResolutionDecision.space_id == space_id,
                 EntityResolutionDecision.graph_id == graph_id,
                 EntityResolutionDecision.source_entity_id == source.id,
@@ -7348,10 +7506,12 @@ def list_entity_alignments(
                     EntityResolutionDecision.selected_entity_id.is_(None),
                     EntityResolutionDecision.selected_entity_id != source.id,
                 ),
-            )
-            .order_by(EntityResolutionDecision.created_at.desc())
-            .limit(1)
+            ),
+            model=EntityResolutionDecision,
+            order_by=(EntityResolutionDecision.created_at.desc(),),
+            limit=1,
         )
+        decision = decision_rows[0] if decision_rows else None
         candidate_margin = (
             max(0.0, candidates[0].total_score - candidates[1].total_score)
             if len(candidates) > 1
@@ -7488,15 +7648,17 @@ def decide_entity_alignment(
                 redirection_alias=source.canonical_name,
             ),
         )
-        decision = db.scalar(
-            select(EntityResolutionDecision)
-            .where(
+        decision_rows = ordered_models(
+            db,
+            select(EntityResolutionDecision).where(
                 EntityResolutionDecision.source_entity_id == source.id,
                 EntityResolutionDecision.selected_entity_id == candidate.id,
-            )
-            .order_by(EntityResolutionDecision.created_at.desc())
-            .limit(1)
+            ),
+            model=EntityResolutionDecision,
+            order_by=(EntityResolutionDecision.created_at.desc(),),
+            limit=1,
         )
+        decision = decision_rows[0] if decision_rows else None
         if decision is None:
             decision = EntityResolutionDecision(
                 space_id=space_id,
@@ -7591,14 +7753,13 @@ def list_event_alignments(
             ]
         )
     total = db.scalar(select(func.count(EventAlignment.id)).where(*filters)) or 0
-    rows = list(
-        db.scalars(
-            select(EventAlignment)
-            .where(*filters)
-            .order_by(EventAlignment.created_at.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).all()
+    rows = ordered_models(
+        db,
+        select(EventAlignment).where(*filters),
+        model=EventAlignment,
+        order_by=(EventAlignment.created_at.desc(),),
+        offset=(page - 1) * page_size,
+        limit=page_size,
     )
     entries = []
     event_thresholds = thresholds_for("event")
@@ -7773,12 +7934,14 @@ def _find_report_for_target(
 ) -> Report:
     event_report_ids: list[str] = []
     if target_type == "entity":
-        mention = db.scalar(
-            select(EntityMention)
-            .where(EntityMention.entity_id == target_id)
-            .order_by(EntityMention.created_at.desc())
-            .limit(1)
+        mention_rows = ordered_models(
+            db,
+            select(EntityMention).where(EntityMention.entity_id == target_id),
+            model=EntityMention,
+            order_by=(EntityMention.created_at.desc(),),
+            limit=1,
         )
+        mention = mention_rows[0] if mention_rows else None
         report_id = mention.report_id if mention else ""
     elif target_type in {"assertion", "time"}:
         assertion = db.get(Assertion, target_id)
@@ -7904,17 +8067,19 @@ def _idempotent_review_result(
     expected = _review_expected_status(target_type, decision)
     if not expected or current_status != expected:
         return None
-    previous = db.scalar(
-        select(ReviewDecision)
-        .where(
+    previous_rows = ordered_models(
+        db,
+        select(ReviewDecision).where(
             ReviewDecision.space_id == space_id,
             ReviewDecision.target_type == target_type,
             ReviewDecision.target_id == target_id,
             ReviewDecision.decision == decision,
-        )
-        .order_by(ReviewDecision.reviewed_at.desc())
-        .limit(1)
+        ),
+        model=ReviewDecision,
+        order_by=(ReviewDecision.reviewed_at.desc(),),
+        limit=1,
     )
+    previous = previous_rows[0] if previous_rows else None
     return {
         "id": previous.id if previous is not None else "",
         "target_type": target_type,
@@ -8531,14 +8696,17 @@ def _append_lexicon_feedback(
         or 0
     )
     normalized_surface = normalize_term(surface)
-    latest = db.scalar(
-        select(TermLexicon)
-        .where(
+    latest_rows = ordered_models(
+        db,
+        select(TermLexicon).where(
             TermLexicon.space_id == space_id,
             TermLexicon.scope == "default",
-        )
-        .order_by(TermLexicon.version.desc())
+        ),
+        model=TermLexicon,
+        order_by=(TermLexicon.version.desc(),),
+        limit=1,
     )
+    latest = latest_rows[0] if latest_rows else None
     if (
         latest is not None
         and normalize_term(latest.surface_form) == normalized_surface
@@ -9113,17 +9281,16 @@ def list_terms(
             )
         )
     total = db.scalar(select(func.count(TermLexicon.id)).where(*filters)) or 0
-    terms = list(
-        db.scalars(
-            select(TermLexicon)
-            .where(*filters)
-            .order_by(
-                TermLexicon.surface_form.asc(),
-                TermLexicon.version.desc(),
-            )
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).all()
+    terms = ordered_models(
+        db,
+        select(TermLexicon).where(*filters),
+        model=TermLexicon,
+        order_by=(
+            TermLexicon.surface_form.asc(),
+            TermLexicon.version.desc(),
+        ),
+        offset=(page - 1) * page_size,
+        limit=page_size,
     )
     return _page_result(
         [_serialize_term(item) for item in terms],
@@ -9262,15 +9429,16 @@ def sync_overview(
                 "activated_at": _dt(item.activated_at),
                 "finished_at": _dt(item.finished_at),
             }
-            for item in db.scalars(
-                select(GraphProjectionVersion)
-                .where(
+            for item in ordered_models(
+                db,
+                select(GraphProjectionVersion).where(
                     GraphProjectionVersion.space_id == space_id,
                     GraphProjectionVersion.graph_id == graph_id,
-                )
-                .order_by(GraphProjectionVersion.started_at.desc())
-                .limit(20)
-            ).all()
+                ),
+                model=GraphProjectionVersion,
+                order_by=(GraphProjectionVersion.started_at.desc(),),
+                limit=20,
+            )
         ],
         "projection_history": history["items"],
     }
@@ -9362,16 +9530,15 @@ def projection_history(
             for item in sync_rows
         )
     if include_rebuild:
-        rebuild_rows = list(
-            db.scalars(
-                select(GraphProjectionVersion)
-                .where(*rebuild_filters)
-                .order_by(
-                    GraphProjectionVersion.started_at.desc(),
-                    GraphProjectionVersion.id.desc(),
-                )
-                .limit(needed)
-            ).all()
+        rebuild_rows = ordered_models(
+            db,
+            select(GraphProjectionVersion).where(*rebuild_filters),
+            model=GraphProjectionVersion,
+            order_by=(
+                GraphProjectionVersion.started_at.desc(),
+                GraphProjectionVersion.id.desc(),
+            ),
+            limit=needed,
         )
         combined.extend(
             {
@@ -9446,13 +9613,14 @@ def list_dead_letters(
             "retry_count": item.retry_count,
             "created_at": _dt(item.created_at),
         }
-        for item in db.scalars(
-            select(GraphDeadLetter)
-            .where(*filters)
-            .order_by(GraphDeadLetter.created_at.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).all()
+        for item in ordered_models(
+            db,
+            select(GraphDeadLetter).where(*filters),
+            model=GraphDeadLetter,
+            order_by=(GraphDeadLetter.created_at.desc(),),
+            offset=(page - 1) * page_size,
+            limit=page_size,
+        )
     ]
     return _page_result(
         entries,
@@ -9503,13 +9671,14 @@ def list_audit_logs(
             "trace_id": item.trace_id,
             "created_at": _dt(item.created_at),
         }
-        for item in db.scalars(
-            select(AuditLog)
-            .where(*filters)
-            .order_by(AuditLog.created_at.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).all()
+        for item in ordered_models(
+            db,
+            select(AuditLog).where(*filters),
+            model=AuditLog,
+            order_by=(AuditLog.created_at.desc(),),
+            offset=(page - 1) * page_size,
+            limit=page_size,
+        )
     ]
     return _page_result(
         entries,
@@ -9683,13 +9852,14 @@ def list_hard_cases(
     total = db.scalar(select(func.count(HardCase.id)).where(*filters)) or 0
     entries = [
         _serialize_hard_case(item)
-        for item in db.scalars(
-            select(HardCase)
-            .where(*filters)
-            .order_by(HardCase.created_at.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).all()
+        for item in ordered_models(
+            db,
+            select(HardCase).where(*filters),
+            model=HardCase,
+            order_by=(HardCase.created_at.desc(),),
+            offset=(page - 1) * page_size,
+            limit=page_size,
+        )
     ]
     return _page_result(
         entries,

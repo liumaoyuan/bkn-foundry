@@ -25,6 +25,7 @@ from .models import (
     IngestionRun,
     utc_now,
 )
+from .query_safety import ordered_models
 from .record_storage import (
     _chunks,
     _quote_table,
@@ -472,21 +473,20 @@ def create_version_snapshot(
                         )
                     )
     else:
-        records = list(
-            db.scalars(
-                select(DatasetRecord)
-                .where(
+        records = ordered_models(
+            db,
+            select(DatasetRecord).where(
                     *shared_record_conditions(
                         dataset_id=table.dataset_id,
                         table=table,
                     ),
                     DatasetRecord.is_deleted.is_(False),
-                )
-                .order_by(
+            ),
+            model=DatasetRecord,
+            order_by=(
                     DatasetRecord.created_at.asc(),
                     DatasetRecord.id.asc(),
-                )
-            ).all()
+            ),
         )
         for record in records:
             outcome = outcome_by_fingerprint.get(record.fingerprint, {})
@@ -519,18 +519,17 @@ def load_version_snapshot(
     table: DatasetTable,
     run_id: str,
 ) -> list[dict[str, Any]]:
-    snapshots = list(
-        db.scalars(
-            select(DatasetRecordSnapshot)
-            .where(
+    snapshots = ordered_models(
+        db,
+        select(DatasetRecordSnapshot).where(
                 DatasetRecordSnapshot.table_id == table.id,
                 DatasetRecordSnapshot.run_id == run_id,
-            )
-            .order_by(
+        ),
+        model=DatasetRecordSnapshot,
+        order_by=(
                 DatasetRecordSnapshot.created_at.asc(),
                 DatasetRecordSnapshot.id.asc(),
-            )
-        ).all()
+        ),
     )
     if snapshots:
         return [
@@ -580,18 +579,20 @@ def load_version_snapshot(
                 }
                 for row in rows
             ]
-    records = list(
-        db.scalars(
-            select(DatasetRecord)
-            .where(
+    records = ordered_models(
+        db,
+        select(DatasetRecord).where(
                 *shared_record_conditions(
                     dataset_id=table.dataset_id,
                     table=table,
                 ),
                 DatasetRecord.run_id == run_id,
-            )
-            .order_by(DatasetRecord.created_at.asc(), DatasetRecord.id.asc())
-        ).all()
+        ),
+        model=DatasetRecord,
+        order_by=(
+            DatasetRecord.created_at.asc(),
+            DatasetRecord.id.asc(),
+        ),
     )
     return [
         {

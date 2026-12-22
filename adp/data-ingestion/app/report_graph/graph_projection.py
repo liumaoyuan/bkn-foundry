@@ -36,6 +36,7 @@ from .models import (
     ReportEvent,
     ReportVersion,
 )
+from ..query_safety import ordered_models
 
 
 DEFAULT_BKN_NETWORK_ID = os.getenv(
@@ -96,16 +97,18 @@ def active_projection_version(
     space_id: str,
     graph_id: str = "default",
 ) -> GraphProjectionVersion | None:
-    return db.scalar(
-        select(GraphProjectionVersion)
-        .where(
+    rows = ordered_models(
+        db,
+        select(GraphProjectionVersion).where(
             GraphProjectionVersion.space_id == space_id,
             GraphProjectionVersion.graph_id == graph_id,
             GraphProjectionVersion.status == "active",
-        )
-        .order_by(GraphProjectionVersion.activated_at.desc())
-        .limit(1)
+        ),
+        model=GraphProjectionVersion,
+        order_by=(GraphProjectionVersion.activated_at.desc(),),
+        limit=1,
     )
+    return rows[0] if rows else None
 
 
 def current_projection_version(
@@ -1920,21 +1923,20 @@ def stage_projection_delta(
     projection_version: str,
     since: datetime,
 ) -> int:
-    events = list(
-        db.scalars(
-            select(GraphOutbox)
-            .where(
-                GraphOutbox.space_id == space_id,
-                GraphOutbox.projection_version != projection_version,
-                GraphOutbox.graph_id == graph_id,
-                GraphOutbox.status != "cancelled",
-                GraphOutbox.created_at >= since,
-            )
-            .order_by(
-                GraphOutbox.created_at.desc(),
-                GraphOutbox.version.desc(),
-            )
-        ).all()
+    events = ordered_models(
+        db,
+        select(GraphOutbox).where(
+            GraphOutbox.space_id == space_id,
+            GraphOutbox.projection_version != projection_version,
+            GraphOutbox.graph_id == graph_id,
+            GraphOutbox.status != "cancelled",
+            GraphOutbox.created_at >= since,
+        ),
+        model=GraphOutbox,
+        order_by=(
+            GraphOutbox.created_at.desc(),
+            GraphOutbox.version.desc(),
+        ),
     )
     staged = 0
     seen: set[tuple[str, str]] = set()

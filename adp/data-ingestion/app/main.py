@@ -116,6 +116,7 @@ from .models import (
     utc_now,
 )
 from .pipeline import run_pipeline
+from .query_safety import iter_ordered_models, ordered_models
 from .publication_context import publication_context_from_request
 from .instance_mount_service import (
     mark_dataset_mounts_stale,
@@ -291,13 +292,15 @@ def dataset_sample_payloads(
         )
         or 0
     )
-    records = list(
-        db.scalars(
-            select(DatasetRecord)
-            .where(DatasetRecord.dataset_id == dataset.id)
-            .order_by(DatasetRecord.created_at.desc(), DatasetRecord.id.desc())
-            .limit(sample_size)
-        ).all()
+    records = ordered_models(
+        db,
+        select(DatasetRecord).where(DatasetRecord.dataset_id == dataset.id),
+        model=DatasetRecord,
+        order_by=(
+            DatasetRecord.created_at.desc(),
+            DatasetRecord.id.desc(),
+        ),
+        limit=sample_size,
     )
     return total, records
 
@@ -341,19 +344,21 @@ def table_sample_payloads(
         )
         or 0
     )
-    records = list(
-        db.scalars(
-            select(DatasetRecord)
-            .where(
+    records = ordered_models(
+        db,
+        select(DatasetRecord).where(
                 *shared_record_conditions(
                     dataset_id=table.dataset_id,
                     table=table,
                 ),
                 DatasetRecord.is_deleted.is_(False),
-            )
-            .order_by(DatasetRecord.created_at.desc(), DatasetRecord.id.desc())
-            .limit(sample_size)
-        ).all()
+        ),
+        model=DatasetRecord,
+        order_by=(
+            DatasetRecord.created_at.desc(),
+            DatasetRecord.id.desc(),
+        ),
+        limit=sample_size,
     )
     return total, [
         SimpleNamespace(payload=record.payload or {})
@@ -596,13 +601,15 @@ def iter_dataset_payloads(dataset: Dataset, db: Session):
         ):
             yield SimpleNamespace(payload=payload)
         return
-    statement = (
-        select(DatasetRecord)
-        .where(DatasetRecord.dataset_id == dataset.id)
-        .order_by(DatasetRecord.created_at.asc(), DatasetRecord.id.asc())
-        .execution_options(yield_per=1000)
+    yield from iter_ordered_models(
+        db,
+        select(DatasetRecord).where(DatasetRecord.dataset_id == dataset.id),
+        model=DatasetRecord,
+        order_by=(
+            DatasetRecord.created_at.asc(),
+            DatasetRecord.id.asc(),
+        ),
     )
-    yield from db.scalars(statement)
 
 
 _TABLE_TYPE_PIPELINE_CODES = {
@@ -671,9 +678,9 @@ def run_full_quality_check(
                 dataset = db.get(Dataset, dataset_id)
             if dataset is None:
                 raise LookupError("数据集不存在")
-            latest_run = db.scalar(
-                select(IngestionRun)
-                .where(
+            latest_run_rows = ordered_models(
+                db,
+                select(IngestionRun).where(
                     *(
                         [
                             IngestionRun.table_id == table.id,
@@ -681,10 +688,12 @@ def run_full_quality_check(
                         if table is not None
                         else [IngestionRun.dataset_id == dataset_id]
                     ),
-                )
-                .order_by(IngestionRun.created_at.desc())
-                .limit(1)
+                ),
+                model=IngestionRun,
+                order_by=(IngestionRun.created_at.desc(),),
+                limit=1,
             )
+            latest_run = latest_run_rows[0] if latest_run_rows else None
             if table is not None:
                 total = int(table.record_count or 0)
                 payload_source = table_payload_iterator(table, db)
@@ -901,7 +910,23 @@ def serialize_run(
     *,
     is_current: bool | None = None,
 ) -> dict[str, Any]:
-    payload = RunOut.model_validate(run).model_dump(mode="json")
+    run_data = {
+        column.key: getattr(run, column.key)
+        for column in IngestionRun.__table__.columns
+    }
+    run_data["table_name"] = run.table_name
+    run_data["stages"] = sorted(
+        run.stages,
+        key=lambda item: (int(item.sequence or 0), str(item.id or "")),
+    )
+    run_data["assets"] = sorted(
+        run.assets,
+        key=lambda item: (
+            item.created_at.isoformat() if item.created_at else "",
+            str(item.id or ""),
+        ),
+    )
+    payload = RunOut.model_validate(run_data).model_dump(mode="json")
     if is_current is not None:
         payload["is_current"] = is_current
     return payload
@@ -1064,10 +1089,12 @@ def overview(db: Session = Depends(get_db)) -> dict[str, Any]:
         )
         or 0
     )
-    recent = list(
-        db.scalars(
-            select(IngestionRun).order_by(IngestionRun.created_at.desc()).limit(6)
-        ).all()
+    recent = ordered_models(
+        db,
+        select(IngestionRun),
+        model=IngestionRun,
+        order_by=(IngestionRun.created_at.desc(),),
+        limit=6,
     )
     recent_current_flags = resolve_version_group_current_flags(db, recent)
     return {
@@ -1096,20 +1123,21 @@ def datasets(
     targetable: Annotated[bool, Query()] = False,
     db: Session = Depends(get_db),
 ) -> list[Dataset]:
-    statement = (
-        select(Dataset)
-        .options(
-            selectinload(Dataset.publication),
-            selectinload(Dataset.tables),
-        )
-        .order_by(Dataset.created_at.asc())
+    statement = select(Dataset).options(
+        selectinload(Dataset.publication),
+        selectinload(Dataset.tables),
     )
     if q:
         like = f"%{q}%"
         statement = statement.where(
             or_(Dataset.name.like(like), Dataset.description.like(like))
         )
-    rows = list(db.scalars(statement).all())
+    rows = ordered_models(
+        db,
+        statement,
+        model=Dataset,
+        order_by=(Dataset.created_at.asc(),),
+    )
     hidden_ids = hidden_catalog_dataset_ids(db)
     visible = [
         dataset for dataset in rows if str(dataset.id) not in hidden_ids
@@ -1133,13 +1161,31 @@ def datasets_page(
     statement = select(
         Dataset.id,
         Dataset.source_metadata,
-    ).order_by(Dataset.created_at.asc(), Dataset.id.asc())
+    )
     if q:
         like = f"%{q}%"
         statement = statement.where(
             or_(Dataset.name.like(like), Dataset.description.like(like))
         )
-    rows = db.execute(statement).all()
+    ordered_ids = list(
+        db.scalars(
+            statement.with_only_columns(Dataset.id).order_by(
+                Dataset.created_at.asc(),
+                Dataset.id.asc(),
+            )
+        ).all()
+    )
+    rows_by_id = {
+        row.id: row
+        for row in db.execute(
+            statement.where(Dataset.id.in_(ordered_ids))
+        ).all()
+    } if ordered_ids else {}
+    rows = [
+        rows_by_id[item_id]
+        for item_id in ordered_ids
+        if item_id in rows_by_id
+    ]
     hidden_ids = hidden_catalog_dataset_ids(db)
     visible_ids = [
         str(dataset_id)
@@ -1730,12 +1776,14 @@ def dataset_quality(
     if dataset is None:
         raise HTTPException(status_code=404, detail="数据集不存在")
     total, records = dataset_sample_payloads(dataset, db, sample_size=sample_size)
-    latest_run = db.scalar(
-        select(IngestionRun)
-        .where(IngestionRun.dataset_id == dataset_id)
-        .order_by(IngestionRun.created_at.desc())
-        .limit(1)
+    latest_run_rows = ordered_models(
+        db,
+        select(IngestionRun).where(IngestionRun.dataset_id == dataset_id),
+        model=IngestionRun,
+        order_by=(IngestionRun.created_at.desc(),),
+        limit=1,
     )
+    latest_run = latest_run_rows[0] if latest_run_rows else None
     return build_quality_report(
         records,
         total_records=total,
@@ -1847,15 +1895,17 @@ def latest_full_quality_check(
 ) -> dict[str, Any]:
     if db.get(Dataset, dataset_id) is None:
         raise HTTPException(status_code=404, detail="数据集不存在")
-    check = db.scalar(
-        select(DataQualityCheck)
-        .where(
+    check_rows = ordered_models(
+        db,
+        select(DataQualityCheck).where(
             DataQualityCheck.dataset_id == dataset_id,
             DataQualityCheck.scope == "full",
-        )
-        .order_by(DataQualityCheck.created_at.desc())
-        .limit(1)
+        ),
+        model=DataQualityCheck,
+        order_by=(DataQualityCheck.created_at.desc(),),
+        limit=1,
     )
+    check = check_rows[0] if check_rows else None
     return (
         serialize_quality_check(check)
         if check is not None
@@ -1917,10 +1967,16 @@ def backfill_dataset_provenance(
         )
     else:
         row_number = 0
-        records = db.scalars(
-            select(DatasetRecord)
-            .where(DatasetRecord.dataset_id == dataset_id)
-            .order_by(DatasetRecord.created_at.asc(), DatasetRecord.id.asc())
+        records = ordered_models(
+            db,
+            select(DatasetRecord).where(
+                DatasetRecord.dataset_id == dataset_id
+            ),
+            model=DatasetRecord,
+            order_by=(
+                DatasetRecord.created_at.asc(),
+                DatasetRecord.id.asc(),
+            ),
         )
         for record in records:
             row_number += 1
@@ -2290,12 +2346,14 @@ async def dataset_contract(
             total_records=total,
             primary_key_fields=table.upsert_keys or [],
         )
-        latest_run = db.scalar(
-            select(IngestionRun)
-            .where(IngestionRun.table_id == table.id)
-            .order_by(IngestionRun.created_at.desc())
-            .limit(1)
+        latest_run_rows = ordered_models(
+            db,
+            select(IngestionRun).where(IngestionRun.table_id == table.id),
+            model=IngestionRun,
+            order_by=(IngestionRun.created_at.desc(),),
+            limit=1,
         )
+        latest_run = latest_run_rows[0] if latest_run_rows else None
         contract_quality = build_quality_report(
             records,
             total_records=total,
@@ -2449,12 +2507,16 @@ def dataset_record_changes(
                 ),
             )
         )
-    records = db.scalars(
-        statement.order_by(
+    records = ordered_models(
+        db,
+        statement,
+        model=DatasetRecord,
+        order_by=(
             DatasetRecord.created_at.asc(),
             DatasetRecord.id.asc(),
-        ).limit(limit + 1)
-    ).all()
+        ),
+        limit=limit + 1,
+    )
     has_more = len(records) > limit
     visible = records[:limit]
     return {
@@ -2470,15 +2532,14 @@ def dataset_record_changes(
 @app.get("/api/templates", response_model=list[TemplateOut])
 def templates(db: Session = Depends(get_control_db)) -> list[PipelineTemplate]:
     builtin_codes = {item["code"] for item in TEMPLATES}
-    return list(
-        db.scalars(
-            select(PipelineTemplate)
-            .where(
+    return ordered_models(
+        db,
+        select(PipelineTemplate).where(
                 PipelineTemplate.enabled.is_(True),
                 PipelineTemplate.code.in_(builtin_codes),
-            )
-            .order_by(PipelineTemplate.created_at.asc())
-        ).all()
+        ),
+        model=PipelineTemplate,
+        order_by=(PipelineTemplate.created_at.asc(),),
     )
 
 
@@ -2516,9 +2577,13 @@ def sources(
     limit: Annotated[int, Query(ge=1, le=1000)] = 500,
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    items = db.scalars(
-        select(DataSource).order_by(DataSource.created_at.asc()).limit(limit)
-    ).all()
+    items = ordered_models(
+        db,
+        select(DataSource),
+        model=DataSource,
+        order_by=(DataSource.created_at.asc(),),
+        limit=limit,
+    )
     return [serialize_source(item) for item in items]
 
 
@@ -2678,8 +2743,13 @@ def runs(
         statement = statement.where(IngestionRun.status == status)
     if dataset_id:
         statement = statement.where(IngestionRun.dataset_id == dataset_id)
-    statement = statement.order_by(IngestionRun.created_at.desc()).limit(limit)
-    items = list(db.scalars(statement).all())
+    items = ordered_models(
+        db,
+        statement,
+        model=IngestionRun,
+        order_by=(IngestionRun.created_at.desc(),),
+        limit=limit,
+    )
     current_flags = resolve_version_group_current_flags(db, items)
     return [
         serialize_run_list_item(
@@ -2704,13 +2774,17 @@ def runs_page(
     if dataset_id:
         filters.append(IngestionRun.dataset_id == dataset_id)
     total = db.scalar(select(func.count(IngestionRun.id)).where(*filters)) or 0
-    items = db.scalars(
-        select(IngestionRun)
-        .where(*filters)
-        .order_by(IngestionRun.created_at.desc(), IngestionRun.id.desc())
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-    ).all()
+    items = ordered_models(
+        db,
+        select(IngestionRun).where(*filters),
+        model=IngestionRun,
+        order_by=(
+            IngestionRun.created_at.desc(),
+            IngestionRun.id.desc(),
+        ),
+        offset=(page - 1) * page_size,
+        limit=page_size,
+    )
     current_flags = resolve_version_group_current_flags(db, list(items))
     return {
         "items": [
@@ -2844,15 +2918,17 @@ def delete_run(
                 )
             )
             if table.current_run_id == run_id:
-                latest = db.scalar(
-                    select(IngestionRun)
-                    .where(
+                latest_rows = ordered_models(
+                    db,
+                    select(IngestionRun).where(
                         IngestionRun.table_id == table.id,
                         IngestionRun.status == "success",
-                    )
-                    .order_by(IngestionRun.created_at.desc())
-                    .limit(1)
+                    ),
+                    model=IngestionRun,
+                    order_by=(IngestionRun.created_at.desc(),),
+                    limit=1,
                 )
+                latest = latest_rows[0] if latest_rows else None
                 table.current_run_id = latest.id if latest else ""
                 table.current_version_number = (
                     latest.version_number if latest else 0
@@ -3574,11 +3650,14 @@ def dataset_records(
         statement = statement.where(DatasetRecord.run_id == run_id)
         count_statement = count_statement.where(DatasetRecord.run_id == run_id)
     total = db.scalar(count_statement) or 0
-    records = db.scalars(
-        statement.order_by(DatasetRecord.created_at.desc())
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-    ).all()
+    records = ordered_models(
+        db,
+        statement,
+        model=DatasetRecord,
+        order_by=(DatasetRecord.created_at.desc(),),
+        offset=(page - 1) * page_size,
+        limit=page_size,
+    )
     return {
         "total": total,
         "page": page,
@@ -3716,12 +3795,14 @@ def preview_source_asset(run_id: str, db: Session = Depends(get_db)) -> Response
                 output = io.BytesIO()
                 preview.save(output, format="JPEG", quality=88, optimize=True)
         elif run.file_type == "video":
-            asset = db.scalar(
-                select(DataAsset)
-                .where(DataAsset.run_id == run.id)
-                .order_by(DataAsset.created_at.desc())
-                .limit(1)
+            asset_rows = ordered_models(
+                db,
+                select(DataAsset).where(DataAsset.run_id == run.id),
+                model=DataAsset,
+                order_by=(DataAsset.created_at.desc(),),
+                limit=1,
             )
+            asset = asset_rows[0] if asset_rows else None
             if (
                 asset is not None
                 and asset.thumbnail_path
@@ -3760,12 +3841,14 @@ def stream_source_video(run_id: str, db: Session = Depends(get_db)) -> Response:
     )
     if str(metadata.get("validation_status") or "").lower() == "failed":
         raise HTTPException(status_code=409, detail="视频未通过真实解码校验，禁止预览")
-    asset = db.scalar(
-        select(DataAsset)
-        .where(DataAsset.run_id == run.id)
-        .order_by(DataAsset.created_at.desc())
-        .limit(1)
+    asset_rows = ordered_models(
+        db,
+        select(DataAsset).where(DataAsset.run_id == run.id),
+        model=DataAsset,
+        order_by=(DataAsset.created_at.desc(),),
+        limit=1,
     )
+    asset = asset_rows[0] if asset_rows else None
     if asset is not None and asset.preview_path and storage.exists(asset.preview_path):
         return Response(
             content=storage.read_bytes(asset.preview_path),

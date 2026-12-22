@@ -36,6 +36,7 @@ from .models import (
     IngestionRun,
     utc_now,
 )
+from .query_safety import ordered_models
 from .dataset_table_service import (
     ensure_default_dataset_table,
     match_or_create_dataset_table,
@@ -174,18 +175,19 @@ def resolve_dataset_reference(
                 "candidates": [],
             }
         return {"status": "resolved", "match": "id", "dataset": exact_id, "candidates": [exact_id]}
-    all_exact = db.scalars(
-        select(Dataset)
-        .where(
+    all_exact = ordered_models(
+        db,
+        select(Dataset).where(
             Dataset.name == raw,
             or_(
                 Dataset.lifecycle_status == "active",
                 Dataset.lifecycle_status == "",
                 Dataset.lifecycle_status.is_(None),
             ),
-        )
-        .order_by(Dataset.created_at.asc())
-    ).all()
+        ),
+        model=Dataset,
+        order_by=(Dataset.created_at.asc(),),
+    )
     exact = (
         [dataset for dataset in all_exact if dataset.id in allowed_ids]
         if allowed_ids is not None
@@ -207,9 +209,9 @@ def resolve_dataset_reference(
     normalized = normalize_dataset_name(raw)
     normalized_matches = [
         candidate
-        for candidate in db.scalars(
-            select(Dataset)
-            .where(
+        for candidate in ordered_models(
+            db,
+            select(Dataset).where(
                 or_(
                     Dataset.lifecycle_status == "active",
                     Dataset.lifecycle_status == "",
@@ -220,8 +222,9 @@ def resolve_dataset_reference(
                     Dataset.name_normalized.is_(None),
                     Dataset.name_normalized == "",
                 )
-            )
-            .order_by(Dataset.created_at.asc())
+            ),
+            model=Dataset,
+            order_by=(Dataset.created_at.asc(),),
         )
         if normalize_dataset_name(candidate.name) == normalized
         and (allowed_ids is None or candidate.id in allowed_ids)
@@ -363,7 +366,12 @@ def ensure_excel_sheet_dataset(
     if current_base is None:
         raise IngestionValidationError(404, "Excel Sheet 的父数据集不存在")
     validate_dataset_file_type(current_base, "excel")
-    for candidate in db.scalars(select(Dataset).order_by(Dataset.created_at.asc())):
+    for candidate in ordered_models(
+        db,
+        select(Dataset),
+        model=Dataset,
+        order_by=(Dataset.created_at.asc(),),
+    ):
         metadata = candidate.source_metadata or {}
         if (
             metadata.get("kind") == "excel_sheet"
@@ -454,7 +462,12 @@ def ensure_database_table_dataset(
     source_identity = (
         f"{source_id}\0{schema_name or ''}\0{table_name}"
     )
-    for candidate in db.scalars(select(Dataset).order_by(Dataset.created_at.asc())):
+    for candidate in ordered_models(
+        db,
+        select(Dataset),
+        model=Dataset,
+        order_by=(Dataset.created_at.asc(),),
+    ):
         metadata = candidate.source_metadata or {}
         if (
             metadata.get("kind") == "database_table"
@@ -703,6 +716,10 @@ def prepare_excel_sheet_runs(
         base_metadata["dataset_role"] = "container"
         base_dataset.source_metadata = base_metadata
         db.commit()
+    # Excel can arrive through both the direct upload route and the Agent batch
+    # worker. Serialize duplicate detection and table matching on the dataset
+    # row, including after the metadata commit above released an earlier lock.
+    base_dataset = lock_dataset_for_write(db, base_dataset.id) or base_dataset
     legacy_workbook_identity = source_object or filename
     workbook_identity = (
         f"{source_id or ''}\0{legacy_workbook_identity}\0{filename}"

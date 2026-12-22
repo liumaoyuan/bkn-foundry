@@ -14,6 +14,7 @@ from .models import (
     FactRevision,
     ReportEvent,
 )
+from ..query_safety import ordered_models
 
 
 def _datetime_value(value: datetime | None) -> str | None:
@@ -133,16 +134,18 @@ def record_fact_revision(
 
     now = asserted_at or utc_now()
     target_type = "assertion" if isinstance(target, Assertion) else "event"
-    previous = db.scalar(
-        select(FactRevision)
-        .where(
+    previous_rows = ordered_models(
+        db,
+        select(FactRevision).where(
             FactRevision.space_id == target.space_id,
             FactRevision.target_type == target_type,
             FactRevision.target_id == target.id,
-        )
-        .order_by(FactRevision.revision_no.desc())
-        .limit(1)
+        ),
+        model=FactRevision,
+        order_by=(FactRevision.revision_no.desc(),),
+        limit=1,
     )
+    previous = previous_rows[0] if previous_rows else None
     if previous is not None:
         previous.superseded_at = now
         revision_no = previous.revision_no + 1
