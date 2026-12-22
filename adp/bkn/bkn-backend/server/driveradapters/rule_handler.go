@@ -198,6 +198,7 @@ func (r *restHandler) ListRuleRunLogs(c *gin.Context, visitor hydra.Visitor) {
 		PaginationQueryParameters: pageParam,
 		KNID:                      knID,
 		Branch:                    branch,
+		ChainID:                   c.Query("chain_id"),
 		RuleID:                    c.Query("rule_id"),
 		ObjectTypeID:              c.Query("object_type_id"),
 		TriggerEvent:              c.Query("trigger_event"),

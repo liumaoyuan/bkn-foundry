@@ -1,0 +1,39 @@
+{
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "kn_id": {
+        "type": "string",
+        "description": "知识网络 ID。"
+      },
+      "action_id": {
+        "type": "string",
+        "description": "从 list_fixed_actions 选择的完整动作 ID，保留 builtin: 前缀。"
+      },
+      "parameters": {
+        "type": "object",
+        "description": "参数名到实际值的映射，实例主键直接按属性名填写。关系两端各填主键对象。",
+        "additionalProperties": true
+      },
+      "confirmed": {
+        "type": "boolean",
+        "description": "仅在用户确认具体操作和参数后传 true。",
+        "enum": [
+          true
+        ]
+      }
+    },
+    "required": [
+      "kn_id",
+      "action_id",
+      "parameters",
+      "confirmed"
+    ],
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "type": "object",
+    "description": "动作执行结果。检查 warnings、updates 和 rule_feedback。",
+    "additionalProperties": true
+  }
+}

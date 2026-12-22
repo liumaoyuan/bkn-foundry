@@ -133,7 +133,7 @@ func summarizeUpdateRun(run *interfaces.RuleRunLog, ot string, requested map[str
 	}
 	if run.Status == interfaces.RULE_EXECUTE_STATUS_SKIPPED {
 		for _, warning := range instance.Action.Warnings {
-			if warning == "no_condition_transition" {
+			if warning == "no_condition_transition" || warning == "duplicate_rule_instance" {
 				outcome.SkipReason = warning
 			}
 		}

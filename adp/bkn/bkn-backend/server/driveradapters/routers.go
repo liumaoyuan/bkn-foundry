@@ -183,6 +183,7 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 
 		// Action types.
 		apiV1.POST("/knowledge-networks/:kn_id/action-types", r.verifyJsonContentType(), r.HandleActionTypeGetOverrideByEx)
+		apiV1.POST("/knowledge-networks/:kn_id/action-types/execute-fixed", r.verifyJsonContentType(), r.ExecuteFixedActionByEx)
 		apiV1.POST("/knowledge-networks/:kn_id/action-types/validation", r.verifyJsonContentType(), r.ValidateActionTypesByEx)
 		apiV1.DELETE("/knowledge-networks/:kn_id/action-types/:at_ids", r.DeleteActionTypes)
 		apiV1.PUT("/knowledge-networks/:kn_id/action-types/:at_id", r.verifyJsonContentType(), r.UpdateActionTypeByEx)
@@ -310,6 +311,7 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 
 		// Action types.
 		apiInV1.POST("/knowledge-networks/:kn_id/action-types", r.verifyJsonContentType(), r.HandleActionTypeGetOverrideByIn)
+		apiInV1.POST("/knowledge-networks/:kn_id/action-types/execute-fixed", r.verifyJsonContentType(), r.ExecuteFixedActionByIn)
 		apiInV1.POST("/knowledge-networks/:kn_id/action-types/validation", r.verifyJsonContentType(), r.ValidateActionTypesByIn)
 		apiInV1.PUT("/knowledge-networks/:kn_id/action-types/:at_id", r.verifyJsonContentType(), r.UpdateActionTypeByIn)
 		apiInV1.GET("/knowledge-networks/:kn_id/action-types", r.ListActionTypesByIn)

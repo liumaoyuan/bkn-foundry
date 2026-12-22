@@ -17,6 +17,58 @@ info:
 security:
   - OAuth2: []
 paths:
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rule-run-logs:
+    get:
+      summary: List rule runs or inspect a complete trigger chain
+      operationId: listRuleRunLogs
+      description: |
+        Requires view permission on the knowledge network. Omit rule_id when querying
+        a chain across rules. A root is level 1. The default maximum execution depth
+        is 10 (server.ruleTriggerMaxDepth). Blocked attempts are logged as skipped.
+        Only matched actions reserve the combination of chain, rule, object type and
+        complete instance key. A later independent write starts a fresh chain.
+      parameters:
+        - { name: kn_id, in: path, required: true, schema: { type: string } }
+        - { name: branch, in: query, schema: { type: string, default: main } }
+        - { name: chain_id, in: query, schema: { type: string } }
+        - { name: rule_id, in: query, schema: { type: string } }
+        - { name: object_type_id, in: query, schema: { type: string } }
+        - { name: trigger_event, in: query, schema: { type: string, enum: [create, update, delete, manual] } }
+        - { name: status, in: query, schema: { type: string } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0 } }
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: sort, in: query, schema: { type: string, enum: [create_time, update_time] } }
+        - { name: direction, in: query, schema: { type: string, enum: [asc, desc] } }
+      responses:
+        '200':
+          description: Chain queries are grouped by ascending depth before the requested time ordering.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total_count: { type: integer }
+                  entries:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        chain_id: { type: string, description: Empty on historical runs. }
+                        parent_run_id: { type: string, description: ID of the run that caused this write. }
+                        depth: { type: integer }
+                        trigger_id: { type: string }
+                        trigger_event: { type: string }
+                        rule_id: { type: string }
+                        rule_name: { type: string }
+                        object_type_id: { type: string }
+                        instance_id: { type: string }
+                        status: { type: string }
+                        skip_reason: { type: string, enum: [no_condition_transition, duplicate_rule_instance, depth_limit] }
+                        error: { type: string }
+                        result: { type: object, additionalProperties: true }
+        '403':
+          description: Missing knowledge network view permission.
   /api/bkn-backend/v1/knowledge-networks/{kn_id}/rules:
     post:
       tags:
@@ -660,8 +712,10 @@ components:
             for a deletion-only rule. Conditions use the pre-delete subject snapshot.
             Supported conditions are scalar constant comparisons (==, !=, numeric ordering),
             exist/not_exist, null/not_null and groups using and/or. No related subjects or
-            update_property actions are allowed. Automatic rule writes do not enqueue
-            additional create/update events.
+            update_property actions are allowed. Instance changes made by rule actions enqueue
+            child events in the same chain. Each rule can act once per subject instance per
+            chain. The root is level 1 and the default last executable level is 10.
+            Skips are recorded as duplicate_rule_instance or depth_limit in the run log.
         object_type_id:
           type: string
           description: >-

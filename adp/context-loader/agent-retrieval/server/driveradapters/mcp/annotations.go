@@ -116,6 +116,8 @@ var toolAnnotations = map[string]func() mcp.ToolAnnotation{
 	toolKeyGetActionInfo:        readOnlyTool,
 	toolKeyGetActionExecution:   readOnlyTool,
 	toolKeyListActionExecutions: readOnlyTool,
+	toolKeyListFixedActions:    readOnlyTool,
+	toolKeyExecuteFixedAction:  arbitraryEffectTool,
 	toolKeyExecuteAction:        arbitraryEffectTool,
 
 	// Skills: the catalogue and the files are readable; running one is not.

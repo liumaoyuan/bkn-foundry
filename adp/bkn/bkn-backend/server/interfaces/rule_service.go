@@ -28,6 +28,8 @@ type RuleService interface {
 	// existing instance; a missing one fails the whole run.
 	RunRule(ctx context.Context, knID string, ruleID string, request RuleRunRequest) (*RuleRunResult, error)
 
+	ExecuteFixedAction(ctx context.Context, knID, branch string, request FixedActionRequest) (*RuleActionExecution, error)
+
 	// ExecuteRule performs a real execution: every action of every matched instance is applied.
 	// Execution is not atomic; each instance and each write target reports its own outcome.
 	ExecuteRule(ctx context.Context, knID string, ruleID string, request RuleExecuteRequest) (*RuleExecuteResult, error)

@@ -8,7 +8,10 @@ package driveradapters
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -302,6 +305,51 @@ func (r *restHandler) DeleteActionTypes(c *gin.Context) {
 	logger.Debug("Handler DeleteActionTypes Success")
 	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
 	rest.ReplyOK(c, http.StatusNoContent, nil)
+}
+
+func (r *restHandler) ExecuteFixedActionByEx(c *gin.Context) {
+	caller, err := r.verifyOAuth(rest.GetLanguageCtx(c), c)
+	if err == nil {
+		r.executeFixedAction(c, caller)
+	}
+}
+
+func (r *restHandler) ExecuteFixedActionByIn(c *gin.Context) {
+	r.executeFixedAction(c, visitor.GenerateVisitor(c))
+}
+
+func (r *restHandler) executeFixedAction(c *gin.Context, caller hydra.Visitor) {
+	ctx, span := oteltrace.StartServerSpan(c)
+	defer span.End()
+	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, interfaces.AccountInfo{
+		ID: caller.ID, Type: string(caller.Type),
+	})
+	knID, branch := c.Param("kn_id"), c.DefaultQuery("branch", interfaces.MAIN_BRANCH)
+	if !r.checkKNExists(ctx, c, knID, branch) {
+		return
+	}
+	var request interfaces.FixedActionRequest
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.UseNumber()
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil || decoder.Decode(new(any)) != io.EOF ||
+		request.ActionID == "" || request.Parameters == nil {
+		rest.ReplyError(c, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+			WithErrorDetails(ruleInvalidDetail(ctx, "RequestBindingFailed", nil)))
+		return
+	}
+	result, err := r.rules.ExecuteFixedAction(ctx, knID, branch, request)
+	if err != nil {
+		var httpErr *rest.HTTPError
+		if !errors.As(err, &httpErr) {
+			httpErr = rest.NewHTTPError(ctx, http.StatusInternalServerError, berrors.BknBackend_Rule_InternalError_ExecuteFailed)
+		}
+		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		rest.ReplyError(c, httpErr)
+		return
+	}
+	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
+	rest.ReplyOK(c, http.StatusOK, result)
 }
 
 // List action types with pagination (internal).

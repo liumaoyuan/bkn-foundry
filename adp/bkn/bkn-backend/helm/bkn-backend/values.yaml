@@ -119,6 +119,7 @@ config:
     ruleTriggerPollInterval: 1
     ruleTriggerLeaseSeconds: 600
     ruleTriggerMaxAttempts: 3
+    ruleTriggerMaxDepth: 10
   log:
     logLevel: info
     developMode: false

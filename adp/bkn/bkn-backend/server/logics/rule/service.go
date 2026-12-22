@@ -50,6 +50,7 @@ type ruleService struct {
 	rta        interfaces.RelationTypeAccess
 	ots        interfaces.ObjectTypeService
 	ps         interfaces.PermissionService
+	triggers    interfaces.RuleTriggerAccess
 	modelWriter ModelActionWriter
 }
 
@@ -59,6 +60,7 @@ func NewRuleService(appSetting *common.AppSetting) interfaces.RuleService {
 			appSetting: appSetting,
 			db:         logics.DB,
 			ra:         logics.RA,
+			triggers:   logics.RTrigA,
 			ota:        logics.OTA,
 			osa:        logics.OSA,
 			vba:        logics.VBA,

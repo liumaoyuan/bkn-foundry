@@ -1001,6 +1001,9 @@ type ObjectPermissionImpact struct {
 }
 
 type BknBackendAccess interface {
+	ListFixedActions(ctx context.Context, knID string) (map[string]any, error)
+	ExecuteFixedAction(ctx context.Context, knID string, request FixedActionRequest) (map[string]any, error)
+
 	// GetKnowledgeNetworkDetail returns the network record plus the concept groups, object types,
 	// relation types and action types the caller may see. It is assembled from the default
 	// network read and the child lists, never from mode=export, so a caller authorized only on
@@ -1167,4 +1170,11 @@ type InstanceRuleOutcome struct {
 	Matched       bool     `json:"matched"`
 	SkipReason    string   `json:"skip_reason,omitempty"`
 	UpdatedFields []string `json:"updated_fields,omitempty"`
+}
+
+// FixedActionRequest contains only business arguments. The network is bound separately.
+type FixedActionRequest struct {
+	ActionID   string         `json:"action_id"`
+	Parameters map[string]any `json:"parameters"`
+	Confirmed  bool           `json:"confirmed"`
 }

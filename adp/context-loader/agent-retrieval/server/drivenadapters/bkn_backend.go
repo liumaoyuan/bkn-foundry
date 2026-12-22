@@ -1490,3 +1490,51 @@ func (b *bknBackendAccess) ResolveKNProxyBinding(ctx context.Context,
 	}
 	return &mapping, nil
 }
+
+func (b *bknBackendAccess) ListFixedActions(ctx context.Context, knID string) (map[string]any, error) {
+	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/action-types", b.baseURL, url.PathEscape(knID))
+	var result map[string]any
+	if err := b.getKnowledgeNetworkJSON(ctx, src, "bkn.fixed_action.list",
+		url.Values{"catalog": {"fixed"}}, &result); err != nil {
+		return nil, err
+	}
+	entries, _ := result["entries"].([]any)
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("fixed action catalog unavailable")
+	}
+	for _, entry := range entries {
+		item, _ := entry.(map[string]any)
+		id, _ := item["id"].(string)
+		if !strings.HasPrefix(id, "builtin:") {
+			return nil, fmt.Errorf("unexpected action catalog")
+		}
+	}
+	return result, nil
+}
+
+func (b *bknBackendAccess) ExecuteFixedAction(ctx context.Context, knID string,
+	request interfaces.FixedActionRequest) (map[string]any, error) {
+	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/action-types/execute-fixed", b.baseURL, url.PathEscape(knID))
+	header := common.GetHeaderForChildOperation(ctx, "bkn.fixed_action.execute", 1)
+	header[rest.ContentTypeKey] = rest.ContentTypeJSON
+	status, body, err := b.httpClient.PostNoUnmarshal(ctx, src, header, request)
+	if err != nil {
+		return nil, fmt.Errorf("fixed action outcome unknown, verify before retrying: %w", err)
+	}
+	if status < 200 || status >= 300 {
+		var detail interfaces.KnBaseError
+		if json.Unmarshal(body, &detail) != nil {
+			return nil, infraErr.DefaultHTTPError(ctx, status, "fixed action request failed")
+		}
+		return nil, &infraErr.HTTPError{
+			HTTPCode: status, Code: detail.ErrorCode, Description: detail.Description,
+			Solution: detail.Solution, ErrorLink: detail.ErrorLink, ErrorDetails: detail.ErrorDetails,
+		}
+	}
+	var result map[string]any
+	if err := common.UnmarshalPreciseJSON(body, &result); err != nil ||
+		result["action_type_id"] != request.ActionID || result["status"] != "succeeded" {
+		return nil, fmt.Errorf("fixed action outcome unknown, verify before retrying")
+	}
+	return result, nil
+}

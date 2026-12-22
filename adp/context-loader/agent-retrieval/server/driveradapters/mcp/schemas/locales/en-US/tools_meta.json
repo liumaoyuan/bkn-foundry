@@ -361,6 +361,28 @@
     "group_title": "On-demand Queries",
     "description": "Run one on-demand tool: name is the target tool, and arguments follows the executable arguments schema returned by describe_native_tool, without bkn_context. The target may be any tool this entry does not publish directly, including tools that change data or call external systems (actions, mounted functions and so on), so confirm the user's intent before running one. When the arguments are invalid, the error carries the target's executable arguments schema and the failing fields, so you can fix them and retry. Call the tools this entry publishes directly yourself."
   },
+  "list_fixed_actions": {
+    "title": "List Fixed Actions",
+    "group_title": "Instance Operations",
+    "description": "List global model and link actions and instance create, delete and update actions for visible object types. Returns IDs, typed inputs, required fields and primary keys. Execution checks write permissions separately.",
+    "gateway": {
+      "summary": "Discover built-in actions and inputs.",
+      "use_when": "Find an action ID, keys or parameter schema.",
+      "not_for": "Use query_object_instance to read records.",
+      "next_step": "Confirm inputs with the user before execute_fixed_action."
+    }
+  },
+  "execute_fixed_action": {
+    "title": "Execute Fixed Action",
+    "group_title": "Instance Operations",
+    "description": "Run one fixed action after user confirmation. This writes data and may trigger rules. Get the ID and inputs from list_fixed_actions. For links supply source_instance and target_instance as full key objects and omit write_side for indirect mappings. Deletion is permanent. A successful write can be changed by rules. Check warnings and rule_feedback.final_properties. Query uncertain outcomes without retrying the write.",
+    "gateway": {
+      "summary": "Run one built-in instance, model or relation write.",
+      "use_when": "The user confirmed the action, target and inputs.",
+      "not_for": "Never for reads or trials. Use execute_action for legacy asynchronous actions.",
+      "next_step": "Check rule feedback and warnings and query the affected instance if needed."
+    }
+  },
   "create_object_instance": {
     "title": "Create Object Instance",
     "group_title": "Instance Operations",

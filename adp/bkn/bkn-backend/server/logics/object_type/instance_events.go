@@ -43,7 +43,7 @@ func normalizedIdentity(capability *InstanceCapability, identity map[string]any)
 // still enqueue a normal event for other rules without copying the whole row.
 func (ots *objectTypeService) transitionFields(ctx context.Context, kn, branch, ot string,
 	patch map[string]any, properties map[string]*interfaces.DataProperty) (map[string]string, error) {
-	if ots.rules == nil || ots.events == nil || logics.IsAutomaticRule(ctx) {
+	if ots.rules == nil || ots.events == nil {
 		return nil, nil
 	}
 	rules, err := ots.rules.ListRules(ctx, interfaces.RuleDefinitionsQueryParams{

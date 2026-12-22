@@ -63,6 +63,7 @@ var operationAuditRoutes = map[string]operationAuditRule{
 	"POST /knowledge-networks/:kn_id/relation-types":                                                      {Action: "create", TargetType: "relation_type"},
 	"PUT /knowledge-networks/:kn_id/relation-types/:rt_id":                                                {Action: "update", TargetType: "relation_type"},
 	"DELETE /knowledge-networks/:kn_id/relation-types/:rt_ids":                                            {Action: "delete", TargetType: "relation_type"},
+	"POST /knowledge-networks/:kn_id/action-types/execute-fixed":                                          {Action: "execute", TargetType: "action_type"},
 	"POST /knowledge-networks/:kn_id/action-types":                                                        {Action: "create", TargetType: "action_type"},
 	"PUT /knowledge-networks/:kn_id/action-types/:at_id":                                                  {Action: "update", TargetType: "action_type"},
 	"DELETE /knowledge-networks/:kn_id/action-types/:at_ids":                                              {Action: "delete", TargetType: "action_type"},

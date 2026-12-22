@@ -813,6 +813,56 @@
     "order": 730,
     "description": "执行一个按需工具：name 是目标工具名，arguments 按 describe_native_tool 返回的可执行参数 schema 填写，不要放 bkn_context。目标可以是本入口没有直接公布的任何工具，包括会修改数据或调用外部系统的工具（执行行动、挂载函数等），执行前先确认用户的意图。参数不合法时，错误中附目标的可执行参数 schema 和出错字段，可据此修正后重试。本入口直接公布的工具请直接调用。"
   },
+  "list_fixed_actions": {
+    "name": "list_fixed_actions",
+    "group": "instance_write",
+    "order": 243,
+    "title": "列出固定动作",
+    "group_title": "实例操作",
+    "description": "列出知识网络中可见对象类的创建、删除、修改实例动作和创建对象类、关系类、关系实例的全局动作。返回动作 ID、参数名称、类型、必填项和主键。执行时仍需校验写权限。",
+    "gateway": {
+      "summary": "发现可手动调用的固定动作和参数。",
+      "use_when": "需要确定动作 ID、主键或参数结构。",
+      "not_for": "查询实例用 query_object_instance。",
+      "next_step": "确认目标和参数后使用 execute_fixed_action。",
+      "keywords": [
+        "固定动作",
+        "动作列表",
+        "list_fixed_actions"
+      ],
+      "example_arguments": {
+        "kn_id": "kn_demo"
+      }
+    }
+  },
+  "execute_fixed_action": {
+    "name": "execute_fixed_action",
+    "group": "instance_write",
+    "order": 244,
+    "title": "调用固定动作",
+    "group_title": "实例操作",
+    "description": "在指定知识网络执行一次固定动作，真实写入并可能触发规则。先用 list_fixed_actions 获取 ID 和参数，确认用户意图后调用。创建关系实例时 source_instance 和 target_instance 各传完整主键对象，资源关联省略 write_side。删除不可恢复。succeeded 表示本次动作执行成功，检查 warnings 和 rule_feedback.final_properties 确认最终值，未确认时只查询，不要重复写入。",
+    "gateway": {
+      "summary": "执行固定动作，写入实例、模型或关系。",
+      "use_when": "用户已经确认本次动作、写入目标和参数。",
+      "not_for": "查询或试运行不能使用本工具。历史异步行动使用 execute_action。",
+      "next_step": "检查规则反馈和警告，必要时查询目标实例。",
+      "keywords": [
+        "固定动作",
+        "动作调用",
+        "execute_fixed_action"
+      ],
+      "example_arguments": {
+        "kn_id": "kn_demo",
+        "action_id": "builtin:update_instance:orders",
+        "parameters": {
+          "id": "O1",
+          "status": "paid"
+        },
+        "confirmed": true
+      }
+    }
+  },
   "create_object_instance": {
     "name": "create_object_instance",
     "title": "新建对象实例",

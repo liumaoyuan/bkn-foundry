@@ -76,15 +76,22 @@ func TestInstanceDeleteEvent(t *testing.T) {
 	if e.Event != "delete" || e.Account.ID != "u" || e.Before["kind"] != "boat" || e.InstanceIdentity["ship_id"] != int64(7) {
 		t.Fatalf("%+v", e)
 	}
-	svc.publishInstance(logics.WithAutomaticRule(ctx), interfaces.RuleTriggerEvent{
+	if e.ChainID != e.ID || e.Depth != 1 || e.ParentRunID != "" {
+		t.Fatalf("unexpected root: %+v", e)
+	}
+	parent := &interfaces.RuleRunLog{ID: "run-a", RuleChain: e.RuleChain}
+	childCtx := logics.WithRuleRun(ctx, parent)
+	svc.publishInstance(childCtx, interfaces.RuleTriggerEvent{
 		KNID: "kn", Branch: "main", ObjectTypeID: "ot1", Event: "update", InstanceIdentity: e.InstanceIdentity,
 	})
-	if len(queue.events) != 1 {
-		t.Fatal("automatic rule loop")
+	svc.publishInstance(childCtx, *e)
+	if len(queue.events) != 3 {
+		t.Fatalf("missing cascaded writes: %d", len(queue.events))
 	}
-	svc.publishInstance(logics.WithAutomaticRule(ctx), *e)
-	if len(queue.events) != 2 || !queue.events[1].CleanupOnly || e.CleanupOnly {
-		t.Fatal("only automatic deletes must be marked for cleanup without another rule")
+	for _, child := range queue.events[1:] {
+		if child.ChainID != e.ID || child.ParentRunID != parent.ID || child.Depth != 2 || child.CleanupOnly {
+			t.Fatalf("unexpected child: %+v", child)
+		}
 	}
 }
 

@@ -254,6 +254,8 @@ func capabilitySpecs() []capabilitySpec {
 		// against named instances without writing; it returns a decision, not
 		// ontology evidence, so it carries execution_only like the other derived
 		// read tools.
+		{toolKeyListFixedActions, "discovery", "execution_only", "none", "none"},
+		{toolKeyExecuteFixedAction, "business_function", "execution_only", "none", "none"},
 		{toolKeyListRules, "discovery", "execution_only", "none", "none"},
 		{toolKeyGetRule, "discovery", "execution_only", "none", "none"},
 		{toolKeyRunRule, "semantic_query", "execution_only", "none", "none"},

@@ -755,7 +755,7 @@ func TestGenerateSkillMd_EmptyNetwork(t *testing.T) {
 func TestNetworkAutomationArchiveRoundTrip(t *testing.T) {
 	original := &BknNetwork{
 		BknNetworkFrontmatter: BknNetworkFrontmatter{Type: "network", ID: "orders", Name: "Orders", Version: "1.0.0"},
-		Automation: []byte(`{"rules":[{"id":"stock"}],"functions":[{"box_id":"inventory"}]}`),
+		Automation: []byte(`{"rules":[{"id":"stock","branches":[{"action":{"kind":"execute_operation","action_type_id":"builtin:update_instance:orders","parameters":[{"name":"id","value":{"kind":"instance_property","property":"id"}}]}}]}],"functions":[{"box_id":"inventory"}]}`),
 	}
 	var buf bytes.Buffer
 	require.NoError(t, WriteNetworkToTar(original, &buf))

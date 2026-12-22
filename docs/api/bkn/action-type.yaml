@@ -1,7 +1,7 @@
 ---
 openapi: 3.0.2
 info:
-  title: BKN 知识网络 · 行动类 API
+  title: BKN 知识网络 · 动作 API
   version: 0.1.0
   description: |
     Use catalog=fixed for rule actions. Each visible object type provides three fixed actions.
@@ -10,6 +10,57 @@ info:
 security:
   - OAuth2: []
 paths:
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/action-types/execute-fixed:
+    post:
+      operationId: executeFixedAction
+      summary: Execute a fixed action synchronously
+      description: |
+        Requires network modify permission and the applicable object, relation and
+        data source permissions. The MCP equivalents are list_fixed_actions and
+        execute_fixed_action. Use the action ID from catalog=fixed. Provide every
+        key of an instance inline. For create_relation_instance provide source_instance
+        and target_instance as key objects. Only a direct link accepts write_side.
+        This is a real write, including permanent deletes. Confirm the target before
+        calling. Do not retry an uncertain result without checking the data.
+      parameters:
+        - { name: kn_id, in: path, required: true, schema: { type: string } }
+        - { name: branch, in: query, schema: { type: string, default: main } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action_id, parameters, confirmed]
+              properties:
+                action_id: { type: string }
+                parameters: { type: object, additionalProperties: true }
+                confirmed: { type: boolean, enum: [true] }
+            example:
+              action_id: "builtin:update_instance:orders"
+              parameters: { order_id: "ORD-1", status: "paid" }
+              confirmed: true
+      responses:
+        '200':
+          description: The action succeeded. Downstream rules may still be processing.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  action_type_id: { type: string }
+                  status: { type: string, enum: [succeeded] }
+                  warnings: { type: array, items: { type: string } }
+                  updates: { type: array, items: { type: object } }
+                  created: { type: object }
+                  rule_feedback: { type: object, additionalProperties: true }
+        '400':
+          description: Invalid action parameters or missing confirmation.
+        '403':
+          description: Missing write permission.
+        '409':
+          description: A conflicting write or identity was found.
   /api/bkn-backend/v1/knowledge-networks/{kn_id}/action-types:
     get:
       parameters:

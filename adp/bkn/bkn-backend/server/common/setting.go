@@ -23,6 +23,8 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/version"
 )
 
+const DefaultRuleTriggerMaxDepth = 10
+
 // ServerSetting contains server configuration.
 type ServerSetting struct {
 	RunMode                  string        `mapstructure:"runMode"`
@@ -42,12 +44,13 @@ type ServerSetting struct {
 	ProxySyncLeaseSeconds      int  `mapstructure:"proxySyncLeaseSeconds"`
 	ProxySyncMaxAttempts       int  `mapstructure:"proxySyncMaxAttempts"`
 	ProxyOutboxCleanupInterval int  `mapstructure:"proxyOutboxCleanupInterval"`
-	// Rule auto-trigger outbox settings. Instance create and update enqueue one event per write,
+	// Rule auto-trigger outbox settings. Instance writes enqueue one event per change,
 	// and this worker executes the enabled rules whose branch subject is the written object type.
 	RuleTriggerWorkerEnabled bool `mapstructure:"ruleTriggerWorkerEnabled"`
 	RuleTriggerWorkerCount   int  `mapstructure:"ruleTriggerWorkerCount"`
 	RuleTriggerPollInterval  int  `mapstructure:"ruleTriggerPollInterval"`
 	RuleTriggerLeaseSeconds  int  `mapstructure:"ruleTriggerLeaseSeconds"`
+	RuleTriggerMaxDepth      int  `mapstructure:"ruleTriggerMaxDepth"`
 	RuleTriggerMaxAttempts   int  `mapstructure:"ruleTriggerMaxAttempts"`
 	// CypherExecutor chooses how a compiled Cypher query runs: "sql" sends one
 	// statement to vega-backend's raw query route, "bindjoin" reads each table
@@ -134,6 +137,7 @@ func applySettingDefaults(vp *viper.Viper) {
 	// trigger switch; without this default the missing key unmarshals to false
 	// and every instance write silently skips rule evaluation.
 	vp.SetDefault("server.ruleTriggerWorkerEnabled", true)
+	vp.SetDefault("server.ruleTriggerMaxDepth", DefaultRuleTriggerMaxDepth)
 	vp.SetDefault("server.cypherExecutor", CypherExecutorSQL)
 }
 

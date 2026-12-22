@@ -237,7 +237,7 @@ func (rs *ruleService) applyRuleExecution(ctx context.Context, knID string, bran
 					entry.Action.ActionTypeID = action.ActionTypeID
 				}
 			} else if plan := planByInstance[instance.InstanceID]; plan != nil {
-				entry.Action = rs.applyRuleAction(ctx, knID, branch, plan, evaluation.mapping)
+				entry.Action = rs.applyCascadeAction(ctx, knID, branch, rule, plan, evaluation.mapping)
 				switch entry.Action.Status {
 				case interfaces.RULE_EXECUTE_STATUS_SUCCEEDED:
 					succeeded++

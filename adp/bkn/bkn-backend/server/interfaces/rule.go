@@ -362,8 +362,16 @@ type RuleCreatedInstance struct {
 	PrimaryKeyValues map[string]any `json:"primary_key_values,omitempty"`
 }
 
+// FixedActionRequest binds literal values only. The server derives the scope from the action ID.
+type FixedActionRequest struct {
+	ActionID   string         `json:"action_id"`
+	Parameters map[string]any `json:"parameters"`
+	Confirmed  bool           `json:"confirmed"`
+}
+
 // RuleActionExecution is the real outcome of one action applied to one matched instance.
 type RuleActionExecution struct {
+	RuleFeedback *InstanceRuleFeedback `json:"rule_feedback,omitempty"`
 	ActionTypeID string `json:"action_type_id,omitempty"`
 	Kind        string                       `json:"kind"`
 	Status      string                       `json:"status"`

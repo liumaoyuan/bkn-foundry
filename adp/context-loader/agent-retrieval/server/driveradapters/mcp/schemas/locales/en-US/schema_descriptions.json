@@ -632,6 +632,17 @@
     "output_schema.properties.instance.properties.branch_index.description": "Matched branch index; -1 means the default branch.",
     "output_schema.properties.instance.properties.source.description": "Raw instance fields; returned only when include_source=true."
   },
+  "list_fixed_actions": {
+    "input_schema.properties.kn_id.description": "Knowledge network ID.",
+    "output_schema.description": "entries lists action IDs, bound object types and parameter definitions."
+  },
+  "execute_fixed_action": {
+    "input_schema.properties.kn_id.description": "Knowledge network ID.",
+    "input_schema.properties.action_id.description": "Exact builtin: ID from list_fixed_actions.",
+    "input_schema.properties.parameters.description": "Literal named inputs. Supply instance keys inline and each relation endpoint as a key object.",
+    "input_schema.properties.confirmed.description": "Set true only after the user confirms the operation and arguments.",
+    "output_schema.description": "Execution outcome including warnings, updates and rule_feedback."
+  },
   "create_object_instance": {
     "input_schema.properties.response_format.description": "Response format: json or toon. Defaults to toon.",
     "input_schema.properties.kn_id.description": "Knowledge network id, from list_knowledge_networks.",

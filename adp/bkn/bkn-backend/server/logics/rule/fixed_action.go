@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/permission"
 )
 
 const (
@@ -35,6 +37,7 @@ type FixedParameter struct {
 }
 
 type FixedAction struct {
+	waitForRules bool
 	link *relationPlan
 	ID string `json:"id"`
 	ObjectTypeID string `json:"object_type_id,omitempty"`
@@ -246,6 +249,54 @@ func BindModelActionWriter(service interfaces.RuleService, writer ModelActionWri
 	service.(*ruleService).modelWriter = writer
 }
 
+// ExecuteFixedAction shares the rule preflight and writer, without fabricating a rule
+// or allowing callers to supply branch references, arbitrary functions or schema overrides.
+func (rs *ruleService) ExecuteFixedAction(ctx context.Context, knID, branch string,
+	request interfaces.FixedActionRequest) (*interfaces.RuleActionExecution, error) {
+	if !request.Confirmed {
+		return nil, fixedInvalid(ctx, "FixedConfirmationRequired", "")
+	}
+	op, objectID := fixedOperation(request.ActionID)
+	if op == "" {
+		return nil, fixedInvalid(ctx, "FixedActionRequired", "")
+	}
+	var ids []string
+	if objectID != "" {
+		ids = []string{objectID}
+	}
+	if err := permission.ValidateKNChildAuthorizationIDs(ctx, knID, ids); err != nil {
+		return nil, err
+	}
+	if err := rs.checkKNPermission(ctx, knID, interfaces.OPERATION_TYPE_MODIFY); err != nil {
+		return nil, err
+	}
+	action := &interfaces.RuleAction{
+		Kind:         interfaces.RULE_ACTION_KIND_EXECUTE_OPERATION,
+		TargetType:   interfaces.RULE_ACTION_TARGET_ACTION_TYPE,
+		ActionTypeID: request.ActionID,
+	}
+	for _, name := range sortedRuleKeys(request.Parameters) {
+		action.Parameters = append(action.Parameters, &interfaces.RuleActionParameterValue{
+			Name: name,
+			Value: &interfaces.RuleActionValueSource{
+				Kind: interfaces.RULE_ACTION_VALUE_SOURCE_CONST, Value: request.Parameters[name],
+			},
+		})
+	}
+	plan := &ruleExecutionPlan{action: action}
+	if err := rs.preflightRuleExecution(ctx, knID, branch, []*ruleExecutionPlan{plan}); err != nil {
+		return nil, err
+	}
+	// Only direct invocations wait for feedback. A rule worker must never wait for itself.
+	plan.fixed.waitForRules = true
+	result := &interfaces.RuleActionExecution{ActionTypeID: request.ActionID, Kind: action.Kind}
+	if err := rs.executeFixed(ctx, knID, branch, plan.fixed, maps.Clone(request.Parameters), nil, result); err != nil {
+		return nil, err
+	}
+	result.Status = interfaces.RULE_EXECUTE_STATUS_SUCCEEDED
+	return result, nil
+}
+
 func (rs *ruleService) executeFixed(ctx context.Context, kn, branch string, schema *FixedAction,
 	args, expected map[string]any, result *interfaces.RuleActionExecution) error {
 	op, id := fixedOperation(schema.ID)
@@ -292,10 +343,12 @@ func (rs *ruleService) executeFixed(ctx context.Context, kn, branch string, sche
 		updated, err := rs.ots.UpdateObjectInstanceProperties(ctx, kn, branch, id,
 			&interfaces.ObjectInstancePropertyUpdateRequest{
 				Branch: branch, PrimaryKeyValues: keys, Properties: args, ExpectedCurrentValues: expected,
+				WaitForRules: schema.waitForRules,
 			})
 		if err != nil {
 			return err
 		}
+		result.RuleFeedback = updated.RuleFeedback
 		warning = updated.EventWarning
 		change := &interfaces.RuleActionPreviewUpdate{
 			ObjectTypeID: id, PrimaryKeyValues: keys, InstanceID: updated.InstanceID,
@@ -319,7 +372,7 @@ func (rs *ruleService) executeFixed(ctx context.Context, kn, branch string, sche
 		}}
 		result.UpdateTotal = 1
 	case createRelationInstance:
-		return rs.createRelation(ctx, kn, branch, schema.link, args, result)
+		return rs.createRelation(ctx, kn, branch, schema.link, args, schema.waitForRules, result)
 	case createObjectType, createRelationType:
 		if rs.modelWriter == nil {
 			return fmt.Errorf("model action writer unavailable")

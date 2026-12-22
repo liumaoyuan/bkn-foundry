@@ -253,7 +253,7 @@ func (rs *ruleService) lookupLinkRows(ctx context.Context, resource string, matc
 }
 
 func (rs *ruleService) createRelation(ctx context.Context, kn, branch string, plan *relationPlan,
-	args map[string]any, result *interfaces.RuleActionExecution) error {
+	args map[string]any, waitForRules bool, result *interfaces.RuleActionExecution) error {
 	if plan == nil {
 		return fixedInvalid(ctx, "FixedRelationUnsupported", "")
 	}
@@ -281,10 +281,12 @@ func (rs *ruleService) createRelation(ctx context.Context, kn, branch string, pl
 	updated, err := rs.ots.UpdateObjectInstanceProperties(ctx, kn, branch, owner.model.OTID,
 		&interfaces.ObjectInstancePropertyUpdateRequest{
 			Branch: branch, PrimaryKeyValues: owner.keys, Properties: patch, ExpectedCurrentValues: expected,
+			WaitForRules: waitForRules,
 		})
 	if err != nil {
 		return err
 	}
+	result.RuleFeedback = updated.RuleFeedback
 	if updated.EventWarning != "" {
 		result.Warnings = append(result.Warnings, updated.EventWarning)
 	}
