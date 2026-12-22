@@ -93,6 +93,25 @@ class RunResponseCompatibilityTest(unittest.TestCase):
 
     def test_legacy_null_run_fields_serialize_in_overview_and_detail(self) -> None:
         now = datetime.now(UTC)
+        stage = SimpleNamespace(
+            id="legacy-stage",
+            sequence=1,
+            stage_key="receive",
+            name="Receive",
+            status="success",
+            input_count=1,
+            output_count=1,
+            changed_count=0,
+            warning_count=0,
+            rejected_count=0,
+            duration_ms=1,
+            rule_version=None,
+            summary=None,
+            logs=None,
+            error_message=None,
+            started_at=None,
+            finished_at=None,
+        )
         legacy = SimpleNamespace(
             id="legacy-run",
             dataset_id="legacy-dataset",
@@ -102,9 +121,9 @@ class RunResponseCompatibilityTest(unittest.TestCase):
             template_code="tabular_standard",
             status="success",
             original_name="legacy.csv",
-            file_type="csv",
-            media_type="text/csv",
-            source_object="legacy.csv",
+            file_type=None,
+            media_type=None,
+            source_object=None,
             source_context=None,
             file_size=10,
             fingerprint="f" * 64,
@@ -119,6 +138,8 @@ class RunResponseCompatibilityTest(unittest.TestCase):
             updated_count=0,
             duplicate_count=0,
             error_count=0,
+            operation_type=None,
+            change_reason=None,
             extraction_status=None,
             quality_metadata=None,
             incremental_cursor_before=None,
@@ -134,15 +155,24 @@ class RunResponseCompatibilityTest(unittest.TestCase):
             started_at=None,
             finished_at=None,
             created_at=now,
-            stages=[],
+            stages=[stage],
             assets=[],
         )
         list_item = RunListItem.model_validate(legacy)
         detail = RunOut.model_validate(legacy)
+        self.assertEqual(list_item.file_type, "")
+        self.assertEqual(list_item.source_object, "")
         self.assertEqual(list_item.raw_snapshot_path, "")
         self.assertEqual(list_item.error_message, "")
+        self.assertEqual(detail.media_type, "")
+        self.assertEqual(detail.operation_type, "ingest")
+        self.assertEqual(detail.change_reason, "")
         self.assertEqual(detail.raw_snapshot_path, "")
         self.assertEqual(detail.error_message, "")
+        self.assertEqual(detail.stages[0].rule_version, "")
+        self.assertEqual(detail.stages[0].summary, {})
+        self.assertEqual(detail.stages[0].logs, [])
+        self.assertEqual(detail.stages[0].error_message, "")
 
     def test_reliability_migration_contract_contains_required_fields(self) -> None:
         sql = (

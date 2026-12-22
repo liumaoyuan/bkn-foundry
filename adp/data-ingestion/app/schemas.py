@@ -459,6 +459,25 @@ class StageOut(ORMModel):
     started_at: datetime | None
     finished_at: datetime | None
 
+    @field_validator(
+        "rule_version",
+        "error_message",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_legacy_blank_strings(cls, value: Any) -> Any:
+        return "" if value is None else value
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _normalize_legacy_summary(cls, value: Any) -> Any:
+        return {} if value is None else value
+
+    @field_validator("logs", mode="before")
+    @classmethod
+    def _normalize_legacy_logs(cls, value: Any) -> Any:
+        return [] if value is None else value
+
 
 class DataAssetOut(ORMModel):
     id: str
@@ -525,9 +544,13 @@ class RunOut(ORMModel):
 
     @field_validator(
         "table_name",
+        "file_type",
+        "media_type",
+        "source_object",
         "pipeline_signature",
         "resource_key",
         "member_key",
+        "change_reason",
         "extraction_status",
         "incremental_cursor_before",
         "incremental_cursor_after",
@@ -542,6 +565,11 @@ class RunOut(ORMModel):
     @classmethod
     def _normalize_legacy_blank_strings(cls, value: Any) -> Any:
         return "" if value is None else value
+
+    @field_validator("operation_type", mode="before")
+    @classmethod
+    def _normalize_legacy_operation_type(cls, value: Any) -> Any:
+        return "ingest" if value is None or not str(value).strip() else value
 
 
 class RunListItem(ORMModel):
@@ -584,6 +612,8 @@ class RunListItem(ORMModel):
 
     @field_validator(
         "table_name",
+        "file_type",
+        "source_object",
         "pipeline_signature",
         "resource_key",
         "member_key",
