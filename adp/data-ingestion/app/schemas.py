@@ -208,6 +208,8 @@ class VersionRestoreRequest(BaseModel):
 
 
 class DatasetRecordUpdateItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     record_id: str = ""
     stable_record_id: str = ""
     payload: dict[str, Any] = Field(default_factory=dict)
@@ -223,6 +225,8 @@ class DatasetRecordBatchUpdateRequest(BaseModel):
     replace_payload: bool = False
     replace_editable_payload: bool = False
     action: str = Field(default="edit", pattern=r"^(edit|replace)$")
+    field_schema: list[dict[str, Any]] | None = None
+    field_mappings: dict[str, str] = Field(default_factory=dict)
 
 
 class DatasetRecordBatchDeleteRequest(BaseModel):

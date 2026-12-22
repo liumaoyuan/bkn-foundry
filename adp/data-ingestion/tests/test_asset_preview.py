@@ -24,6 +24,23 @@ class FakeDb:
     def scalar(self, _statement):
         return getattr(self, "asset", None)
 
+    def scalars(self, statement):
+        asset = getattr(self, "asset", None)
+        selected = list(getattr(statement, "selected_columns", ()))
+        if (
+            len(selected) == 1
+            and str(getattr(selected[0], "key", "") or "") == "id"
+        ):
+            values = [asset.id] if asset is not None and asset.id else []
+        else:
+            values = [asset] if asset is not None else []
+
+        class FakeScalarResult:
+            def all(self):
+                return values
+
+        return FakeScalarResult()
+
 
 class AssetPreviewTest(unittest.TestCase):
     def test_tiff_image_is_converted_to_browser_preview(self) -> None:
@@ -94,6 +111,7 @@ class AssetPreviewTest(unittest.TestCase):
         )
         db = FakeDb(run)
         db.asset = SimpleNamespace(
+            id="asset-video",
             preview_path="artifacts/run-video/browser-preview.mp4",
             thumbnail_path="",
         )

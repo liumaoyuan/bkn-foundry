@@ -25,6 +25,7 @@ from app.dataset_service import create_dataset_record, prepare_excel_sheet_runs
 from app.dataset_table_service import (
     _backfill_versions_for_table,
     match_or_create_dataset_table,
+    stable_record_id_for_table,
     tables_for_dataset,
 )
 from app.file_inspector import inspect_file
@@ -48,6 +49,7 @@ from app.models import (
     utc_now,
 )
 from app.pipeline import run_pipeline
+from app.record_contract import RecordValidationError
 from app.seed import seed_database
 from app.table_record_service import (
     current_table_records,
@@ -223,12 +225,18 @@ class VersionManagementOperationsTest(unittest.TestCase):
         )
         current = current_table_records(db, table)
         target = next(item for item in current if item["payload"]["id"] == "1")
+        target_stable_id = stable_record_id_for_table(
+            dataset_id=dataset.id,
+            table=table,
+            fingerprint=str(target.get("fingerprint") or ""),
+            record_key=str(target.get("record_key") or ""),
+        )
         result = update_table_records(
             db,
             table=table,
             updates=[
                 {
-                    "stable_record_id": "ignored",
+                    "stable_record_id": target_stable_id,
                     "record_id": target["id"],
                     "payload": {"name": "alpha-updated"},
                 }
@@ -292,6 +300,30 @@ class VersionManagementOperationsTest(unittest.TestCase):
             actor="tester",
             confirm=True,
             replace_editable_payload=True,
+            field_schema=[
+                {
+                    "name": "id",
+                    "data_type": "integer",
+                    "nullable": False,
+                    "primary_key": False,
+                    "position": 1,
+                },
+                {
+                    "name": "title",
+                    "data_type": "string",
+                    "nullable": True,
+                    "primary_key": False,
+                    "position": 2,
+                },
+                {
+                    "name": "extra",
+                    "data_type": "string",
+                    "nullable": True,
+                    "primary_key": False,
+                    "position": 3,
+                },
+            ],
+            field_mappings={"name": "title"},
         )
         self.assertFalse(result["no_change"])
         db.expire_all()
@@ -592,6 +624,20 @@ class VersionManagementOperationsTest(unittest.TestCase):
         ]
         self.assertEqual(len(first_document_records), 2)
         self.assertEqual(len(second_document_records), 2)
+        first_expected_record = sorted(
+            first_document_records,
+            key=lambda item: int(
+                item["payload"].get("page_number")
+                or item["payload"].get("pageIndex")
+                or 0
+            ),
+        )[0]
+        expected_first_stable_id = stable_record_id_for_table(
+            dataset_id=dataset.id,
+            table=table,
+            fingerprint=str(first_expected_record.get("fingerprint") or ""),
+            record_key=str(first_expected_record.get("record_key") or ""),
+        )
 
         replacement_content = io.BytesIO()
         Image.new("RGB", (24, 18), (0, 0, 255)).save(
@@ -643,6 +689,22 @@ class VersionManagementOperationsTest(unittest.TestCase):
             patch("app.auth.AUTH_ENABLED", False),
             TestClient(app) as client,
         ):
+            preview = client.post(
+                (
+                    f"/api/datasets/{dataset.id}/tables/{table.id}/records/"
+                    f"{first_document_records[0]['id']}/replace-file/preview"
+                ),
+                files={
+                    "file": (
+                        "first-scan.png",
+                        replacement_bytes,
+                        "image/png",
+                    )
+                },
+                headers={"x-data-ingestion-space": "default"},
+            )
+            self.assertEqual(preview.status_code, 200, preview.text)
+            self.assertEqual(preview.json()["passed_records"], 1)
             response = client.post(
                 (
                     f"/api/datasets/{dataset.id}/tables/{table.id}/records/"
@@ -678,6 +740,16 @@ class VersionManagementOperationsTest(unittest.TestCase):
             if item["payload"].get("documentId") == second_run.fingerprint
         ]
         self.assertEqual(len(replaced_document), 1)
+        replaced_stable_id = stable_record_id_for_table(
+            dataset_id=dataset.id,
+            table=refreshed,
+            fingerprint=str(replaced_document[0].get("fingerprint") or ""),
+            record_key=str(replaced_document[0].get("record_key") or ""),
+        )
+        self.assertEqual(
+            replaced_stable_id,
+            expected_first_stable_id,
+        )
         self.assertEqual(
             replaced_document[0]["payload"]["recognized_text"],
             "Corrected first scan",
@@ -1079,6 +1151,16 @@ class VersionManagementOperationsTest(unittest.TestCase):
                 patch("app.auth.AUTH_ENABLED", False),
                 TestClient(app) as client,
             ):
+                preview = client.post(
+                    (
+                        f"/api/datasets/{dataset.id}/tables/{table.id}/records/"
+                        f"{before['id']}/replace-file/preview"
+                    ),
+                    files={"file": ("blue.png", replacement, "image/png")},
+                    headers={"x-data-ingestion-space": "default"},
+                )
+                self.assertEqual(preview.status_code, 200, preview.text)
+                self.assertEqual(preview.json()["passed_records"], 1)
                 response = client.post(
                     (
                         f"/api/datasets/{dataset.id}/tables/{table.id}/records/"
@@ -1266,12 +1348,34 @@ class VersionManagementOperationsTest(unittest.TestCase):
         )
         before_records = current_table_records(db, document_table)
         self.assertGreaterEqual(len(before_records), 2)
+        expected_record = sorted(
+            before_records,
+            key=lambda item: int(
+                (item.get("payload") or {}).get("chunkIndex") or 0
+            ),
+        )[0]
+        expected_stable_id = stable_record_id_for_table(
+            dataset_id=document_dataset.id,
+            table=document_table,
+            fingerprint=str(expected_record.get("fingerprint") or ""),
+            record_key=str(expected_record.get("record_key") or ""),
+        )
 
         replacement = b"# Replacement\n\nThis is the corrected short document."
         with (
             patch("app.auth.AUTH_ENABLED", False),
             TestClient(app) as client,
         ):
+            preview = client.post(
+                (
+                    f"/api/datasets/{document_dataset.id}/tables/"
+                    f"{document_table.id}/records/{before_records[0]['id']}/replace-file/preview"
+                ),
+                files={"file": ("long-guide.md", replacement, "text/markdown")},
+                headers={"x-data-ingestion-space": "default"},
+            )
+            self.assertEqual(preview.status_code, 200, preview.text)
+            self.assertGreaterEqual(preview.json()["passed_records"], 1)
             response = client.post(
                 (
                     f"/api/datasets/{document_dataset.id}/tables/"
@@ -1291,8 +1395,63 @@ class VersionManagementOperationsTest(unittest.TestCase):
         refreshed = db.get(DatasetTable, document_table.id)
         current = current_table_records(db, refreshed)
         self.assertEqual(len(current), 1)
+        current_stable_id = stable_record_id_for_table(
+            dataset_id=document_dataset.id,
+            table=refreshed,
+            fingerprint=str(current[0].get("fingerprint") or ""),
+            record_key=str(current[0].get("record_key") or ""),
+        )
+        self.assertEqual(
+            current_stable_id,
+            expected_stable_id,
+        )
         self.assertIn("corrected short document", current[0]["payload"]["content"])
         self.assertEqual(refreshed.current_version_number, 2)
+
+        second_replacement = b"# Replacement v3\n\nSecond atomic replacement."
+        with (
+            patch("app.auth.AUTH_ENABLED", False),
+            TestClient(app) as client,
+        ):
+            second_response = client.post(
+                (
+                    f"/api/datasets/{document_dataset.id}/tables/"
+                    f"{document_table.id}/records/current-after-first"
+                    "/replace-file"
+                ).replace("current-after-first", str(current[0]["id"])),
+                data={
+                    "reason": "连续替换整份文档",
+                    "expected_current_run_id": refreshed.current_run_id,
+                    "confirm": "true",
+                },
+                files={
+                    "file": (
+                        "long-guide.md",
+                        second_replacement,
+                        "text/markdown",
+                    )
+                },
+                headers={"x-data-ingestion-space": "default"},
+            )
+        self.assertEqual(second_response.status_code, 200, second_response.text)
+        db.expire_all()
+        refreshed_again = db.get(DatasetTable, document_table.id)
+        current_again = current_table_records(db, refreshed_again)
+        self.assertEqual(len(current_again), 1)
+        self.assertIn(
+            "Second atomic replacement",
+            current_again[0]["payload"]["content"],
+        )
+        self.assertEqual(
+            stable_record_id_for_table(
+                dataset_id=document_dataset.id,
+                table=refreshed_again,
+                fingerprint=str(current_again[0].get("fingerprint") or ""),
+                record_key=str(current_again[0].get("record_key") or ""),
+            ),
+            expected_stable_id,
+        )
+        self.assertEqual(refreshed_again.current_version_number, 3)
         db.close()
 
     def test_shared_operation_batch_groups_versions_across_pipelines(self) -> None:
@@ -2302,6 +2461,382 @@ class VersionManagementOperationsTest(unittest.TestCase):
                 (3, 3, "edit"),
             ],
         )
+        db.close()
+
+    def test_manual_edit_enforces_types_and_readonly_identifiers(self) -> None:
+        db, dataset = self._dataset("Typed edit")
+        table, _ = self._ingest(
+            db,
+            dataset,
+            filename="typed.csv",
+            content=(
+                b"id,amount,active,created_at\n"
+                b"1,12.5,true,2026-12-18T10:30:00\n"
+            ),
+            template_code="tabular_standard",
+        )
+        target = current_table_records(db, table)[0]
+        stable_id = stable_record_id_for_table(
+            dataset_id=dataset.id,
+            table=table,
+            fingerprint=str(target.get("fingerprint") or ""),
+            record_key=str(target.get("record_key") or ""),
+        )
+        with self.assertRaises(RecordValidationError) as invalid_date:
+            update_table_records(
+                db,
+                table=table,
+                updates=[
+                    {
+                        "record_id": target["id"],
+                        "stable_record_id": stable_id,
+                        "payload": {"created_at": "张三"},
+                    }
+                ],
+                expected_current_run_id=table.current_run_id,
+                reason="尝试把日期改为姓名",
+                actor="tester",
+                confirm=True,
+            )
+        self.assertTrue(
+            any(
+                item["field"] == "created_at"
+                and item["expected_type"] == "datetime"
+                for item in invalid_date.exception.errors
+            ),
+            invalid_date.exception.errors,
+        )
+        db.rollback()
+
+        table = db.get(DatasetTable, table.id)
+        target = current_table_records(db, table)[0]
+        with self.assertRaises(RecordValidationError) as tampered_id:
+            update_table_records(
+                db,
+                table=table,
+                updates=[
+                    {
+                        "record_id": target["id"],
+                        "stable_record_id": "tampered-stable-id",
+                        "payload": {"amount": 13},
+                    }
+                ],
+                expected_current_run_id=table.current_run_id,
+                reason="尝试篡改只读 ID",
+                actor="tester",
+                confirm=True,
+            )
+        self.assertTrue(
+            any(
+                item["field"] == "stable_record_id"
+                and item["code"] == "system_field_readonly"
+                for item in tampered_id.exception.errors
+            ),
+            tampered_id.exception.errors,
+        )
+        db.rollback()
+        db.close()
+
+    def test_field_contract_change_is_explicit_and_validates_all_records(self) -> None:
+        db, dataset = self._dataset("Field contract")
+        table, _ = self._ingest(
+            db,
+            dataset,
+            filename="contract.csv",
+            content=b"id,created_at,name\n1,2026-12-18T10:30:00,alpha\n2,2026-12-19T10:30:00,beta\n",
+            template_code="tabular_standard",
+        )
+        target = current_table_records(db, table)[0]
+        with self.assertRaises(RecordValidationError):
+            update_table_records(
+                db,
+                table=table,
+                updates=[
+                    {
+                        "record_id": target["id"],
+                        "payload": {
+                            "id": "1",
+                            "created_at": "2026-12-18T10:30:00",
+                            "title": "alpha",
+                        },
+                    }
+                ],
+                expected_current_run_id=table.current_run_id,
+                reason="未声明契约直接改列名",
+                actor="tester",
+                confirm=True,
+                replace_editable_payload=True,
+            )
+        db.rollback()
+
+        table = db.get(DatasetTable, table.id)
+        current = current_table_records(db, table)
+        updates = []
+        for item in current:
+            payload = dict(item["payload"])
+            payload["title"] = payload.pop("name")
+            updates.append(
+                {
+                    "record_id": item["id"],
+                    "payload": payload,
+                }
+            )
+        result = update_table_records(
+            db,
+            table=table,
+            updates=updates,
+            expected_current_run_id=table.current_run_id,
+            reason="显式将 name 改名为 title",
+            actor="tester",
+            confirm=True,
+            replace_editable_payload=True,
+            field_schema=[
+                {
+                    "name": "id",
+                    "data_type": "integer",
+                    "nullable": False,
+                    "primary_key": False,
+                    "position": 1,
+                },
+                {
+                    "name": "created_at",
+                    "data_type": "datetime",
+                    "nullable": False,
+                    "primary_key": False,
+                    "position": 2,
+                },
+                {
+                    "name": "title",
+                    "data_type": "string",
+                    "nullable": True,
+                    "primary_key": False,
+                    "position": 3,
+                },
+            ],
+            field_mappings={"name": "title"},
+        )
+        self.assertTrue(result["contract_changed"])
+        db.expire_all()
+        refreshed = db.get(DatasetTable, table.id)
+        self.assertEqual(
+            [item["name"] for item in refreshed.field_schema],
+            ["id", "created_at", "title"],
+        )
+        self.assertTrue(
+            all("title" in item["payload"] for item in current_table_records(db, refreshed))
+        )
+        db.close()
+
+    def test_replace_preview_and_same_content_still_create_version(self) -> None:
+        db, dataset = self._dataset("Replace preview")
+        content = b"id,created_at,amount\n1,2026-12-18T10:30:00,12.5\n"
+        table, first_run = self._ingest(
+            db,
+            dataset,
+            filename="orders.csv",
+            content=content,
+            template_code="tabular_standard",
+        )
+        headers = {"x-data-ingestion-space": "default"}
+        with (
+            patch("app.auth.AUTH_ENABLED", False),
+            TestClient(app) as client,
+        ):
+            preview = client.post(
+                f"/api/datasets/{dataset.id}/tables/{table.id}/replace-file/preview",
+                headers=headers,
+                files={"file": ("orders.csv", content, "text/csv")},
+            )
+            self.assertEqual(preview.status_code, 200, preview.text)
+            preview_body = preview.json()
+            self.assertEqual(preview_body["total_records"], 1)
+            self.assertEqual(preview_body["passed_records"], 1)
+            self.assertEqual(preview_body["rejected_count"], 0)
+
+            invalid_preview = client.post(
+                f"/api/datasets/{dataset.id}/tables/{table.id}/replace-file/preview",
+                headers=headers,
+                files={
+                    "file": (
+                        "orders.csv",
+                        "id,created_at,amount\n2,张三,not-a-number\n".encode("utf-8"),
+                        "text/csv",
+                    )
+                },
+            )
+            self.assertEqual(invalid_preview.status_code, 200, invalid_preview.text)
+            self.assertGreaterEqual(invalid_preview.json()["rejected_count"], 1)
+
+            replaced = client.post(
+                f"/api/datasets/{dataset.id}/tables/{table.id}/replace-file",
+                headers=headers,
+                files={"file": ("orders.csv", content, "text/csv")},
+                data={
+                    "reason": "确认同内容覆盖",
+                    "expected_current_run_id": first_run.id,
+                    "confirm": "true",
+                },
+            )
+            self.assertEqual(replaced.status_code, 200, replaced.text)
+            body = replaced.json()
+            self.assertFalse(body["no_change"])
+            self.assertEqual(body["version_number"], 2)
+
+        db.expire_all()
+        refreshed = db.get(DatasetTable, table.id)
+        self.assertEqual(refreshed.current_version_number, 2)
+        latest = db.get(IngestionRun, refreshed.current_run_id)
+        self.assertEqual(latest.operation_type, "replace")
+        self.assertEqual(latest.version_number, 2)
+        db.close()
+
+    def test_replace_updates_schema_and_preview_counts_duplicate_rows(self) -> None:
+        db, dataset = self._dataset("Replace schema update")
+        content = b"id,created_at,amount\n1,2026-12-18T10:30:00,12.5\n"
+        table, first_run = self._ingest(
+            db,
+            dataset,
+            filename="orders.csv",
+            content=content,
+            template_code="tabular_standard",
+        )
+        replacement = (
+            b"id,created_at,total_amount\n"
+            b"1,2026-12-18T10:30:00,15.5\n"
+            b"1,2026-12-18T10:30:00,15.5\n"
+        )
+        with (
+            patch("app.auth.AUTH_ENABLED", False),
+            TestClient(app) as client,
+        ):
+            preview = client.post(
+                f"/api/datasets/{dataset.id}/tables/{table.id}/replace-file/preview",
+                headers={"x-data-ingestion-space": "default"},
+                files={
+                    "file": (
+                        "orders-v2.csv",
+                        replacement,
+                        "text/csv",
+                    )
+                },
+            )
+            self.assertEqual(preview.status_code, 200, preview.text)
+            preview_body = preview.json()
+            self.assertEqual(preview_body["total_records"], 2)
+            self.assertEqual(preview_body["passed_records"], 1)
+            self.assertEqual(preview_body["duplicate_rows"], 1)
+            self.assertEqual(preview_body["rejected_count"], 0)
+            self.assertIn(
+                "total_amount",
+                preview_body["field_diff"]["added"],
+            )
+            self.assertIn(
+                "amount",
+                preview_body["field_diff"]["removed"],
+            )
+
+            replaced = client.post(
+                f"/api/datasets/{dataset.id}/tables/{table.id}/replace-file",
+                headers={"x-data-ingestion-space": "default"},
+                files={
+                    "file": (
+                        "orders-v2.csv",
+                        replacement,
+                        "text/csv",
+                    )
+                },
+                data={
+                    "reason": "覆盖并更新字段契约",
+                    "expected_current_run_id": first_run.id,
+                    "confirm": "true",
+                },
+            )
+            self.assertEqual(replaced.status_code, 200, replaced.text)
+            self.assertEqual(replaced.json()["version_number"], 2)
+
+        db.expire_all()
+        refreshed = db.get(DatasetTable, table.id)
+        self.assertEqual(
+            [item["name"] for item in refreshed.field_schema],
+            ["id", "created_at", "total_amount"],
+        )
+        current = current_table_records(db, refreshed)
+        self.assertEqual(len(current), 1)
+        self.assertIn("total_amount", current[0]["payload"])
+        self.assertNotIn("amount", current[0]["payload"])
+        db.close()
+
+    def test_batch_update_counts_only_records_with_changed_payload(self) -> None:
+        db, dataset = self._dataset("Batch update count")
+        content = (
+            b"id,created_at,amount\n"
+            b"A1,2026-12-18T10:30:00,12.5\n"
+            b"A2,2026-12-18T11:30:00,20.5\n"
+        )
+        table, _ = self._ingest(
+            db,
+            dataset,
+            filename="multi.csv",
+            content=content,
+            template_code="tabular_standard",
+        )
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        records = current_table_records(db, table)
+        first = records[0]
+        second = records[1]
+        first_payload = dict(first["payload"])
+        first_payload["amount"] = 13.5
+
+        result = update_table_records(
+            db,
+            table=table,
+            updates=[
+                {
+                    "record_id": first["id"],
+                    "payload": first_payload,
+                },
+                {
+                    "record_id": second["id"],
+                    "payload": dict(second["payload"]),
+                },
+            ],
+            expected_current_run_id=table.current_run_id,
+            reason="只修改一条记录",
+            actor="tester",
+            confirm=True,
+            replace_editable_payload=True,
+        )
+        self.assertFalse(result["no_change"])
+        self.assertEqual(result["updated_count"], 1)
+
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        current = {
+            item["id"]: item for item in current_table_records(db, table)
+        }
+        self.assertEqual(current[first["id"]]["payload"]["amount"], 13.5)
+        self.assertEqual(
+            current[second["id"]]["fingerprint"],
+            second["fingerprint"],
+        )
+
+        no_change = update_table_records(
+            db,
+            table=table,
+            updates=[
+                {
+                    "record_id": first["id"],
+                    "payload": dict(current[first["id"]]["payload"]),
+                }
+            ],
+            expected_current_run_id=table.current_run_id,
+            reason="未修改内容",
+            actor="tester",
+            confirm=True,
+            replace_editable_payload=True,
+        )
+        self.assertTrue(no_change["no_change"])
         db.close()
 
 
