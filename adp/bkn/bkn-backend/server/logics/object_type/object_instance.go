@@ -191,14 +191,19 @@ func (ots *objectTypeService) UpdateObjectInstanceProperties(ctx context.Context
 		filter = map[string]any{"operation": "and", "sub_conditions": subConditions}
 	}
 
-	response, err := ots.vbs.QueryResourceData(ctx, capability.DataSource.ID, &interfaces.ResourceDataQueryParams{
+	transitionFields, transitionErr := ots.transitionFields(ctx, knID, branch, otID, updatedValues, properties)
+	for _, field := range transitionFields {
+		addOutputField(field)
+	}
+	query := &interfaces.ResourceDataQueryParams{
 		FilterCondition: filter,
 		Paging: interfaces.ResourceDataPagingRequest{
 			Mode:  "single",
 			Limit: objectInstanceQueryLimit,
 		},
 		OutputFields: outputFields,
-	})
+	}
+	response, err := ots.vbs.QueryResourceData(ctx, capability.DataSource.ID, query)
 	if err != nil {
 		span.RecordError(err)
 		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError, berrors.BknBackend_ObjectType_InternalError).
@@ -263,23 +268,42 @@ func (ots *objectTypeService) UpdateObjectInstanceProperties(ctx context.Context
 		previousValues[name] = instance[previousFields[name]]
 	}
 
-	var warning string
-	for name, value := range updatedValues {
-		if !instanceValuesEqual(instancePropertyType(properties[name]), previousValues[name], value) {
-			warning = ots.publishInstance(ctx, interfaces.RuleTriggerEvent{
-				KNID: knID, Branch: branch, ObjectTypeID: otID, Event: interfaces.RULE_TRIGGER_EVENT_UPDATE,
-				InstanceIdentity: normalizedIdentity(capability, identity),
-			})
-			break
-		}
-	}
-	return &interfaces.ObjectInstancePropertyUpdateResult{
-		EventWarning:      warning,
+	result := &interfaces.ObjectInstancePropertyUpdateResult{
 		InstanceID:        docID,
 		PrimaryKeyValues:  request.PrimaryKeyValues,
 		UpdatedProperties: updatedValues,
 		PreviousValues:    previousValues,
-	}, nil
+	}
+	event := &interfaces.RuleTriggerEvent{
+		KNID: knID, Branch: branch, ObjectTypeID: otID, Event: interfaces.RULE_TRIGGER_EVENT_UPDATE,
+		InstanceIdentity: normalizedIdentity(capability, identity),
+	}
+	for name, value := range updatedValues {
+		if instanceValuesEqual(instancePropertyType(properties[name]), previousValues[name], value) {
+			continue
+		}
+		if len(transitionFields) > 0 {
+			event.Before = make(map[string]any, len(transitionFields))
+			event.Changes = make(map[string]any)
+			for key, field := range transitionFields {
+				if old, ok := instance[field]; ok {
+					event.Before[key] = old
+				}
+				if next, ok := updatedValues[key]; ok {
+					event.Changes[key] = next
+				}
+			}
+		}
+		result.EventWarning = ots.publishEvent(ctx, event)
+		if result.EventWarning == "" && transitionErr != nil {
+			result.EventWarning = "transition_inputs_unavailable"
+		}
+		break
+	}
+	if request.WaitForRules {
+		ots.observeInstanceUpdate(ctx, event, result, capability, query, previousFields, properties)
+	}
+	return result, nil
 }
 
 func instancePropertyType(property *interfaces.DataProperty) string {

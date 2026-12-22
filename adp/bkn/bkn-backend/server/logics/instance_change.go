@@ -22,9 +22,19 @@ func WithAutomaticRule(ctx context.Context) context.Context {
 	return context.WithValue(ctx, automaticRuleKey{}, true)
 }
 
-// EnqueueInstanceChange accepts the logical instance identity and, for deletes, a snapshot.
+// IsAutomaticRule reports whether this write is already part of a rule action.
+func IsAutomaticRule(ctx context.Context) bool {
+	return ctx.Value(automaticRuleKey{}) == true
+}
+
+// EnqueueInstanceChange accepts the logical instance identity and optional condition inputs.
 func EnqueueInstanceChange(ctx context.Context, queue interfaces.RuleTriggerAccess, event interfaces.RuleTriggerEvent) error {
-	if ctx.Value(automaticRuleKey{}) == true {
+	return PublishInstanceChange(ctx, queue, &event)
+}
+
+// PublishInstanceChange fills the ID for callers that need to observe this one event.
+func PublishInstanceChange(ctx context.Context, queue interfaces.RuleTriggerAccess, event *interfaces.RuleTriggerEvent) error {
+	if IsAutomaticRule(ctx) {
 		if event.Event != interfaces.RULE_TRIGGER_EVENT_DELETE {
 			return nil
 		}
@@ -55,5 +65,5 @@ func EnqueueInstanceChange(ctx context.Context, queue interfaces.RuleTriggerAcce
 	event.Status = interfaces.RULE_TRIGGER_STATUS_PENDING
 	event.NextRetryAt = now
 	event.UpdateTime = now
-	return queue.Enqueue(ctx, &event)
+	return queue.Enqueue(ctx, event)
 }

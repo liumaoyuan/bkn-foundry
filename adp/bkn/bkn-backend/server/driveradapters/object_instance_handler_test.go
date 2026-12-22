@@ -38,6 +38,7 @@ func Test_ObjectTypeRestHandler_UpdateObjectInstancePropertiesByIn(t *testing.T)
 				DoAndReturn(func(_ context.Context, _ string, _ string, _ string,
 					request *interfaces.ObjectInstancePropertyUpdateRequest) (*interfaces.ObjectInstancePropertyUpdateResult, error) {
 					// The handler must decode numbers with UseNumber so large primary keys stay exact.
+					So(request.WaitForRules, ShouldBeTrue)
 					So(request.PrimaryKeyValues["order_id"], ShouldResemble, json.Number("9007199254740993"))
 					So(request.Properties, ShouldResemble, map[string]any{"status": "closed"})
 					return &interfaces.ObjectInstancePropertyUpdateResult{
@@ -47,7 +48,7 @@ func Test_ObjectTypeRestHandler_UpdateObjectInstancePropertiesByIn(t *testing.T)
 					}, nil
 				})
 
-			req := httptest.NewRequest(http.MethodPatch, path+"?branch=dev", bytes.NewReader(body))
+			req := httptest.NewRequest(http.MethodPatch, path+"?branch=dev&wait_for_rules=true", bytes.NewReader(body))
 			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
 			req.Header.Set(interfaces.HTTP_HEADER_ACCOUNT_ID, "user1")
 			w := httptest.NewRecorder()

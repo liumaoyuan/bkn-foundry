@@ -643,6 +643,15 @@ components:
         - condition
         - action
       properties:
+        only_on_enter:
+          type: boolean
+          default: false
+          description: >-
+            For automatic updates, execute this winning branch only if this write changed its
+            condition from false to true. A continuously matching branch is logged as skipped
+            and does not fall through. Matching creations and manual runs are unaffected.
+            Supports scalar constant comparisons, numeric ordering, existence and null checks
+            on the subject with and/or groups. Incompatible with delete and related subjects.
         trigger_event:
           type: string
           enum: [delete]

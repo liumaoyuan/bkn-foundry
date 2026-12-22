@@ -168,6 +168,7 @@ type RuleAction struct {
 // subject is derived from the first condition leaf and persisted as an anchor. The first matching
 // branch wins; branches are evaluated in order.
 type RuleBranch struct {
+	OnlyOnEnter  bool           `json:"only_on_enter,omitempty" mapstructure:"only_on_enter"`
 	TriggerEvent string         `json:"trigger_event,omitempty" mapstructure:"trigger_event"`
 	ObjectTypeID string         `json:"object_type_id" mapstructure:"object_type_id"`
 	Condition    *RuleCondition `json:"condition" mapstructure:"condition"`
@@ -199,6 +200,7 @@ type RuleDefinition struct {
 
 // RuleDefinitionsQueryParams contains rule-definition query parameters.
 type RuleDefinitionsQueryParams struct {
+	TransitionOnly bool
 	PaginationQueryParameters
 	NamePattern string
 	Status      string
@@ -337,6 +339,8 @@ const RULE_EXECUTE_TRIGGER_TYPE = "rule"
 // RuleExecuteRequest is the body of a real rule execution. It accepts neither trace nor source
 // options: every matched instance is executed and its outcome is returned in full.
 type RuleExecuteRequest struct {
+	// Only the outbox processor supplies the mutation that caused this execution.
+	Trigger *RuleTriggerEvent `json:"-" mapstructure:"-"`
 	// Only a trusted outbox worker may supply a deleted row.
 	DeletedSnapshot    map[string]any   `json:"-" mapstructure:"-"`
 	Branch             string           `json:"branch,omitempty"`

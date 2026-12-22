@@ -71,6 +71,13 @@ func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID stri
 			})
 	}
 
+	// Preserve the winning branch even when it does not need to fire again.
+	// A lower-priority branch must not run instead.
+	for _, instance := range evaluation.instances {
+		if instance.Matched && instance.BranchIndex >= 0 && instance.BranchIndex < len(evaluation.rule.Branches) {
+			instance.skipTransition = skipUnchangedBranch(evaluation.rule.Branches[instance.BranchIndex], request.Trigger)
+		}
+	}
 	plans, err := rs.buildRuleExecutionPlans(ctx, knID, branch, evaluation)
 	if err != nil {
 		return nil, err
@@ -105,7 +112,7 @@ func (rs *ruleService) buildRuleExecutionPlans(ctx context.Context, knID string,
 	evaluation *ruleEvaluationContext) ([]*ruleExecutionPlan, error) {
 	plans := make([]*ruleExecutionPlan, 0, len(evaluation.instances))
 	for _, instance := range evaluation.instances {
-		if !instance.Matched {
+		if !instance.Matched || instance.skipTransition {
 			continue
 		}
 		if instance.BranchIndex < 0 || instance.BranchIndex >= len(evaluation.rule.Branches) {
@@ -219,7 +226,17 @@ func (rs *ruleService) applyRuleExecution(ctx context.Context, knID string, bran
 		}
 		if instance.Matched {
 			matched++
-			if plan := planByInstance[instance.InstanceID]; plan != nil {
+			if instance.skipTransition {
+				skipped++
+				entry.Action = &interfaces.RuleActionExecution{
+					Status:   interfaces.RULE_EXECUTE_STATUS_SKIPPED,
+					Warnings: []string{"no_condition_transition"},
+				}
+				if action := rule.Branches[instance.BranchIndex].Action; action != nil {
+					entry.Action.Kind = action.Kind
+					entry.Action.ActionTypeID = action.ActionTypeID
+				}
+			} else if plan := planByInstance[instance.InstanceID]; plan != nil {
 				entry.Action = rs.applyRuleAction(ctx, knID, branch, plan, evaluation.mapping)
 				switch entry.Action.Status {
 				case interfaces.RULE_EXECUTE_STATUS_SUCCEEDED:
@@ -321,4 +338,23 @@ func (plan *ruleExecutionPlan) expectedValues(args map[string]any, mapping map[s
 		}
 	}
 	return expected
+}
+
+// The live evaluation already matched. Check both sides of this particular
+// write, so a later update cannot turn an unrelated edit into a transition.
+func skipUnchangedBranch(branch *interfaces.RuleBranch, event *interfaces.RuleTriggerEvent) bool {
+	if branch == nil || !branch.OnlyOnEnter || event == nil || event.Event != interfaces.RULE_TRIGGER_EVENT_UPDATE {
+		return false
+	}
+	if event.Before == nil || len(event.Changes) == 0 || !validTransitionCondition(branch.Condition) {
+		return true
+	}
+	after := make(map[string]any, len(event.Before))
+	for name, value := range event.Before {
+		after[name] = value
+	}
+	for name, value := range event.Changes {
+		after[name] = value
+	}
+	return matchesSnapshot(branch.Condition, event.Before) || !matchesSnapshot(branch.Condition, after)
 }

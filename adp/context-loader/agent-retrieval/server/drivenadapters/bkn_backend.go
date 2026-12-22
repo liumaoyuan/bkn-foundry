@@ -7,6 +7,7 @@
 package drivenadapters
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -276,9 +277,12 @@ func (b *bknBackendAccess) UpdateObjectInstanceProperty(ctx context.Context,
 	req *interfaces.UpdateObjectInstancePropertyReq) (*interfaces.UpdateObjectInstancePropertyResult, error) {
 	src := fmt.Sprintf("%s/in/v1/knowledge-networks/%s/object-types/%s/instances",
 		b.baseURL, url.PathEscape(req.KnID), url.PathEscape(req.OtID))
+	query := url.Values{}
+	query.Set("wait_for_rules", "true")
 	if req.Branch != "" {
-		src = fmt.Sprintf("%s?branch=%s", src, url.QueryEscape(req.Branch))
+		query.Set("branch", req.Branch)
 	}
+	src += "?" + query.Encode()
 	header := common.GetHeaderForChildOperation(ctx, "bkn.object_instance.update_property", 1)
 	header[rest.ContentTypeKey] = rest.ContentTypeJSON
 
@@ -325,7 +329,9 @@ func (b *bknBackendAccess) UpdateObjectInstanceProperty(ctx context.Context,
 	if len(respBody) == 0 {
 		return resp, nil
 	}
-	if err := sonic.Unmarshal(respBody, resp); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(respBody))
+	decoder.UseNumber()
+	if err := decoder.Decode(resp); err != nil {
 		b.logger.Errorf("[BknBackendAccess] UpdateObjectInstanceProperty unmarshal response failed: %v\n", err)
 		return nil, err
 	}

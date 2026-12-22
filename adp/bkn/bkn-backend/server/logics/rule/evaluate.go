@@ -33,6 +33,7 @@ import (
 // the matched branch referenced and which related instances witnessed the match, so update targets
 // resolve to the same instances the trial run previewed. They are never serialised.
 type ruleInstanceResult struct {
+	skipTransition   bool
 	InstanceID       string
 	PrimaryKeyValues map[string]any
 	Display          string

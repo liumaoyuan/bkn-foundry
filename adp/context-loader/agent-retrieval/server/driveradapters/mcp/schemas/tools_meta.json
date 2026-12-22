@@ -848,12 +848,12 @@
     "group": "instance_write",
     "group_title": "实例操作",
     "order": 265,
-    "description": "把一个或多个属性值写回对象类的单个实例。用 primary_key_values（对象类主键属性名到值的映射，复合主键全部提供、按 AND 组合）定位实例，property_values 给出属性名到新值的映射；只更新给出的属性，主键属性不可更新。实例不存在时返回 404 且不会创建；主键匹配多个实例返回 409；可选 expected_current_values（必须是 property_values 的子集）与当前值不一致时返回 409 且不写入，这是尽力而为的并发保护，不是原子比较交换。调用者需要对象类的 modify 权限，底层数据集还需要 data_write 权限。典型用法：先 run_rule 得到结论，再把结论写入实例属性。",
+    "description": "把一个或多个属性值写回对象类的单个实例。用 primary_key_values（对象类主键属性名到值的映射，复合主键全部提供、按 AND 组合）定位实例，property_values 给出属性名到新值的映射；只更新给出的属性，主键属性不可更新。实例不存在时返回 404 且不会创建；主键匹配多个实例返回 409；可选 expected_current_values（必须是 property_values 的子集）与当前值不一致时返回 409 且不写入，这是尽力而为的并发保护，不是原子比较交换。调用者需要对象类的 modify 权限，底层数据集还需要 data_write 权限。典型用法：先 run_rule 得到结论，再把结论写入实例属性。 updated_properties 仅表示本次写入。以 rule_feedback.final_properties 为准，若 differing_fields 非空，结合 runs 中的规则名称、状态和 updated_fields 说明哪些值被改写。pending、unknown 或缺少最终值时说明尚未确认，稍后查询，禁止自动重写或推断字段只读。",
     "gateway": {
       "summary": "把工具结果写回对象实例的属性：按主键定位一个实例，只更新给出的属性。",
       "use_when": "已经得到要写入的值（例如规则测试结论、查询结果），需要把它保存到某个实例的属性上。",
       "not_for": "读取实例或规则结论用 query_object_instance 与 run_rule；只读操作不要用本工具。",
-      "next_step": "传 ot_id、primary_key_values 和 property_values；若担心并发覆盖，再传 expected_current_values。",
+      "next_step": "传 ot_id、primary_key_values 和 property_values；若担心并发覆盖，再传 expected_current_values。 检查 rule_feedback 的规则执行结果和最终值。未确认时只查询，不要反复写入。",
       "keywords": [
         "更新实例属性",
         "写回属性",

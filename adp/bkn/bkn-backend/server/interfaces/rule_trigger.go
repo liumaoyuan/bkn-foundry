@@ -45,7 +45,9 @@ const (
 type RuleTriggerEvent struct {
 	// CleanupOnly keeps mount cleanup retryable without cascading automatic rule deletions.
 	CleanupOnly bool `json:"-"`
-	// Before holds the deleted object's logical properties. Never re-read an identity after deletion.
+	// Updates carry just the condition inputs needed for transition checks.
+	Changes map[string]any `json:"changes,omitempty"`
+	// Before holds those inputs before an update, or the full deleted instance.
 	Before map[string]any `json:"before,omitempty"`
 
 	ID               string         `json:"id"`
@@ -93,6 +95,7 @@ type RuleRunLog struct {
 
 // RuleRunLogQueryParams contains rule run log query parameters.
 type RuleRunLogQueryParams struct {
+	TriggerID string
 	PaginationQueryParameters
 	KNID         string
 	Branch       string
@@ -114,12 +117,14 @@ var RuleRunLogSort = map[string]string{
 type RuleTriggerAccess interface {
 	// Enqueue appends one trigger event to the outbox.
 	Enqueue(ctx context.Context, event *RuleTriggerEvent) error
+	// TriggerStatus reads one server-generated event ID after a committed write.
+	TriggerStatus(ctx context.Context, id string) (string, error)
 	// Claim leases up to limit due events to owner and marks them processing.
 	Claim(ctx context.Context, owner string, now int64, leaseUntil int64, limit int) ([]*RuleTriggerEvent, error)
 	// Complete marks one event succeeded.
-	Complete(ctx context.Context, id string) error
+	Complete(ctx context.Context, event *RuleTriggerEvent) error
 	// Fail releases one event with the given status and schedules its next retry.
-	Fail(ctx context.Context, id string, status string, nextRetryAt int64, message string) error
+	Fail(ctx context.Context, event *RuleTriggerEvent, status string, nextRetryAt int64, message string) error
 
 	// CreateRunLog inserts one run log and reports false when the trigger already logged this rule,
 	// so a retried trigger never executes the same rule twice.

@@ -353,6 +353,11 @@ func (ra *ruleAccess) DeleteRulesByIDs(ctx context.Context, tx *sql.Tx, knID str
 }
 
 func processRuleDefinitionQueryCondition(query interfaces.RuleDefinitionsQueryParams, builder sq.SelectBuilder) sq.SelectBuilder {
+	if query.TransitionOnly {
+		// The optional flag is omitted on ordinary branches. Decode and verify
+		// the candidates in the caller, including their exact subject and flag.
+		builder = builder.Where(sq.Expr("instr(f_branches, ?) > 0", `"only_on_enter"`))
+	}
 	if query.NamePattern != "" {
 		builder = builder.Where(sq.Expr("(instr(f_name, ?) > 0 OR instr(f_id, ?) > 0)", query.NamePattern, query.NamePattern))
 	}

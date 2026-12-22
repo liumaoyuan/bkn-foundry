@@ -206,6 +206,7 @@ func (ts *ruleTriggerService) createRunningRunLog(ctx context.Context,
 func (ts *ruleTriggerService) executeAndUpdateRunLog(ctx context.Context,
 	event *interfaces.RuleTriggerEvent, branchIndex int, runLog *interfaces.RuleRunLog) {
 	request := interfaces.RuleExecuteRequest{
+		Trigger:            event,
 		Branch:             event.Branch,
 		ObjectTypeID:       event.ObjectTypeID,
 		InstanceIdentities: []map[string]any{event.InstanceIdentity},

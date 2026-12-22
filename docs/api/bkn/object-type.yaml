@@ -1626,6 +1626,7 @@ paths:
         - $ref: '#/components/parameters/InstanceKnId'
         - $ref: '#/components/parameters/InstanceOtId'
         - $ref: '#/components/parameters/InstanceBranch'
+        - $ref: '#/components/parameters/InstanceWaitForRules'
       requestBody:
         required: true
         content:
@@ -1730,6 +1731,7 @@ paths:
         - $ref: '#/components/parameters/InstanceBranch'
         - $ref: '#/components/parameters/InstanceXAccountId'
         - $ref: '#/components/parameters/InstanceXAccountType'
+        - $ref: '#/components/parameters/InstanceWaitForRules'
       requestBody:
         required: true
         content:
@@ -2323,6 +2325,17 @@ components:
         type: string
       in: path
       required: true
+    InstanceWaitForRules:
+      name: wait_for_rules
+      in: query
+      required: false
+      schema:
+        type: boolean
+        default: false
+      description: >-
+        Request bounded post-write feedback. Wait up to two seconds for this one
+        trigger and up to three seconds total including log lookup and readback.
+        The MCP update_instance_property tool enables this option.
     InstanceBranch:
       name: branch
       description: Knowledge-network branch. Body takes precedence over query, then main.
@@ -2422,8 +2435,56 @@ components:
           additionalProperties: true
         event_warning:
           type: string
-          description: instance_event_not_queued means the write committed but event delivery failed. Reconcile
-            without replaying the mutation.
+          description: >-
+            The write committed. instance_event_not_queued indicates delivery failure.
+            transition_inputs_unavailable means opt-in transition checks could not be prepared.
+            Reconcile without repeating the mutation.
+        rule_feedback:
+          type: object
+          description: >-
+            Returned when wait_for_rules is true. updated_properties is the initial patch.
+            Missing final_properties means the final state has not been verified.
+          required: [status]
+          properties:
+            trigger_id:
+              type: string
+            status:
+              type: string
+              enum: [completed, pending, failed, unknown, no_change, not_queued]
+              description: Outbox processing status. Each rule reports its own outcome.
+            runs_unavailable:
+              type: boolean
+              description: Run summaries could not be read or the caller lacks network detail permission.
+            runs:
+              type: array
+              items:
+                type: object
+                properties:
+                  rule_id:
+                    type: string
+                  rule_name:
+                    type: string
+                  status:
+                    type: string
+                  matched:
+                    type: boolean
+                  skip_reason:
+                    type: string
+                    description: no_condition_transition means the update did not enter the matching condition.
+                  updated_fields:
+                    type: array
+                    items:
+                      type: string
+                    description: Requested fields written by this rule on the same subject.
+            final_properties:
+              type: object
+              additionalProperties: true
+              description: Requested properties read back after event processing.
+            differing_fields:
+              type: array
+              items:
+                type: string
+              description: Readback differs from the initial patch. A concurrent write may also cause this.
     InstanceDeleteRequest:
       type: object
       required:

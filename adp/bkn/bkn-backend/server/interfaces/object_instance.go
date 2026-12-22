@@ -12,6 +12,8 @@ package interfaces
 // document ID belongs to the dataset behind the object type and is not part of the object model,
 // while primary keys are what callers of the object API already know.
 type ObjectInstancePropertyUpdateRequest struct {
+	// WaitForRules requests bounded post-write feedback. Normal writes stay asynchronous.
+	WaitForRules bool `json:"-"`
 	// Branch selects the knowledge-network branch the object type is read from.
 	Branch string `json:"branch"`
 	// PrimaryKeyValues maps every primary-key property name to the value that identifies the
@@ -28,6 +30,7 @@ type ObjectInstancePropertyUpdateRequest struct {
 
 // ObjectInstancePropertyUpdateResult reports what the update changed.
 type ObjectInstancePropertyUpdateResult struct {
+	RuleFeedback *InstanceRuleFeedback `json:"rule_feedback,omitempty"`
 	EventWarning string `json:"event_warning,omitempty"`
 	// InstanceID is the dataset document ID of the updated instance.
 	InstanceID string `json:"instance_id"`
@@ -124,4 +127,23 @@ type InstanceBatchResult struct {
 	Succeeded int                    `json:"succeeded"`
 	Failed    int                    `json:"failed"`
 	Results   []InstanceBatchOutcome `json:"results"`
+}
+
+// InstanceRuleFeedback is scoped to a single write, not the latest run on the same object.
+type InstanceRuleFeedback struct {
+	TriggerID       string                `json:"trigger_id,omitempty"`
+	Status          string                `json:"status"`
+	Runs            []InstanceRuleOutcome `json:"runs,omitempty"`
+	RunsUnavailable bool                  `json:"runs_unavailable,omitempty"`
+	FinalProperties map[string]any        `json:"final_properties,omitempty"`
+	DifferingFields []string              `json:"differing_fields,omitempty"`
+}
+
+type InstanceRuleOutcome struct {
+	RuleID        string   `json:"rule_id"`
+	RuleName      string   `json:"rule_name"`
+	Status        string   `json:"status"`
+	Matched       bool     `json:"matched"`
+	SkipReason    string   `json:"skip_reason,omitempty"`
+	UpdatedFields []string `json:"updated_fields,omitempty"`
 }

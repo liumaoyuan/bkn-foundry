@@ -55,6 +55,10 @@ func handleUpdateInstanceProperty(bkn interfaces.BknBackendAccess) func(ctx cont
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
+		// Older backends return only the committed patch. Never imply finality.
+		if resp != nil && resp.RuleFeedback == nil {
+			resp.RuleFeedback = &interfaces.InstanceRuleFeedback{Status: "unknown"}
+		}
 		result, err := BuildMCPToolResult(resp, format)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
