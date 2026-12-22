@@ -57,6 +57,7 @@ describe("copilot routes", () => {
     expect(body.ir.networkName).toBe("设备运维网络");
     expect(body.ir.objectTypes.length).toBeGreaterThanOrEqual(4);
     expect(body.ir.objectTypes[0].properties[0].name).toBe("id");
+    expect(body.ir.actionTypes).toEqual([]);
     expect(body.summary.objectTypes).toBe(body.ir.objectTypes.length);
   });
 
@@ -196,11 +197,49 @@ describe("copilot routes", () => {
       expect(result.mode).toBe("heuristic");
       expect(result.llmError).toBeTruthy();
       expect(result.ir.objectTypes.length).toBeGreaterThan(0);
+      expect(result.ir.actionTypes).toEqual([]);
     } finally {
       delete process.env.COPILOT_LLM_BASE_URL;
       delete process.env.COPILOT_LLM_MODEL;
       delete process.env.COPILOT_LLM_API_KEY;
     }
+  });
+
+  it("compile/kn-payload never imports generated action types", async () => {
+    const app = buildApp();
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/copilot/compile/kn-payload",
+      payload: {
+        ir: {
+          networkId: "kn_no_actions",
+          networkName: "不自动创建行动",
+          objectTypes: [
+            {
+              id: "exception",
+              name: "履约异常",
+              properties: [{ name: "id", displayName: "编号", type: "string" }],
+            },
+          ],
+          relations: [],
+          actionTypes: [
+            {
+              id: "handle_exception",
+              name: "处理履约异常",
+              actionType: "modify",
+              boundObject: "exception",
+            },
+          ],
+        },
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      payload: { action_types?: unknown[]; object_types: unknown[] };
+    };
+    expect(body.payload.object_types).toHaveLength(1);
+    expect(body.payload.action_types).toEqual([]);
   });
 
   it("ir/synonyms tolerates an empty draft instead of failing", async () => {

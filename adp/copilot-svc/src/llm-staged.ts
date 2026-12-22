@@ -110,18 +110,6 @@ function pickArray(value: Record<string, unknown>, keys: string[]): Record<strin
   return [];
 }
 
-const ACTION_TYPE_ALIAS: Record<string, string> = {
-  add: "add",
-  create: "add",
-  insert: "add",
-  new: "add",
-  modify: "modify",
-  update: "modify",
-  edit: "modify",
-  change: "modify",
-  delete: "delete",
-  remove: "delete",
-};
 const OBJECT_PROMPT = `你是本体建模专家。请从给定材料中抽取「对象类型与属性」，严格输出 JSON：
 {"networkName":"知识网络名称(≤20字)","description":"一句话说明","objectTypes":[{"id":"小写英文标识","name":"中文名","description":"说明","primaryKey":"主键属性名","properties":[{"name":"属性标识(小写英文)","displayName":"中文名","type":"string|number|boolean|datetime","description":"说明"}]}]}
 要求：
@@ -139,12 +127,11 @@ const RELATION_PROMPT = `你是本体建模专家。给定对象清单与材料�
 3. 名称用动词短语，如「归属于」「指派给」「发生于」「包含」。
 4. 只输出 JSON。`;
 
-const ACTION_PROMPT = `你是本体建模专家。给定对象与关系清单，抽取「行动类型与风险类型」，严格输出 JSON：
-{"actionTypes":[{"id":"小写英文标识","name":"中文动宾短语","description":"动作说明","actionType":"add|modify|delete","boundObject":"绑定对象id","riskLevel":"low|medium|high","trigger":"触发条件"}],
-"riskTypes":[{"id":"小写英文标识","name":"风险名称","description":"风险说明","policies":["管控策略1","管控策略2"]}]}
+const RISK_PROMPT = `你是本体建模专家。给定对象与关系清单，抽取「风险类型」，严格输出 JSON：
+{"riskTypes":[{"id":"小写英文标识","name":"风险名称","description":"风险说明","policies":["管控策略1","管控策略2"]}]}
 要求：
-1. boundObject 必须严格等于给定对象清单里 id 字段的值（不要写中文名）；每个对象最多 2 个行动，总数 3-8 个。
-2. 风险 1-4 个，必须给出可执行策略。
+1. 风险 1-4 个，必须给出可执行策略。
+2. 不要生成行动类型（actionTypes）；行动由平台规则与动作模块单独维护。
 3. 只输出 JSON。`;
 
 export type StagedPromptOptions = {
@@ -167,11 +154,12 @@ export function buildStagedPrompts(options: StagedPromptOptions = {}) {
 
 数据表补充要求：优先根据同名字段和真实关联字段建立关系；端点必须来自对象清单；不要为了凑数量编造关系。`
     : RELATION_PROMPT;
-  return { objects, relations, actions: ACTION_PROMPT };
+  // 保留 actions 键名兼容现有分步进度事件；这一阶段现在只抽取风险。
+  return { objects, relations, actions: RISK_PROMPT };
 }
 
 /**
- * 分步抽取：对象属性 → 关系 → 行动风险。
+ * 分步抽取：对象属性 → 关系 → 风险。
  *
  * 相比一次性长提示，分步能降低小模型（如 27B）漏抽取与格式错误的概率；
  * 每一阶段失败会带着错误信息重试一次，最终合并为一份 IR 原始结构。
@@ -358,19 +346,18 @@ export async function extractIrStagedWithPlatform(
     ...relations.map((relation) => `- ${relation.name}：${relation.source} → ${relation.target}`),
   ].join("\n");
 
-  onProgress?.({ stage: "actions", status: "running", detail: "结合对象与关系推导行动、风险" });
+  onProgress?.({ stage: "actions", status: "running", detail: "结合对象与关系推导风险类型" });
   const actionStage = await runStage<{
-    actionTypes?: Record<string, unknown>[];
     riskTypes?: Record<string, unknown>[];
   }>(token, model, modelId, "actions", prompts.actions, actionInput, stages, onProgress);
   if (!actionStage.ok) {
-    warnings.push(`行动/风险阶段失败：${actionStage.error}，已保留对象与关系`);
+    warnings.push(`风险阶段失败：${actionStage.error}，已保留对象与关系`);
   }
   onProgress?.({
     stage: "actions",
     status: "done",
     ms: stages.filter((item) => item.stage === "actions").reduce((sum, item) => sum + item.ms, 0),
-    detail: actionStage.ok ? "行动与风险已生成" : `失败：${actionStage.error}`,
+    detail: actionStage.ok ? "风险类型已生成" : `失败：${actionStage.error}`,
   });
 
   const raw: Record<string, unknown> = {
@@ -396,27 +383,7 @@ export async function extractIrStagedWithPlatform(
       description: relation.description ?? "",
       mapping: relation.mapping,
     })),
-    actionTypes: (actionStage.ok
-      ? pickArray(actionStage.value as Record<string, unknown>, ["actionTypes", "actions"])
-      : []
-    )
-      .map((action) => {
-        const rawType = String((action as Record<string, unknown>)["actionType"] ?? "")
-          .trim()
-          .toLowerCase();
-        return {
-          ...action,
-          actionType: ACTION_TYPE_ALIAS[rawType] ?? "add",
-          boundObject: resolveEndpoint(
-            String(
-              (action as Record<string, unknown>)["boundObject"] ??
-                (action as Record<string, unknown>)["object"] ??
-                "",
-            ),
-          ),
-        };
-      })
-      .filter((action) => Boolean((action as Record<string, unknown>)["boundObject"])),
+    actionTypes: [],
     riskTypes: actionStage.ok
       ? pickArray(actionStage.value as Record<string, unknown>, ["riskTypes", "risks"])
       : [],

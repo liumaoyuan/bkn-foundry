@@ -82,9 +82,6 @@ const EXTRACT_SYSTEM_PROMPT = `你是本体建模助手。根据用户提供的�
   "relations": [
     { "id": "英文小写下划线", "name": "中文关系名", "source": "对象id", "target": "对象id", "description": "说明" }
   ],
-  "actionTypes": [
-    { "id": "act_x", "name": "中文名", "description": "说明", "actionType": "add|modify|delete", "boundObject": "对象id", "riskLevel": "low|medium|high", "requiresApproval": true, "trigger": { "field": "对象字段", "operation": "==", "value": "值" } }
-  ],
   "riskTypes": [
     { "id": "risk_x", "name": "中文名", "description": "说明", "policies": ["管控策略1", "管控策略2"] }
   ],
@@ -99,8 +96,8 @@ const EXTRACT_SYSTEM_PROMPT = `你是本体建模助手。根据用户提供的�
 2.2 名词后缀：以「记录 / 信息 / 明细 / 历史 / 日志 / 档案」结尾的名词默认作为父对象的一组属性或一段描述，不要单独建对象（例如「客户的历史联系信息」应作为客户属性；只有当文档明确给出它自己的编号、状态流转和生命周期时，才升级为对象）。
 3. 关系只连接已定义对象，且必须给出 source 与 target（对象 id）。
 4. 关系命名规范：必须是**动词短语**（2-6 个汉字，如「包含部件」「发生故障」「指派人员」「部署于」），方向为主语→动词→宾语（source 是动作发出方，target 是动作承受方）；同一对对象不要输出多条同义关系；不要用「关联」「对应」这类无信息量的词除非确实描述不清。
-5. 行动类型（actionTypes）2-5 个：必须是业务上真的会执行的动作（如「创建工单」「派工」「标记故障已处理」），boundObject 填已定义对象 id；actionType 只能 add/modify/delete；高风险或需审批的动作设 riskLevel=high 且 requiresApproval=true；能从文档里找到触发条件的，填 trigger.field/operation/value。
-6. 风险类型（riskTypes）1-3 个：描述这类业务最容易出的风险（如「工单超期未关闭」），policies 写 2-4 条可执行的管控策略（审批、阈值、升级、审计），不要写空泛口号。`;
+5. 风险类型（riskTypes）1-3 个：描述这类业务最容易出的风险（如「工单超期未关闭」），policies 写 2-4 条可执行的管控策略（审批、阈值、升级、审计），不要写空泛口号。
+6. 不要生成行动类型（actionTypes）；行动由平台规则与动作模块单独维护。`;
 
 const TABULAR_EXTRACT_RULES = `
 
@@ -444,9 +441,6 @@ const SCHEMA_SYSTEM_PROMPT = `你是本体建模助手。用户只提供数据�
   "relations": [
     { "id": "英文小写下划线", "name": "中文动词短语（2-6 字）", "source": "对象id", "target": "对象id", "confidence": "high|medium|low", "mapping": [{ "sourceProperty": "源对象属性name", "targetProperty": "目标对象属性name" }] }
   ],
-  "actionTypes": [
-    { "id": "英文小写下划线", "name": "中文动词短语（2-6 字，如「处理工单」）", "description": "一句话说明", "actionType": "add|modify|delete", "boundObject": "对象id", "riskLevel": "low|medium|high", "requiresApproval": false }
-  ],
   "riskTypes": [
     { "id": "英文小写下划线", "name": "中文风险名（如「工单超时未关闭」）", "description": "一句话说明", "policies": ["可执行的管控策略，2-4 条"] }
   ],
@@ -461,8 +455,8 @@ const SCHEMA_SYSTEM_PROMPT = `你是本体建模助手。用户只提供数据�
 5. 置信度：有注释、命名清晰用 high；仅靠命名推断用 medium；表名语义不明或结构异常用 low。
 6. questions 最多 5 条，必须使用业务人员能理解的中文，不出现数据库表名、字段英文名，也不使用“主键、外键、码表、关联表、枚举、降级”等技术术语。只问真正影响建模、且用户能直接判断的问题，例如「“快递员”应该单独作为一个业务对象，还是只作为运单上的一个信息？」「每条记录应该用哪个业务编号来区分？」
 7. sourceTable / mappedField 必须是输入里真实存在的表名/列名，不要编造。
-8. 行动类型（1-4 个）：从状态类列（status/state/状态）、时间戳（*_at/*_time）和常见业务动作推断，如「创建工单」「处理告警」「关闭工单」；actionType 只能是 add/modify/delete，boundObject 必须是已生成的对象 id。
-9. 风险类型（1-3 个）：从等级类列（level/severity/priority/级别/严重程度）、超时/逾期语义推断，如「高等级告警未及时处理」「工单超期未关闭」；policies 写 2-4 条可执行策略，不写空泛口号。若结构里完全没有状态/等级/时间语义，可以不输出这两个数组。`;
+8. 风险类型（1-3 个）：从等级类列（level/severity/priority/级别/严重程度）、超时/逾期语义推断，如「高等级告警未及时处理」「工单超期未关闭」；policies 写 2-4 条可执行策略，不写空泛口号。若结构里完全没有状态/等级/时间语义，可以不输出该数组。
+9. 不要生成行动类型（actionTypes）；行动由平台规则与动作模块单独维护。`;
 
 /** 只有数据库结构时（无业务描述）抽取 IR。 */
 export async function extractIrFromSchema(
@@ -730,14 +724,15 @@ export async function testPlatformConnection(
 
 const EXTRACT_CHUNK_SYSTEM_PROMPT = `你是本体建模助手。用户会分块提供一份业务文档（每块是一个片段），请只根据这一块的内容抽取本体片段。
 
-只输出 JSON（不要解释文字），结构与单轮抽取一致：networkId（可省略）、networkName（可省略）、objectTypes[{id,name,description,properties[{name,displayName,type,description}]}]、relations[{id,name,source,target,description}]、actionTypes[]、riskTypes[]、conceptGroups[]。
+只输出 JSON（不要解释文字），结构与单轮抽取一致：networkId（可省略）、networkName（可省略）、objectTypes[{id,name,description,properties[{name,displayName,type,description}]}]、relations[{id,name,source,target,description}]、riskTypes[]、conceptGroups[]。
 
 硬性要求：
 1. source 与 target 必须是**本块中给出或你本块内定义的**对象 id，禁止引用未出现的对象。
 2. 如果用户消息里附带了「候选对象」清单，请优先按清单里的 id/名称对齐命名；清单里没有的新对象可以新增，但要在 description 里说明依据本块的哪句话。
 3. 对象 id 用英文小写下划线，关系用「动词短语」，属性名用英文小写下划线。
 4. 同一对象在块内只输出一次；不确定的信息宁可不输出，也不要编造。
-5. 本块内容不足以判断时，输出 {"objectTypes":[],"relations":[]} 也可以接受。`;
+5. 本块内容不足以判断时，输出 {"objectTypes":[],"relations":[]} 也可以接受。
+6. 不要生成行动类型（actionTypes）；行动由平台规则与动作模块单独维护。`;
 
 type ChunkCandidateInput = { id: string; label: string; aliases?: string[] };
 

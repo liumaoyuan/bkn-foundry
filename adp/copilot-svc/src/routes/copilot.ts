@@ -25,6 +25,7 @@ import { dedupeRelations, dedupeWarning } from "../relations.js";
 import { checkAndRepairIr, summarizeIssues } from "../ir-check.js";
 import { findSynonymGroups, mergeSynonymGroups, type SynonymMerge } from "../synonyms.js";
 import { mergeIrMaterial } from "../merge-material.js";
+import { stripGeneratedActionTypes } from "../generation-policy.js";
 import { auditIr } from "../audit.js";
 import { extractIrStagedWithPlatform } from "../llm-staged.js";
 import {
@@ -262,15 +263,13 @@ async function analyzeSchemaSource(
   }
 
   const deduped = dedupeRelations(normalized.ir.relations);
-  // 数据库结构模式：没有业务描述时，从 status/level 这类结构语义补出行动与风险。
+  // 数据库结构模式：没有业务描述时，从 status/level 这类结构语义补出风险。
   const derived = deriveActionsAndRisks(schema, normalized.ir.objectTypes);
   const dedupedIr = {
     ...normalized.ir,
     relations: deduped.relations,
-    actionTypes:
-      normalized.ir.actionTypes && normalized.ir.actionTypes.length > 0
-        ? normalized.ir.actionTypes
-        : derived.actionTypes,
+    // 行动类由规则/动作模块维护，智能构建不再自动创建。
+    actionTypes: [],
     riskTypes:
       normalized.ir.riskTypes && normalized.ir.riskTypes.length > 0
         ? normalized.ir.riskTypes
@@ -1975,7 +1974,7 @@ export async function copilotRoutes(app: FastifyInstance) {
                   ? "抽取对象类与属性"
                   : event.stage === "relations"
                     ? "抽取关系类型"
-                    : "抽取行动与风险",
+                    : "抽取风险类型",
               labelKey:
                 event.stage === "objects"
                   ? "copilotStepObjects"
@@ -2200,7 +2199,10 @@ export async function copilotRoutes(app: FastifyInstance) {
         };
       }
       const deduped = dedupeRelations(synonymMerge.ir.relations);
-      const constrainedIr = { ...synonymMerge.ir, relations: deduped.relations };
+      const constrainedIr = stripGeneratedActionTypes({
+        ...synonymMerge.ir,
+        relations: deduped.relations,
+      });
       const audit = auditIr(constrainedIr);
       send({
         type: "step",
@@ -2589,7 +2591,10 @@ export async function copilotRoutes(app: FastifyInstance) {
       };
     }
     const deduped = dedupeRelations(synonymMerge.ir.relations);
-    const constrainedIr = { ...synonymMerge.ir, relations: deduped.relations };
+    const constrainedIr = stripGeneratedActionTypes({
+      ...synonymMerge.ir,
+      relations: deduped.relations,
+    });
     const audit = auditIr(constrainedIr);
 
     if (pastedText.trim()) {
@@ -2698,7 +2703,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       reply.code(422);
       return { ok: false, errors: incoming.errors };
     }
-    const merged = mergeIrMaterial(base.ir, incoming.ir);
+    const merged = mergeIrMaterial(base.ir, stripGeneratedActionTypes(incoming.ir));
     const result = normalizeIr(merged.ir);
     if (!result.ok) {
       reply.code(422);
@@ -3072,7 +3077,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       reply.code(422);
       return { ok: false, errors: normalized.errors };
     }
-    const files = compileIrToBkn(normalized.ir);
+    const files = compileIrToBkn(stripGeneratedActionTypes(normalized.ir));
     return {
       ok: true,
       networkId: normalized.ir.networkId,
@@ -3095,7 +3100,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       ok: true,
       networkId: normalized.ir.networkId,
       warnings: normalized.warnings,
-      payload: compileIrToKnPayload(normalized.ir, {
+      payload: compileIrToKnPayload(stripGeneratedActionTypes(normalized.ir), {
         resourceBindings: body.resourceBindings,
         includeExtraTypes: process.env.COPILOT_KN_INCLUDE_EXTRA_TYPES !== "0",
       }),
@@ -3201,7 +3206,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       return { ok: false, errors: normalized.errors };
     }
 
-    const files = compileIrToBkn(normalized.ir);
+    const files = compileIrToBkn(stripGeneratedActionTypes(normalized.ir));
     const folderName = normalized.ir.networkId;
     const zipped = zipSync(
       Object.fromEntries(

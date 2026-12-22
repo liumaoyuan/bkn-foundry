@@ -14,4 +14,12 @@ describe("buildStagedPrompts", () => {
     expect(prompts.relations).not.toMatch(/驻泊于|舰艇/);
     expect(prompts.relations).toContain("不要为了凑数量编造关系");
   });
+
+  it("extracts risks without generating action types", () => {
+    const prompts = buildStagedPrompts();
+
+    expect(prompts.actions).toContain('"riskTypes":[');
+    expect(prompts.actions).not.toContain('"actionTypes":[');
+    expect(prompts.actions).toContain("不要生成行动类型");
+  });
 });
