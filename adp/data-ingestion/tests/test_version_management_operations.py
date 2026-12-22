@@ -1545,6 +1545,94 @@ class VersionManagementOperationsTest(unittest.TestCase):
         db2.close()
         db3.close()
 
+    def test_same_batch_media_runs_share_display_current_version(self) -> None:
+        db, dataset = self._dataset("Same batch media display")
+        first_table, first_run = self._ingest(
+            db,
+            dataset,
+            filename="photo-a.png",
+            content=_image_bytes((210, 30, 30)),
+            template_code="media_standard",
+        )
+        batch_id = str(first_run.batch_id)
+        second_table, second_run = self._ingest(
+            db,
+            dataset,
+            filename="photo-b.png",
+            content=_image_bytes((30, 210, 30)),
+            template_code="media_standard",
+            batch_id=batch_id,
+        )
+        self.assertEqual(first_table.id, second_table.id)
+        self.assertEqual(first_run.version_number, 1)
+        self.assertEqual(second_run.version_number, 1)
+        self.assertFalse(first_run.is_current)
+        self.assertTrue(second_run.is_current)
+
+        with (
+            patch("app.auth.AUTH_ENABLED", False),
+            TestClient(app) as client,
+        ):
+            page = client.get(
+                "/api/runs/page",
+                params={"dataset_id": dataset.id, "page_size": 100},
+                headers={"x-data-ingestion-space": "default"},
+            )
+            self.assertEqual(page.status_code, 200, page.text)
+            page_items = {
+                item["id"]: item
+                for item in page.json()["items"]
+            }
+            self.assertTrue(page_items[first_run.id]["is_current"])
+            self.assertTrue(page_items[second_run.id]["is_current"])
+            detail = client.get(
+                f"/api/runs/{first_run.id}",
+                headers={"x-data-ingestion-space": "default"},
+            )
+            self.assertEqual(detail.status_code, 200, detail.text)
+            self.assertTrue(detail.json()["is_current"])
+            listed = client.get(
+                "/api/runs",
+                params={"dataset_id": dataset.id, "limit": 100},
+                headers={"x-data-ingestion-space": "default"},
+            )
+            self.assertEqual(listed.status_code, 200, listed.text)
+            listed_flags = {
+                item["id"]: item["is_current"]
+                for item in listed.json()
+            }
+            self.assertTrue(listed_flags[first_run.id])
+            self.assertTrue(listed_flags[second_run.id])
+
+        _, third_run = self._ingest(
+            db,
+            dataset,
+            filename="photo-c.png",
+            content=_image_bytes((30, 30, 210)),
+            template_code="media_standard",
+        )
+        self.assertEqual(third_run.version_number, 2)
+        self.assertTrue(third_run.is_current)
+        with (
+            patch("app.auth.AUTH_ENABLED", False),
+            TestClient(app) as client,
+        ):
+            page = client.get(
+                "/api/runs/page",
+                params={"dataset_id": dataset.id, "page_size": 100},
+                headers={"x-data-ingestion-space": "default"},
+            )
+            page_items = {
+                item["id"]: item
+                for item in page.json()["items"]
+            }
+            self.assertFalse(page_items[first_run.id]["is_current"])
+            self.assertFalse(page_items[second_run.id]["is_current"])
+            self.assertTrue(page_items[third_run.id]["is_current"])
+        db.expire_all()
+        self.assertFalse(db.get(IngestionRun, first_run.id).is_current)
+        db.close()
+
     def test_table_contract_quality_only_checks_pipeline_business_fields(
         self,
     ) -> None:

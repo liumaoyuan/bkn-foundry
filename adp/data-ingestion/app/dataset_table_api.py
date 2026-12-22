@@ -41,7 +41,11 @@ from .dataset_table_service import (
 )
 from .downstream_contract import build_quality_report, infer_dataset_schema
 from .file_inspector import inspect_file
-from .ingestion_service import content_fingerprint, create_ingestion_run
+from .ingestion_service import (
+    content_fingerprint,
+    create_ingestion_run,
+    version_group_key,
+)
 from .instance_mount_service import mark_table_mounts_stale
 from .models import (
     AutoScanJob,
@@ -337,23 +341,6 @@ def _serialize_record(
     }
 
 
-def _version_group_key(run: IngestionRun) -> tuple[str, ...]:
-    if (
-        run.table_id
-        and run.batch_id
-        and run.status == "success"
-        and int(run.version_number or 0) > 0
-    ):
-        return (
-            "batch",
-            run.dataset_id,
-            run.table_id,
-            run.batch_id,
-            str(int(run.version_number or 0)),
-        )
-    return ("run", run.id)
-
-
 def _version_representative_key(run: IngestionRun) -> tuple[str, ...]:
     def timestamp(value: Any) -> str:
         return value.isoformat() if value is not None else ""
@@ -373,7 +360,7 @@ def _group_version_runs(
     groups: list[dict[str, Any]] = []
     indexes: dict[tuple[str, ...], int] = {}
     for run in runs:
-        key = _version_group_key(run)
+        key = version_group_key(run)
         index = indexes.get(key)
         if index is None:
             indexes[key] = len(groups)

@@ -189,6 +189,7 @@ from .ingestion_service import (
     find_duplicate_ingestion_run,
     ingestion_dedupe_fingerprint,
     refresh_ingestion_batch_status,
+    resolve_version_group_current_flags,
     validate_dataset_file_type,
 )
 from .data_source_service import (
@@ -892,8 +893,26 @@ app.include_router(report_graph_router)
 app.include_router(report_graph_export_router)
 
 
-def serialize_run(run: IngestionRun) -> dict[str, Any]:
-    return RunOut.model_validate(run).model_dump(mode="json")
+def serialize_run(
+    run: IngestionRun,
+    *,
+    is_current: bool | None = None,
+) -> dict[str, Any]:
+    payload = RunOut.model_validate(run).model_dump(mode="json")
+    if is_current is not None:
+        payload["is_current"] = is_current
+    return payload
+
+
+def serialize_run_list_item(
+    run: IngestionRun,
+    *,
+    is_current: bool | None = None,
+) -> dict[str, Any]:
+    payload = RunListItem.model_validate(run).model_dump(mode="json")
+    if is_current is not None:
+        payload["is_current"] = is_current
+    return payload
 
 
 def template_types_text(types: list[str]) -> str:
@@ -2606,14 +2625,22 @@ def runs(
     dataset_id: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     db: Session = Depends(get_db),
-) -> list[IngestionRun]:
+) -> list[dict[str, Any]]:
     statement = select(IngestionRun)
     if status:
         statement = statement.where(IngestionRun.status == status)
     if dataset_id:
         statement = statement.where(IngestionRun.dataset_id == dataset_id)
     statement = statement.order_by(IngestionRun.created_at.desc()).limit(limit)
-    return list(db.scalars(statement).all())
+    items = list(db.scalars(statement).all())
+    current_flags = resolve_version_group_current_flags(db, items)
+    return [
+        serialize_run_list_item(
+            item,
+            is_current=current_flags.get(item.id, bool(item.is_current)),
+        )
+        for item in items
+    ]
 
 
 @app.get("/api/runs/page")
@@ -2637,9 +2664,17 @@ def runs_page(
         .offset((page - 1) * page_size)
         .limit(page_size)
     ).all()
+    current_flags = resolve_version_group_current_flags(db, list(items))
     return {
         "items": [
-            RunListItem.model_validate(item).model_dump(mode="json") for item in items
+            serialize_run_list_item(
+                item,
+                is_current=current_flags.get(
+                    item.id,
+                    bool(item.is_current),
+                ),
+            )
+            for item in items
         ],
         "page": page,
         "page_size": page_size,
@@ -2656,7 +2691,11 @@ def run_detail(run_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
     )
     if run is None:
         raise HTTPException(status_code=404, detail="入库任务不存在")
-    return serialize_run(run)
+    current_flags = resolve_version_group_current_flags(db, [run])
+    return serialize_run(
+        run,
+        is_current=current_flags.get(run.id, bool(run.is_current)),
+    )
 
 
 @app.delete("/api/runs/{run_id}", status_code=204)

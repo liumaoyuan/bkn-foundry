@@ -49,6 +49,72 @@ def content_fingerprint(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
+def version_group_key(run: IngestionRun) -> tuple[str, ...]:
+    if (
+        run.table_id
+        and run.batch_id
+        and run.status == "success"
+        and int(run.version_number or 0) > 0
+    ):
+        return (
+            "batch",
+            run.dataset_id,
+            run.table_id,
+            run.batch_id,
+            str(int(run.version_number or 0)),
+        )
+    return ("run", run.id)
+
+
+def resolve_version_group_current_flags(
+    db: Session,
+    runs: list[IngestionRun],
+) -> dict[str, bool]:
+    """Return display-time current flags grouped by table operation version."""
+
+    group_keys = {
+        version_group_key(run): run
+        for run in runs
+        if version_group_key(run)[0] == "batch"
+    }
+    current_keys = {
+        version_group_key(run)
+        for run in runs
+        if version_group_key(run)[0] == "batch" and run.is_current
+    }
+    missing_conditions = [
+        and_(
+            IngestionRun.dataset_id == key[1],
+            IngestionRun.table_id == key[2],
+            IngestionRun.batch_id == key[3],
+            IngestionRun.version_number == int(key[4]),
+            IngestionRun.is_current.is_(True),
+        )
+        for key in group_keys
+        if key not in current_keys
+    ]
+    if missing_conditions:
+        current_runs = list(
+            db.scalars(
+                select(IngestionRun).where(or_(*missing_conditions))
+            ).all()
+        )
+        current_keys.update(
+            version_group_key(run)
+            for run in current_runs
+            if version_group_key(run)[0] == "batch"
+        )
+    return {
+        run.id: (
+            key in current_keys
+            if key[0] == "batch"
+            else bool(run.is_current)
+        )
+        for run in runs
+        for key in (version_group_key(run),)
+    }
+
+
 def ingestion_dedupe_fingerprint(
     content: bytes,
     *,
