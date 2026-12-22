@@ -6,11 +6,13 @@ from collections import Counter
 import hashlib
 import json
 import os
+import time
 from typing import Any, Protocol
 from urllib.parse import quote
 
 import httpx
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from ..config import (
@@ -50,6 +52,10 @@ DEFAULT_PROJECTION_OBJECT_TYPE = os.getenv(
 ).strip()
 MAX_RETRIES = 8
 LIVE_PROJECTION_VERSION = "live"
+OUTBOX_DEADLOCK_RETRIES = 3
+OUTBOX_DEADLOCK_RETRY_BASE_SECONDS = 0.05
+OUTBOX_MAX_CONSECUTIVE_FAILURES = 3
+_RETRYABLE_MYSQL_ERROR_CODES = frozenset({1205, 1213})
 
 
 def projection_resource_id(
@@ -870,7 +876,57 @@ def outbox_event(
     )
 
 
-def process_outbox(
+def _is_retryable_outbox_deadlock(error: Exception) -> bool:
+    if not isinstance(error, OperationalError):
+        return False
+    original = getattr(error, "orig", error)
+    code: int | None = None
+    args = getattr(original, "args", ()) or ()
+    if args:
+        try:
+            code = int(args[0])
+        except (TypeError, ValueError):
+            code = None
+    if code in _RETRYABLE_MYSQL_ERROR_CODES:
+        return True
+    message = str(original).lower()
+    return (
+        "deadlock found when trying to get lock" in message
+        or "lock wait timeout exceeded" in message
+    )
+
+
+def _release_retry_worker_leases(
+    db: Session,
+    *,
+    space_id: str,
+    projection_version: str,
+    worker_ids: list[str],
+    now: datetime,
+) -> None:
+    if not worker_ids:
+        return
+    db.execute(
+        update(GraphOutbox)
+        .where(
+            GraphOutbox.space_id == space_id,
+            GraphOutbox.projection_version == projection_version,
+            GraphOutbox.status == "processing",
+            GraphOutbox.locked_by.in_(worker_ids),
+        )
+        .values(
+            status="failed",
+            locked_by="",
+            locked_at=None,
+            last_error="Outbox worker retrying after database deadlock",
+            next_retry_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+
+
+def _process_outbox_once(
     db: Session,
     adapter: GraphProjectionAdapter,
     *,
@@ -908,41 +964,36 @@ def process_outbox(
         )
     now = utc_now()
     stale_cutoff = now - timedelta(seconds=max(1, REPORT_GRAPH_OUTBOX_LEASE_SECONDS))
-    db.execute(
-        update(GraphOutbox)
-        .where(
-            GraphOutbox.space_id == space_id,
-            GraphOutbox.projection_version == target_version,
-            GraphOutbox.status == "processing",
-            or_(
-                GraphOutbox.locked_at.is_(None),
-                GraphOutbox.locked_at < stale_cutoff,
-            ),
-        )
-        .values(
-            status="failed",
-            locked_by="",
-            locked_at=None,
-            last_error="Outbox processing lease expired",
-            next_retry_at=now,
-        )
-        .execution_options(synchronize_session=False)
+    stale_processing = and_(
+        GraphOutbox.status == "processing",
+        or_(
+            GraphOutbox.locked_at.is_(None),
+            GraphOutbox.locked_at < stale_cutoff,
+        ),
     )
-    db.commit()
+    claimable = or_(
+        and_(
+            GraphOutbox.status.in_(("pending", "failed")),
+            or_due(now),
+        ),
+        stale_processing,
+    )
     candidate_ids = list(
         db.scalars(
             select(GraphOutbox.id)
             .where(
                 GraphOutbox.space_id == space_id,
                 GraphOutbox.projection_version == target_version,
-                GraphOutbox.status.in_(("pending", "failed")),
-                or_due(now),
+                claimable,
             )
             .order_by(GraphOutbox.created_at.asc(), GraphOutbox.id.asc())
             .limit(limit)
         ).all()
     )
+    db.commit()
     succeeded = skipped = failed = dead_lettered = deferred = processed = 0
+    consecutive_failures = 0
+    batch_reason = ""
     for event_id in candidate_ids:
         claimed = db.execute(
             update(GraphOutbox)
@@ -950,13 +1001,13 @@ def process_outbox(
                 GraphOutbox.id == event_id,
                 GraphOutbox.space_id == space_id,
                 GraphOutbox.projection_version == target_version,
-                GraphOutbox.status.in_(("pending", "failed")),
-                or_due(now),
+                claimable,
             )
             .values(
                 status="processing",
                 locked_by=worker_id,
                 locked_at=now,
+                last_error="",
             )
             .execution_options(synchronize_session=False)
         )
@@ -982,8 +1033,10 @@ def process_outbox(
             event.processed_at = utc_now()
             event.locked_by = ""
             event.locked_at = None
+            event.last_error = ""
             db.commit()
             skipped += 1
+            consecutive_failures = 0
             continue
         try:
             adapter.upsert(
@@ -1011,9 +1064,11 @@ def process_outbox(
             event.processed_at = utc_now()
             event.locked_by = ""
             event.locked_at = None
+            event.last_error = ""
             mark_aggregate_synced(db, event)
             db.commit()
             succeeded += 1
+            consecutive_failures = 0
         except GraphProjectionAuthRequired as error:
             db.rollback()
             event = db.get(GraphOutbox, event_id)
@@ -1026,11 +1081,14 @@ def process_outbox(
             event.locked_at = None
             db.commit()
             deferred += 1
+            batch_reason = "graph_projection_auth_required"
             # Every event uses the same gateway credential. Once it is
             # rejected, retrying the rest of the batch would only amplify
             # failed requests and leave rows with misleading retry errors.
             break
         except Exception as error:
+            if _is_retryable_outbox_deadlock(error):
+                raise
             db.rollback()
             event = db.get(GraphOutbox, event.id)
             if event is None:
@@ -1074,6 +1132,10 @@ def process_outbox(
             mark_aggregate_failed(db, event)
             db.commit()
             failed += 1
+            consecutive_failures += 1
+            if consecutive_failures >= OUTBOX_MAX_CONSECUTIVE_FAILURES:
+                batch_reason = "graph_projection_consecutive_failures"
+                break
     return OutboxProcessResult(
         processed=processed,
         succeeded=succeeded,
@@ -1081,8 +1143,65 @@ def process_outbox(
         failed=failed,
         dead_lettered=dead_lettered,
         deferred=deferred,
-        reason="graph_projection_auth_required" if deferred else "",
+        reason=batch_reason,
     )
+
+
+def process_outbox(
+    db: Session,
+    adapter: GraphProjectionAdapter,
+    *,
+    space_id: str,
+    projection_version: str = LIVE_PROJECTION_VERSION,
+    limit: int = 100,
+    worker_id: str = "report-graph-worker",
+    max_attempts: int = MAX_RETRIES,
+    deadlock_retries: int = OUTBOX_DEADLOCK_RETRIES,
+) -> OutboxProcessResult:
+    """Process projection events with bounded retries for MySQL deadlocks."""
+
+    retries = max(0, int(deadlock_retries))
+    workers_pending_release: list[str] = []
+    for attempt in range(retries + 1):
+        attempt_worker = (
+            worker_id
+            if attempt == 0
+            else f"{worker_id}#retry{attempt}"[:128]
+        )
+        try:
+            _release_retry_worker_leases(
+                db,
+                space_id=space_id,
+                projection_version=projection_version or LIVE_PROJECTION_VERSION,
+                worker_ids=workers_pending_release,
+                now=utc_now(),
+            )
+            workers_pending_release.clear()
+            return _process_outbox_once(
+                db,
+                adapter,
+                space_id=space_id,
+                projection_version=projection_version,
+                limit=limit,
+                worker_id=attempt_worker,
+                max_attempts=max_attempts,
+            )
+        except Exception as error:
+            db.rollback()
+            if (
+                not _is_retryable_outbox_deadlock(error)
+                or attempt >= retries
+            ):
+                raise
+            if attempt_worker not in workers_pending_release:
+                workers_pending_release.append(attempt_worker)
+            time.sleep(
+                min(
+                    1.0,
+                    OUTBOX_DEADLOCK_RETRY_BASE_SECONDS * (2**attempt),
+                )
+            )
+    raise RuntimeError("Outbox deadlock retry loop exited unexpectedly")
 
 
 def or_due(now: datetime):

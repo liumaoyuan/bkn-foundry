@@ -298,17 +298,61 @@ def _request_access_token(request: Request) -> str:
     return str(getattr(caller, "access_token", "") or "")
 
 
+@contextmanager
+def _projection_sync_guard(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    owner_key: str = "",
+):
+    # Projection sync has its own advisory lock namespace. It serializes
+    # concurrent sync workers for one graph without blocking extraction
+    # persistence, which uses the graph write lock.
+    with graph_write_guard(
+        db,
+        space_id=space_id,
+        graph_id=f"__projection_sync__:{graph_id or 'default'}",
+        owner_key=(
+            owner_key
+            or f"projection-sync:{graph_id}:{threading.get_ident()}:{time.time_ns()}"
+        ),
+    ):
+        yield
+
+
 def _process_outbox(
     db: Session,
     adapter: GraphProjectionAdapter,
     **kwargs: Any,
 ) -> OutboxProcessResult:
-    try:
-        return process_outbox(db, adapter, **kwargs)
-    finally:
-        close = getattr(adapter, "close", None)
-        if callable(close):
-            close()
+    graph_id = str(
+        kwargs.pop("graph_id", "")
+        or getattr(adapter, "graph_id", "")
+        or "default"
+    )
+    space_id = str(kwargs.get("space_id") or "")
+
+    def execute() -> OutboxProcessResult:
+        try:
+            return process_outbox(db, adapter, **kwargs)
+        finally:
+            close = getattr(adapter, "close", None)
+            if callable(close):
+                close()
+
+    if space_id:
+        with _projection_sync_guard(
+            db,
+            space_id=space_id,
+            graph_id=graph_id,
+            owner_key=f"outbox:{space_id}:{graph_id}:{time.time_ns()}",
+        ):
+            # Wait for the advisory lock before reading/claiming outbox rows so
+            # MySQL REPEATABLE READ cannot reuse a stale snapshot.
+            db.commit()
+            return execute()
+    return execute()
 
 
 def current_graph_id(request: Request) -> str:
@@ -404,7 +448,7 @@ def _lookup_error(error: Exception) -> HTTPException:
     )
 
 
-def _sync_projection_now(
+def _sync_projection_now_unlocked(
     db: Session,
     *,
     space_id: str,
@@ -507,17 +551,68 @@ def _sync_projection_now(
     process_kwargs: dict[str, Any] = {}
     if max_attempts is not None:
         process_kwargs["max_attempts"] = max_attempts
-    result = _process_outbox(
-        db,
-        _adapter(db, space_id, graph_id, access_token),
-        space_id=space_id,
-        projection_version=projection_version,
-        limit=limit,
-        worker_id=worker_id,
-        **process_kwargs,
-    )
+    history_id = history.id
+    try:
+        result = _process_outbox(
+            db,
+            _adapter(db, space_id, graph_id, access_token),
+            space_id=space_id,
+            projection_version=projection_version,
+            limit=limit,
+            worker_id=worker_id,
+            graph_id=graph_id or "default",
+            **process_kwargs,
+        )
+    except Exception as error:
+        db.rollback()
+        failed_history = db.get(GraphProjectionSyncHistory, history_id)
+        if failed_history is not None:
+            failed_history.status = "failed"
+            failed_history.error_message = (
+                f"{type(error).__name__}: {error}"
+            )[:4000]
+            failed_history.finished_at = utc_now()
+            db.commit()
+        raise
     invalidate_graph_query_cache(space_id, graph_id or "default")
     return finish_history(result)
+
+
+def _sync_projection_now(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str = "default",
+    access_token: str,
+    limit: int = 1000,
+    trigger: str = "auto",
+    run_ids: tuple[str, ...] = (),
+    batch_key: str = "",
+    history_id: str = "",
+    worker_id: str = "report-graph:auto-sync",
+    max_attempts: int | None = None,
+) -> OutboxProcessResult:
+    with _projection_sync_guard(
+        db,
+        space_id=space_id,
+        graph_id=graph_id or "default",
+        owner_key=f"projection-sync:{space_id}:{graph_id}:{time.time_ns()}",
+    ):
+        # End any transaction opened before waiting for the distributed lock.
+        db.commit()
+        return _sync_projection_now_unlocked(
+            db,
+            space_id=space_id,
+            graph_id=graph_id,
+            access_token=access_token,
+            limit=limit,
+            trigger=trigger,
+            run_ids=run_ids,
+            batch_key=batch_key,
+            history_id=history_id,
+            worker_id=worker_id,
+            max_attempts=max_attempts,
+        )
 
 
 def _graph_cache_value(value: Any) -> Any:
@@ -2637,37 +2732,44 @@ def remove_report(
         or target_report.deleted_at is not None
     ):
         raise HTTPException(status_code=404, detail="报文不存在")
-    try:
-        result = delete_report(
-            db,
-            space_id=space_id,
-            report_id=report_id,
-            viewer=viewer_from_request(request),
-        )
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    except Exception as error:
-        raise _lookup_error(error) from error
+    graph_id = target_report.graph_id
+    with graph_write_guard(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        owner_key=f"report-delete:{graph_id}:{report_id}:{time.time_ns()}",
+    ):
+        try:
+            result = delete_report(
+                db,
+                space_id=space_id,
+                report_id=report_id,
+                viewer=viewer_from_request(request),
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except Exception as error:
+            raise _lookup_error(error) from error
 
-    try:
-        sync_result = _sync_projection_now(
-            db,
-            space_id=space_id,
-            graph_id=target_report.graph_id,
-            access_token=_request_access_token(request),
-            trigger="delete",
-        )
-        result["sync"] = sync_result.__dict__
-    except Exception as error:
-        logger.exception("Failed to process report deletion projection: %s", report_id)
-        result["sync"] = {
-            "processed": 0,
-            "succeeded": 0,
-            "skipped": 0,
-            "failed": 1,
-            "dead_lettered": 0,
-            "error": f"{type(error).__name__}: {error}",
-        }
+        try:
+            sync_result = _sync_projection_now(
+                db,
+                space_id=space_id,
+                graph_id=graph_id,
+                access_token=_request_access_token(request),
+                trigger="delete",
+            )
+            result["sync"] = sync_result.__dict__
+        except Exception as error:
+            logger.exception("Failed to process report deletion projection: %s", report_id)
+            result["sync"] = {
+                "processed": 0,
+                "succeeded": 0,
+                "skipped": 0,
+                "failed": 1,
+                "dead_lettered": 0,
+                "error": f"{type(error).__name__}: {error}",
+            }
 
     storage_errors: list[str] = []
     for uri in result.pop("source_uris", []):
@@ -3092,20 +3194,28 @@ def review_entity_alignment(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
-        result = decide_entity_alignment(
+        space_id = current_space_id(request)
+        graph_id = current_graph_id(request)
+        with graph_write_guard(
             db,
-            space_id=current_space_id(request),
-            graph_id=current_graph_id(request),
-            viewer=viewer_from_request(request),
-            payload=payload,
-        )
-        sync_result = _sync_projection_now(
-            db,
-            space_id=current_space_id(request),
-            graph_id=current_graph_id(request),
-            access_token=_request_access_token(request),
-            trigger="entity_review",
-        )
+            space_id=space_id,
+            graph_id=graph_id,
+            owner_key=f"entity-review:{graph_id}:{time.time_ns()}",
+        ):
+            result = decide_entity_alignment(
+                db,
+                space_id=space_id,
+                graph_id=graph_id,
+                viewer=viewer_from_request(request),
+                payload=payload,
+            )
+            sync_result = _sync_projection_now(
+                db,
+                space_id=space_id,
+                graph_id=graph_id,
+                access_token=_request_access_token(request),
+                trigger="entity_review",
+            )
         return {**result, "sync": sync_result.__dict__}
     except Exception as error:
         raise _lookup_error(error) from error
@@ -3500,21 +3610,29 @@ def replace_event(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
-        result = replace_event_identity(
+        space_id = current_space_id(request)
+        graph_id = current_graph_id(request)
+        with graph_write_guard(
             db,
-            space_id=current_space_id(request),
-            graph_id=current_graph_id(request),
-            viewer=viewer_from_request(request),
-            event_id=event_id,
-            payload=payload,
-        )
-        sync_result = _sync_projection_now(
-            db,
-            space_id=current_space_id(request),
-            graph_id=current_graph_id(request),
-            access_token=_request_access_token(request),
-            trigger="event_replace",
-        )
+            space_id=space_id,
+            graph_id=graph_id,
+            owner_key=f"event-replace:{graph_id}:{time.time_ns()}",
+        ):
+            result = replace_event_identity(
+                db,
+                space_id=space_id,
+                graph_id=graph_id,
+                viewer=viewer_from_request(request),
+                event_id=event_id,
+                payload=payload,
+            )
+            sync_result = _sync_projection_now(
+                db,
+                space_id=space_id,
+                graph_id=graph_id,
+                access_token=_request_access_token(request),
+                trigger="event_replace",
+            )
         return {**result, "sync": sync_result.__dict__}
     except Exception as error:
         raise _lookup_error(error) from error
@@ -3547,20 +3665,28 @@ def review_event_alignment(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
-        result = decide_event_alignment(
+        space_id = current_space_id(request)
+        graph_id = current_graph_id(request)
+        with graph_write_guard(
             db,
-            space_id=current_space_id(request),
-            graph_id=current_graph_id(request),
-            viewer=viewer_from_request(request),
-            payload=payload,
-        )
-        sync_result = _sync_projection_now(
-            db,
-            space_id=current_space_id(request),
-            graph_id=current_graph_id(request),
-            access_token=_request_access_token(request),
-            trigger="event_review",
-        )
+            space_id=space_id,
+            graph_id=graph_id,
+            owner_key=f"event-review:{graph_id}:{time.time_ns()}",
+        ):
+            result = decide_event_alignment(
+                db,
+                space_id=space_id,
+                graph_id=graph_id,
+                viewer=viewer_from_request(request),
+                payload=payload,
+            )
+            sync_result = _sync_projection_now(
+                db,
+                space_id=space_id,
+                graph_id=graph_id,
+                access_token=_request_access_token(request),
+                trigger="event_review",
+            )
         return {**result, "sync": sync_result.__dict__}
     except Exception as error:
         raise _lookup_error(error) from error
@@ -3591,17 +3717,26 @@ def review(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
-        result = decide_review(
+        space_id = current_space_id(request)
+        graph_id = current_graph_id(request)
+        with graph_write_guard(
             db,
-            space_id=current_space_id(request),
-            graph_id=current_graph_id(request),
-            viewer=viewer_from_request(request),
-            payload=payload,
-        )
+            space_id=space_id,
+            graph_id=graph_id,
+            owner_key=f"review:{graph_id}:{time.time_ns()}",
+        ):
+            result = decide_review(
+                db,
+                space_id=space_id,
+                graph_id=graph_id,
+                viewer=viewer_from_request(request),
+                payload=payload,
+            )
+            sync_payload = _review_sync_payload(db, request=request)
         return {
             **result,
             "saved": True,
-            "sync": _review_sync_payload(db, request=request),
+            "sync": sync_payload,
         }
     except Exception as error:
         raise _lookup_error(error) from error
@@ -3612,6 +3747,28 @@ def batch_review(
     payload: ReviewBatchRequest,
     request: Request,
     db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    space_id = current_space_id(request)
+    graph_id = current_graph_id(request)
+    with graph_write_guard(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        owner_key=f"batch-review:{graph_id}:{time.time_ns()}",
+    ):
+        db.commit()
+        return _batch_review_locked(
+            payload,
+            request=request,
+            db=db,
+        )
+
+
+def _batch_review_locked(
+    payload: ReviewBatchRequest,
+    *,
+    request: Request,
+    db: Session,
 ) -> dict[str, Any]:
     try:
         results: list[dict[str, Any]] = []
@@ -3816,12 +3973,19 @@ def sync_history(
     space_id = current_space_id(request)
     graph_id = current_graph_id(request)
     cutoff = utc_now() - timedelta(days=90)
-    db.query(GraphProjectionSyncHistory).filter(
-        GraphProjectionSyncHistory.space_id == space_id,
-        GraphProjectionSyncHistory.graph_id == graph_id,
-        GraphProjectionSyncHistory.created_at < cutoff,
-    ).delete(synchronize_session=False)
-    db.commit()
+    with _projection_sync_guard(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        owner_key=f"sync-history-cleanup:{space_id}:{graph_id}:{time.time_ns()}",
+    ):
+        db.commit()
+        db.query(GraphProjectionSyncHistory).filter(
+            GraphProjectionSyncHistory.space_id == space_id,
+            GraphProjectionSyncHistory.graph_id == graph_id,
+            GraphProjectionSyncHistory.created_at < cutoff,
+        ).delete(synchronize_session=False)
+        db.commit()
     return projection_history(
         db,
         space_id=space_id,
@@ -3857,34 +4021,41 @@ def process_sync(
     viewer = viewer_from_request(request)
     space_id = current_space_id(request)
     graph_id = current_graph_id(request)
-    projection_version = current_projection_version(
+    with _projection_sync_guard(
         db,
         space_id=space_id,
         graph_id=graph_id,
-    )
-    db.execute(
-        update(GraphOutbox)
-        .where(
-            GraphOutbox.space_id == space_id,
-            GraphOutbox.graph_id == graph_id,
-            GraphOutbox.projection_version == projection_version,
-            GraphOutbox.status == "failed",
+        owner_key=f"manual-sync-reset:{space_id}:{graph_id}:{time.time_ns()}",
+    ):
+        db.commit()
+        projection_version = current_projection_version(
+            db,
+            space_id=space_id,
+            graph_id=graph_id,
         )
-        .values(next_retry_at=utc_now())
-        .execution_options(synchronize_session=False)
-    )
-    db.commit()
-    retry_history = db.scalar(
-        select(GraphProjectionSyncHistory)
-        .where(
-            GraphProjectionSyncHistory.space_id == space_id,
-            GraphProjectionSyncHistory.graph_id == graph_id,
-            GraphProjectionSyncHistory.trigger == "manual",
-            GraphProjectionSyncHistory.status.in_(("failed", "partial")),
+        db.execute(
+            update(GraphOutbox)
+            .where(
+                GraphOutbox.space_id == space_id,
+                GraphOutbox.graph_id == graph_id,
+                GraphOutbox.projection_version == projection_version,
+                GraphOutbox.status == "failed",
+            )
+            .values(next_retry_at=utc_now())
+            .execution_options(synchronize_session=False)
         )
-        .order_by(GraphProjectionSyncHistory.created_at.desc())
-        .limit(1)
-    )
+        db.commit()
+        retry_history = db.scalar(
+            select(GraphProjectionSyncHistory)
+            .where(
+                GraphProjectionSyncHistory.space_id == space_id,
+                GraphProjectionSyncHistory.graph_id == graph_id,
+                GraphProjectionSyncHistory.trigger == "manual",
+                GraphProjectionSyncHistory.status.in_(("failed", "partial")),
+            )
+            .order_by(GraphProjectionSyncHistory.created_at.desc())
+            .limit(1)
+        )
     result = _sync_projection_now(
         db,
         space_id=space_id,
@@ -3916,22 +4087,31 @@ def replay(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
-        event = replay_dead_letter(
+        space_id = current_space_id(request)
+        graph_id = current_graph_id(request)
+        with _projection_sync_guard(
             db,
-            space_id=current_space_id(request),
-            graph_id=current_graph_id(request),
-            dead_letter_id=dead_letter_id,
-        )
-        audit(
-            db,
-            space_id=current_space_id(request),
-            viewer=viewer_from_request(request),
-            action="report.sync.replay_dead_letter",
-            target_type="outbox",
-            target_id=event.id,
-            detail={"dead_letter_id": dead_letter_id},
-        )
-        db.commit()
+            space_id=space_id,
+            graph_id=graph_id,
+            owner_key=f"replay:{space_id}:{graph_id}:{time.time_ns()}",
+        ):
+            db.commit()
+            event = replay_dead_letter(
+                db,
+                space_id=space_id,
+                graph_id=graph_id,
+                dead_letter_id=dead_letter_id,
+            )
+            audit(
+                db,
+                space_id=space_id,
+                viewer=viewer_from_request(request),
+                action="report.sync.replay_dead_letter",
+                target_type="outbox",
+                target_id=event.id,
+                detail={"dead_letter_id": dead_letter_id},
+            )
+            db.commit()
         return {
             "outbox_id": event.id,
             "status": event.status,
@@ -3946,21 +4126,36 @@ def reconcile(
     request: Request,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    result = reconcile_projection(
+    space_id = current_space_id(request)
+    graph_id = current_graph_id(request)
+    with graph_write_guard(
         db,
-        space_id=current_space_id(request),
-        graph_id=current_graph_id(request),
-    )
-    audit(
-        db,
-        space_id=current_space_id(request),
-        viewer=viewer_from_request(request),
-        action="report.sync.reconcile",
-        target_type="projection",
-        target_id="reconcile",
-        detail=result,
-    )
-    db.commit()
+        space_id=space_id,
+        graph_id=graph_id,
+        owner_key=f"reconcile-graph:{space_id}:{graph_id}:{time.time_ns()}",
+    ):
+        with _projection_sync_guard(
+            db,
+            space_id=space_id,
+            graph_id=graph_id,
+            owner_key=f"reconcile:{space_id}:{graph_id}:{time.time_ns()}",
+        ):
+            db.commit()
+            result = reconcile_projection(
+                db,
+                space_id=space_id,
+                graph_id=graph_id,
+            )
+            audit(
+                db,
+                space_id=space_id,
+                viewer=viewer_from_request(request),
+                action="report.sync.reconcile",
+                target_type="projection",
+                target_id="reconcile",
+                detail=result,
+            )
+            db.commit()
     return result
 
 
@@ -3972,6 +4167,36 @@ def rebuild(
 ) -> dict[str, Any]:
     space_id = current_space_id(request)
     graph_id = current_graph_id(request)
+    with graph_write_guard(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        owner_key=f"rebuild-graph:{space_id}:{graph_id}:{time.time_ns()}",
+    ):
+        with _projection_sync_guard(
+            db,
+            space_id=space_id,
+            graph_id=graph_id,
+            owner_key=f"rebuild:{space_id}:{graph_id}:{time.time_ns()}",
+        ):
+            db.commit()
+            return _rebuild_projection_locked(
+                payload,
+                request=request,
+                db=db,
+                space_id=space_id,
+                graph_id=graph_id,
+            )
+
+
+def _rebuild_projection_locked(
+    payload: RebuildRequest,
+    *,
+    request: Request,
+    db: Session,
+    space_id: str,
+    graph_id: str,
+) -> dict[str, Any]:
     try:
         projection = rebuild_projection(
             db,
@@ -3996,6 +4221,7 @@ def rebuild(
             projection_version=projection.storage_version,
             limit=100000,
             worker_id=f"rebuild:{projection.id}",
+            graph_id=graph_id,
         )
     else:
         process_result = OutboxProcessResult(
@@ -4037,6 +4263,7 @@ def rebuild(
             projection_version=projection.storage_version,
             limit=100000,
             worker_id=f"rebuild:{projection.id}:catch-up",
+            graph_id=graph_id,
         )
         processed += delta_result.processed
         succeeded += delta_result.succeeded
@@ -4105,9 +4332,39 @@ def activate_projection(
     request: Request,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    space_id = current_space_id(request)
+    graph_id = current_graph_id(request)
+    with graph_write_guard(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        owner_key=f"activate-graph:{space_id}:{graph_id}:{time.time_ns()}",
+    ):
+        with _projection_sync_guard(
+            db,
+            space_id=space_id,
+            graph_id=graph_id,
+            owner_key=f"activate:{space_id}:{graph_id}:{time.time_ns()}",
+        ):
+            db.commit()
+            return _activate_projection_locked(
+                projection_id,
+                request=request,
+                db=db,
+                space_id=space_id,
+                graph_id=graph_id,
+            )
+
+
+def _activate_projection_locked(
+    projection_id: str,
+    *,
+    request: Request,
+    db: Session,
+    space_id: str,
+    graph_id: str,
+) -> dict[str, Any]:
     try:
-        space_id = current_space_id(request)
-        graph_id = current_graph_id(request)
         projection = db.get(GraphProjectionVersion, projection_id)
         if (
             projection is None
@@ -4149,6 +4406,7 @@ def activate_projection(
             projection_version=projection.storage_version,
             limit=100000,
             worker_id=f"activate:{projection.id}",
+            graph_id=graph_id,
         )
         if initial_drain.failed or initial_drain.deferred:
             raise HTTPException(
@@ -4174,6 +4432,7 @@ def activate_projection(
                 projection_version=projection.storage_version,
                 limit=100000,
                 worker_id=f"activate:{projection.id}:catch-up",
+                graph_id=graph_id,
             )
             if catch_up.failed or catch_up.deferred:
                 raise HTTPException(

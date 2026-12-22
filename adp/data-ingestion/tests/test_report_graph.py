@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI
 from sqlalchemy import create_engine, func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 from starlette.testclient import TestClient
 
@@ -52,6 +53,7 @@ from app.report_graph.graph_projection import (
     BKNRestGraphProjectionAdapter,
     GraphProjectionAuthRequired,
     InMemoryGraphProjectionAdapter,
+    OutboxProcessResult,
     activate_projection_version,
     current_projection_version,
     process_outbox,
@@ -60,6 +62,7 @@ from app.report_graph.graph_projection import (
     replay_dead_letter,
     stage_projection_delta,
 )
+from app.report_graph.locks import graph_write_guard
 from app.report_graph.models import (
     Assertion,
     AssertionRelationMention,
@@ -2837,6 +2840,103 @@ class ReportGraphTest(unittest.TestCase):
             .limit(1)
         )
         self.assertIsNotNone(targeted)
+
+    def test_outbox_retries_mysql_deadlock_with_bounded_backoff(self) -> None:
+        deadlock = OperationalError(
+            "UPDATE report_graph_outbox",
+            {},
+            Exception(
+                1213,
+                "Deadlock found when trying to get lock; try restarting transaction",
+            ),
+        )
+        expected = OutboxProcessResult(
+            processed=1,
+            succeeded=1,
+            skipped=0,
+            failed=0,
+            dead_lettered=0,
+            deferred=0,
+            reason="",
+        )
+        with patch(
+            "app.report_graph.graph_projection._process_outbox_once",
+            side_effect=[deadlock, expected],
+        ) as run_once:
+            result = process_outbox(
+                self.db,
+                InMemoryGraphProjectionAdapter(),
+                space_id=SPACE_ID,
+                worker_id="deadlock-test",
+            )
+
+        self.assertIs(result, expected)
+        self.assertEqual(run_once.call_count, 2)
+        first_worker = run_once.call_args_list[0].kwargs["worker_id"]
+        retry_worker = run_once.call_args_list[1].kwargs["worker_id"]
+        self.assertEqual(first_worker, "deadlock-test")
+        self.assertEqual(retry_worker, "deadlock-test#retry1")
+
+    def test_outbox_does_not_retry_non_deadlock_failure(self) -> None:
+        with patch(
+            "app.report_graph.graph_projection._process_outbox_once",
+            side_effect=RuntimeError("projection failure"),
+        ) as run_once:
+            with self.assertRaisesRegex(RuntimeError, "projection failure"):
+                process_outbox(
+                    self.db,
+                    InMemoryGraphProjectionAdapter(),
+                    space_id=SPACE_ID,
+                    worker_id="non-deadlock",
+                )
+        self.assertEqual(run_once.call_count, 1)
+
+    def test_outbox_opens_circuit_after_consecutive_projection_failures(
+        self,
+    ) -> None:
+        self.ingest()
+        adapter = InMemoryGraphProjectionAdapter()
+        adapter.failures.extend(
+            RuntimeError(f"projection unavailable {index}")
+            for index in range(5)
+        )
+
+        result = process_outbox(
+            self.db,
+            adapter,
+            space_id=SPACE_ID,
+            limit=1000,
+            max_attempts=8,
+        )
+
+        self.assertEqual(result.processed, 3)
+        self.assertEqual(result.failed, 3)
+        self.assertEqual(
+            result.reason,
+            "graph_projection_consecutive_failures",
+        )
+        remaining = self.db.scalar(
+            select(func.count(GraphOutbox.id)).where(
+                GraphOutbox.space_id == SPACE_ID,
+                GraphOutbox.status == "pending",
+            )
+        )
+        self.assertGreater(int(remaining or 0), 0)
+
+    def test_graph_write_lock_is_reentrant_for_nested_guards(self) -> None:
+        with graph_write_guard(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id="nested-lock-test",
+            owner_key="outer",
+        ):
+            with graph_write_guard(
+                self.db,
+                space_id=SPACE_ID,
+                graph_id="nested-lock-test",
+                owner_key="inner",
+            ):
+                self.assertTrue(True)
 
     def test_outbox_dead_letter_and_replay(self) -> None:
         self.ingest()

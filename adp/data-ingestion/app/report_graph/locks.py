@@ -30,6 +30,7 @@ _ACTIVE_LEASES = threading.local()
 @dataclass
 class _Lease:
     owner_key: str
+    lock_key: str
     release_callback: object
 
 
@@ -60,7 +61,18 @@ def acquire_graph_write_lock(
     """
     key = _lock_key(space_id, graph_id)
     stack = _lease_stack()
-    if any(item.owner_key == owner_key for item in stack):
+    if any(item.lock_key == key for item in stack):
+        # Re-entrant calls on the same worker thread reuse the existing
+        # database/advisory lock. The no-op lease keeps nested owner keys
+        # balanced without opening another MySQL connection or risking a
+        # self-deadlock on GET_LOCK.
+        stack.append(
+            _Lease(
+                owner_key=owner_key,
+                lock_key=key,
+                release_callback=None,
+            )
+        )
         return
     started = time.perf_counter()
     engine = db.get_bind()
@@ -76,6 +88,7 @@ def acquire_graph_write_lock(
                 raise RuntimeError("等待同图谱抽取任务锁超时")
             lease = _Lease(
                 owner_key=owner_key,
+                lock_key=key,
                 release_callback=lambda: _release_mysql(connection, lock_name),
             )
             stack.append(lease)
@@ -88,6 +101,7 @@ def acquire_graph_write_lock(
         lock.acquire()
         lease = _Lease(
             owner_key=owner_key,
+            lock_key=key,
             release_callback=lambda: _release_local(lock),
         )
         stack.append(lease)
@@ -122,8 +136,9 @@ def release_graph_write_lock(owner_key: str) -> None:
             if callable(callback):
                 callback()
         finally:
-            increment("graph_lock_released")
-            add_gauge("graph_lock_active", -1)
+            if callable(lease.release_callback):
+                increment("graph_lock_released")
+                add_gauge("graph_lock_active", -1)
         return
 
 

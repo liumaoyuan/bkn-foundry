@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import threading
+import time
 import weakref
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -542,6 +543,8 @@ def _refresh_dataset_publication_aggregate_safely(
         except Exception as error:
             db.rollback()
             last_error = error
+            if _attempt < 2:
+                time.sleep(0.05 * (_attempt + 1))
     logger.warning(
         "Dataset publication aggregate refresh failed dataset_id=%s: %s",
         dataset_id,
