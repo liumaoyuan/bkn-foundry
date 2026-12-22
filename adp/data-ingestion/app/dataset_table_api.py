@@ -1405,6 +1405,7 @@ def dataset_table_records_update(
             actor=_actor(request),
             confirm=payload.confirm,
             replace_payload=payload.replace_payload,
+            replace_editable_payload=payload.replace_editable_payload,
             action=payload.action,
         )
     except VersionConflictError as error:

@@ -221,6 +221,7 @@ class DatasetRecordBatchUpdateRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=1000)
     confirm: bool = True
     replace_payload: bool = False
+    replace_editable_payload: bool = False
     action: str = Field(default="edit", pattern=r"^(edit|replace)$")
 
 

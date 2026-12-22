@@ -11,6 +11,7 @@ from typing import Any
 
 from sqlalchemy import and_, func, or_, select
 
+from .config import MAX_DOCUMENT_TEXT_CHARS, TEXT_PREVIEW_MAX_CHARS
 from .dataset_table_service import (
     stable_record_id_for_table,
     recalculate_dataset_record_count,
@@ -45,6 +46,108 @@ from .table_record_service import (
 
 class VersionConflictError(RuntimeError):
     pass
+
+
+_TABLE_SYSTEM_FIELDS = frozenset({"__sheet_name", "__sheet_index"})
+
+
+def _is_table_system_field(key: str) -> bool:
+    return key.startswith("__") or key in _TABLE_SYSTEM_FIELDS
+
+
+def _table_pipeline_code(db, table: DatasetTable) -> str:
+    if table.current_run_id:
+        run = db.get(IngestionRun, table.current_run_id)
+        if run is not None and run.template_code:
+            return str(run.template_code)
+    metadata = dict(table.source_metadata or {})
+    return str(metadata.get("pipeline_code") or "").strip() or {
+        "tabular": "tabular_standard",
+        "document": "document_standard",
+        "ocr": "ocr_standard",
+        "media": "media_standard",
+    }.get(str(table.table_type or ""), "tabular_standard")
+
+
+def _record_edit_mode(pipeline_code: str, target: dict[str, Any]) -> str:
+    payload = target.get("payload") or {}
+    data_type = str(target.get("data_type") or "").strip().lower()
+    record_type = str(payload.get("record_type") or "").strip().lower()
+    if (
+        pipeline_code == "media_standard"
+        or record_type == "media"
+        or data_type in {"image", "video"}
+    ):
+        return "media"
+    if (
+        pipeline_code == "document_standard"
+        or record_type == "document_chunk"
+        or data_type == "document"
+    ):
+        return "document"
+    if pipeline_code == "ocr_standard" or data_type == "ocr_page":
+        return "ocr"
+    return "table"
+
+
+def _updated_record_payload(
+    *,
+    pipeline_code: str,
+    target: dict[str, Any],
+    patch: dict[str, Any],
+    replace_payload: bool,
+    replace_editable_payload: bool,
+) -> dict[str, Any]:
+    current = deepcopy(target.get("payload") or {})
+    mode = _record_edit_mode(pipeline_code, target)
+    if mode == "media":
+        raise ValueError("图片和视频记录不支持直接修改内容，请使用替换文件")
+
+    if mode in {"document", "ocr"}:
+        allowed = (
+            {"content", "recognized_text"}
+            if mode == "document"
+            else {"recognized_text", "text"}
+        )
+        forbidden = sorted(key for key in patch if key not in allowed)
+        if forbidden:
+            raise ValueError(
+                "只能修改识别文字，不能修改系统生成字段："
+                + "、".join(forbidden)
+            )
+        if not patch:
+            return current
+        if mode == "document":
+            primary_key, alias_key = "content", "recognized_text"
+        else:
+            primary_key, alias_key = "recognized_text", "text"
+        primary = patch[primary_key] if primary_key in patch else None
+        alias = patch[alias_key] if alias_key in patch else None
+        if primary is not None and alias is not None and primary != alias:
+            raise ValueError("同一识别文字的多个字段值不一致")
+        text_value = primary if primary is not None else alias
+        if not isinstance(text_value, str):
+            raise ValueError("识别文字必须是字符串")
+        current[primary_key] = text_value
+        current[alias_key] = text_value
+        current["text_preview"] = text_value[:TEXT_PREVIEW_MAX_CHARS]
+        current["text_length"] = len(text_value)
+        current["text_truncated"] = len(text_value) > MAX_DOCUMENT_TEXT_CHARS
+        return current
+
+    forbidden = sorted(key for key in patch if _is_table_system_field(key))
+    if forbidden:
+        raise ValueError(
+            "不能修改表结构等系统生成字段：" + "、".join(forbidden)
+        )
+    if replace_payload or replace_editable_payload:
+        preserved = {
+            key: value
+            for key, value in current.items()
+            if _is_table_system_field(key)
+        }
+        return {**preserved, **deepcopy(patch)}
+    return {**current, **deepcopy(patch)}
 
 
 def write_audit_log(
@@ -618,6 +721,7 @@ def update_table_records(
     actor: str,
     confirm: bool,
     replace_payload: bool = False,
+    replace_editable_payload: bool = False,
     action: str = "edit",
 ) -> dict[str, Any]:
     if not confirm:
@@ -634,6 +738,7 @@ def update_table_records(
     _mark_manual_override(locked)
     current_records = current_table_records(db, locked)
     next_records = [deepcopy(item) for item in current_records]
+    pipeline_code = _table_pipeline_code(db, locked)
     outcomes: list[dict[str, Any]] = []
     changed = 0
     for update in updates:
@@ -649,10 +754,25 @@ def update_table_records(
         if not isinstance(patch, dict):
             raise ValueError("记录修改内容必须是 JSON 对象")
         before = deepcopy(target)
-        after_payload = (
-            deepcopy(patch)
-            if bool(update.get("replace_payload", replace_payload))
-            else {**deepcopy(target.get("payload") or {}), **deepcopy(patch)}
+        if (
+            update.get("asset_path") is not None
+            and str(update.get("asset_path") or "")
+            != str(target.get("asset_path") or "")
+        ):
+            raise ValueError("文件路径等系统字段不可修改")
+        after_payload = _updated_record_payload(
+            pipeline_code=pipeline_code,
+            target=target,
+            patch=patch,
+            replace_payload=bool(
+                update.get("replace_payload", replace_payload)
+            ),
+            replace_editable_payload=bool(
+                update.get(
+                    "replace_editable_payload",
+                    replace_editable_payload,
+                )
+            ),
         )
         if after_payload == (target.get("payload") or {}):
             continue
@@ -705,8 +825,6 @@ def update_table_records(
                 "data_type": data_type,
             }
         )
-        if update.get("asset_path") is not None:
-            target["asset_path"] = str(update.get("asset_path") or "")
         outcomes.append(
             {
                 "change_type": "modified",

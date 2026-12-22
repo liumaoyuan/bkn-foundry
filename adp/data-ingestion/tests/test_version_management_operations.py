@@ -190,6 +190,464 @@ class VersionManagementOperationsTest(unittest.TestCase):
         )
         db.close()
 
+    def test_table_edit_replaces_business_fields_and_rejects_system_fields(
+        self,
+    ) -> None:
+        db, dataset = self._dataset("Table scoped edit")
+        table, _ = self._ingest(
+            db,
+            dataset,
+            filename="items.json",
+            content=b'[{"id":"1","name":"alpha"}]',
+            template_code="structured_standard",
+        )
+        target = current_table_records(db, table)[0]
+        result = update_table_records(
+            db,
+            table=table,
+            updates=[
+                {
+                    "record_id": target["id"],
+                    "payload": {
+                        "id": "1",
+                        "title": "renamed",
+                        "extra": "new value",
+                    },
+                }
+            ],
+            expected_current_run_id=table.current_run_id,
+            reason="重命名并新增业务字段",
+            actor="tester",
+            confirm=True,
+            replace_editable_payload=True,
+        )
+        self.assertFalse(result["no_change"])
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        updated = current_table_records(db, table)[0]["payload"]
+        self.assertEqual(updated["title"], "renamed")
+        self.assertEqual(updated["extra"], "new value")
+        self.assertNotIn("name", updated)
+
+        with self.assertRaisesRegex(ValueError, "不能修改表结构"):
+            update_table_records(
+                db,
+                table=table,
+                updates=[
+                    {
+                        "record_id": current_table_records(db, table)[0]["id"],
+                        "payload": {"__sheet_name": "Tampered"},
+                    }
+                ],
+                expected_current_run_id=table.current_run_id,
+                reason="尝试修改系统字段",
+                actor="tester",
+                confirm=True,
+            )
+        db.rollback()
+        db.close()
+
+    def test_document_edit_only_allows_recognized_content(self) -> None:
+        db, dataset = self._dataset("Document scoped edit")
+        table, _ = self._ingest(
+            db,
+            dataset,
+            filename="guide.md",
+            content=b"# Guide\n\nOriginal recognized text.",
+            template_code="document_standard",
+        )
+        target = current_table_records(db, table)[0]
+        original_document_id = target["payload"]["documentId"]
+        original_sha256 = target["payload"]["fileSha256"]
+        with self.assertRaisesRegex(ValueError, "只能修改识别文字"):
+            update_table_records(
+                db,
+                table=table,
+                updates=[
+                    {
+                        "record_id": target["id"],
+                        "payload": {
+                            "documentId": "tampered",
+                            "content": "Changed",
+                        },
+                    }
+                ],
+                expected_current_run_id=table.current_run_id,
+                reason="尝试修改文档系统字段",
+                actor="tester",
+                confirm=True,
+            )
+        db.rollback()
+        table = db.get(DatasetTable, table.id)
+        result = update_table_records(
+            db,
+            table=table,
+            updates=[
+                {
+                    "record_id": target["id"],
+                    "payload": {"content": "Corrected recognized text."},
+                }
+            ],
+            expected_current_run_id=table.current_run_id,
+            reason="修正识别文字",
+            actor="tester",
+            confirm=True,
+        )
+        self.assertFalse(result["no_change"])
+        db.expire_all()
+        updated = current_table_records(
+            db,
+            db.get(DatasetTable, table.id),
+        )[0]["payload"]
+        self.assertEqual(updated["content"], "Corrected recognized text.")
+        self.assertEqual(
+            updated["recognized_text"],
+            "Corrected recognized text.",
+        )
+        self.assertEqual(updated["text_preview"], "Corrected recognized text.")
+        self.assertEqual(updated["text_length"], len("Corrected recognized text."))
+        self.assertEqual(updated["documentId"], original_document_id)
+        self.assertEqual(updated["fileSha256"], original_sha256)
+        db.close()
+
+    def test_ocr_edit_only_allows_recognized_text(self) -> None:
+        db, dataset = self._dataset("OCR scoped edit")
+        encoded = io.BytesIO()
+        Image.new("RGB", (24, 18), "white").save(encoded, format="PNG")
+        content = encoded.getvalue()
+        inspection = inspect_file("scan.png", content)
+        table, _, _ = match_or_create_dataset_table(
+            db,
+            dataset=dataset,
+            inspection=inspection,
+            filename="scan.png",
+            template_code="ocr_standard",
+            source_object="scan.png",
+            ambiguous_policy="first",
+        )
+        run = create_ingestion_run(
+            db,
+            filename="scan.png",
+            content=content,
+            dataset_id=dataset.id,
+            table_id=table.id,
+            template_code="ocr_standard",
+            source_object="scan.png",
+            source_context={"kind": "file", "filename": "scan.png"},
+            inspection_override=inspection,
+        )
+        pages = [
+            {
+                "record_type": "ocr_page",
+                "source_file": "scan.png",
+                "sha256": run.fingerprint,
+                "media_type": "image/png",
+                "page_number": 1,
+                "page_count": 1,
+                "width": 24,
+                "height": 18,
+                "recognized_text": "Hello OCR",
+                "text_preview": "Hello OCR",
+                "text_length": 9,
+                "text_truncated": False,
+                "ocr_raw_text": "Hello OCR",
+                "ocr_engine": "rapidocr",
+                "ocr_language": "eng",
+                "ocr_confidence": 0.91,
+                "ocr_status": "success",
+                "ocr_warnings": [],
+                "blocks": [],
+                "cleaning": {},
+            }
+        ]
+        with patch(
+            "app.ocr_ingestion.ocr_content",
+            return_value=(
+                pages,
+                {
+                    "ocr": {
+                        "page_count": 1,
+                        "engine": "rapidocr",
+                        "language": "eng",
+                    },
+                    "extraction_status": "success",
+                    "warnings": [],
+                },
+            ),
+        ):
+            run_pipeline(run.id, "default")
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        target = current_table_records(db, table)[0]
+        with self.assertRaisesRegex(ValueError, "只能修改识别文字"):
+            update_table_records(
+                db,
+                table=table,
+                updates=[
+                    {
+                        "record_id": target["id"],
+                        "payload": {"page_number": 99},
+                    }
+                ],
+                expected_current_run_id=table.current_run_id,
+                reason="尝试修改 OCR 系统字段",
+                actor="tester",
+                confirm=True,
+            )
+        db.rollback()
+        table = db.get(DatasetTable, table.id)
+        result = update_table_records(
+            db,
+            table=table,
+            updates=[
+                {
+                    "record_id": target["id"],
+                    "payload": {"recognized_text": "Corrected OCR text"},
+                }
+            ],
+            expected_current_run_id=table.current_run_id,
+            reason="修正 OCR 识别文字",
+            actor="tester",
+            confirm=True,
+        )
+        self.assertFalse(result["no_change"])
+        db.expire_all()
+        updated = current_table_records(
+            db,
+            db.get(DatasetTable, table.id),
+        )[0]["payload"]
+        self.assertEqual(updated["recognized_text"], "Corrected OCR text")
+        self.assertEqual(updated["text"], "Corrected OCR text")
+        self.assertEqual(updated["text_preview"], "Corrected OCR text")
+        self.assertEqual(updated["text_length"], len("Corrected OCR text"))
+        self.assertEqual(updated["page_number"], 1)
+        self.assertEqual(updated["ocr_raw_text"], "Hello OCR")
+        db.close()
+
+    def test_replace_ocr_page_replaces_only_selected_document_pages(self) -> None:
+        db, dataset = self._dataset("Replace OCR pages")
+
+        def ingest_ocr(
+            filename: str,
+            color: tuple[int, int, int],
+            texts: list[str],
+        ) -> tuple[DatasetTable, IngestionRun]:
+            encoded = io.BytesIO()
+            Image.new("RGB", (24, 18), color).save(encoded, format="PNG")
+            content = encoded.getvalue()
+            inspection = inspect_file(filename, content)
+            table, _, _ = match_or_create_dataset_table(
+                db,
+                dataset=dataset,
+                inspection=inspection,
+                filename=filename,
+                template_code="ocr_standard",
+                source_object=filename,
+                ambiguous_policy="first",
+            )
+            run = create_ingestion_run(
+                db,
+                filename=filename,
+                content=content,
+                dataset_id=dataset.id,
+                table_id=table.id,
+                template_code="ocr_standard",
+                source_object=filename,
+                source_context={"kind": "file", "filename": filename},
+                inspection_override=inspection,
+            )
+            digest = __import__("hashlib").sha256(content).hexdigest()
+            pages = [
+                {
+                    "record_type": "ocr_page",
+                    "source_file": filename,
+                    "sha256": digest,
+                    "media_type": "image/png",
+                    "page_number": index,
+                    "page_count": len(texts),
+                    "width": 24,
+                    "height": 18,
+                    "recognized_text": text,
+                    "text_preview": text,
+                    "text_length": len(text),
+                    "text_truncated": False,
+                    "ocr_raw_text": text,
+                    "ocr_engine": "rapidocr",
+                    "ocr_language": "eng",
+                    "ocr_confidence": 0.9,
+                    "ocr_status": "success",
+                    "ocr_warnings": [],
+                    "blocks": [],
+                    "cleaning": {},
+                }
+                for index, text in enumerate(texts, start=1)
+            ]
+            metadata = {
+                "ocr": {
+                    "page_count": len(pages),
+                    "engine": "rapidocr",
+                    "language": "eng",
+                },
+                "extraction_status": "success",
+                "warnings": [],
+            }
+            with patch("app.ocr_ingestion.ocr_content", return_value=(pages, metadata)):
+                run_pipeline(run.id, "default")
+            db.expire_all()
+            return db.get(DatasetTable, table.id), db.get(IngestionRun, run.id)
+
+        table, first_run = ingest_ocr(
+            "first-scan.png",
+            (255, 0, 0),
+            ["First page", "Second page"],
+        )
+        table, second_run = ingest_ocr(
+            "second-scan.png",
+            (0, 255, 0),
+            ["Other first", "Other second"],
+        )
+        current = current_table_records(db, table)
+        self.assertEqual(len(current), 4)
+        first_document_records = [
+            item
+            for item in current
+            if item["payload"].get("documentId") == first_run.fingerprint
+        ]
+        second_document_records = [
+            item
+            for item in current
+            if item["payload"].get("documentId") == second_run.fingerprint
+        ]
+        self.assertEqual(len(first_document_records), 2)
+        self.assertEqual(len(second_document_records), 2)
+
+        replacement_content = io.BytesIO()
+        Image.new("RGB", (24, 18), (0, 0, 255)).save(
+            replacement_content,
+            format="PNG",
+        )
+        replacement_bytes = replacement_content.getvalue()
+        replacement_digest = __import__("hashlib").sha256(
+            replacement_bytes
+        ).hexdigest()
+        replacement_page = {
+            "record_type": "ocr_page",
+            "source_file": "first-scan.png",
+            "sha256": replacement_digest,
+            "media_type": "image/png",
+            "page_number": 1,
+            "page_count": 1,
+            "width": 24,
+            "height": 18,
+            "recognized_text": "Corrected first scan",
+            "text_preview": "Corrected first scan",
+            "text_length": len("Corrected first scan"),
+            "text_truncated": False,
+            "ocr_raw_text": "Corrected first scan",
+            "ocr_engine": "rapidocr",
+            "ocr_language": "eng",
+            "ocr_confidence": 0.95,
+            "ocr_status": "success",
+            "ocr_warnings": [],
+            "blocks": [],
+            "cleaning": {},
+        }
+        with (
+            patch(
+                "app.ocr_ingestion.ocr_content",
+                return_value=(
+                    [replacement_page],
+                    {
+                        "ocr": {
+                            "page_count": 1,
+                            "engine": "rapidocr",
+                            "language": "eng",
+                        },
+                        "extraction_status": "success",
+                        "warnings": [],
+                    },
+                ),
+            ),
+            patch("app.auth.AUTH_ENABLED", False),
+            TestClient(app) as client,
+        ):
+            response = client.post(
+                (
+                    f"/api/datasets/{dataset.id}/tables/{table.id}/records/"
+                    f"{first_document_records[0]['id']}/replace-file"
+                ),
+                data={
+                    "reason": "重新上传第一份扫描件",
+                    "expected_current_run_id": table.current_run_id,
+                    "confirm": "true",
+                },
+                files={
+                    "file": (
+                        "first-scan.png",
+                        replacement_bytes,
+                        "image/png",
+                    )
+                },
+                headers={"x-data-ingestion-space": "default"},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        db.expire_all()
+        refreshed = db.get(DatasetTable, table.id)
+        updated = current_table_records(db, refreshed)
+        self.assertEqual(len(updated), 3)
+        replaced_document = [
+            item
+            for item in updated
+            if item["payload"].get("documentId") == first_run.fingerprint
+        ]
+        untouched_document = [
+            item
+            for item in updated
+            if item["payload"].get("documentId") == second_run.fingerprint
+        ]
+        self.assertEqual(len(replaced_document), 1)
+        self.assertEqual(
+            replaced_document[0]["payload"]["recognized_text"],
+            "Corrected first scan",
+        )
+        self.assertEqual(len(untouched_document), 2)
+        self.assertEqual(
+            {
+                item["payload"]["recognized_text"]
+                for item in untouched_document
+            },
+            {"Other first", "Other second"},
+        )
+        db.close()
+
+    def test_media_record_content_cannot_be_edited_directly(self) -> None:
+        db, dataset = self._dataset("Media scoped edit")
+        table, _ = self._ingest(
+            db,
+            dataset,
+            filename="photo.png",
+            content=_image_bytes((20, 40, 60)),
+            template_code="media_standard",
+        )
+        target = current_table_records(db, table)[0]
+        with self.assertRaisesRegex(ValueError, "图片和视频记录不支持直接修改"):
+            update_table_records(
+                db,
+                table=table,
+                updates=[
+                    {
+                        "record_id": target["id"],
+                        "payload": {"filename": "tampered.png"},
+                    }
+                ],
+                expected_current_run_id=table.current_run_id,
+                reason="尝试直接修改图片字段",
+                actor="tester",
+                confirm=True,
+            )
+        db.rollback()
+        db.close()
+
     def test_delete_record_is_versioned_and_permanent_delete_removes_history(
         self,
     ) -> None:
