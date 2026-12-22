@@ -18,7 +18,6 @@ from app.models import Base
 from app.report_graph import models as _report_graph_models  # noqa: F401
 from app.report_graph.router import router
 from app.report_graph.document import ReportChunkData
-from app.report_graph.evaluation import run_evaluation
 from app.report_graph.extractor import RuleBasedExtractor
 from app.report_graph.lexicon import LexiconTerm
 from app.report_graph.schemas import ReportIngestOptions
@@ -347,12 +346,6 @@ class ReportGraphRulesTest(unittest.TestCase):
         self.assertEqual(catalog["effective"]["source"], "default")
 
     def test_default_rule_model_failure_falls_back_with_warning(self) -> None:
-        evaluation = run_evaluation(
-            self.db,
-            space_id=SPACE_ID,
-            model_version="model-id",
-        )
-        self.assertTrue(evaluation.gate_passed)
         values: dict[str, bytes] = {}
 
         def save_bytes(_kind, _run_id, _filename, content):

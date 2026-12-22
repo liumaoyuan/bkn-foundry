@@ -35,6 +35,7 @@ from .models import (
     ReportVersion,
     ReviewDecision,
 )
+from .warning_policy import visible_report_warnings
 
 
 REPORT_EXPORT_RETENTION_DAYS = 7
@@ -391,7 +392,7 @@ def _filtered_report_data(
                 }
             )
     for run in runs:
-        for warning in run.warnings or []:
+        for warning in visible_report_warnings(run.warnings):
             if isinstance(warning, dict):
                 warnings.append(
                     {
@@ -458,7 +459,7 @@ def _filtered_report_data(
             "lexicon_version": run.lexicon_version,
             "ontology_version": run.ontology_version,
             "counts": run.counts or {},
-            "warning_count": len(run.warnings or []),
+            "warning_count": len(visible_report_warnings(run.warnings)),
             "error_message": run.error_message,
             "started_at": _json_value(run.started_at),
             "finished_at": _json_value(run.finished_at),

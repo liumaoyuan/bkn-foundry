@@ -521,7 +521,6 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
             {"name": "classification", "type": "string", "required": False},
             {"name": "security_scope", "type": "string", "required": False},
             {"name": "timezone", "type": "string", "required": False},
-            {"name": "extraction_mode", "type": "string", "required": False},
             {"name": "rule_profile_id", "type": "string", "required": False},
             {"name": "model_id", "type": "string", "required": False},
             {"name": "model_name", "type": "string", "required": False},

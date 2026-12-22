@@ -48,7 +48,6 @@ from .document import (
     segment_document,
 )
 from .deterministic import IMAGE_SUFFIXES, build_deterministic_bundle
-from .evaluation import ensure_quality_gate
 from .extractor import (
     ExtractionBundle,
     RuleBasedExtractor,
@@ -88,7 +87,6 @@ from .models import (
     EntityMention,
     EntityMentionEvidence,
     Evidence,
-    EvaluationRun,
     ExtractionRuleProfile,
     ExtractionRun,
     FactRevision,
@@ -680,38 +678,6 @@ def create_report_run(
         if options.model_resolution != "rules" and options.model_id
         else options.model_version
     )
-    quality_gate_warning = ""
-    if options.extraction_mode == "model":
-        ensure_quality_gate(
-            db,
-            space_id=space_id,
-            model_version=effective_model_version,
-            prompt_version=options.prompt_version,
-            lexicon_version=options.lexicon_version,
-            ontology_version=options.ontology_version,
-            model_runner=model_runner,
-        )
-    elif options.extraction_mode == "auto":
-        latest_evaluation = db.scalar(
-            select(EvaluationRun)
-            .where(
-                EvaluationRun.space_id == space_id,
-                EvaluationRun.model_version == effective_model_version,
-                EvaluationRun.prompt_version == options.prompt_version,
-                EvaluationRun.lexicon_version == options.lexicon_version,
-                EvaluationRun.ontology_version == options.ontology_version,
-            )
-            .order_by(EvaluationRun.created_at.desc())
-            .limit(1)
-        )
-        if latest_evaluation is None:
-            quality_gate_warning = (
-                "当前模型与规则版本尚未完成质量评测；auto 模式继续执行。"
-            )
-        elif not latest_evaluation.gate_passed:
-            quality_gate_warning = (
-                "当前模型与规则版本未通过质量评测门槛；auto 模式继续执行。"
-            )
     fingerprint = sha256(content).hexdigest()
     rule_snapshot: dict[str, Any] = {}
     if options.rule_source == "user" and options.rule_profile_id:
@@ -1021,19 +987,6 @@ def create_report_run(
         current_stage="queued",
         stage_status={
             "rule_profile": rule_profile_stage,
-            **(
-                {
-                    "quality_gate": {
-                        "status": "warning",
-                        "message": (
-                            f"{quality_gate_warning} 本次 auto 模式继续执行，"
-                            "保留模型与规则兜底。"
-                        ),
-                    }
-                }
-                if quality_gate_warning
-                else {}
-            ),
             **(
                 {
                     "model_resolution": {
@@ -2012,15 +1965,6 @@ def _persist_extraction(
             {
                 "code": "model_rule_fallback",
                 "message": fallback_reason,
-            }
-        )
-    quality_gate = (run.stage_status or {}).get("quality_gate") or {}
-    quality_gate_message = str(quality_gate.get("message") or "").strip()
-    if quality_gate_message:
-        extraction_warnings.append(
-            {
-                "code": "quality_gate_nonblocking",
-                "message": quality_gate_message,
             }
         )
     terms = [

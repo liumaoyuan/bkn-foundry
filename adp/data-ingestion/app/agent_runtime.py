@@ -634,7 +634,7 @@ def _system_prompt(db: Session, session_id: str) -> str:
 4. 用户上传自己的 Agent 规则文件时，先从附件元数据取得路径，调用 upload_report_rule_file。上传后不会自动应用；若用户明确要用该文件，把返回的规则 ID 传给本次 ingest_report_file。
 5. CSV、XLSX、XLSM 或表格 ZIP 的表格类型必须由用户在界面明确选择为 shooting_bulletin（射击公告）或 spreadsheet_table（通用军事表格）。你不得自行分类、不得缺省走射击公告；调用 ingest_report_file 时必须原样传 table_type。通用军事表格没有内置列映射，用户未确认映射规则时不得提交。普通文档和图片的 table_type 留空。
 6. 如果用户消息包含“[本次附件处理清单]”，先按清单中的 file_name 匹配“[用户上传附件]”里的 file_path，再逐文件严格遵守清单：category、table_type、rule_profile_id 必须原样传给 ingest_report_file；不得把某个文件的规则或表格类型套用到其他文件，不得自行更改 rule_profile_id 或 table_type。清单中的 rule_profile_id 为空表示使用当前类型的 Agent 默认规则；非空表示用户为该类型明确选择的 Agent 用户规则，失败时不得改用默认规则。
-7. 默认使用 report_graph_standard 和 extraction_mode=auto。未指定用户规则时，模型不可用或失败可回退 Agent 默认规则并明确说明 fallback；明确指定用户规则时不得回退，必须报告失败。
+7. 使用 report_graph_standard 的 Agent 抽取链路。未指定用户规则时，模型不可用或失败可回退 Agent 默认规则并明确说明 fallback；明确指定用户规则时不得回退，必须报告失败。
 8. 默认使用模型管理中的平台 LLM；只有用户明确指定时才覆盖模型。Agent 规则和无 Agent 规则完全隔离；两边都要用时必须由用户显式复制发布。
 9. 每条实体、关系和事件结果必须保留原文证据位置。低置信度结果不能自动发布。
 10. 写入、规则上传/启用、重试和审核操作必须直接发起工具调用，由系统的“批准/拒绝”审批卡等待人工批准；

@@ -859,37 +859,6 @@ CREATE TABLE IF NOT EXISTS report_graph_hard_case (
   PRIMARY KEY (id)
 );
 
-CREATE TABLE IF NOT EXISTS report_graph_evaluation_sample (
-  id VARCHAR(32) NOT NULL,
-  space_id VARCHAR(64) NOT NULL,
-  dataset_version VARCHAR(64) NOT NULL,
-  sample_key VARCHAR(128) NOT NULL,
-  input_text TEXT NOT NULL,
-  expected JSON NOT NULL,
-  labels JSON NOT NULL,
-  created_at DATETIME NOT NULL,
-  PRIMARY KEY (id),
-  CONSTRAINT uq_report_graph_evaluation_sample
-    UNIQUE (space_id, dataset_version, sample_key)
-);
-
-CREATE TABLE IF NOT EXISTS report_graph_evaluation_run (
-  id VARCHAR(32) NOT NULL,
-  space_id VARCHAR(64) NOT NULL,
-  dataset_version VARCHAR(64) NOT NULL,
-  model_version VARCHAR(120) NOT NULL,
-  prompt_version VARCHAR(120) NOT NULL,
-  ontology_version VARCHAR(120) NOT NULL,
-  lexicon_version VARCHAR(120) NOT NULL,
-  status VARCHAR(24) NOT NULL,
-  metrics JSON NOT NULL,
-  gate_passed BOOL NOT NULL,
-  error TEXT NOT NULL,
-  created_at DATETIME NOT NULL,
-  finished_at DATETIME NULL,
-  PRIMARY KEY (id)
-);
-
 CREATE INDEX IF NOT EXISTS ix_report_graph_report_space_status
   ON report_graph_report (space_id, parse_status);
 CREATE INDEX IF NOT EXISTS ix_report_graph_report_space_issued

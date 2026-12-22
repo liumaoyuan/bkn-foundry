@@ -239,6 +239,14 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
         self.assertEqual(captured[0]["params"], {"mode": "agent"})
         self.assertEqual(captured[1]["data"]["rule_mode"], "agent")
         self.assertEqual(captured[2]["data"]["table_type"], "shooting_bulletin")
+        self.assertEqual(captured[2]["data"]["extraction_mode"], "auto")
+        self.assertNotIn(
+            "extraction_mode",
+            {
+                argument["name"]
+                for argument in TOOL_INPUT_DETAILS["ingest_report_file"]["arguments"]
+            },
+        )
 
     def test_report_ingest_accepts_deterministic_import_formats(self) -> None:
         captured: list[str] = []

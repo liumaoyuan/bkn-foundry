@@ -96,6 +96,7 @@ from .security import (
     redact,
     visible_report_ids,
 )
+from .warning_policy import visible_report_warnings
 
 GRAPH_ENTITY_TYPES = CANONICAL_ENTITY_TYPES
 GENERIC_GRAPH_ENTITY_LABELS = (
@@ -574,18 +575,23 @@ def _latest_run(db: Session, report_id: str) -> ExtractionRun | None:
 def _serialize_run(run: ExtractionRun | None) -> dict[str, Any] | None:
     if run is None:
         return None
+    stage_status = {
+        key: value
+        for key, value in (run.stage_status or {}).items()
+        if key != "quality_gate"
+    }
     return {
         "id": run.id,
         "status": run.status,
         "stage": run.current_stage,
-        "stage_status": run.stage_status or {},
+        "stage_status": stage_status,
         "pipeline_version": run.pipeline_version,
         "model_version": run.model_version,
         "prompt_version": run.prompt_version,
         "lexicon_version": run.lexicon_version,
         "ontology_version": run.ontology_version,
         "counts": run.counts or {},
-        "warnings": run.warnings or [],
+        "warnings": visible_report_warnings(run.warnings),
         "error_message": run.error_message,
         "retry_count": run.retry_count,
         "cooperative_cancel": True,

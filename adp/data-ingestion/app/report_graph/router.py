@@ -63,11 +63,6 @@ from .derivation import (
     looks_like_derivation_rule,
     recompute_derived_states,
 )
-from .evaluation import (
-    DEFAULT_DATASET_VERSION,
-    run_evaluation,
-    seed_evaluation_samples,
-)
 from .graph_projection import (
     activate_projection_version,
     active_projection_version,
@@ -93,7 +88,6 @@ from .model_adapter import (
 from .models import (
     Assertion,
     Entity,
-    EvaluationRun,
     ExtractionRuleProfile,
     ExtractionRun,
     GraphOutbox,
@@ -160,7 +154,6 @@ from .schemas import (
     EntitySplitRequest,
     EventReplacementRequest,
     EventAlignmentDecisionRequest,
-    EvaluationRunRequest,
     LexiconEntryInput,
     OutboxProcessRequest as OutboxRequest,
     RebuildRequest,
@@ -1996,6 +1989,12 @@ async def ingest_report(
     filename = safe_upload_filename(file.filename or "", "unnamed")
     content = await _read_upload(file)
     viewer = viewer_from_request(request)
+    extraction_mode = extraction_mode.strip().lower()
+    if extraction_mode not in {"auto", "rules"}:
+        raise HTTPException(
+            status_code=400,
+            detail="不支持的抽取模式；仅支持 Agent 自动模式和规则模式",
+        )
     target_graph_id = graph_id.strip() or current_graph_id(request)
     available_graphs = list_graph_collections(
         db,
@@ -2075,7 +2074,7 @@ async def ingest_report(
             ),
         )
     if (
-        extraction_mode in {"auto", "model"}
+        extraction_mode == "auto"
         and explicit_user_rule
         and not adapter_rule_selected
         and rule_selection.rule_format
@@ -2088,7 +2087,7 @@ async def ingest_report(
                 "请选择 Agent 规则、Agent 适配器规则，或先复制发布到另一模式。"
             ),
         )
-    if extraction_mode in {"auto", "model"} and adapter_rule_selected:
+    if extraction_mode == "auto" and adapter_rule_selected:
         extraction_mode = "rules"
         rule_fallback_reason = (
             "本次明确选择的 Agent 适配器规则使用确定性适配器路径执行，未调用模型抽取。"
@@ -2161,7 +2160,7 @@ async def ingest_report(
     runner = None
     reranker = None
     resolved_model = None
-    if options.extraction_mode in {"auto", "model"}:
+    if options.extraction_mode == "auto":
         try:
             resolved_model = await _resolve_model_or_error(
                 request,
@@ -2169,7 +2168,7 @@ async def ingest_report(
                 model_name=options.model_name,
             )
         except HTTPException:
-            if options.extraction_mode == "model" or explicit_user_rule:
+            if explicit_user_rule:
                 raise
             options.extraction_mode = "rules"
             options.model_resolution = "rules"
@@ -4523,94 +4522,6 @@ def rollback_projection(
         }
     except Exception as error:
         raise _lookup_error(error) from error
-
-
-@router.get("/evaluation")
-def evaluation_status(
-    request: Request,
-    db: Session = Depends(get_db),
-) -> dict[str, Any]:
-    space_id = current_space_id(request)
-    seed_evaluation_samples(db, space_id=space_id)
-    runs = list(
-        db.scalars(
-            select(EvaluationRun)
-            .where(EvaluationRun.space_id == space_id)
-            .order_by(EvaluationRun.created_at.desc())
-            .limit(20)
-        ).all()
-    )
-    if not runs:
-        try:
-            runs = [run_evaluation(db, space_id=space_id)]
-        except Exception:
-            db.rollback()
-    return {
-        "dataset_version": DEFAULT_DATASET_VERSION,
-        "runs": [
-            {
-                "id": item.id,
-                "status": item.status,
-                "metrics": item.metrics or {},
-                "gate_passed": item.gate_passed,
-                "model_version": item.model_version,
-                "prompt_version": item.prompt_version,
-                "lexicon_version": item.lexicon_version,
-                "ontology_version": item.ontology_version,
-                "created_at": item.created_at.isoformat(),
-            }
-            for item in runs
-        ],
-    }
-
-
-@router.post("/evaluation/run")
-async def run_quality_evaluation(
-    payload: EvaluationRunRequest,
-    request: Request,
-    db: Session = Depends(get_db),
-) -> dict[str, Any]:
-    runner = None
-    evaluation_model_version = payload.model_version
-    if payload.extraction_mode == "model":
-        selection = await _resolve_model_or_error(
-            request,
-            model_id=payload.model_id,
-            model_name=payload.model_name,
-        )
-        runner = OpenAICompatibleStructuredRunner(
-            access_token=_request_access_token(request),
-            model_id=selection.model_id,
-            model_name=selection.model_name,
-        )
-        evaluation_model_version = selection.model_id
-
-    def evaluate():
-        return run_evaluation(
-            db,
-            space_id=current_space_id(request),
-            dataset_version=payload.dataset_version,
-            thresholds=payload.thresholds,
-            model_runner=runner,
-            model_version=evaluation_model_version,
-            prompt_version=payload.prompt_version,
-            lexicon_version=payload.lexicon_version,
-            ontology_version=payload.ontology_version,
-        )
-
-    try:
-        run = await run_report_task(evaluate)
-    except RuntimeError as error:
-        raise HTTPException(
-            status_code=400,
-            detail=f"质量评测执行失败：{error}",
-        ) from error
-    return {
-        "id": run.id,
-        "status": run.status,
-        "gate_passed": run.gate_passed,
-        "metrics": run.metrics or {},
-    }
 
 
 @router.get("/audit")

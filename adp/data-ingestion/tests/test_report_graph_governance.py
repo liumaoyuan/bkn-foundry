@@ -213,16 +213,9 @@ class ReportGraphGovernanceTest(unittest.TestCase):
         self.assertEqual(first_report.owner_subject, OWNER.subject)
         self.assertEqual(first_report.classification, "internal")
 
-    def test_auto_mode_does_not_block_on_quality_gate_failure(self) -> None:
+    def test_auto_mode_keeps_agent_extraction_without_quality_gate(self) -> None:
         save_patch, read_patch = self._storage_context()
-        with (
-            save_patch,
-            read_patch,
-            patch(
-                "app.report_graph.service.ensure_quality_gate",
-                side_effect=ValueError("规则抽取基线未通过评测门槛。"),
-            ),
-        ):
+        with save_patch, read_patch:
             created = create_report_run(
                 self.db,
                 space_id=SPACE_ID,
@@ -235,9 +228,12 @@ class ReportGraphGovernanceTest(unittest.TestCase):
                 viewer=OWNER,
             )
         self.assertEqual(created.run.status, "queued")
-        quality_gate = created.run.stage_status["quality_gate"]
-        self.assertEqual(quality_gate["status"], "warning")
-        self.assertIn("继续执行", quality_gate["message"])
+        self.assertNotIn("quality_gate", created.run.stage_status)
+        self.assertEqual(created.run.warnings, [])
+
+    def test_forced_model_extraction_mode_is_removed(self) -> None:
+        with self.assertRaises(ValueError):
+            ReportIngestOptions(extraction_mode="model")
 
     def test_rules_run_without_facts_is_failed_not_success(self) -> None:
         save_patch, read_patch = self._storage_context()
@@ -694,21 +690,9 @@ class ReportGraphGovernanceTest(unittest.TestCase):
         self.assertEqual(retried_run.model_version, "deepseek")
         self.assertEqual(retried_run.status, "queued")
 
-    def test_unpassed_model_version_is_blocked_by_quality_gate(self) -> None:
-        with self.assertRaisesRegex(ValueError, "评测门槛"):
-            create_report_run(
-                self.db,
-                space_id=SPACE_ID,
-                filename="report.txt",
-                content=CONTENT,
-                options=ReportIngestOptions(
-                    model_version="custom-model-v2",
-                    extraction_mode="model",
-                ),
-                viewer=OWNER,
-            )
-
-    def test_auto_quality_gate_records_actual_model_without_blocking(self) -> None:
+    def test_auto_agent_pipeline_records_actual_model_without_quality_gate(
+        self,
+    ) -> None:
         save_patch, read_patch = self._storage_context()
         with save_patch, read_patch:
             created = create_report_run(
@@ -726,7 +710,7 @@ class ReportGraphGovernanceTest(unittest.TestCase):
                 viewer=OWNER,
             )
         self.assertEqual(created.report.extraction_model, "deepseek-chat")
-        self.assertIn("quality_gate", created.run.stage_status)
+        self.assertNotIn("quality_gate", created.run.stage_status)
 
     def test_new_entity_status_uses_alignment_score(self) -> None:
         existing = Entity(

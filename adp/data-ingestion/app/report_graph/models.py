@@ -1597,54 +1597,6 @@ class HardCase(Base):
     resolved_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
-class EvaluationSample(Base):
-    __tablename__ = "report_graph_evaluation_sample"
-    __table_args__ = (
-        UniqueConstraint(
-            "space_id",
-            "dataset_version",
-            "sample_key",
-            name="uq_report_graph_evaluation_sample",
-        ),
-    )
-
-    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
-    space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-    dataset_version: Mapped[str] = mapped_column(String(64), nullable=False)
-    sample_key: Mapped[str] = mapped_column(String(128), nullable=False)
-    input_text: Mapped[str] = mapped_column(Text, nullable=False)
-    expected: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
-    labels: Mapped[list[str]] = mapped_column(JSON, default=list)
-    created_at: Mapped[datetime] = mapped_column(
-        UTCDateTime(),
-        default=utc_now,
-        nullable=False,
-    )
-
-
-class EvaluationRun(Base):
-    __tablename__ = "report_graph_evaluation_run"
-
-    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
-    space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-    dataset_version: Mapped[str] = mapped_column(String(64), nullable=False)
-    model_version: Mapped[str] = mapped_column(String(120), default="")
-    prompt_version: Mapped[str] = mapped_column(String(120), default="")
-    ontology_version: Mapped[str] = mapped_column(String(120), default="")
-    lexicon_version: Mapped[str] = mapped_column(String(120), default="")
-    status: Mapped[str] = mapped_column(String(24), default="running")
-    metrics: Mapped[dict[str, float]] = mapped_column(JSON, default=dict)
-    gate_passed: Mapped[bool] = mapped_column(Boolean, default=False)
-    error: Mapped[str] = mapped_column(Text, default="")
-    created_at: Mapped[datetime] = mapped_column(
-        UTCDateTime(),
-        default=utc_now,
-        nullable=False,
-        index=True,
-    )
-    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
-
-
 class ReportDerivedState(Base, TimestampMixin):
     __tablename__ = "report_graph_derived_state"
     __table_args__ = (

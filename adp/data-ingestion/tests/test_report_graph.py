@@ -39,7 +39,6 @@ from app.report_graph.document import (
     segment_document,
 )
 from app.report_graph.deterministic import extract_image_records_from_ocr
-from app.report_graph.evaluation import run_evaluation
 from app.report_graph.extractor import (
     ExtractionBundle,
     ExtractionEvidence,
@@ -70,7 +69,6 @@ from app.report_graph.models import (
     EntityMention,
     EntityResolutionCandidate,
     EntityResolutionDecision,
-    EvaluationRun,
     Evidence,
     EventAlignment,
     ExtractionRun,
@@ -140,6 +138,7 @@ from app.report_graph.service import (
     repair_legacy_iso_range_assertion_times,
 )
 from app.report_graph.temporal import parse_temporal_expression
+from app.report_graph.warning_policy import visible_report_warnings
 from app.storage import storage
 
 
@@ -196,10 +195,6 @@ class ReportGraphTest(unittest.TestCase):
                 "code": "non_canonical_entities_filtered",
                 "message": "attributes retained",
             },
-            {
-                "code": "quality_gate_nonblocking",
-                "message": "quality gate is non-blocking",
-            },
         ]
         self.assertEqual(report_status_for_warnings(informational), "success")
         self.assertEqual(
@@ -210,6 +205,18 @@ class ReportGraphTest(unittest.TestCase):
                 ]
             ),
             "warning",
+        )
+        self.assertEqual(
+            visible_report_warnings(
+                [
+                    {
+                        "code": "quality_gate_nonblocking",
+                        "message": "legacy global notice",
+                    },
+                    *informational,
+                ]
+            ),
+            informational,
         )
 
     def ingest(
@@ -1800,7 +1807,6 @@ class ReportGraphTest(unittest.TestCase):
             "/api/report-graph/terms",
             "/api/report-graph/sync",
             "/api/report-graph/sync/dead-letters",
-            "/api/report-graph/evaluation",
         ]
         for url in urls:
             response = client.get(url)
@@ -3866,89 +3872,6 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(scoped_collections["default"]["report_count"], 0)
         self.assertEqual(scoped_collections[graph_id]["report_count"], 1)
 
-    def test_quality_evaluation_meets_built_in_gate(self) -> None:
-        run = run_evaluation(self.db, space_id=SPACE_ID)
-        self.assertTrue(run.gate_passed, run.metrics)
-        self.assertGreaterEqual(run.metrics["entity_recall"], 0.8)
-        self.assertGreaterEqual(run.metrics["evidence_coverage"], 0.95)
-        self.assertIn("entity_alignment_precision", run.metrics)
-        self.assertIn("event_alignment_accuracy", run.metrics)
-        self.assertIn("publish_error_rate", run.metrics)
-
-    def test_evaluation_endpoint_automatically_runs_rule_baseline(self) -> None:
-        self.db.query(EvaluationRun).delete()
-        self.db.commit()
-
-        app = FastAPI()
-
-        @app.middleware("http")
-        async def set_context(request, call_next):
-            request.state.data_space_id = SPACE_ID
-            request.state.caller = SimpleNamespace(
-                subject=VIEWER.subject,
-                is_admin=False,
-                access_token="token",
-            )
-            return await call_next(request)
-
-        app.include_router(router)
-        app.dependency_overrides[get_db] = lambda: self.db
-        response = TestClient(app).get("/api/report-graph/evaluation")
-
-        self.assertEqual(response.status_code, 200, response.text)
-        body = response.json()
-        self.assertEqual(body["dataset_version"], "report-graph-gold-v2")
-        self.assertEqual(len(body["runs"]), 1)
-        self.assertTrue(body["runs"][0]["gate_passed"])
-        self.assertIn("entity_precision", body["runs"][0]["metrics"])
-
-    def test_quality_evaluation_returns_actionable_error_for_unavailable_model(
-        self,
-    ) -> None:
-        app = FastAPI()
-
-        @app.middleware("http")
-        async def set_context(request, call_next):
-            request.state.data_space_id = SPACE_ID
-            request.state.caller = SimpleNamespace(
-                subject=VIEWER.subject,
-                is_admin=True,
-                access_token="token",
-            )
-            return await call_next(request)
-
-        app.include_router(router)
-        app.dependency_overrides[get_db] = lambda: self.db
-
-        with (
-            patch(
-                "app.report_graph.router._resolve_model_or_error",
-                new=AsyncMock(
-                    return_value=SimpleNamespace(
-                        model_id="missing-model",
-                        model_name="missing-model",
-                    )
-                ),
-            ),
-            patch(
-                "app.report_graph.router.run_evaluation",
-                side_effect=RuntimeError("模型抽取 HTTP 404: model not found"),
-            ),
-        ):
-            response = TestClient(app).post(
-                "/api/report-graph/evaluation/run",
-                json={
-                    "dataset_version": "report-graph-gold-v2",
-                    "thresholds": {},
-                    "extraction_mode": "model",
-                    "model_id": "",
-                    "model_name": "",
-                },
-            )
-
-        self.assertEqual(response.status_code, 400, response.text)
-        self.assertIn("模型抽取 HTTP 404", response.json()["detail"])
-
     def test_router_and_sql_migration_cover_all_new_tables(self) -> None:
         paths = {item.path for item in router.routes if hasattr(item, "path")}
         self.assertIn("/api/report-graph/reports", paths)
@@ -3957,6 +3880,8 @@ class ReportGraphTest(unittest.TestCase):
         self.assertIn("/api/report-graph/reviews", paths)
         self.assertIn("/api/report-graph/reviews/batch", paths)
         self.assertIn("/api/report-graph/graph-collections", paths)
+        self.assertNotIn("/api/report-graph/evaluation", paths)
+        self.assertNotIn("/api/report-graph/evaluation/run", paths)
         sql_path = (
             Path(__file__).resolve().parents[1]
             / "migrations"

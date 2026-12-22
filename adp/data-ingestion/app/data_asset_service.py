@@ -355,7 +355,6 @@ def _extraction_progress(run: ExtractionRun) -> int:
             "rule_profile",
             "model_resolution",
             "batch",
-            "quality_gate",
         }
         and isinstance(value, dict)
         and value.get("status") == "success"

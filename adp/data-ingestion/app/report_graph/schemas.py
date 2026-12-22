@@ -176,7 +176,7 @@ class ReportIngestOptions(BaseModel):
     classification: Literal["public", "internal", "secret", "top_secret"] = "internal"
     security_scope: str = Field(default="default", max_length=64)
     timezone: str = Field(default="Asia/Shanghai", max_length=64)
-    extraction_mode: Literal["auto", "rules", "model"] = "auto"
+    extraction_mode: Literal["auto", "rules"] = "auto"
     model_id: str = Field(default="", max_length=200)
     model_name: str = Field(default="", max_length=200)
     model_resolution: Literal[
@@ -479,20 +479,6 @@ class ReportExportCreate(BaseModel):
     include_text: bool = True
     include_evidence: bool = True
     include_review: bool = False
-
-
-class EvaluationRunRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    dataset_version: str = Field(min_length=1, max_length=64)
-    thresholds: dict[str, float] = Field(default_factory=dict)
-    model_version: str = Field(default="rules-report-extractor-v7", max_length=120)
-    prompt_version: str = Field(default="report-graph-prompt-v1", max_length=120)
-    lexicon_version: str = Field(default="report-graph-lexicon-v1", max_length=120)
-    ontology_version: str = Field(default="report-graph-ontology-v1", max_length=120)
-    extraction_mode: Literal["rules", "model"] = "rules"
-    model_id: str = Field(default="", max_length=200)
-    model_name: str = Field(default="", max_length=200)
 
 
 class ReportAclRequest(BaseModel):

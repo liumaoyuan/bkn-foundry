@@ -1013,7 +1013,6 @@ def ingest_report_file(
     classification: str = "internal",
     security_scope: str = "default",
     timezone: str = "Asia/Shanghai",
-    extraction_mode: str = "auto",
     model_id: str = "",
     model_name: str = "",
     rule_profile_id: str = "",
@@ -1026,9 +1025,9 @@ def ingest_report_file(
     目标图谱库由用户在页面确认，并通过当前 Agent 会话内部传递。
     表格文件（CSV/XLSX/XLSM 或表格 ZIP）必须传用户明确选择的 table_type：
     shooting_bulletin 或 spreadsheet_table；不得自动判断，也不得缺省走射击公告。
-    extraction_mode=auto 时使用本次明确选择的规则；未选择时使用平台默认规则和平台默认 LLM，
-    未指定用户规则时，模型不可用或失败可回退到内置规则；
-    指定用户规则时不得回退，必须返回失败；extraction_mode=model 时强制使用模型。
+    使用本次明确选择的 Agent 规则；未选择时使用 Agent 默认规则和平台默认 LLM。
+    未指定用户规则时，模型不可用或失败可回退到 Agent 默认规则；
+    指定用户规则时不得回退，必须返回失败。
     默认提交后立即返回，抽取在后台队列运行；需要读取最终结果时调用查询工具。
     queued/running 不是失败，不得据此建议重新抽取。
     """
@@ -1075,7 +1074,7 @@ def ingest_report_file(
             "classification": classification,
             "security_scope": security_scope,
             "timezone": timezone,
-            "extraction_mode": extraction_mode,
+            "extraction_mode": "auto",
             "model_id": model_id,
             "model_name": model_name,
             "rule_profile_id": rule_profile_id,
