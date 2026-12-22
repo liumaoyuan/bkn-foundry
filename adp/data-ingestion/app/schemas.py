@@ -203,7 +203,7 @@ class DatasetExportCreate(BaseModel):
 
 class VersionRestoreRequest(BaseModel):
     expected_current_run_id: str = ""
-    reason: str = Field(min_length=1, max_length=1000)
+    reason: str = Field(default="", max_length=1000)
     confirm: bool = False
 
 
@@ -220,7 +220,7 @@ class DatasetRecordUpdateItem(BaseModel):
 class DatasetRecordBatchUpdateRequest(BaseModel):
     updates: list[DatasetRecordUpdateItem] = Field(min_length=1, max_length=10_000)
     expected_current_run_id: str = ""
-    reason: str = Field(min_length=1, max_length=1000)
+    reason: str = Field(default="", max_length=1000)
     confirm: bool = True
     replace_payload: bool = False
     replace_editable_payload: bool = False
@@ -232,7 +232,7 @@ class DatasetRecordBatchUpdateRequest(BaseModel):
 class DatasetRecordBatchDeleteRequest(BaseModel):
     record_ids: list[str] = Field(min_length=1, max_length=10_000)
     expected_current_run_id: str = ""
-    reason: str = Field(min_length=1, max_length=1000)
+    reason: str = Field(default="", max_length=1000)
     confirm: bool = True
     permanent: bool = False
 

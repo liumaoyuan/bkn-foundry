@@ -1652,14 +1652,14 @@ async def replace_dataset_table_record_file(
     record_id: str,
     request: Request,
     file: Annotated[UploadFile, File()],
-    reason: Annotated[str, Form(min_length=1, max_length=1000)] = "替换当前记录",
+    reason: Annotated[str, Form(max_length=1000)] = "",
     expected_current_run_id: Annotated[str, Form()] = "",
     confirm: Annotated[bool, Form()] = True,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     table = _require_table(db, dataset_id, table_id)
-    if not confirm or not reason.strip():
-        raise HTTPException(status_code=400, detail="替换文件需要确认并填写原因")
+    if not confirm:
+        raise HTTPException(status_code=400, detail="替换文件需要明确确认")
     if expected_current_run_id and table.current_run_id != expected_current_run_id:
         raise HTTPException(status_code=409, detail="当前版本已变化，请刷新后重试")
     template_code = _table_pipeline_code(db, table)
@@ -1679,6 +1679,7 @@ async def replace_dataset_table_record_file(
         identifier=record_id,
     )
     filename = safe_upload_filename(file.filename or "", "replacement")
+    effective_reason = reason.strip() or f"上传覆盖：{filename}"[:1000]
     content = await file.read()
     if not content:
         raise HTTPException(status_code=400, detail="替换文件为空")
@@ -1811,7 +1812,7 @@ async def replace_dataset_table_record_file(
     context = {
         "kind": "version_management",
         "action": "replace_file",
-        "reason": reason,
+        "reason": effective_reason,
         "replace_source_object": True,
         "replace_record_id": str(record.get("id") or ""),
         "replace_source_object_value": source_object,
@@ -1851,7 +1852,7 @@ async def replace_dataset_table_record_file(
     except Exception as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     run.operation_type = "replace"
-    run.change_reason = reason
+    run.change_reason = effective_reason
     if run.batch is not None:
         run.batch.source = "version_management"
     db.commit()
@@ -1895,15 +1896,15 @@ async def replace_dataset_table_file(
     table_id: str,
     request: Request,
     file: Annotated[UploadFile, File()],
-    reason: Annotated[str, Form(min_length=1, max_length=1000)] = "上传覆盖整表",
+    reason: Annotated[str, Form(max_length=1000)] = "",
     expected_current_run_id: Annotated[str, Form()] = "",
     confirm: Annotated[bool, Form()] = True,
     sheet_name: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     table = _require_table(db, dataset_id, table_id)
-    if not confirm or not reason.strip():
-        raise HTTPException(status_code=400, detail="整表覆盖需要确认并填写原因")
+    if not confirm:
+        raise HTTPException(status_code=400, detail="整表覆盖需要明确确认")
     if expected_current_run_id and table.current_run_id != expected_current_run_id:
         raise HTTPException(status_code=409, detail="当前版本已变化，请刷新后重试")
     filename = safe_upload_filename(file.filename or "", "replacement")
@@ -1957,6 +1958,11 @@ async def replace_dataset_table_file(
             ),
             "sheet_name": sheet_name,
         }
+    sheet_suffix = f"（工作表 {sheet_name}）" if sheet_name else ""
+    effective_reason = (
+        reason.strip()
+        or f"上传覆盖整表：{filename}{sheet_suffix}"[:1000]
+    )
     template_code = _table_pipeline_code(db, table)
     try:
         match_or_create_dataset_table(
@@ -1973,7 +1979,7 @@ async def replace_dataset_table_file(
     context = {
         "kind": "version_management",
         "action": "replace_table",
-        "reason": reason,
+        "reason": effective_reason,
         "replace_table_current": True,
         "sheet_name": sheet_name,
         "sheet_names": [sheet_name] if sheet_name else [],
@@ -1994,7 +2000,7 @@ async def replace_dataset_table_file(
     except Exception as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     run.operation_type = "replace"
-    run.change_reason = reason
+    run.change_reason = effective_reason
     if run.batch is not None:
         run.batch.source = "version_management"
     db.commit()

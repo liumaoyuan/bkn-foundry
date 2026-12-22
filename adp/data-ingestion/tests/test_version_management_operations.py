@@ -60,6 +60,7 @@ from app.version_service import (
     logical_delete_dataset_table,
     mark_dataset_deleted,
     restore_deleted_dataset_table,
+    restore_table_version,
     update_table_records,
 )
 
@@ -1420,7 +1421,7 @@ class VersionManagementOperationsTest(unittest.TestCase):
                     "/replace-file"
                 ).replace("current-after-first", str(current[0]["id"])),
                 data={
-                    "reason": "连续替换整份文档",
+                    "reason": "",
                     "expected_current_run_id": refreshed.current_run_id,
                     "confirm": "true",
                 },
@@ -1434,6 +1435,14 @@ class VersionManagementOperationsTest(unittest.TestCase):
                 headers={"x-data-ingestion-space": "default"},
             )
         self.assertEqual(second_response.status_code, 200, second_response.text)
+        second_run = db.get(
+            IngestionRun,
+            second_response.json()["run_id"],
+        )
+        self.assertEqual(
+            second_run.change_reason,
+            "上传覆盖：long-guide.md",
+        )
         db.expire_all()
         refreshed_again = db.get(DatasetTable, document_table.id)
         current_again = current_table_records(db, refreshed_again)
@@ -2672,7 +2681,7 @@ class VersionManagementOperationsTest(unittest.TestCase):
                 headers=headers,
                 files={"file": ("orders.csv", content, "text/csv")},
                 data={
-                    "reason": "确认同内容覆盖",
+                    "reason": "",
                     "expected_current_run_id": first_run.id,
                     "confirm": "true",
                 },
@@ -2688,6 +2697,10 @@ class VersionManagementOperationsTest(unittest.TestCase):
         latest = db.get(IngestionRun, refreshed.current_run_id)
         self.assertEqual(latest.operation_type, "replace")
         self.assertEqual(latest.version_number, 2)
+        self.assertEqual(
+            latest.change_reason,
+            "上传覆盖整表：orders.csv",
+        )
         db.close()
 
     def test_replace_updates_schema_and_preview_counts_duplicate_rows(self) -> None:
@@ -2837,6 +2850,123 @@ class VersionManagementOperationsTest(unittest.TestCase):
             replace_editable_payload=True,
         )
         self.assertTrue(no_change["no_change"])
+        db.close()
+
+    def test_auto_generated_reasons_for_edit_delete_and_restore(self) -> None:
+        db, dataset = self._dataset("Automatic version reasons")
+        table, first_run = self._ingest(
+            db,
+            dataset,
+            filename="items.csv",
+            content=b"id,name\nA1,alpha\nA2,beta\n",
+            template_code="tabular_standard",
+        )
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        first = current_table_records(db, table)[0]
+        payload = dict(first["payload"])
+        payload["name"] = "alpha2"
+        edited = update_table_records(
+            db,
+            table=table,
+            updates=[{"record_id": first["id"], "payload": payload}],
+            expected_current_run_id=table.current_run_id,
+            reason="",
+            actor="tester",
+            confirm=True,
+            replace_editable_payload=True,
+        )
+        edit_run = db.get(IngestionRun, edited["run_id"])
+        self.assertEqual(
+            edit_run.change_reason,
+            "人工编辑：修改 1 条记录，字段 name",
+        )
+
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        current = current_table_records(db, table)
+        deleted = delete_table_records(
+            db,
+            table=table,
+            identifiers=[current[1]["id"]],
+            expected_current_run_id=table.current_run_id,
+            reason="",
+            actor="tester",
+            confirm=True,
+        )
+        delete_run = db.get(IngestionRun, deleted["run_id"])
+        self.assertEqual(
+            delete_run.change_reason,
+            "人工删除数据：删除 1 条记录",
+        )
+
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        restored = restore_table_version(
+            db,
+            table=table,
+            target_run=first_run,
+            expected_current_run_id=deleted["run_id"],
+            reason="",
+            confirm=True,
+            actor="tester",
+        )
+        restore_run = db.get(IngestionRun, restored["run_id"])
+        self.assertEqual(
+            restore_run.change_reason,
+            "恢复版本：恢复至 v1",
+        )
+        db.close()
+
+    def test_auto_generated_reason_for_field_contract_change(self) -> None:
+        db, dataset = self._dataset("Automatic contract reason")
+        table, _ = self._ingest(
+            db,
+            dataset,
+            filename="names.csv",
+            content=b"id,name\nA1,alpha\n",
+            template_code="tabular_standard",
+        )
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        record = current_table_records(db, table)[0]
+        result = update_table_records(
+            db,
+            table=table,
+            updates=[
+                {
+                    "record_id": record["id"],
+                    "payload": {"id": "A1", "title": "alpha"},
+                }
+            ],
+            expected_current_run_id=table.current_run_id,
+            reason="",
+            actor="tester",
+            confirm=True,
+            replace_editable_payload=True,
+            field_schema=[
+                {
+                    "name": "id",
+                    "data_type": "string",
+                    "nullable": False,
+                    "primary_key": False,
+                    "position": 1,
+                },
+                {
+                    "name": "title",
+                    "data_type": "string",
+                    "nullable": False,
+                    "primary_key": False,
+                    "position": 2,
+                },
+            ],
+            field_mappings={"name": "title"},
+        )
+        run = db.get(IngestionRun, result["run_id"])
+        self.assertEqual(
+            run.change_reason,
+            "人工调整字段契约：字段改名 name→title；同步修改 1 条记录",
+        )
         db.close()
 
 
