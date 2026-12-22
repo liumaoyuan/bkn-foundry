@@ -25,6 +25,7 @@ from .dataset_table_service import (
     table_uses_physical_storage,
     tables_for_dataset,
 )
+from .ingestion_service import resolve_version_group_current_flags
 from .models import (
     Dataset,
     DatasetRecord,
@@ -234,12 +235,14 @@ def iter_table_export_rows(
             .where(
                 IngestionRun.table_id == table.id,
                 IngestionRun.status == "success",
-                IngestionRun.is_current.is_(False),
             )
             .order_by(IngestionRun.created_at.asc(), IngestionRun.id.asc())
         ).all()
     )
+    current_flags = resolve_version_group_current_flags(db, runs)
     for run in runs:
+        if current_flags.get(run.id, bool(run.is_current)):
+            continue
         snapshots = list(
             db.scalars(
                 select(DatasetRecordSnapshot)

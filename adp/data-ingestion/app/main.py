@@ -1061,9 +1061,12 @@ def overview(db: Session = Depends(get_db)) -> dict[str, Any]:
         )
         or 0
     )
-    recent = db.scalars(
-        select(IngestionRun).order_by(IngestionRun.created_at.desc()).limit(6)
-    ).all()
+    recent = list(
+        db.scalars(
+            select(IngestionRun).order_by(IngestionRun.created_at.desc()).limit(6)
+        ).all()
+    )
+    recent_current_flags = resolve_version_group_current_flags(db, recent)
     return {
         "datasets": dataset_count,
         "records": record_count,
@@ -1072,7 +1075,14 @@ def overview(db: Session = Depends(get_db)) -> dict[str, Any]:
         "active_runs": active_count,
         "success_rate": round((success_count / run_count) * 100, 1) if run_count else 0,
         "recent_runs": [
-            RunListItem.model_validate(item).model_dump(mode="json") for item in recent
+            serialize_run_list_item(
+                item,
+                is_current=recent_current_flags.get(
+                    item.id,
+                    bool(item.is_current),
+                ),
+            )
+            for item in recent
         ],
     }
 
@@ -3034,8 +3044,18 @@ async def create_run(
                 ambiguous_policy="error",
                 reuse_existing_source=False,
             )
+        duplicate_current_flags = resolve_version_group_current_flags(
+            db,
+            [duplicate],
+        )
         return {
-            **serialize_run(duplicate),
+            **serialize_run(
+                duplicate,
+                is_current=duplicate_current_flags.get(
+                    duplicate.id,
+                    bool(duplicate.is_current),
+                ),
+            ),
             "duplicate": True,
             "table": (
                 table_serializable(duplicate_table)
@@ -3271,6 +3291,10 @@ async def create_excel_sheet_runs(
                 plan.run.error_message = str(error)
                 plan.run.finished_at = utc_now()
                 db.commit()
+    plan_current_flags = resolve_version_group_current_flags(
+        db,
+        [plan.run for plan in plans],
+    )
     return {
         "items": [
             {
@@ -3283,7 +3307,13 @@ async def create_excel_sheet_runs(
                 "table_action": plan.table_action,
                 "table_match_reason": plan.table_match_reason,
                 "run": {
-                    **serialize_run(plan.run),
+                    **serialize_run(
+                        plan.run,
+                        is_current=plan_current_flags.get(
+                            plan.run.id,
+                            bool(plan.run.is_current),
+                        ),
+                    ),
                     "duplicate": plan.duplicate,
                 },
                 "duplicate": plan.duplicate,

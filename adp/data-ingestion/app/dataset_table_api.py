@@ -44,6 +44,7 @@ from .file_inspector import inspect_file
 from .ingestion_service import (
     content_fingerprint,
     create_ingestion_run,
+    resolve_version_group_current_flags,
     version_group_key,
 )
 from .instance_mount_service import mark_table_mounts_stale
@@ -1301,11 +1302,15 @@ def dataset_table_record_detail(
     )
     run = db.get(IngestionRun, str(item.get("run_id") or ""))
     if run is not None:
+        run_current = resolve_version_group_current_flags(db, [run]).get(
+            run.id,
+            bool(run.is_current),
+        )
         payload["run"] = {
             "id": run.id,
             "status": run.status,
             "version_number": run.version_number,
-            "is_current": run.is_current,
+            "is_current": run_current,
             "restored_from_run_id": run.restored_from_run_id,
             "restore_mode": run.restore_mode,
             "batch_id": run.batch_id,
@@ -2035,6 +2040,10 @@ def dataset_table_version_detail(
     run = db.get(IngestionRun, run_id)
     if run is None or run.table_id != table.id:
         raise HTTPException(status_code=404, detail="版本不存在或不属于当前表")
+    run_current = resolve_version_group_current_flags(db, [run]).get(
+        run.id,
+        bool(run.is_current),
+    )
     return {
         "id": run.id,
         "run_id": run.id,
@@ -2043,7 +2052,7 @@ def dataset_table_version_detail(
         "table_name": table.display_name,
         "status": run.status,
         "version_number": run.version_number,
-        "is_current": run.is_current,
+        "is_current": run_current,
         "resource_key": run.resource_key,
         "member_key": run.member_key,
         "template_code": run.template_code,
@@ -2176,6 +2185,7 @@ def dataset_versions_summary(
         ).all()
     )
     by_id = {table.id: table for table in tables}
+    current_flags = resolve_version_group_current_flags(db, runs)
     return {
         "dataset_id": dataset_id,
         "current_version_number": dataset.current_version_number,
@@ -2198,7 +2208,10 @@ def dataset_versions_summary(
                 "status": run.status,
                 "version_number": run.version_number,
                 "dataset_version_number": run.dataset_version_number,
-                "is_current": run.is_current,
+                "is_current": current_flags.get(
+                    run.id,
+                    bool(run.is_current),
+                ),
                 "template_code": run.template_code,
                 "original_name": run.original_name,
                 "inserted_count": run.inserted_count,

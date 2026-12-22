@@ -73,7 +73,7 @@ def resolve_version_group_current_flags(
     """Return display-time current flags grouped by table operation version."""
 
     group_keys = {
-        version_group_key(run): run
+        version_group_key(run)
         for run in runs
         if version_group_key(run)[0] == "batch"
     }
@@ -82,27 +82,33 @@ def resolve_version_group_current_flags(
         for run in runs
         if version_group_key(run)[0] == "batch" and run.is_current
     }
-    missing_conditions = [
-        and_(
-            IngestionRun.dataset_id == key[1],
-            IngestionRun.table_id == key[2],
-            IngestionRun.batch_id == key[3],
-            IngestionRun.version_number == int(key[4]),
-            IngestionRun.is_current.is_(True),
-        )
-        for key in group_keys
-        if key not in current_keys
-    ]
-    if missing_conditions:
-        current_runs = list(
-            db.scalars(
-                select(IngestionRun).where(or_(*missing_conditions))
-            ).all()
-        )
+    missing_keys = group_keys - current_keys
+    dataset_ids = sorted({key[1] for key in missing_keys})
+    if dataset_ids:
+        current_rows = db.execute(
+            select(
+                IngestionRun.dataset_id,
+                IngestionRun.table_id,
+                IngestionRun.batch_id,
+                IngestionRun.version_number,
+            ).where(
+                IngestionRun.dataset_id.in_(dataset_ids),
+                IngestionRun.table_id.is_not(None),
+                IngestionRun.batch_id.is_not(None),
+                IngestionRun.status == "success",
+                IngestionRun.version_number > 0,
+                IngestionRun.is_current.is_(True),
+            )
+        ).all()
         current_keys.update(
-            version_group_key(run)
-            for run in current_runs
-            if version_group_key(run)[0] == "batch"
+            (
+                "batch",
+                str(dataset_id),
+                str(table_id),
+                str(batch_id),
+                str(int(version_number or 0)),
+            )
+            for dataset_id, table_id, batch_id, version_number in current_rows
         )
     return {
         run.id: (

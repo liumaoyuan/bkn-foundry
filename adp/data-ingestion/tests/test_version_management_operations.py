@@ -20,6 +20,7 @@ from sqlalchemy import func, select
 from app.config import TEXT_PREVIEW_MAX_CHARS
 from app.database import SessionLocal, init_database
 from app.auto_scan import AutoScanScheduler
+from app.dataset_export_service import iter_table_export_rows
 from app.dataset_service import create_dataset_record, prepare_excel_sheet_runs
 from app.dataset_table_service import (
     _backfill_versions_for_table,
@@ -1547,11 +1548,12 @@ class VersionManagementOperationsTest(unittest.TestCase):
 
     def test_same_batch_media_runs_share_display_current_version(self) -> None:
         db, dataset = self._dataset("Same batch media display")
+        first_content = _image_bytes((210, 30, 30))
         first_table, first_run = self._ingest(
             db,
             dataset,
             filename="photo-a.png",
-            content=_image_bytes((210, 30, 30)),
+            content=first_content,
             template_code="media_standard",
         )
         batch_id = str(first_run.batch_id)
@@ -1603,6 +1605,128 @@ class VersionManagementOperationsTest(unittest.TestCase):
             }
             self.assertTrue(listed_flags[first_run.id])
             self.assertTrue(listed_flags[second_run.id])
+            overview = client.get(
+                "/api/overview",
+                headers={"x-data-ingestion-space": "default"},
+            )
+            self.assertEqual(overview.status_code, 200, overview.text)
+            overview_flags = {
+                item["id"]: item["is_current"]
+                for item in overview.json()["recent_runs"]
+            }
+            self.assertTrue(overview_flags[first_run.id])
+            self.assertTrue(overview_flags[second_run.id])
+            exported_rows = list(
+                iter_table_export_rows(
+                    db,
+                    dataset=dataset,
+                    table=first_table,
+                    include_history=True,
+                    filters={},
+                )
+            )
+            self.assertEqual(len(exported_rows), 2)
+            self.assertEqual(
+                {row["run_id"] for row in exported_rows},
+                {first_run.id, second_run.id},
+            )
+            self.assertTrue(
+                all(row["is_current"] for row in exported_rows)
+            )
+            records = client.get(
+                (
+                    f"/api/datasets/{dataset.id}/tables/"
+                    f"{first_table.id}/records"
+                ),
+                params={"page_size": 100},
+                headers={"x-data-ingestion-space": "default"},
+            )
+            self.assertEqual(records.status_code, 200, records.text)
+            first_record = next(
+                item
+                for item in records.json()["items"]
+                if item["run_id"] == first_run.id
+            )
+            record_detail = client.get(
+                (
+                    f"/api/datasets/{dataset.id}/tables/"
+                    f"{first_table.id}/records/{first_record['id']}"
+                ),
+                headers={"x-data-ingestion-space": "default"},
+            )
+            self.assertEqual(
+                record_detail.status_code,
+                200,
+                record_detail.text,
+            )
+            self.assertTrue(record_detail.json()["run"]["is_current"])
+            table_versions = client.get(
+                (
+                    f"/api/datasets/{dataset.id}/tables/"
+                    f"{first_table.id}/versions"
+                ),
+                headers={"x-data-ingestion-space": "default"},
+            )
+            self.assertEqual(
+                table_versions.status_code,
+                200,
+                table_versions.text,
+            )
+            table_version_items = table_versions.json()["items"]
+            self.assertEqual(len(table_version_items), 1)
+            self.assertTrue(table_version_items[0]["is_current"])
+            version_detail = client.get(
+                (
+                    f"/api/datasets/{dataset.id}/tables/"
+                    f"{first_table.id}/versions/{first_run.id}"
+                ),
+                headers={"x-data-ingestion-space": "default"},
+            )
+            self.assertEqual(
+                version_detail.status_code,
+                200,
+                version_detail.text,
+            )
+            self.assertTrue(version_detail.json()["is_current"])
+            dataset_versions = client.get(
+                f"/api/datasets/{dataset.id}/versions",
+                headers={"x-data-ingestion-space": "default"},
+            )
+            self.assertEqual(
+                dataset_versions.status_code,
+                200,
+                dataset_versions.text,
+            )
+            dataset_version_items = dataset_versions.json()["items"]
+            self.assertEqual(len(dataset_version_items), 2)
+            self.assertTrue(
+                all(item["is_current"] for item in dataset_version_items)
+            )
+            duplicate_response = client.post(
+                "/api/runs",
+                data={
+                    "dataset_id": dataset.id,
+                    "template_code": "media_standard",
+                    "batch_id": batch_id,
+                },
+                files={
+                    "file": (
+                        "photo-a-copy.png",
+                        first_content,
+                        "image/png",
+                    )
+                },
+                headers={"x-data-ingestion-space": "default"},
+            )
+            self.assertEqual(
+                duplicate_response.status_code,
+                200,
+                duplicate_response.text,
+            )
+            duplicate_payload = duplicate_response.json()
+            self.assertTrue(duplicate_payload["duplicate"])
+            self.assertEqual(duplicate_payload["id"], first_run.id)
+            self.assertTrue(duplicate_payload["is_current"])
 
         _, third_run = self._ingest(
             db,
