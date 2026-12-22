@@ -906,6 +906,8 @@ type UpdateObjectInstancePropertyReq struct {
 // updated, the values normalized to their declared types, and the values the
 // properties held before.
 type UpdateObjectInstancePropertyResult struct {
+	EventWarning      string                `json:"event_warning,omitempty"`
+	RuleFeedback      *InstanceRuleFeedback `json:"rule_feedback,omitempty"`
 	InstanceID        string         `json:"instance_id"`
 	PrimaryKeyValues  map[string]any `json:"primary_key_values,omitempty"`
 	UpdatedProperties map[string]any `json:"updated_properties,omitempty"`
@@ -999,6 +1001,9 @@ type ObjectPermissionImpact struct {
 }
 
 type BknBackendAccess interface {
+	ListFixedActions(ctx context.Context, knID string) (map[string]any, error)
+	ExecuteFixedAction(ctx context.Context, knID string, request FixedActionRequest) (map[string]any, error)
+
 	// GetKnowledgeNetworkDetail returns the network record plus the concept groups, object types,
 	// relation types and action types the caller may see. It is assembled from the default
 	// network read and the child lists, never from mode=export, so a caller authorized only on
@@ -1147,3 +1152,29 @@ const (
 	// executed through the MCP proxy rather than the toolbox proxy.
 	CapabilityTypeMCPTool = "mcp_tool"
 )
+
+// InstanceRuleFeedback is scoped to a single write, not the latest run on the same object.
+type InstanceRuleFeedback struct {
+	TriggerID       string                `json:"trigger_id,omitempty"`
+	Status          string                `json:"status"`
+	Runs            []InstanceRuleOutcome `json:"runs,omitempty"`
+	RunsUnavailable bool                  `json:"runs_unavailable,omitempty"`
+	FinalProperties map[string]any        `json:"final_properties,omitempty"`
+	DifferingFields []string              `json:"differing_fields,omitempty"`
+}
+
+type InstanceRuleOutcome struct {
+	RuleID        string   `json:"rule_id"`
+	RuleName      string   `json:"rule_name"`
+	Status        string   `json:"status"`
+	Matched       bool     `json:"matched"`
+	SkipReason    string   `json:"skip_reason,omitempty"`
+	UpdatedFields []string `json:"updated_fields,omitempty"`
+}
+
+// FixedActionRequest contains only business arguments. The network is bound separately.
+type FixedActionRequest struct {
+	ActionID   string         `json:"action_id"`
+	Parameters map[string]any `json:"parameters"`
+	Confirmed  bool           `json:"confirmed"`
+}

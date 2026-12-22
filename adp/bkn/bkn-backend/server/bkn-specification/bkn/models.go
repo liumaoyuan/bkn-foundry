@@ -83,9 +83,10 @@ type BknCapabilityFunction struct {
 	ToolName string `yaml:"tool_name,omitempty"`
 }
 
-// BknDocument is a parsed network.bkn file: frontmatter + body definitions.
+// BknNetwork is a parsed network.bkn file with its accompanying definitions.
 type BknNetwork struct {
 	BknNetworkFrontmatter
+	Automation []byte `json:"-" yaml:"-"`
 	Summary     string
 	Description string
 

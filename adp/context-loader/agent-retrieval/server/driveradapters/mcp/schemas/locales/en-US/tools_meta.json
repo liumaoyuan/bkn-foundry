@@ -312,16 +312,27 @@
   "search_capabilities": {
     "title": "Capability Search",
     "group_title": "Tools",
-    "description": "Search everything one knowledge network has mounted -- Skills, Function tools (including API tools) and MCP tools -- ranked together in one space and returned interleaved by relevance. Use it when looking for something that can do a job, without first guessing whether it is a Skill or a tool.\nEvery hit carries capability_type, which decides what to do next: function / mcp_tool are called through execute_tool (their hits carry input_schema), a skill is read through get_skill_content and run through execute_skill.\nOptional types narrows to skill / function / mcp_tool; Function tools can be narrowed further with metadata_types into openapi (API tools) and function. Needs view permission on the knowledge network itself; permissions on object types or other child resources alone, or a standalone Skill or tool grant, are refused. The scope is what the network mounted; Function tools this account cannot see are left out, and a network that mounted none returns nothing.",
+    "description": "Search everything one knowledge network has mounted -- Skills, Function tools (including API tools) and MCP tools -- ranked together in one space and returned interleaved by relevance. Use it when looking for something that can do a job, without first guessing whether it is a Skill or a tool.\nFollow call.tool and fill arguments from input_schema. Use execute_function for code functions and execute_tool for API and MCP tools. Read skills through get_skill_content and run them through execute_skill.\nOptional types narrows to skill / function / mcp_tool; Function tools can be narrowed further with metadata_types into openapi (API tools) and function. Needs view permission on the knowledge network itself; permissions on object types or other child resources alone, or a standalone Skill or tool grant, are refused. The scope is what the network mounted; Function tools this account cannot see are left out, and a network that mounted none returns nothing.",
     "gateway": {
       "summary": "Find the published functions, skills and external tools mounted on the network, with their IDs, purpose and input definitions.",
       "use_when": "Business calculations (for example sellable quantity, kitting and shortages, capacity, delivery dates, substitutes) or using the skills and tools the network mounts; published functions define these measures.",
       "not_for": "This service's own query tools are found with search_native_tools.",
-      "next_step": "Run a function with execute_tool: toolbox_id is owner_id, tool_id is capability_id, and arguments follow the returned input_schema.",
+      "next_step": "Use execute_function for code functions and execute_tool for other tools. toolbox_id is owner_id, tool_id is capability_id, and arguments follow the returned input_schema.",
       "example_arguments": {
         "kn_id": "kn_demo",
         "query": "kitting shortage"
       }
+    }
+  },
+  "execute_function": {
+    "title": "Execute Function",
+    "group_title": "Tools",
+    "description": "Run an enabled code function from a published toolbox mounted on this network. Requires network execute permission. Use search_capabilities with metadata_types=[\"function\"], then pass owner_id as toolbox_id, capability_id as tool_id and inputs matching input_schema. Confirm intent before calling. Functions may write real data.",
+    "gateway": {
+      "summary": "Invoke one mounted code function and return its raw result.",
+      "use_when": "You know the code function and its inputs.",
+      "not_for": "Use execute_tool for OpenAPI and MCP tools.",
+      "next_step": "Check status_code and body.exit_code for failures."
     }
   },
   "execute_tool": {
@@ -350,6 +361,28 @@
     "group_title": "On-demand Queries",
     "description": "Run one on-demand tool: name is the target tool, and arguments follows the executable arguments schema returned by describe_native_tool, without bkn_context. The target may be any tool this entry does not publish directly, including tools that change data or call external systems (actions, mounted functions and so on), so confirm the user's intent before running one. When the arguments are invalid, the error carries the target's executable arguments schema and the failing fields, so you can fix them and retry. Call the tools this entry publishes directly yourself."
   },
+  "list_fixed_actions": {
+    "title": "List Fixed Actions",
+    "group_title": "Instance Operations",
+    "description": "List global model and link actions and instance create, delete and update actions for visible object types. Returns IDs, typed inputs, required fields and primary keys. Execution checks write permissions separately.",
+    "gateway": {
+      "summary": "Discover built-in actions and inputs.",
+      "use_when": "Find an action ID, keys or parameter schema.",
+      "not_for": "Use query_object_instance to read records.",
+      "next_step": "Confirm inputs with the user before execute_fixed_action."
+    }
+  },
+  "execute_fixed_action": {
+    "title": "Execute Fixed Action",
+    "group_title": "Instance Operations",
+    "description": "Run one fixed action after user confirmation. This writes data and may trigger rules. Get the ID and inputs from list_fixed_actions. For links supply source_instance and target_instance as full key objects and omit write_side for indirect mappings. Deletion is permanent. A successful write can be changed by rules. Check warnings and rule_feedback.final_properties. Query uncertain outcomes without retrying the write.",
+    "gateway": {
+      "summary": "Run one built-in instance, model or relation write.",
+      "use_when": "The user confirmed the action, target and inputs.",
+      "not_for": "Never for reads or trials. Use execute_action for legacy asynchronous actions.",
+      "next_step": "Check rule feedback and warnings and query the affected instance if needed."
+    }
+  },
   "create_object_instance": {
     "title": "Create Object Instance",
     "group_title": "Instance Operations",
@@ -364,12 +397,12 @@
   "update_instance_property": {
     "title": "Update Instance Property",
     "group_title": "Instance Operations",
-    "description": "Write one or more property values back into a single instance of an object type. Locate the instance with primary_key_values (object primary key names to values; supply every key of a composite key, combined with AND) and give the new values in property_values. Only the listed properties change and primary-key properties cannot be updated. A key that matches no instance answers 404 and never creates one; a key matching several instances answers 409; optional expected_current_values (each also in property_values) answering a different current value returns 409 without writing, a best-effort concurrency guard rather than an atomic compare-and-set. The caller needs modify on the object type and data_write on the dataset. Typical use: run_rule produces a conclusion, then that conclusion is written into an instance property.",
+    "description": "Write one or more property values back into a single instance of an object type. Locate the instance with primary_key_values (object primary key names to values; supply every key of a composite key, combined with AND) and give the new values in property_values. Only the listed properties change and primary-key properties cannot be updated. A key that matches no instance answers 404 and never creates one; a key matching several instances answers 409; optional expected_current_values (each also in property_values) answering a different current value returns 409 without writing, a best-effort concurrency guard rather than an atomic compare-and-set. The caller needs modify on the object type and data_write on the dataset. Typical use: run_rule produces a conclusion, then that conclusion is written into an instance property. updated_properties describes the initial write. Report rule_feedback.final_properties and explain differing_fields using rule names, statuses and updated_fields in runs. For pending, unknown or missing final values, report that the outcome is unconfirmed and query later. Do not automatically retry the write or assume a read-only field.",
     "gateway": {
       "summary": "Write tool results back into an object instance's properties: locate one instance by primary key and update only the listed properties.",
       "use_when": "A value to store is already known (a rule conclusion, a query result) and must be saved into one instance's property.",
       "not_for": "Reading instances or rule conclusions belongs to query_object_instance and run_rule; read-only work must not call this tool.",
-      "next_step": "Pass ot_id, primary_key_values and property_values; add expected_current_values when overwriting must not clobber a concurrent change."
+      "next_step": "Pass ot_id, primary_key_values and property_values; add expected_current_values when overwriting must not clobber a concurrent change. Check rule_feedback for rule outcomes and final values. Query again if unconfirmed. Do not repeat the write."
     }
   },
   "delete_object_instance": {

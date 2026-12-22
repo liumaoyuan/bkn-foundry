@@ -254,6 +254,8 @@ func capabilitySpecs() []capabilitySpec {
 		// against named instances without writing; it returns a decision, not
 		// ontology evidence, so it carries execution_only like the other derived
 		// read tools.
+		{toolKeyListFixedActions, "discovery", "execution_only", "none", "none"},
+		{toolKeyExecuteFixedAction, "business_function", "execution_only", "none", "none"},
 		{toolKeyListRules, "discovery", "execution_only", "none", "none"},
 		{toolKeyGetRule, "discovery", "execution_only", "none", "none"},
 		{toolKeyRunRule, "semantic_query", "execution_only", "none", "none"},
@@ -269,6 +271,7 @@ func capabilitySpecs() []capabilitySpec {
 		{toolKeyExecuteSkill, "orchestrator", "execution_only", "managed_children_only", "none"},
 		{toolKeySearchCapabilities, "discovery", "execution_only", "none", "none"},
 		{toolKeyExecuteTool, "business_function", "execution_only", "managed_children_only", "none"},
+		{toolKeyExecuteFunction, "business_function", "execution_only", "managed_children_only", "none"},
 		{toolKeyRunCode, "orchestrator", "execution_only", "managed_children_only", "none"},
 		{toolKeyRunShell, "orchestrator", "execution_only", "managed_children_only", "none"},
 		// The compact gateway. search and describe read this service's own

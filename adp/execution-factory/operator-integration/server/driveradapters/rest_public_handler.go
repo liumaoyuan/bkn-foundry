@@ -86,6 +86,7 @@ func (r *restPublicHandler) RegisterRouter(engine *gin.RouterGroup) {
 	engine.POST("/impex/import/:type", r.ImpexHandler.Import)
 	// function execution.
 	engine.POST("/function/execute", r.UnifiedProxyHandler.FunctionExecute)
+	engine.POST("/function/sandbox", r.UnifiedProxyHandler.FunctionSandbox)
 
 	// Deducing parameter definitions from function code (the signature of the @tool function is the parameter definition)
 	engine.POST("/function/infer-schema", r.UnifiedProxyHandler.FunctionInferSchema)

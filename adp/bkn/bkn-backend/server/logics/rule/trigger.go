@@ -116,7 +116,11 @@ func (ts *ruleTriggerService) ProcessInstanceTrigger(ctx context.Context,
 	if event == nil || ts.ra == nil || ts.rta == nil || ts.rules == nil {
 		return nil
 	}
-	ctx = context.WithValue(logics.WithAutomaticRule(ctx), interfaces.ACCOUNT_INFO_KEY, event.Account)
+	// Rows queued before the cascade migration have no chain ID.
+	if event.ChainID == "" {
+		event.RuleChain = interfaces.RuleChain{ChainID: event.ID, Depth: 1}
+	}
+	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, event.Account)
 	ctx, cancel := context.WithTimeout(ctx, ruleTriggerExecutionTimeout)
 	defer cancel()
 
@@ -125,6 +129,9 @@ func (ts *ruleTriggerService) ProcessInstanceTrigger(ctx context.Context,
 		// Mounts have no branch dimension. Never target main's links from a different branch.
 		if event.Branch == interfaces.MAIN_BRANCH {
 			cleanupErr = cleanupDeletedInstance(ctx, event)
+		}
+		if event.CleanupOnly {
+			return cleanupErr
 		}
 	}
 	rules, err := ts.ra.ListRules(ctx, interfaces.RuleDefinitionsQueryParams{
@@ -151,7 +158,10 @@ func (ts *ruleTriggerService) ProcessInstanceTrigger(ctx context.Context,
 			// A retried trigger already executed this rule.
 			continue
 		}
-		ts.executeAndUpdateRunLog(ctx, event, branchIndex, runLog)
+		if runLog.Status == interfaces.RULE_EXECUTE_STATUS_SKIPPED {
+			continue
+		}
+		ts.executeAndUpdateRunLog(logics.WithRuleRun(ctx, runLog), event, branchIndex, runLog)
 	}
 	if cleanupErr != nil {
 		return cleanupErr
@@ -171,6 +181,7 @@ func (ts *ruleTriggerService) createRunningRunLog(ctx context.Context,
 	}
 	now := time.Now().UnixMilli()
 	runLog := &interfaces.RuleRunLog{
+		RuleChain:     event.RuleChain,
 		ID:            id.String(),
 		KNID:          event.KNID,
 		Branch:        event.Branch,
@@ -181,12 +192,22 @@ func (ts *ruleTriggerService) createRunningRunLog(ctx context.Context,
 		TriggerSource: interfaces.RULE_TRIGGER_SOURCE_INSTANCE_CRUD,
 		TriggerEvent:  event.Event,
 		ObjectTypeID:  event.ObjectTypeID,
+		InstanceDisplay: displayTriggerKeys(event.InstanceIdentity),
 		Status:        interfaces.RULE_RUN_LOG_STATUS_RUNNING,
 		BranchIndex:   branchIndex,
 		AccountID:     event.Account.ID,
 		AccountType:   event.Account.Type,
 		CreateTime:    now,
 		UpdateTime:    now,
+	}
+	maxDepth := common.DefaultRuleTriggerMaxDepth
+	if ts.appSetting != nil && ts.appSetting.ServerSetting.RuleTriggerMaxDepth > 0 {
+		maxDepth = ts.appSetting.ServerSetting.RuleTriggerMaxDepth
+	}
+	if event.Depth > maxDepth {
+		// The write already happened. Keep a terminal log, but never start another action.
+		runLog.Status = interfaces.RULE_EXECUTE_STATUS_SKIPPED
+		runLog.SkipReason = "depth_limit"
 	}
 	created, err := ts.rta.CreateRunLog(ctx, runLog)
 	if err != nil {
@@ -203,6 +224,7 @@ func (ts *ruleTriggerService) createRunningRunLog(ctx context.Context,
 func (ts *ruleTriggerService) executeAndUpdateRunLog(ctx context.Context,
 	event *interfaces.RuleTriggerEvent, branchIndex int, runLog *interfaces.RuleRunLog) {
 	request := interfaces.RuleExecuteRequest{
+		Trigger:            event,
 		Branch:             event.Branch,
 		ObjectTypeID:       event.ObjectTypeID,
 		InstanceIdentities: []map[string]any{event.InstanceIdentity},
@@ -211,6 +233,11 @@ func (ts *ruleTriggerService) executeAndUpdateRunLog(ctx context.Context,
 		request.DeletedSnapshot = event.Before
 	}
 	result, err := ts.rules.ExecuteRule(ctx, event.KNID, runLog.RuleID, request)
+	finishRunLog(ctx, ts.rta, runLog, branchIndex, result, err)
+}
+
+func finishRunLog(ctx context.Context, store interfaces.RuleTriggerAccess, runLog *interfaces.RuleRunLog,
+	branchIndex int, result *interfaces.RuleExecuteResult, err error) {
 	runLog.UpdateTime = time.Now().UnixMilli()
 	if err != nil {
 		runLog.Status = interfaces.RULE_RUN_LOG_STATUS_ERROR
@@ -229,6 +256,9 @@ func (ts *ruleTriggerService) executeAndUpdateRunLog(ctx context.Context,
 			}
 			if instance.Action != nil {
 				runLog.ActionKind = instance.Action.Kind
+				if instance.Action.Status == interfaces.RULE_EXECUTE_STATUS_SKIPPED && len(instance.Action.Warnings) > 0 {
+					runLog.SkipReason = instance.Action.Warnings[0]
+				}
 			}
 		}
 		encoded, marshalErr := json.Marshal(result)
@@ -241,7 +271,7 @@ func (ts *ruleTriggerService) executeAndUpdateRunLog(ctx context.Context,
 	// The execution already happened; persist its outcome even when the worker is stopping.
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if updateErr := ts.rta.UpdateRunLog(persistCtx, runLog); updateErr != nil {
+	if updateErr := store.UpdateRunLog(persistCtx, runLog); updateErr != nil {
 		otellog.LogError(ctx, "Failed to update rule run log", updateErr)
 	}
 }

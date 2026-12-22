@@ -21,7 +21,7 @@ func ParseTraceCallGap(reason string) (tool, requestID string, ok bool) {
 		return "", "", false
 	}
 	switch parts[1] {
-	case "bkn_finish_interaction", "bkn_start_interaction", "describe_native_tool", "describe_resource", "execute_action", "execute_native_tool", "execute_skill", "execute_tool", "explore_subgraph", "get_action_execution", "get_action_info", "get_kn_detail", "get_logic_properties_values", "get_object_types", "get_relation_types", "get_skill_content", "list_action_executions", "list_knowledge_networks", "list_resources", "list_skills", "query_instance_subgraph", "query_metric", "query_object_instance", "read_skill_file", "run_code", "run_cypher", "run_shell", "run_sql", "search_capabilities", "search_instance", "search_native_tools", "search_schema":
+	case "bkn_finish_interaction", "bkn_start_interaction", "describe_native_tool", "describe_resource", "execute_action", "execute_function", "execute_native_tool", "execute_skill", "execute_tool", "explore_subgraph", "get_action_execution", "get_action_info", "get_kn_detail", "get_logic_properties_values", "get_object_types", "get_relation_types", "get_skill_content", "list_action_executions", "list_knowledge_networks", "list_resources", "list_skills", "query_instance_subgraph", "query_metric", "query_object_instance", "read_skill_file", "run_code", "run_cypher", "run_shell", "run_sql", "search_capabilities", "search_instance", "search_native_tools", "search_schema":
 	default:
 		return "", "", false
 	}

@@ -91,7 +91,11 @@ func withCapabilityCalls(resp *kntools.SearchCapabilitiesResp, knID string) *sea
 func capabilityCallFor(entry kntools.CapabilityEntry, knID string) *capabilityCall {
 	switch entry.CapabilityType {
 	case interfaces.CapabilityTypeFunction, interfaces.CapabilityTypeMCPTool:
-		return &capabilityCall{Tool: toolKeyExecuteTool, Arguments: map[string]any{
+		tool := toolKeyExecuteTool
+		if entry.CapabilityType == interfaces.CapabilityTypeFunction && entry.MetadataType == "function" {
+			tool = toolKeyExecuteFunction
+		}
+		return &capabilityCall{Tool: tool, Arguments: map[string]any{
 			"kn_id": knID, "toolbox_id": entry.OwnerID, "tool_id": entry.CapabilityID,
 			"arguments": map[string]any{},
 		}}
@@ -104,21 +108,40 @@ func capabilityCallFor(entry kntools.CapabilityEntry, knID string) *capabilityCa
 	}
 }
 
-// handleExecuteTool runs one published Function tool.
+func isManagedExecution(toolName string) bool {
+	return toolName == toolKeyExecuteTool || toolName == toolKeyExecuteFunction
+}
+
+func handleExecuteFunction(svc kntools.KnToolsService) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return executionHandler(svc, true)
+}
+
+// handleExecuteTool runs a mounted capability.
 //
 // The managed Interaction on the request context travels to Execution Factory
 // as the bkn-conversation-id / bkn-interaction-id pair, so the function runs
 // inside the same Interaction that asked for it and its work stays auditable.
 func handleExecuteTool(svc kntools.KnToolsService) func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return executionHandler(svc, false)
+}
+
+func executionHandler(svc kntools.KnToolsService, functionOnly bool) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		execReq := &kntools.ExecuteToolReq{}
-		if err := bindArguments(req, execReq); err != nil {
+		execReq := &kntools.ExecuteToolReq{FunctionOnly: functionOnly}
+		bind := bindArguments
+		if functionOnly {
+			bind = bindPreciseArguments
+		}
+		if err := bind(req, execReq); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		if strings.TrimSpace(execReq.KnID) == "" {
 			execReq.KnID = getKnIDFromHeader(req)
 		}
 
+		if functionOnly && execReq.Arguments == nil {
+			return inputValidationToolError(ctx, "arguments must be an object"), nil
+		}
 		resp, err := svc.ExecuteTool(ctx, execReq)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil

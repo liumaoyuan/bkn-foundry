@@ -3311,6 +3311,64 @@ func TestResourceServiceInternalUpdateRowCount(t *testing.T) {
 	})
 }
 
+func TestDiscoveryObjectTableNativeTypeBackfill(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		managed    bool
+		oldNative  string
+		newType    string
+		changeKeys bool
+		addFeature bool
+		wantStale  bool
+	}{
+		{name: "first discovery", managed: true, newType: "string"},
+		{name: "known native type changed", managed: true, oldNative: "varchar(32)", newType: "string", wantStale: true},
+		{name: "logical type changed", managed: true, newType: "integer", wantStale: true},
+		{name: "key changed during backfill", managed: true, newType: "string", changeKeys: true, wantStale: true},
+		{name: "feature added during backfill", managed: true, newType: "string", addFeature: true, wantStale: true},
+		{name: "external table", newType: "string", wantStale: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rs, ra, _, _, _, _, _ := newTestService(t)
+			tx := &sql.Tx{}
+			current := &interfaces.Resource{
+				ID: "r1", Category: interfaces.ResourceCategoryTable, UpdateTime: 42,
+				LocalIndexStatus: interfaces.ResourceLocalIndexStatusAvailable, LocalIndexName: "idx",
+				SchemaDefinition: []*interfaces.Property{
+					{Name: "id", OriginalName: "id", Type: "string", OriginalType: tc.oldNative},
+				},
+			}
+			if tc.managed {
+				current.SourceMetadata = map[string]any{ownerNetwork: "kn1", ownerObject: "order"}
+			}
+			discovered := *current
+			discovered.SourceMetadata = nil
+			discovered.SchemaDefinition = []*interfaces.Property{
+				{Name: "id", OriginalName: "id", Type: tc.newType, OriginalType: "varchar(255)"},
+			}
+			if tc.changeKeys {
+				discovered.IndexConfig = &interfaces.ResourceIndexConfig{PrimaryKeyFields: []string{"id"}}
+			}
+			if tc.addFeature {
+				discovered.SchemaDefinition[0].Features = []interfaces.PropertyFeature{
+					{FeatureType: interfaces.PropertyFeatureType_Keyword},
+				}
+			}
+			ra.EXPECT().GetByID(gomock.Any(), tx, "r1").Return(current, nil)
+			ra.EXPECT().UpdateDiscoveryMetadata(gomock.Any(), tx, &discovered, int64(42)).Return(int64(1), nil)
+			expected := interfaces.ResourceLocalIndexStatusAvailable
+			if tc.wantStale {
+				expected = interfaces.ResourceLocalIndexStatusStale
+				ra.EXPECT().UpdateLocalIndexState(gomock.Any(), tx, "r1", expected, "idx", "").Return(true, nil)
+			}
+			require.NoError(t, rs.InternalUpdateDiscoveryMetadata(context.Background(), tx, &discovered, 42))
+			require.Equal(t, expected, discovered.LocalIndexStatus)
+			require.Equal(t, "varchar(255)", discovered.SchemaDefinition[0].OriginalType)
+			require.Equal(t, tc.oldNative, current.SchemaDefinition[0].OriginalType)
+		})
+	}
+}
+
 func TestResourceServiceDiscoveryDoesNotSaveStatistics(t *testing.T) {
 	rs, ra, _, _, _, _, _ := newTestService(t)
 	expectResourceServiceTransaction(t, rs, true)

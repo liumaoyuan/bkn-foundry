@@ -146,7 +146,7 @@ func completeOperationAdapter(client *bkntrace.LifecycleClient) completeOperatio
 // stored value carries only status and a non-sensitive error classification.
 func terminalPayloadForTool(toolName string, payload any, failed bool) ([]byte, error) {
 	raw, err := sonic.Marshal(payload)
-	if err != nil || toolName != toolKeyExecuteTool {
+	if err != nil || !isManagedExecution(toolName) {
 		return raw, err
 	}
 	status := "completed"
@@ -183,8 +183,8 @@ func normalizedBusinessInput(input map[string]any) json.RawMessage {
 }
 
 func normalizedBusinessInputForTool(toolName, knowledgeNetworkID string, input map[string]any) json.RawMessage {
-	if toolName == toolKeyExecuteTool {
-		// execute_tool dispatches an arbitrary function. Its nested arguments and
+	if isManagedExecution(toolName) {
+		// Managed execution may dispatch an arbitrary function. Its nested arguments and
 		// any unrecognized top-level extensions may contain business data or
 		// credentials, so Trace persists only the opaque function identity.
 		normalized := make(map[string]any, 3)

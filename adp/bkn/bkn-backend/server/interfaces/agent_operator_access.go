@@ -56,6 +56,14 @@ type ToolBoxBrief struct {
 	Status string
 }
 
+// FunctionParameter describes the public signature without exposing code or default values.
+type FunctionParameter struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Type        string `json:"type,omitempty"`
+	Required    bool   `json:"required"`
+}
+
 // ToolBrief is one tool of a tool box, with the two lifecycle states that decide whether it can
 // be bound: its own switch and the box's publication state.
 type ToolBrief struct {
@@ -75,6 +83,8 @@ type ToolBrief struct {
 	// tools and for legacy functions whose metadata predates inputs/outputs.
 	InputParameters  []string
 	OutputParameters []string
+	InputParameterDetails  []FunctionParameter
+	OutputParameterDetails []FunctionParameter
 }
 
 // MCPToolBrief is one tool exposed by an MCP Server.

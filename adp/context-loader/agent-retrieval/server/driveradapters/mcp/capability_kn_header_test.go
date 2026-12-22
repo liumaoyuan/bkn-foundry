@@ -19,6 +19,7 @@ type capturingTools struct {
 	kntools.KnToolsService
 	searchKnID string
 	execKnID   string
+	execReq    *kntools.ExecuteToolReq
 }
 
 func (c *capturingTools) SearchCapabilities(_ context.Context,
@@ -29,6 +30,7 @@ func (c *capturingTools) SearchCapabilities(_ context.Context,
 
 func (c *capturingTools) ExecuteTool(_ context.Context,
 	req *kntools.ExecuteToolReq) (map[string]any, error) {
+	c.execReq = req
 	c.execKnID = req.KnID
 	return map[string]any{}, nil
 }
@@ -80,5 +82,32 @@ func TestExplicitNetworkArgumentWinsOverTheHeader(t *testing.T) {
 	callWithKnHeader(t, "search_capabilities", map[string]any{"kn_id": "kn_from_args"}, svc)
 	if svc.searchKnID != "kn_from_args" {
 		t.Fatalf("参数里给了就该用参数的, got %q", svc.searchKnID)
+	}
+}
+
+func TestExecuteFunctionBindsOnlyObjectArgumentsAndEnforcesTargetKind(t *testing.T) {
+	for _, args := range []any{nil, "text", []any{}, map[string]any{}} {
+		svc := &capturingTools{}
+		req := mcp.CallToolRequest{}
+		req.Header = http.Header{}
+		req.Header.Set("X-Kn-ID", "network")
+		req.Params.Name = toolKeyExecuteFunction
+		req.Params.Arguments = map[string]any{
+			"toolbox_id": "box", "tool_id": "fn", "arguments": args, "FunctionOnly": false,
+		}
+		result, err := handleExecuteFunction(svc)(context.Background(), req)
+		if err != nil || result == nil {
+			t.Fatalf("unexpected transport failure: %v", err)
+		}
+		if _, valid := args.(map[string]any); !valid {
+			if !result.IsError || svc.execReq != nil {
+				t.Fatalf("invalid arguments reached executor: %#v", args)
+			}
+			continue
+		}
+		if result.IsError || svc.execReq == nil || !svc.execReq.FunctionOnly ||
+			svc.execReq.KnID != "network" || svc.execReq.Arguments == nil {
+			t.Fatalf("unexpected function call: %#v", svc.execReq)
+		}
 	}
 }

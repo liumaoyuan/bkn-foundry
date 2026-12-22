@@ -28,7 +28,7 @@ func TestUpdateObjectInstancePropertySendsAPartialPatch(t *testing.T) {
 
 	mockHTTPClient.EXPECT().
 		PatchNoUnmarshal(gomock.Any(),
-			"http://bkn/in/v1/knowledge-networks/kn-1/object-types/ot-1/instances?branch=dev",
+			"http://bkn/in/v1/knowledge-networks/kn-1/object-types/ot-1/instances?branch=dev&wait_for_rules=true",
 			gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, _ string, _ map[string]string, body any) (int, []byte, error) {
 			raw, err := sonic.Marshal(body)
@@ -39,6 +39,9 @@ func TestUpdateObjectInstancePropertySendsAPartialPatch(t *testing.T) {
 			if err := sonic.Unmarshal(raw, &sent); err != nil {
 				t.Fatalf("unmarshal request: %v", err)
 			}
+			if _, leaked := sent["wait_for_rules"]; leaked {
+				t.Fatal("legacy instance endpoints reject unknown body fields")
+			}
 			properties, ok := sent["properties"].(map[string]any)
 			if !ok || properties["risk_level"] != "high" {
 				t.Fatalf("properties = %#v, want the write under the bkn-backend name", sent["properties"])
@@ -46,7 +49,7 @@ func TestUpdateObjectInstancePropertySendsAPartialPatch(t *testing.T) {
 			if _, leaked := sent["property_values"]; leaked {
 				t.Fatalf("request carries the MCP-side name: %s", raw)
 			}
-			return http.StatusOK, []byte(`{"instance_id":"doc-1","updated_properties":{"risk_level":"high"}}`), nil
+			return http.StatusOK, []byte(`{"instance_id":"doc-1","updated_properties":{"risk_level":"high"},"rule_feedback":{"status":"completed","final_properties":{"risk_level":"low"},"differing_fields":["risk_level"]}}`), nil
 		})
 
 	client := &bknBackendAccess{logger: mockLogger, baseURL: "http://bkn", httpClient: mockHTTPClient}
@@ -60,6 +63,9 @@ func TestUpdateObjectInstancePropertySendsAPartialPatch(t *testing.T) {
 		})
 	if err != nil {
 		t.Fatalf("UpdateObjectInstanceProperty() error = %v", err)
+	}
+	if resp.RuleFeedback == nil || resp.RuleFeedback.FinalProperties["risk_level"] != "low" || len(resp.RuleFeedback.DifferingFields) != 1 {
+		t.Fatalf("missing rule feedback: %+v", resp.RuleFeedback)
 	}
 	if resp.InstanceID != "doc-1" || resp.UpdatedProperties["risk_level"] != "high" {
 		t.Fatalf("response = %+v", resp)

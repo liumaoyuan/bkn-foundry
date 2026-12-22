@@ -30,6 +30,7 @@ const managedFunctionSourceModule = "context-loader-managed-function/v1"
 
 // ManagedFunctionTraceInput contains only server-validated function identity and business data.
 type ManagedFunctionTraceInput struct {
+	FunctionOnly       bool
 	KnowledgeNetworkID string
 	ToolboxID          string
 	ToolID             string
@@ -52,7 +53,7 @@ type managedFunctionGuard struct {
 }
 
 // NewManagedKnToolsService creates the Context Loader MCP service with the same lifecycle client
-// used by the outer execute_tool guard.
+// used by the outer execution guard.
 func NewManagedKnToolsService(lifecycleClient *bkntrace.LifecycleClient) KnToolsService {
 	conf := config.NewConfigLoader()
 	return &knToolsService{
@@ -73,12 +74,16 @@ func (m *managedFunctionGuard) Execute(
 	if run == nil {
 		return nil, errors.New("managed function callback is unavailable")
 	}
+	caller := "execute_tool"
+	if input.FunctionOnly {
+		caller = "execute_function"
+	}
 	ctx = bkntrace.WithTraceAvailability(ctx)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	if m == nil || !m.enabled || m.guard == nil {
-		bkntrace.MarkTraceUnavailable(ctx, "function_begin", "execute_tool", "feature_not_installed")
+		bkntrace.MarkTraceUnavailable(ctx, "function_begin", caller, "feature_not_installed")
 		return runAndCleanTraceGaps(bkntrace.ClearManagedTraceContext(ctx), run)
 	}
 	traceContext, ok := common.GetTraceContextFromCtx(ctx)
@@ -121,7 +126,7 @@ func (m *managedFunctionGuard) Execute(
 			if apiErr != nil {
 				code = apiErr.Code
 			}
-			bkntrace.MarkTraceUnavailable(ctx, "function_begin", "execute_tool", code)
+			bkntrace.MarkTraceUnavailable(ctx, "function_begin", caller, code)
 			return runAndCleanTraceGaps(bkntrace.ClearManagedTraceContext(ctx), run)
 		}
 		if err != nil {
@@ -162,19 +167,19 @@ func (m *managedFunctionGuard) Execute(
 	_, finishAPIErr, finishErr := m.guard.Finish(lifecycleContext, state, payload, failed, false)
 	if runErr != nil {
 		if finishErr != nil || finishAPIErr != nil {
-			bkntrace.MarkTraceUnavailable(ctx, "function_finish", "execute_tool", "trace_finish_unconfirmed")
+			bkntrace.MarkTraceUnavailable(ctx, "function_finish", caller, "trace_finish_unconfirmed")
 		}
 		return nil, runErr
 	}
 	if finishErr != nil {
-		bkntrace.MarkTraceUnavailable(ctx, "function_finish", "execute_tool", "trace_finish_unconfirmed")
+		bkntrace.MarkTraceUnavailable(ctx, "function_finish", caller, "trace_finish_unconfirmed")
 		logger.DefaultLogger().WithContext(ctx).Errorf(
 			"[BKN Trace] failed to finalize managed function %q: %v", input.ToolID, finishErr,
 		)
 		return result, nil
 	}
 	if finishAPIErr != nil {
-		bkntrace.MarkTraceUnavailable(ctx, "function_finish", "execute_tool", finishAPIErr.Code)
+		bkntrace.MarkTraceUnavailable(ctx, "function_finish", caller, finishAPIErr.Code)
 		logger.DefaultLogger().WithContext(ctx).Errorf(
 			"[BKN Trace] failed to finalize managed function %q: %s", input.ToolID, finishAPIErr.Code,
 		)

@@ -59,6 +59,7 @@ func (r *restHandler) UpdateObjectInstanceProperties(c *gin.Context, visitor hyd
 		return
 	}
 
+	request.WaitForRules = c.Query("wait_for_rules") == "true"
 	branch := instanceBranch(c, request.Branch)
 	request.Branch = branch
 

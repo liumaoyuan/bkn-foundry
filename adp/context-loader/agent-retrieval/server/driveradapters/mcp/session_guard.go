@@ -294,11 +294,11 @@ func agentReceiptView(receipt any) any {
 }
 
 // managedToolReceiptView exposes only the stable identifiers that SDK callers
-// need to read an execute_tool receipt back. Other MCP tools keep the bounded
+// need to read a managed execution receipt back. Other MCP tools keep the bounded
 // agent view introduced by #1417.
 func managedToolReceiptView(toolName string, receipt any) any {
 	view := agentReceiptView(receipt)
-	if toolName == toolKeyExecuteTool {
+	if isManagedExecution(toolName) {
 		payload, ok := structuredContentAsMap(receipt)
 		if !ok {
 			return view
@@ -534,11 +534,10 @@ func receiptPendingToolError(toolName string, receipt any) *mcpsdk.CallToolResul
 	})
 }
 
-// replayReceiptView preserves the established generic replay response. execute_tool
-// is the only managed tool whose replay crosses the function-data boundary, so it
-// receives the compact caller view used by its normal completion response.
+// replayReceiptView preserves the established generic replay response. Managed calls
+// crossing the function-data boundary receive the compact caller view used by its normal completion response.
 func replayReceiptView(toolName string, receipt any) any {
-	if toolName == toolKeyExecuteTool {
+	if isManagedExecution(toolName) {
 		return managedToolReceiptView(toolName, receipt)
 	}
 	return receipt
@@ -559,11 +558,11 @@ func receiptTerminalToolError(toolName, status string, operation any, receipt an
 		RequiredAction: "read_receipt",
 	}
 	details := map[string]any{"receipt": replayReceiptView(toolName, receipt)}
-	// execute_tool represents an arbitrary managed function. Its operation may
+	// Managed execution may run an arbitrary function. Its operation may
 	// contain redacted identity plus historical terminal data, neither of which
 	// belongs in an MCP replay response. Other managed tool replays retain their
 	// existing response shape.
-	if toolName != toolKeyExecuteTool {
+	if !isManagedExecution(toolName) {
 		details["operation"] = operation
 	}
 	return lifecycleToolErrorWithManagedReceipt(toolName, errorValue, details)
@@ -651,12 +650,12 @@ func lifecycleToolError(value lifecycleError) *mcpsdk.CallToolResult {
 }
 
 // lifecycleToolErrorWithManagedReceipt keeps the legacy text error envelope while
-// adding a schema-safe receipt channel for managed execute_tool replays. It is
-// deliberately limited to execute_tool: generic MCP tool errors have no
+// adding a schema-safe receipt channel for managed execution replays. It is
+// deliberately limited to managed executions: generic MCP tool errors have no
 // structured error contract today.
 func lifecycleToolErrorWithManagedReceipt(toolName string, value lifecycleError, details map[string]any) *mcpsdk.CallToolResult {
 	result := lifecycleToolErrorWithDetails(value, details)
-	if toolName == toolKeyExecuteTool {
+	if isManagedExecution(toolName) {
 		if receipt, ok := details["receipt"]; ok {
 			// Error metadata is structured so an SDK can retain the receipt while
 			// still rejecting the replay as a tool error. Only the stable code is

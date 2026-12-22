@@ -140,3 +140,22 @@ func (r *restHandler) deleteActionTypes(ctx context.Context, knID, branch string
 		return r.ats.DeleteActionTypesByIDs(mutationCtx, tx, knID, branch, ids)
 	})
 }
+
+// Rule model changes use normal create semantics. Never overwrite an existing type on a retry.
+func (r *restHandler) CreateActionObjectType(ctx context.Context, ot *interfaces.ObjectType) error {
+	entries := []*interfaces.ObjectType{ot}
+	if err := ValidateObjectTypes(ctx, ot.KNID, entries, true); err != nil {
+		return err
+	}
+	_, err := r.createObjectTypes(ctx, ot.KNID, ot.Branch, entries, interfaces.ImportMode_Normal, true)
+	return err
+}
+
+func (r *restHandler) CreateActionRelationType(ctx context.Context, rt *interfaces.RelationType) error {
+	entries := []*interfaces.RelationType{rt}
+	if err := ValidateRelationTypes(ctx, rt.KNID, entries, true); err != nil {
+		return err
+	}
+	_, err := r.createRelationTypes(ctx, rt.KNID, rt.Branch, entries, interfaces.ImportMode_Normal, true)
+	return err
+}

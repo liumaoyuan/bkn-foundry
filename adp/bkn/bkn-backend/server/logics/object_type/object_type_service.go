@@ -45,6 +45,7 @@ var (
 )
 
 type objectTypeService struct {
+	rules      interfaces.RuleAccess
 	events     interfaces.RuleTriggerAccess
 	appSetting *common.AppSetting
 	db         *sql.DB
@@ -98,6 +99,7 @@ func NewObjectTypeService(appSetting *common.AppSetting) interfaces.ObjectTypeSe
 		otService = &objectTypeService{
 			appSetting: appSetting,
 			db:         logics.DB,
+			rules:      logics.RA,
 			events:     logics.RTrigA,
 			aoa:        logics.AOA,
 			cga:        logics.CGA,

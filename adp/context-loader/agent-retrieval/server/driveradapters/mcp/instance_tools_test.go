@@ -290,3 +290,39 @@ func TestDeleteObjectInstanceRequiresPrimaryKey(t *testing.T) {
 		t.Fatal("an invalid request must not reach the backend")
 	}
 }
+
+type fixedActionBackend struct {
+	interfaces.BknBackendAccess
+	network string
+	input   interfaces.FixedActionRequest
+}
+
+func (b *fixedActionBackend) ExecuteFixedAction(_ context.Context, kn string, req interfaces.FixedActionRequest) (map[string]any, error) {
+	b.network, b.input = kn, req
+	return map[string]any{"action_type_id": req.ActionID, "status": "succeeded"}, nil
+}
+
+func TestExecuteFixedActionPreservesIdentityAndRequiresConfirmation(t *testing.T) {
+	backend := &fixedActionBackend{}
+	call := handleExecuteFixedAction(backend)
+	req := ruleToolRequest(toolKeyExecuteFixedAction, json.RawMessage(`{
+		"kn_id":"kn","action_id":"builtin:delete_instance:orders","parameters":{"id":9007199254740993}
+	}`))
+	result, err := call(context.Background(), req)
+	if err != nil || !result.IsError || backend.network != "" {
+		t.Fatal("unconfirmed write reached backend")
+	}
+	req.Params.Arguments = json.RawMessage(`{
+		"kn_id":"kn","action_id":"builtin:delete_instance:orders","parameters":{"id":9007199254740993},"confirmed":true
+	}`)
+	req.Header = http.Header{"X-Kn-Id": []string{"other"}}
+	result, err = call(context.Background(), req)
+	if err != nil || !result.IsError || backend.network != "" {
+		t.Fatal("cross-network write reached backend")
+	}
+	req.Header = nil
+	result, err = call(context.Background(), req)
+	if err != nil || result.IsError || backend.network != "kn" || backend.input.Parameters["id"] != json.Number("9007199254740993") {
+		t.Fatalf("unexpected request: %+v, %v", backend, err)
+	}
+}

@@ -26,8 +26,7 @@ const (
 	RULE_TRIGGER_STATUS_FAILED     = "failed"
 )
 
-// RULE_TRIGGER_SOURCE_INSTANCE_CRUD marks a run log produced by an instance write. Manual runs are
-// not logged; this value keeps automatic runs distinguishable when they are added later.
+// RULE_TRIGGER_SOURCE_INSTANCE_CRUD marks a run log produced by an instance write.
 const RULE_TRIGGER_SOURCE_INSTANCE_CRUD = "instance_crud"
 
 // Rule run log states that are not execution outcomes. A log is running while its rule evaluates,
@@ -39,11 +38,24 @@ const (
 	RULE_RUN_LOG_STATUS_ERROR     = "error"
 )
 
+// RuleChain is written to both the outbox and its run logs. A child points to
+// the exact run that produced its write, including when several rules matched.
+type RuleChain struct {
+	ChainID     string `json:"chain_id"`
+	ParentRunID string `json:"parent_run_id,omitempty"`
+	Depth       int    `json:"depth"`
+}
+
 // RuleTriggerEvent is one instance write that must be evaluated against the enabled rules whose
 // branch subject is the written object type. It is persisted in the trigger outbox so a process
 // restart does not lose the evaluation.
 type RuleTriggerEvent struct {
-	// Before holds the deleted object's logical properties. Never re-read an identity after deletion.
+	RuleChain
+	// CleanupOnly preserves cleanup-only delete events queued before the cascade upgrade.
+	CleanupOnly bool `json:"-"`
+	// Updates carry just the condition inputs needed for transition checks.
+	Changes map[string]any `json:"changes,omitempty"`
+	// Before holds those inputs before an update, or the full deleted instance.
 	Before map[string]any `json:"before,omitempty"`
 
 	ID               string         `json:"id"`
@@ -62,9 +74,11 @@ type RuleTriggerEvent struct {
 	UpdateTime       int64          `json:"update_time"`
 }
 
-// RuleRunLog is one automatic rule execution against one instance. Result keeps the full
+// RuleRunLog captures one rule evaluation or manual execution against one instance. Result keeps the full
 // RuleExecuteResult JSON so a caller can inspect every matched branch and action outcome.
 type RuleRunLog struct {
+	RuleChain
+	SkipReason      string          `json:"skip_reason,omitempty"`
 	ID              string          `json:"id"`
 	KNID            string          `json:"kn_id"`
 	Branch          string          `json:"branch"`
@@ -91,6 +105,8 @@ type RuleRunLog struct {
 
 // RuleRunLogQueryParams contains rule run log query parameters.
 type RuleRunLogQueryParams struct {
+	ChainID string
+	TriggerID string
 	PaginationQueryParameters
 	KNID         string
 	Branch       string
@@ -112,12 +128,16 @@ var RuleRunLogSort = map[string]string{
 type RuleTriggerAccess interface {
 	// Enqueue appends one trigger event to the outbox.
 	Enqueue(ctx context.Context, event *RuleTriggerEvent) error
+	// ClaimRuleAction reserves one matched rule/instance per root, across all workers.
+	ClaimRuleAction(ctx context.Context, runID string, key [32]byte) (bool, error)
+	// TriggerStatus includes all descendants of the root write.
+	TriggerStatus(ctx context.Context, id string) (string, error)
 	// Claim leases up to limit due events to owner and marks them processing.
 	Claim(ctx context.Context, owner string, now int64, leaseUntil int64, limit int) ([]*RuleTriggerEvent, error)
 	// Complete marks one event succeeded.
-	Complete(ctx context.Context, id string) error
+	Complete(ctx context.Context, event *RuleTriggerEvent) error
 	// Fail releases one event with the given status and schedules its next retry.
-	Fail(ctx context.Context, id string, status string, nextRetryAt int64, message string) error
+	Fail(ctx context.Context, event *RuleTriggerEvent, status string, nextRetryAt int64, message string) error
 
 	// CreateRunLog inserts one run log and reports false when the trigger already logged this rule,
 	// so a retried trigger never executes the same rule twice.

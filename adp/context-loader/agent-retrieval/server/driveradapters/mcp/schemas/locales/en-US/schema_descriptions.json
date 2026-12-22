@@ -486,6 +486,13 @@
     "output_schema.properties.message.description": "A note from retrieval, present in two cases: (1) there was no hit, and this says why it is empty; (2) **there are results but the results themselves need explaining** — for example the deployment configured a relevance threshold that could not run because the reranker was unavailable, so the instances below are unfiltered recall. **Read this field even when nodes is non-empty**: it is what separates a filtered result from one that could not be filtered.",
     "output_schema.properties.permission_guidance.description": "Access guidance, one entry per affected hit object type. Present when returned instance properties contain masked values or schema-only fields. Relay every message and request link; never infer the raw values."
   },
+  "execute_function": {
+    "input_schema.properties.kn_id.description": "Required. Knowledge network id, the same one search_capabilities was called with. The caller needs execute permission on the network itself, and the tool must be mounted on that network to be callable here.",
+    "input_schema.properties.toolbox_id.description": "Toolbox id, taken from a search_capabilities result.",
+    "input_schema.properties.tool_id.description": "Tool id, taken from a search_capabilities result.",
+    "input_schema.properties.arguments.description": "The tool's business input, filled from the input_schema search_capabilities returned. Do not put credentials or session ids here; the platform carries those itself.",
+    "output_schema.description": "Raw function result. Inspect status_code and body.exit_code even when the transport succeeded."
+  },
   "execute_tool": {
     "input_schema.properties.kn_id.description": "Required. Knowledge network id, the same one search_capabilities was called with. The caller needs execute permission on the network itself, and the tool must be mounted on that network to be callable here.",
     "input_schema.properties.toolbox_id.description": "Toolbox id, taken from a search_capabilities result.",
@@ -501,14 +508,14 @@
     "input_schema.properties.metadata_types.description": "Optional. Applies to Function tools only: openapi for API tools, function for functions. Empty means both.",
     "input_schema.properties.limit.description": "Optional. Caps how many are returned, default 20, max 100. Tool hits carry an input schema, so a large page costs context.",
     "output_schema.properties.capabilities.description": "Capabilities this knowledge network has mounted and this account can see, interleaved by relevance",
-    "output_schema.properties.capabilities.items.properties.capability_type.description": "Decides what to do next: function / mcp_tool are called through execute_tool; a skill is read through get_skill_content and run through execute_skill",
-    "output_schema.properties.capabilities.items.properties.owner_id.description": "The tool box id for a Function tool, the MCP Server id for an MCP tool, empty for a Skill. Pass it to execute_tool as toolbox_id",
+    "output_schema.properties.capabilities.items.properties.capability_type.description": "Use execute_function for code functions, execute_tool for API and MCP tools, and get_skill_content or execute_skill for skills.",
+    "output_schema.properties.capabilities.items.properties.owner_id.description": "The tool box id for a Function tool, the MCP Server id for an MCP tool, empty for a Skill. Pass it to execute_function or execute_tool as toolbox_id",
     "output_schema.properties.capabilities.items.properties.capability_id.description": "tool_id for a Function tool, the tool name for an MCP tool, skill_id for a Skill",
     "output_schema.properties.capabilities.items.properties.metadata_type.description": "Function tools only: openapi for an API tool, function for a function",
     "output_schema.properties.capabilities.items.properties.name.description": "Capability name",
     "output_schema.properties.capabilities.items.properties.description.description": "What the capability does",
     "output_schema.properties.capabilities.items.properties.use_rule.description": "Usage rule, tools only",
-    "output_schema.properties.capabilities.items.properties.input_schema.description": "Business input contract, tools only; fill execute_tool's arguments from it. A Skill carries none: it is read, not called",
+    "output_schema.properties.capabilities.items.properties.input_schema.description": "Business input contract, tools only; fill the arguments of execute_function or execute_tool from it. A Skill carries none: it is read, not called",
     "output_schema.properties.capabilities.items.properties.call.description": "The next call that uses this capability, IDs already filled in: tool is the tool to call and arguments its arguments. For a function or MCP tool, fill arguments.arguments from input_schema; for a Skill, call it as is to read the instructions",
     "output_schema.properties.total_matched.description": "How many capabilities matched, which may exceed the length of capabilities",
     "output_schema.properties.truncated.description": "True when more matched than the page holds and only the first were returned",
@@ -624,6 +631,17 @@
     "output_schema.properties.instance.properties.result_label.description": "Conclusion display name.",
     "output_schema.properties.instance.properties.branch_index.description": "Matched branch index; -1 means the default branch.",
     "output_schema.properties.instance.properties.source.description": "Raw instance fields; returned only when include_source=true."
+  },
+  "list_fixed_actions": {
+    "input_schema.properties.kn_id.description": "Knowledge network ID.",
+    "output_schema.description": "entries lists action IDs, bound object types and parameter definitions."
+  },
+  "execute_fixed_action": {
+    "input_schema.properties.kn_id.description": "Knowledge network ID.",
+    "input_schema.properties.action_id.description": "Exact builtin: ID from list_fixed_actions.",
+    "input_schema.properties.parameters.description": "Literal named inputs. Supply instance keys inline and each relation endpoint as a key object.",
+    "input_schema.properties.confirmed.description": "Set true only after the user confirms the operation and arguments.",
+    "output_schema.description": "Execution outcome including warnings, updates and rule_feedback."
   },
   "create_object_instance": {
     "input_schema.properties.response_format.description": "Response format: json or toon. Defaults to toon.",

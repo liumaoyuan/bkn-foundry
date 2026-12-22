@@ -33,6 +33,7 @@ import (
 // the matched branch referenced and which related instances witnessed the match, so update targets
 // resolve to the same instances the trial run previewed. They are never serialised.
 type ruleInstanceResult struct {
+	skipTransition   bool
 	InstanceID       string
 	PrimaryKeyValues map[string]any
 	Display          string
@@ -506,7 +507,7 @@ func (rs *ruleService) buildRuleMatchedActionPreview(ctx context.Context, knID s
 	conditionScopes map[string]struct{},
 	witnesses map[string]map[string]*ruleRelatedInstance,
 	resolver *ruleRelationResolver) (*interfaces.RuleActionPreview, error) {
-	preview := buildRuleActionPreview(action, mapping, instance.Source)
+	preview := buildRuleActionPreviewWithWitnesses(action, mapping, instance.Source, witnesses, instance.PrimaryKeyValues)
 	if preview == nil || action.Kind != interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY {
 		return preview, nil
 	}
@@ -526,6 +527,11 @@ func (rs *ruleService) buildRuleMatchedActionPreview(ctx context.Context, knID s
 // preview never creates an object, runs an action type, or calls the execution factory.
 func buildRuleActionPreview(action *interfaces.RuleAction, mapping map[string]string,
 	source map[string]any) *interfaces.RuleActionPreview {
+	return buildRuleActionPreviewWithWitnesses(action, mapping, source, nil, nil)
+}
+
+func buildRuleActionPreviewWithWitnesses(action *interfaces.RuleAction, mapping map[string]string,
+	source map[string]any, witnesses map[string]map[string]*ruleRelatedInstance, keys map[string]any) *interfaces.RuleActionPreview {
 	if action == nil {
 		return nil
 	}
@@ -561,7 +567,7 @@ func buildRuleActionPreview(action *interfaces.RuleAction, mapping map[string]st
 			if entry == nil {
 				continue
 			}
-			value, warning := resolveRuleActionValue(entry.Value, source, mapping)
+			value, warning := resolveBranchActionValue(entry.Value, source, mapping, witnesses, keys)
 			if warning != "" {
 				preview.Warnings = append(preview.Warnings, warning)
 			}
@@ -597,6 +603,40 @@ func renderRuleActionTemplate(template string, source map[string]any,
 		return formatRuleActionValue(value)
 	})
 	return rendered, warnings
+}
+
+// A scalar input cannot select an arbitrary related instance when several witnesses match.
+func resolveBranchActionValue(value *interfaces.RuleActionValueSource, source map[string]any,
+	mapping map[string]string, witnesses map[string]map[string]*ruleRelatedInstance, keys map[string]any) (any, string) {
+	if value != nil && value.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_BRANCH_INSTANCE {
+		if value.Scope == nil {
+			return nil, "missing instance scope"
+		}
+		if value.Scope.IsSubject() {
+			if len(keys) == 0 {
+				return nil, "missing subject identity"
+			}
+			return keys, ""
+		}
+	} else if value == nil || value.Kind != interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY || value.Scope == nil {
+		return resolveRuleActionValue(value, source, mapping)
+	}
+	scope := value.Scope
+	matches := witnesses[scope.Key()]
+	if len(matches) == 1 {
+		for _, match := range matches {
+			if match != nil && match.ObjectTypeID == scope.ObjectTypeID {
+				if value.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_BRANCH_INSTANCE {
+					if len(match.PrimaryKeyValues) == 0 {
+						return nil, "missing related identity"
+					}
+					return match.PrimaryKeyValues, ""
+				}
+				return resolveRuleActionValue(value, match.Source, match.Mapping)
+			}
+		}
+	}
+	return nil, fmt.Sprintf("%s.%s (matches=%d)", scope.Key(), value.Property, len(matches))
 }
 
 // resolveRuleActionValue resolves one action value to a constant or an instance property value. The

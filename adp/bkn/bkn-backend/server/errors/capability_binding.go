@@ -16,6 +16,12 @@ const (
 	BknBackend_CapabilityBinding_EmptyToolBox                         = "BknBackend.CapabilityBinding.EmptyToolBox"
 	BknBackend_CapabilityBinding_ExecutionFactoryUnavailable          = "BknBackend.CapabilityBinding.ExecutionFactoryUnavailable"
 	BknBackend_CapabilityBinding_ExportMetadataUnavailable            = "BknBackend.CapabilityBinding.ExportMetadataUnavailable"
+	BknBackend_CapabilityBinding_FunctionExportUnavailable            = "BknBackend.CapabilityBinding.FunctionExportUnavailable"
+	BknBackend_CapabilityBinding_FunctionExportDenied                 = "BknBackend.CapabilityBinding.FunctionExportDenied"
+	BknBackend_CapabilityBinding_FunctionExportMissing                = "BknBackend.CapabilityBinding.FunctionExportMissing"
+	BknBackend_CapabilityBinding_FunctionImportInvalid                = "BknBackend.CapabilityBinding.FunctionImportInvalid"
+	BknBackend_CapabilityBinding_FunctionImportDenied                 = "BknBackend.CapabilityBinding.FunctionImportDenied"
+	BknBackend_CapabilityBinding_FunctionImportUnavailable            = "BknBackend.CapabilityBinding.FunctionImportUnavailable"
 	BknBackend_CapabilityBinding_InternalError                        = "BknBackend.CapabilityBinding.InternalError"
 	BknBackend_CapabilityBinding_InternalError_BeginTransaction       = "BknBackend.CapabilityBinding.InternalError.BeginTransactionFailed"
 	BknBackend_CapabilityBinding_InternalError_CreateBindingsFailed   = "BknBackend.CapabilityBinding.InternalError.CreateBindingsFailed"
@@ -34,6 +40,12 @@ var CapabilityBindingErrCodeList = []string{
 	BknBackend_CapabilityBinding_EmptyToolBox,
 	BknBackend_CapabilityBinding_ExecutionFactoryUnavailable,
 	BknBackend_CapabilityBinding_ExportMetadataUnavailable,
+	BknBackend_CapabilityBinding_FunctionExportUnavailable,
+	BknBackend_CapabilityBinding_FunctionExportDenied,
+	BknBackend_CapabilityBinding_FunctionExportMissing,
+	BknBackend_CapabilityBinding_FunctionImportInvalid,
+	BknBackend_CapabilityBinding_FunctionImportDenied,
+	BknBackend_CapabilityBinding_FunctionImportUnavailable,
 	BknBackend_CapabilityBinding_InternalError,
 	BknBackend_CapabilityBinding_InternalError_BeginTransaction,
 	BknBackend_CapabilityBinding_InternalError_CreateBindingsFailed,

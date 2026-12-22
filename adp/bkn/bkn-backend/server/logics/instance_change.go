@@ -15,18 +15,25 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 )
 
-type automaticRuleKey struct{}
+type ruleRunKey struct{}
 
-// WithAutomaticRule prevents an outbox execution from starting a new chain of automatic writes.
-func WithAutomaticRule(ctx context.Context) context.Context {
-	return context.WithValue(ctx, automaticRuleKey{}, true)
+// WithRuleRun propagates the server-created run through the normal instance writers.
+func WithRuleRun(ctx context.Context, run *interfaces.RuleRunLog) context.Context {
+	return context.WithValue(ctx, ruleRunKey{}, run)
 }
 
-// EnqueueInstanceChange accepts the logical instance identity and, for deletes, a snapshot.
+func CurrentRuleRun(ctx context.Context) *interfaces.RuleRunLog {
+	run, _ := ctx.Value(ruleRunKey{}).(*interfaces.RuleRunLog)
+	return run
+}
+
+// EnqueueInstanceChange accepts the logical instance identity and optional condition inputs.
 func EnqueueInstanceChange(ctx context.Context, queue interfaces.RuleTriggerAccess, event interfaces.RuleTriggerEvent) error {
-	if ctx.Value(automaticRuleKey{}) == true && event.Event != interfaces.RULE_TRIGGER_EVENT_DELETE {
-		return nil
-	}
+	return PublishInstanceChange(ctx, queue, &event)
+}
+
+// PublishInstanceChange fills the ID for callers that need to observe this one event.
+func PublishInstanceChange(ctx context.Context, queue interfaces.RuleTriggerAccess, event *interfaces.RuleTriggerEvent) error {
 	if queue == nil || len(event.InstanceIdentity) == 0 {
 		return errors.New("instance event queue or identity missing")
 	}
@@ -49,8 +56,14 @@ func EnqueueInstanceChange(ctx context.Context, queue interfaces.RuleTriggerAcce
 	}
 	event.Account, _ = ctx.Value(interfaces.ACCOUNT_INFO_KEY).(interfaces.AccountInfo)
 	event.ID = id.String()
+	event.RuleChain = interfaces.RuleChain{ChainID: event.ID, Depth: 1}
+	if parent := CurrentRuleRun(ctx); parent != nil {
+		event.RuleChain = interfaces.RuleChain{
+			ChainID: parent.ChainID, ParentRunID: parent.ID, Depth: parent.Depth + 1,
+		}
+	}
 	event.Status = interfaces.RULE_TRIGGER_STATUS_PENDING
 	event.NextRetryAt = now
 	event.UpdateTime = now
-	return queue.Enqueue(ctx, &event)
+	return queue.Enqueue(ctx, event)
 }

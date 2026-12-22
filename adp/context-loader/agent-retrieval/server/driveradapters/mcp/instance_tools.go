@@ -8,16 +8,17 @@ package mcp
 
 import (
 	"context"
+	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/infra/rest"
 	"github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/interfaces"
 )
 
 // Instance write-back. The tools close the loop the rule tools open: a rule
 // test answers with a conclusion, and that conclusion can be written into a
-// property of the instance it was computed for. They are the only tools on this
-// surface that change stored data, so their schemas and annotations say so.
+// property of the instance it was computed for.
 //
 // They are the write half of object-instance CRUD; query_object_instance is the
 // read half, and it is not duplicated here.
@@ -54,6 +55,10 @@ func handleUpdateInstanceProperty(bkn interfaces.BknBackendAccess) func(ctx cont
 		resp, err := bkn.UpdateObjectInstanceProperty(ctx, updateReq)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
+		}
+		// Older backends return only the committed patch. Never imply finality.
+		if resp != nil && resp.RuleFeedback == nil {
+			resp.RuleFeedback = &interfaces.InstanceRuleFeedback{Status: "unknown"}
 		}
 		result, err := BuildMCPToolResult(resp, format)
 		if err != nil {
@@ -136,5 +141,60 @@ func handleDeleteObjectInstance(bkn interfaces.BknBackendAccess) func(ctx contex
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		return result, nil
+	}
+}
+
+func fixedActionNetwork(req mcp.CallToolRequest, id string) string {
+	id = strings.TrimSpace(id)
+	if header := getKnIDFromHeader(req); header != "" {
+		if id != "" && id != header {
+			return ""
+		}
+		id = header
+	}
+	if id == "." || id == ".." || strings.ContainsAny(id, "/\\") {
+		return ""
+	}
+	return id
+}
+
+func handleListFixedActions(bkn interfaces.BknBackendAccess) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var input struct {
+			KnID string `json:"kn_id"`
+		}
+		if err := bindPreciseArguments(req, &input); err != nil {
+			return inputValidationToolError(ctx, err.Error()), nil
+		}
+		knID := fixedActionNetwork(req, input.KnID)
+		if knID == "" {
+			return inputValidationToolError(ctx, "a matching kn_id is required"), nil
+		}
+		result, err := bkn.ListFixedActions(ctx, knID)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		return BuildMCPToolResult(result, rest.FormatJSON)
+	}
+}
+
+func handleExecuteFixedAction(bkn interfaces.BknBackendAccess) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var input struct {
+			KnID string `json:"kn_id"`
+			interfaces.FixedActionRequest
+		}
+		if err := bindPreciseArguments(req, &input); err != nil {
+			return inputValidationToolError(ctx, err.Error()), nil
+		}
+		knID := fixedActionNetwork(req, input.KnID)
+		if knID == "" || !strings.HasPrefix(input.ActionID, "builtin:") || len(input.Parameters) == 0 || !input.Confirmed {
+			return inputValidationToolError(ctx, "matching kn_id, builtin action_id, parameters and confirmed=true are required"), nil
+		}
+		result, err := bkn.ExecuteFixedAction(ctx, knID, input.FixedActionRequest)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		return BuildMCPToolResult(result, rest.FormatJSON)
 	}
 }

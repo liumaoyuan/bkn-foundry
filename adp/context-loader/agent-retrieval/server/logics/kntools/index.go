@@ -57,6 +57,8 @@ type ToolEntry struct {
 
 // ExecuteToolReq is the input for execute_tool.
 type ExecuteToolReq struct {
+	// Set by the dedicated MCP handler only. A caller cannot override the target kind.
+	FunctionOnly bool `json:"-"`
 	// KnID is required and is checked against the bindings before the call runs. Discovery being
 	// narrowed is not a control on its own: a tool id can be held from an earlier session, or
 	// guessed, and execution is the half that changes the world.
@@ -517,6 +519,10 @@ func (s *knToolsService) ExecuteTool(ctx context.Context, req *ExecuteToolReq) (
 		return nil, err
 	}
 
+	if req.FunctionOnly {
+		mcpRefs = nil
+	}
+
 	// An MCP tool runs through the MCP proxy, not the toolbox proxy. Which one a binding meant is
 	// decided here, by the mount that authorized it, rather than guessed from the ids — the two
 	// id spaces do not overlap in any way a caller could rely on.
@@ -575,7 +581,8 @@ func (s *knToolsService) ExecuteTool(ctx context.Context, req *ExecuteToolReq) (
 	// a caller-visible listing cannot fill the gap: it may be unavailable precisely because the
 	// caller relies on the network proxy. A state that cannot be confirmed refuses.
 	state, err := s.operator.ToolBoxLifecycle(ctx, toolboxID)
-	if err != nil || state == nil || !state.Published {
+	if err != nil || state == nil || !state.Published ||
+		(req.FunctionOnly && (state.MetadataType != "function" || !state.EnabledKnown)) {
 		return nil, infraErr.DefaultHTTPError(ctx, http.StatusBadRequest,
 			infraErr.LocalizedDetail(ctx, "ToolNotExecutable"))
 	}
@@ -625,7 +632,7 @@ func (s *knToolsService) ExecuteTool(ctx context.Context, req *ExecuteToolReq) (
 	}
 	return s.managedFunctionTrace.Execute(ctx, ManagedFunctionTraceInput{
 		KnowledgeNetworkID: knID, ToolboxID: toolboxID, ToolID: toolID,
-		Descriptor: descriptor, Arguments: req.Arguments,
+		Descriptor: descriptor, Arguments: req.Arguments, FunctionOnly: req.FunctionOnly,
 	}, run)
 }
 

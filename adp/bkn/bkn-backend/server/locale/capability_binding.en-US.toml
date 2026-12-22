@@ -1,3 +1,18 @@
+[BknBackend.CapabilityBinding.FunctionImportInvalid]
+Description = "The imported function definition or parameters are incomplete"
+Solution = "Check the function code, parameters and dependencies in the file."
+ErrorLink = ""
+
+[BknBackend.CapabilityBinding.FunctionImportDenied]
+Description = "Your account cannot create knowledge network functions"
+Solution = "Check your session and function creation permissions."
+ErrorLink = ""
+
+[BknBackend.CapabilityBinding.FunctionImportUnavailable]
+Description = "The execution factory could not create knowledge network functions"
+Solution = "Check execution factory availability and the import API version."
+ErrorLink = ""
+
 [BknBackend.CapabilityBinding.InvalidParameter]
 Description = "Invalid capability binding parameter"
 Solution = "Check the capability type and identifiers in the request body."
@@ -56,7 +71,7 @@ ErrorLink = ""
 
 [BknBackend.CapabilityBinding.TargetNotAvailable]
 Description = "The capability exists but is not usable"
-Solution = "Publish the tool box or skill in the execution factory, or enable the tool, then mount it."
+Solution = "Publish the tool box or skill in the execution factory, or enable the tool, then try again."
 ErrorLink = ""
 
 [BknBackend.CapabilityBinding.EmptyToolBox]
@@ -72,4 +87,19 @@ ErrorLink = ""
 [BknBackend.CapabilityBinding.ExportMetadataUnavailable]
 Description = "Capability names are unavailable, so the export was refused"
 Solution = "Retry once the execution factory is reachable. Nothing was exported and nothing was changed."
+ErrorLink = ""
+
+[BknBackend.CapabilityBinding.FunctionExportUnavailable]
+Description = "Knowledge network export stopped because function definitions or references could not be retrieved"
+Solution = "Check execution factory availability and the function export API version."
+ErrorLink = ""
+
+[BknBackend.CapabilityBinding.FunctionExportDenied]
+Description = "Your account cannot export functions from toolbox {{.boxID}}"
+Solution = "Check your session and toolbox view permission."
+ErrorLink = ""
+
+[BknBackend.CapabilityBinding.FunctionExportMissing]
+Description = "Toolbox {{.boxID}} or a referenced function definition is missing"
+Solution = "Check function bindings and references in rules, object properties and action types."
 ErrorLink = ""

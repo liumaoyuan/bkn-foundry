@@ -1,26 +1,73 @@
 ---
 openapi: 3.0.2
 info:
-  title: BKN 知识网络 · 行动类 API
+  title: BKN 知识网络 · 动作 API
   version: 0.1.0
   description: |
-    Action types use `action_type:{kn_id}/{action_type_id}`. Reads and lists
-    require `view_detail`; updates and deletes use `modify` and `delete`.
-    `execute` first evaluates the concrete Action Type rule; when no direct
-    rule exists it falls back to `execute` on the owning knowledge network.
-    A direct child allow or deny takes precedence, and a deny wins when both
-    effects exist on the same resource. See `../knowledge-network-authorization.md`.
-
-    Strict Tool Box and MCP binding validation uses controlled execution-factory existence
-    lookups. A missing or unpublished binding returns 400. Permission/configuration failures,
-    downstream 5xx responses, and invalid responses return 502; timeout or unavailable failures
-    return 503. Raw dependency response bodies are not included in public errors.
+    Use catalog=fixed for rule actions. Each visible object type provides three fixed actions.
+    Three global actions create object types, relation types and links between two existing instances.
+    Fixed actions are read-only and follow the current model. Other reads serve legacy records.
 security:
   - OAuth2: []
 paths:
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/action-types/execute-fixed:
+    post:
+      operationId: executeFixedAction
+      summary: Execute a fixed action synchronously
+      description: |
+        Requires network modify permission and the applicable object, relation and
+        data source permissions. The MCP equivalents are list_fixed_actions and
+        execute_fixed_action. Use the action ID from catalog=fixed. Provide every
+        key of an instance inline. For create_relation_instance provide source_instance
+        and target_instance as key objects. Only a direct link accepts write_side.
+        This is a real write, including permanent deletes. Confirm the target before
+        calling. Do not retry an uncertain result without checking the data.
+      parameters:
+        - { name: kn_id, in: path, required: true, schema: { type: string } }
+        - { name: branch, in: query, schema: { type: string, default: main } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action_id, parameters, confirmed]
+              properties:
+                action_id: { type: string }
+                parameters: { type: object, additionalProperties: true }
+                confirmed: { type: boolean, enum: [true] }
+            example:
+              action_id: "builtin:update_instance:orders"
+              parameters: { order_id: "ORD-1", status: "paid" }
+              confirmed: true
+      responses:
+        '200':
+          description: The action succeeded. Downstream rules may still be processing.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  action_type_id: { type: string }
+                  status: { type: string, enum: [succeeded] }
+                  warnings: { type: array, items: { type: string } }
+                  updates: { type: array, items: { type: object } }
+                  created: { type: object }
+                  rule_feedback: { type: object, additionalProperties: true }
+        '400':
+          description: Invalid action parameters or missing confirmation.
+        '403':
+          description: Missing write permission.
+        '409':
+          description: A conflicting write or identity was found.
   /api/bkn-backend/v1/knowledge-networks/{kn_id}/action-types:
     get:
       parameters:
+        - name: catalog
+          in: query
+          schema: { type: string, enum: [fixed] }
+          description: Return all fixed actions for the branch without pagination or legacy filters.
         - name: kn_id
           description: Business knowledge network ID
           schema:
@@ -97,277 +144,28 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ListActionTypes"
+                anyOf:
+                  - $ref: "#/components/schemas/ListActionTypes"
+                  - $ref: "#/components/schemas/FixedActionCatalog"
           description: ok
       summary: List action types
     post:
+      summary: Search legacy actions with GET override
+      parameters:
+        - name: x-http-method-override
+          in: header
+          required: true
+          schema: { type: string, enum: [GET] }
       requestBody:
         content:
           application/json:
             schema:
               $ref: "#/components/schemas/override"
-            examples:
-              create action type:
-                value:
-                  - id: restart_pod
-                    name: restart pod
-                    tags:
-                      - topology
-                    comment: "Restart the pod when its status is unknown or failed"
-                    icon: ""
-                    color: ""
-                    branch: main
-                    action_type: modify
-                    action_intent: modify
-                    object_type_id: pod
-                    condition:
-                      object_type_id: pod
-                      field: pod_status
-                      operation: in
-                      value_from: const
-                      value:
-                        - Unknown
-                        - Failed
-                    impact_contracts:
-                      - object_type_id: pod
-                        expected_operation: modify
-                        description: Restart the pod
-                        affected_fields: []
-                    action_source:
-                      type: tool
-                      box_id: tool_123
-                      tool_id: box_123
-                    parameters:
-                      - name: pod
-                        value_from: property
-                        value: pod_name
-                      - name: namespace
-                        value_from: property
-                        value: pod_namespace
-                      - name: cmd_type
-                        value_from: input
-                        value: ""
-                    schedule:
-                      type: ""
-                      expression: ""
-                    module_type: action_type
-              list action types - first request:
-                value:
-                  need_total: true
-                  limit: 1
-                  condition:
-                    operation: and
-                    sub_conditions:
-                      - field: comment
-                        operation: match
-                        value_from: const
-                        value: pod
-                      - field: "*"
-                        operation: knn
-                        value_from: const
-                        value:
-                          - pod
-                          - 10
-              list action types - subsequent request:
-                value:
-                  cursor: cursor-action-types-1
-                  need_total: true
-                  limit: 1
-                  condition:
-                    operation: and
-                    sub_conditions:
-                      - field: comment
-                        operation: match
-                        value_from: const
-                        value: pod
-                      - field: "*"
-                        operation: knn
-                        value_from: const
-                        value:
-                          - pod
-                          - 10
-        required: true
-      parameters:
-        - name: kn_id
-          description: Business knowledge network ID
-          schema:
-            type: string
-          in: path
-          required: true
-        - name: import_mode
-          description: Import mode. Supported values are normal, ignore, and overwrite. Defaults to normal.
-          schema:
-            enum:
-              - normal
-              - ignore
-              - overwrite
-            type: string
-          in: query
-        - name: strict_mode
-          description: Whether to strictly validate dependencies. Defaults to true. When true, validates dependencies such as bound and affected object types. When false, missing dependencies do not cause an error.
-          schema:
-            type: boolean
-            default: true
-          in: query
-        - name: x-http-method-override
-          description: Request override header
-          schema:
-            enum:
-              - POST
-              - GET
-            type: string
-          in: header
-          required: true
-        - name: branch
-          description: Branch. Defaults to main.
-          schema:
-            type: string
-            default: main
-          in: query
       responses:
-        "400":
-          $ref: "../_shared/errors.yaml#/components/responses/StrictDependencyBadRequest"
-        "403":
-          $ref: "../_shared/errors.yaml#/components/responses/StrictDependencyForbidden"
-        "502":
-          $ref: "../_shared/errors.yaml#/components/responses/StrictDependencyBadGateway"
-        "503":
-          $ref: "../_shared/errors.yaml#/components/responses/StrictDependencyUnavailable"
         "200":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ActionTypeSearchResponse"
-              examples:
-                list action types - first request:
-                  value:
-                    entries:
-                      - id: restart_pod
-                        name: restart pod
-                        tags:
-                          - topology
-                        comment: "Restart the pod when its status is unknown or failed"
-                        icon: ""
-                        color: ""
-                        branch: main
-                        detail: ""
-                        creator: a0f02238-6cec-11f0-82bb-fa1c4529a151
-                        create_time: 1757657606651
-                        updater: a0f02238-6cec-11f0-82bb-fa1c4529a151
-                        update_time: 1758098535626
-                        kn_id: kn_system_incident_event_network
-                        action_type: modify
-                        action_intent: modify
-                        object_type_id: pod
-                        impact_contracts:
-                          - object_type_id: pod
-                            expected_operation: modify
-                            description: Restart the pod
-                            affected_fields: []
-                        object_type:
-                          id: ""
-                          name: ""
-                          branch: ""
-                          icon: ""
-                          color: ""
-                        condition:
-                          object_type_id: pod
-                          field: pod_status
-                          operation: in
-                          value_from: const
-                          value:
-                            - Unknown
-                            - Failed
-                        action_source:
-                          type: tool
-                          box_id: tool_123
-                          tool_id: box_123
-                        parameters:
-                          - name: pod
-                            value_from: property
-                            value: pod_name
-                          - name: namespace
-                            value_from: property
-                            value: pod_namespace
-                          - name: cmd_type
-                            value_from: input
-                            value: ""
-                        schedule:
-                          type: ""
-                          expression: ""
-                        IfNameModify: false
-                        module_type: action_type
-                    total_count: 2
-                    next_cursor: cursor-action-types-1
-                list action types - subsequent request:
-                  value:
-                    entries:
-                      - id: restart_pod_test
-                        name: restart_pod_test
-                        tags:
-                          - topology
-                        comment: "Restart the pod when its status is unknown or failed"
-                        icon: ""
-                        color: ""
-                        branch: main
-                        detail: ""
-                        creator: a0f02238-6cec-11f0-82bb-fa1c4529a151
-                        create_time: 1758346280120
-                        updater: a0f02238-6cec-11f0-82bb-fa1c4529a151
-                        update_time: 1758346280120
-                        kn_id: kn_system_incident_event_network
-                        action_type: modify
-                        action_intent: modify
-                        object_type_id: pod
-                        impact_contracts:
-                          - object_type_id: pod
-                            expected_operation: modify
-                            description: Restart the pod
-                            affected_fields: []
-                        object_type:
-                          id: ""
-                          name: ""
-                          branch: ""
-                          icon: ""
-                          color: ""
-                        condition:
-                          object_type_id: pod
-                          field: pod_status
-                          operation: in
-                          value_from: const
-                          value:
-                            - Unknown
-                            - Failed
-                        action_source:
-                          type: tool
-                          box_id: tool_123
-                          tool_id: box_123
-                        parameters:
-                          - name: pod
-                            value_from: property
-                            value: pod_name
-                          - name: namespace
-                            value_from: property
-                            value: pod_namespace
-                          - name: cmd_type
-                            value_from: input
-                            value: ""
-                        schedule:
-                          type: ""
-                          expression: ""
-                        IfNameModify: false
-                        module_type: action_type
-                    next_cursor: cursor-action-types-2
-          description: "GET override for action type retrieval"
-        "201":
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/ID"
-          description: ok
-      summary: Create or retrieve action types
+          description: Legacy search result
+        "405":
+          description: Manual creation is disabled.
     parameters:
       - name: kn_id
         description: Business knowledge network ID
@@ -377,48 +175,11 @@ paths:
         required: true
   /api/bkn-backend/v1/knowledge-networks/{kn_id}/action-types/{at_id}:
     put:
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/UpdateActionType"
-        required: true
-      parameters:
-        - name: kn_id
-          description: Business knowledge network ID
-          schema:
-            type: string
-          in: path
-          required: true
-        - name: at_id
-          description: Action type ID
-          schema:
-            type: string
-          in: path
-          required: true
-        - name: branch
-          description: Branch. Uses main when omitted.
-          schema:
-            type: string
-          in: query
-        - name: strict_mode
-          description: Whether to strictly validate dependencies. Defaults to true. When true, validates bound and affected object types and other dependencies. When false, skips validation.
-          schema:
-            type: boolean
-            default: true
-          in: query
+      deprecated: true
+      summary: Manual editing is disabled
       responses:
-        "204":
-          description: ok
-        "400":
-          $ref: "../_shared/errors.yaml#/components/responses/StrictDependencyBadRequest"
-        "403":
-          $ref: "../_shared/errors.yaml#/components/responses/StrictDependencyForbidden"
-        "502":
-          $ref: "../_shared/errors.yaml#/components/responses/StrictDependencyBadGateway"
-        "503":
-          $ref: "../_shared/errors.yaml#/components/responses/StrictDependencyUnavailable"
-      summary: Update an action type
+        "405":
+          description: Fixed actions are generated from the model.
     parameters:
       - name: kn_id
         description: Business knowledge network ID
@@ -560,6 +321,31 @@ components:
     OAuth2:
       $ref: '../_shared/auth.yaml#/components/securitySchemes/OAuth2'
   schemas:
+    FixedActionCatalog:
+      type: object
+      required: [entries, total_count]
+      properties:
+        total_count: { type: integer }
+        entries:
+          type: array
+          items:
+            type: object
+            required: [id, parameters]
+            properties:
+              id: { type: string, example: "builtin:delete_instance:order" }
+              object_type_id: { type: string }
+              object_type_name: { type: string }
+              parameters:
+                type: array
+                items:
+                  type: object
+                  required: [name, type, required]
+                  properties:
+                    name: { type: string }
+                    display_name: { type: string }
+                    type: { type: string }
+                    required: { type: boolean }
+                    primary_key: { type: boolean }
     BasicInfo:
       description: Basic resource information containing ID and name
       required:

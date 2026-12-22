@@ -1,0 +1,20 @@
+{
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "kn_id": {
+        "type": "string",
+        "description": "知识网络 ID。"
+      }
+    },
+    "required": [
+      "kn_id"
+    ],
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "type": "object",
+    "description": "entries 给出动作 ID、绑定对象类和参数定义。",
+    "additionalProperties": true
+  }
+}

@@ -120,6 +120,10 @@ type KN struct {
 
 	// ImportSkipped is a transient service result, never accepted from or sent to clients.
 	ImportSkipped bool `json:"-" mapstructure:"-"`
+	// Populated only after assigning target-local function identities during import.
+	FunctionMounts           []*AttachCapabilityEntry `json:"-" mapstructure:"-"`
+	SkippedFunctionMounts    []*CapabilitySkip        `json:"-" mapstructure:"-"`
+	ReplacedFunctionBindings []string                 `json:"-" mapstructure:"-"`
 
 	SkillContent string `json:"skill_content,omitempty" mapstructure:"skill_content"`
 
@@ -130,6 +134,7 @@ type KN struct {
 	RelationTypes []*RelationType     `json:"relation_types,omitempty" mapstructure:"relation_types"`
 	ActionTypes   []*ActionType       `json:"action_types,omitempty" mapstructure:"action_types"`
 	RiskTypes     []*RiskType         `json:"risk_types,omitempty" mapstructure:"risk_types"`
+	NetworkAutomation `mapstructure:",squash"`
 	// ObjectMetrics is an internal BKN archive projection, not a bulk-create API field.
 	ObjectMetrics []*ObjectMetricRecordV1 `json:"-" mapstructure:"-"`
 

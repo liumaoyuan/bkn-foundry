@@ -28,6 +28,37 @@ func (p functionTimeoutSessionPool) ExecuteCode(_ context.Context, req *interfac
 	return p.execute(req), nil
 }
 
+func TestFunctionSandboxClearsCredentialsAndInteraction(t *testing.T) {
+	called := false
+	pool := functionTimeoutSessionPool{execute: func(req *interfaces.ExecuteCodeReq) *interfaces.ExecuteCodeResp {
+		called = true
+		for _, key := range []string{"BKN_TOKEN", "BKN_CONVERSATION_ID", "BKN_INTERACTION_ID", "BKN_PARENT_OPERATION_ID"} {
+			if req.EnvVars[key] != "" {
+				t.Errorf("sandbox must explicitly clear %s", key)
+			}
+		}
+		if req.EnvVars["source"] != "function_sandbox" || req.Event["sku"] != "A001" || req.Code == "" {
+			t.Error("sandbox did not receive the test code and event")
+		}
+		return &interfaces.ExecuteCodeResp{Status: "completed", ReturnValue: "ok"}
+	}}
+	handler := &unifiedProxyHandler{Logger: logger.DefaultLogger(), SessionPool: pool}
+	engine := gin.New()
+	engine.POST("/function/sandbox", handler.FunctionSandbox)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/function/sandbox", strings.NewReader(`{
+		"code":"def handler(event): return event", "event":{"sku":"A001"},
+		"bkn_token":"body-token", "bkn_conversation_id":"conv", "bkn_interaction_id":"turn"
+	}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer request-token")
+	request.Header.Set("Bkn-Parent-Operation-Id", "op")
+	engine.ServeHTTP(recorder, request)
+	if !called || recorder.Code != http.StatusOK {
+		t.Fatalf("sandbox execution failed with status %d", recorder.Code)
+	}
+}
+
 func TestFunctionExecuteProxyTimeout(t *testing.T) {
 	const version = "11111111-1111-4111-8111-111111111111"
 	for _, tc := range []struct {

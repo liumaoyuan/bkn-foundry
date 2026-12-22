@@ -104,6 +104,7 @@ paths:
             permission checks. detach removes those identifiers while preserving model topology
             for later incremental binding. The request is structurally validated before detachment;
             persistence then skips dependency lookups for the removed environment-local bindings.
+            Both policies keep references to bundled functions and assign them new network-local IDs.
           schema:
             type: string
             enum:
@@ -237,6 +238,12 @@ paths:
                     updater: a0f02238-6cec-11f0-82bb-fa1c4529a151
                     update_time: 1757583140948
           description: ok
+        "403":
+          description: Access denied to the network or a required function toolbox
+        "409":
+          description: A function or toolbox referenced by the export is missing
+        "503":
+          description: Function definitions or references required by the export are unavailable
       summary: Get business knowledge network details
       description: Gets ontology model details and includes specification content when requested.
     put:
@@ -630,10 +637,37 @@ components:
           type: string
         name:
           type: string
+    ArchivedRules:
+      type: array
+      description: Ordered rule branches, conditions, triggers, actions and enabled state. History is excluded.
+      items:
+        $ref: "./rules.yaml#/components/schemas/Rule"
+    ArchivedFunctions:
+      type: array
+      description: Each import creates independent code functions for the target network and remaps rules, properties and actions. Both binding policies mount enabled functions from published toolboxes. Inactive functions appear in capabilities.skipped.
+      items:
+        type: object
+        required: [box_id, definition]
+        properties:
+          box_id:
+            type: string
+          mounted_tool_ids:
+            type: array
+            description: Source network mounts, retained for archive compatibility. Imported functions receive new identifiers.
+            items:
+              type: string
+          definition:
+            type: object
+            description: Execution Factory function toolbox export restricted to the selected tools, including code, parameter schemas and dependencies.
+            additionalProperties: true
     ValidateKNRequestBody:
       type: object
       description: Knowledge network structure including child concepts such as object_types, relation_types, action_types, and concept_groups
       properties:
+        rules:
+          $ref: "#/components/schemas/ArchivedRules"
+        functions:
+          $ref: "#/components/schemas/ArchivedFunctions"
         object_types:
           type: array
         relation_types:
@@ -1396,6 +1430,10 @@ components:
         - branch
       type: object
       properties:
+        rules:
+          $ref: "#/components/schemas/ArchivedRules"
+        functions:
+          $ref: "#/components/schemas/ArchivedFunctions"
         id:
           description: Business knowledge network ID. Immutable after creation. May contain lowercase letters, digits, underscores, and hyphens, and cannot start with an underscore or hyphen.
           type: string
@@ -2163,6 +2201,10 @@ components:
         - icon
       type: object
       properties:
+        rules:
+          $ref: "#/components/schemas/ArchivedRules"
+        functions:
+          $ref: "#/components/schemas/ArchivedFunctions"
         id:
           description: Business knowledge network ID
           type: string

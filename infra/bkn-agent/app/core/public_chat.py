@@ -33,6 +33,7 @@ _INDIRECT_TOOLS = {
     "run_code",
     "run_shell",
     "execute_tool",
+    "execute_function",
     "execute_skill",
     "execute_native_tool",
 }

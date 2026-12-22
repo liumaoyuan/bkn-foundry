@@ -7,19 +7,68 @@ info:
     Rule management and the simplified rule engine. A rule is an ordered list of branches. Each
     branch derives its subject object type from the first condition leaf; every leaf names the object
     type that owns its field and, for a related object type, the direct relation and direction that
-    lead to it from the branch subject. A branch runs one built-in action when it matches: return
-    text, create an object, execute an operation, or preview property updates on the subject or a
-    related object type referenced by the condition.
-    A trial run evaluates the branches of one object type against the listed instances and returns
-    the action each instance would produce; it persists nothing and never creates objects, updates
-    instances, runs action types, or calls functions. An execution applies the same evaluation for
-    real: it writes properties, creates objects, and calls action types or functions. Execution is
-    not atomic; each instance and each write target reports its own outcome.
+    lead to it from the branch subject.
+    Each match selects one fixed action. Discover actions and their parameters with GET
+    /knowledge-networks/{kn_id}/action-types?catalog=fixed. Trial runs only resolve parameters.
+    Execution is synchronous and reports an independent result for each matched instance.
+    Legacy branches can be read but must be remapped to fixed actions before execution.
     All APIs are exposed under /api/bkn-backend/v1 and require OAuth2 authentication; the branch query
     parameter defaults to main.
 security:
   - OAuth2: []
 paths:
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/rule-run-logs:
+    get:
+      summary: List rule runs or inspect a complete trigger chain
+      operationId: listRuleRunLogs
+      description: |
+        Requires view permission on the knowledge network. Omit rule_id when querying
+        a chain across rules. A root is level 1. The default maximum execution depth
+        is 10 (server.ruleTriggerMaxDepth). Blocked attempts are logged as skipped.
+        Only matched actions reserve the combination of chain, rule, object type and
+        complete instance key. A later independent write starts a fresh chain.
+      parameters:
+        - { name: kn_id, in: path, required: true, schema: { type: string } }
+        - { name: branch, in: query, schema: { type: string, default: main } }
+        - { name: chain_id, in: query, schema: { type: string } }
+        - { name: rule_id, in: query, schema: { type: string } }
+        - { name: object_type_id, in: query, schema: { type: string } }
+        - { name: trigger_event, in: query, schema: { type: string, enum: [create, update, delete, manual] } }
+        - { name: status, in: query, schema: { type: string } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0 } }
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: sort, in: query, schema: { type: string, enum: [create_time, update_time] } }
+        - { name: direction, in: query, schema: { type: string, enum: [asc, desc] } }
+      responses:
+        '200':
+          description: Chain queries are grouped by ascending depth before the requested time ordering.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total_count: { type: integer }
+                  entries:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        chain_id: { type: string, description: Empty on historical runs. }
+                        parent_run_id: { type: string, description: ID of the run that caused this write. }
+                        depth: { type: integer }
+                        trigger_id: { type: string }
+                        trigger_event: { type: string }
+                        rule_id: { type: string }
+                        rule_name: { type: string }
+                        object_type_id: { type: string }
+                        instance_id: { type: string }
+                        status: { type: string }
+                        skip_reason: { type: string, enum: [no_condition_transition, duplicate_rule_instance, depth_limit] }
+                        error: { type: string }
+                        result: { type: object, additionalProperties: true }
+        '403':
+          description: Missing knowledge network view permission.
   /api/bkn-backend/v1/knowledge-networks/{kn_id}/rules:
     post:
       tags:
@@ -79,7 +128,7 @@ paths:
         "401":
           description: Unauthorized
         "404":
-          description: Knowledge network, or a referenced object type, action type, or function not found
+          description: Knowledge network, or a referenced object type, or action type not found
           content:
             application/json:
               schema:
@@ -314,7 +363,7 @@ paths:
         "401":
           description: Unauthorized
         "404":
-          description: Knowledge network, rule, or a referenced object type, action type, or function not found
+          description: Knowledge network, rule, or a referenced object type, or action type not found
           content:
             application/json:
               schema:
@@ -394,20 +443,10 @@ paths:
         no action. All requested instances must exist, otherwise the request fails with 404 before
         any write.
 
-        Execution is not atomic. Every matched instance and every write target reports its own
-        status, and a failure does not roll back writes that already succeeded. `update_property`
-        writes each resolved target through the object instance data service and uses the values
-        read during evaluation as optimistic concurrency guards; `create_object` creates a new
-        instance and fails instead of overwriting an existing primary key; `execute_operation`
-        submits the action type to ontology-query, which executes asynchronously and returns an
-        `execution_id` with status `accepted`, or calls the function synchronously through the
-        execution-factory tool proxy; `text` produces no side effect and reports `skipped`.
-
-        Before the first write the service checks modify permission on every target object type,
-        validates every action type and function reference, and rejects the whole request when the
-        resolved write target count exceeds the limit. A rejected preflight writes nothing. The
-        rule must be in enabled status and the caller needs modify permission on the knowledge
-        network.
+        The rule must be enabled and the caller needs modify permission on the network.
+        Before writing, the service checks the write limit, fixed action definitions and modify
+        permission for bound target object types. Relation and resource permissions are enforced
+        during execution. Earlier writes remain committed on failure. Deletion is physical.
       operationId: executeRule
       security:
         - OAuth2: []
@@ -463,7 +502,7 @@ paths:
               schema:
                 $ref: "../_shared/errors.yaml#/components/schemas/Error"
         "404":
-          description: Knowledge network, rule, object type, action type, function, or a listed instance not found
+          description: Knowledge network, rule, object type, action type, or a listed instance not found
           content:
             application/json:
               schema:
@@ -656,6 +695,15 @@ components:
         - condition
         - action
       properties:
+        only_on_enter:
+          type: boolean
+          default: false
+          description: >-
+            For automatic updates, execute this winning branch only if this write changed its
+            condition from false to true. A continuously matching branch is logged as skipped
+            and does not fall through. Matching creations and manual runs are unaffected.
+            Supports scalar constant comparisons, numeric ordering, existence and null checks
+            on the subject with and/or groups. Incompatible with delete and related subjects.
         trigger_event:
           type: string
           enum: [delete]
@@ -664,8 +712,10 @@ components:
             for a deletion-only rule. Conditions use the pre-delete subject snapshot.
             Supported conditions are scalar constant comparisons (==, !=, numeric ordering),
             exist/not_exist, null/not_null and groups using and/or. No related subjects or
-            update_property actions are allowed. Automatic rule writes do not enqueue
-            additional create/update events.
+            update_property actions are allowed. Instance changes made by rule actions enqueue
+            child events in the same chain. Each rule can act once per subject instance per
+            chain. The root is level 1 and the default last executable level is 10.
+            Skips are recorded as duplicate_rule_instance or depth_limit in the run log.
         object_type_id:
           type: string
           description: >-
@@ -676,172 +726,85 @@ components:
         action:
           $ref: "#/components/schemas/RuleAction"
     RuleAction:
-      description: >-
-        One built-in action. The kind field selects which other fields are used; fields that belong
-        to another kind are ignored.
-      oneOf:
-        - $ref: "#/components/schemas/RuleTextAction"
-        - $ref: "#/components/schemas/RuleCreateObjectAction"
-        - $ref: "#/components/schemas/RuleExecuteOperationAction"
-        - $ref: "#/components/schemas/RuleUpdatePropertyAction"
-      discriminator:
-        propertyName: kind
-        mapping:
-          text: "#/components/schemas/RuleTextAction"
-          create_object: "#/components/schemas/RuleCreateObjectAction"
-          execute_operation: "#/components/schemas/RuleExecuteOperationAction"
-          update_property: "#/components/schemas/RuleUpdatePropertyAction"
-    RuleTextAction:
-      type: object
-      description: Returns a text result.
-      required:
-        - kind
-        - template
-      properties:
-        kind:
-          type: string
-          enum:
-            - text
-        template:
-          type: string
-          description: >-
-            Text returned when the branch matches. Supports {{property}} placeholders that refer to
-            data properties of the branch's object type; a placeholder for a missing property is
-            kept verbatim and reported in the preview warnings.
-    RuleCreateObjectAction:
-      type: object
-      description: >-
-        Describes the object to create. A rule run only previews the resolved property values; it
-        never creates the object.
-      required:
-        - kind
-        - object_type_id
-        - properties
-      properties:
-        kind:
-          type: string
-          enum:
-            - create_object
-        object_type_id:
-          type: string
-          description: Object type to create. Must exist in the knowledge network.
-        properties:
-          type: array
-          description: Property assignments for the object. Property names must be unique.
-          items:
-            $ref: "#/components/schemas/RuleActionPropertyValue"
+      $ref: "#/components/schemas/RuleExecuteOperationAction"
     RuleExecuteOperationAction:
       type: object
-      description: >-
-        Describes an operation to execute. A rule run only previews the resolved parameter values;
-        it never runs the action type or calls the function.
-      required:
-        - kind
+      description: |-
+        Select a fixed action in the current network. Bind all required parameters by name.
+        builtin:create_instance:{object_type_id} accepts data properties including all keys.
+        builtin:delete_instance:{object_type_id} accepts only the complete primary key.
+        builtin:update_instance:{object_type_id} requires every key and at least one non-key property.
+        builtin:create_object_type accepts id, name, data_properties, primary_keys, display_key
+        and optional data_source. builtin:create_relation_type accepts id, name, type,
+        source_object_type_id, target_object_type_id and mapping_rules. Structured inputs accept
+        JSON strings. Both model actions use strict create semantics without overwriting.
+
+        builtin:create_relation_instance connects two different existing instances. Set
+        relation_type_id to a constant relation in the current network. Set source_instance
+        and target_instance to branch_instance sources or constant JSON strings holding
+        complete primary key objects, e.g. '{"customer_id":"C7"}'. Endpoint types follow the
+        relation direction. A related scope must match exactly one instance.
+
+        For a direct relation, write_side is an optional constant (auto, source or target).
+        The chosen side receives the other side's mapped values, including replacements.
+        Auto requires a single writable side for all changed fields. Primary keys cannot
+        be changed. An already matching pair requires no write.
+
+        For an indirect relation omit write_side. Insert a mapped row into the backing
+        table or dataset unless it already exists. A check before insertion alone cannot
+        guarantee uniqueness across concurrent writers. Filtered cross joins are unsupported.
+      required: [kind, action_type_id, parameters]
       properties:
         kind:
           type: string
-          enum:
-            - execute_operation
+          enum: [execute_operation]
         target_type:
           type: string
-          description: >-
-            action_type runs an action type of the knowledge network (action_type_id is required);
-            function calls a mounted execution-factory tool (function is required). Defaults to
-            action_type.
-          enum:
-            - action_type
-            - function
+          enum: [action_type]
           default: action_type
         action_type_id:
           type: string
-          description: Action type to run when target_type is action_type.
-        function:
-          $ref: "#/components/schemas/RuleActionFunctionRef"
+          example: "builtin:update_instance:order"
         parameters:
           type: array
-          description: >-
-            Parameter assignments for the action type or function. Names must be unique and must be
-            defined by the referenced action type or function.
           items:
             $ref: "#/components/schemas/RuleActionParameterValue"
-    RuleUpdatePropertyAction:
-      type: object
-      description: >-
-        Describes property changes for an object instance. A rule run only previews the previous and
-        new values; it never writes the instance. The target is the branch subject when the relation
-        fields are empty, otherwise an object type directly related to the branch subject. The
-        relation does not need to appear in the branch condition: when it does, only the related
-        instances that witnessed the match are targeted; otherwise every instance related to the
-        matched subject is targeted.
-      required:
-        - kind
-        - update_target_type_id
-        - properties
-      properties:
-        kind:
-          type: string
-          enum:
-            - update_property
-        update_target_type_id:
-          type: string
-          description: Object type of the instances to update.
-        update_target_relation_type_id:
-          type: string
-          description: >-
-            Direct relation leading from the branch subject to the target when the target is not the
-            subject itself. It does not need to be used by a condition leaf of the same branch.
-        update_target_relation_direction:
-          type: string
-          description: Direction of the relation relative to the branch subject.
-          enum:
-            - forward
-            - backward
-        properties:
-          type: array
-          description: >-
-            Property assignments. Property names must be unique and must not be primary keys of the
-            target object type.
-          minItems: 1
-          items:
-            $ref: "#/components/schemas/RuleActionPropertyValue"
+          example:
+            - name: order_id
+              value: { kind: instance_property, property: order_id }
+            - name: status
+              value: { kind: const, value: reviewed }
     RuleActionValueSource:
       type: object
-      description: >-
-        A value used by an action: a constant, a data property of the branch subject instance, or,
-        for update_property only, a data property of the target instance.
-      required:
-        - kind
+      required: [kind]
       properties:
         kind:
           type: string
-          description: >-
-            const uses value (value is required and must not be null); instance_property reads
-            property from the matched branch subject; target_property reads property from the update
-            target and is accepted only by update_property actions.
-          enum:
-            - const
-            - instance_property
-            - target_property
-          default: const
+          enum: [const, instance_property, branch_instance]
         value:
-          description: Constant value. Type is not fixed. Used when kind is const.
+          description: Non-null constant for const.
         property:
           type: string
-          description: >-
-            Data property name of the branch's object type for instance_property, or of the update
-            target object type for target_property.
-    RuleActionPropertyValue:
-      type: object
-      description: One property assignment of a create_object or update_property action.
-      required:
-        - property
-        - value
-      properties:
-        property:
-          type: string
-          description: Property of the object type being created or updated.
-        value:
-          $ref: "#/components/schemas/RuleActionValueSource"
+          description: |
+            Use a field from the current branch conditions. Same-subject updates and deletes
+            may also bind each key parameter to the corresponding subject key.
+        scope:
+          type: object
+          description: |
+            For instance_property omit for the subject. For branch_instance provide
+            object_type_id for the subject. For either kind copy both relation fields
+            from the exact condition path when referencing a related instance.
+            A scalar input requires exactly one matching related instance. Otherwise preview
+            reports a warning and execution skips the write for this subject.
+          required: [object_type_id]
+          properties:
+            object_type_id:
+              type: string
+            relation_type_id:
+              type: string
+            relation_direction:
+              type: string
+              enum: [forward, backward]
     RuleActionParameterValue:
       type: object
       description: One parameter assignment of an execute_operation action.
@@ -851,7 +814,7 @@ components:
       properties:
         name:
           type: string
-          description: Parameter name defined by the action type or function.
+          description: Parameter name from the fixed action catalog.
         value:
           $ref: "#/components/schemas/RuleActionValueSource"
     RuleActionFunctionRef:
@@ -1241,6 +1204,9 @@ components:
         - kind
         - status
       properties:
+        action_type_id:
+          type: string
+          description: Fixed action selected by this branch.
         kind:
           type: string
           enum:

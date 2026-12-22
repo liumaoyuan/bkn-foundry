@@ -210,7 +210,7 @@ func (c *archiveCollector) filter(safePath string) (bool, error) {
 
 	// Process only supported file types (.bkn and .md) and the CHECKSUM file.
 	ext := strings.ToLower(path.Ext(safePath))
-	if !SupportedExtensions[ext] && base != ChecksumFileName &&
+	if !SupportedExtensions[ext] && base != ChecksumFileName && base != AutomationFileName &&
 		(ext != ".json" || !strings.Contains("/"+safePath, "/object_metrics/")) {
 		return false, nil
 	}

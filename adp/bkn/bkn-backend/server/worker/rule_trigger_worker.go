@@ -159,7 +159,7 @@ func (w *RuleTriggerWorker) process(event *interfaces.RuleTriggerEvent) {
 	defer persistCancel()
 
 	if err == nil {
-		if completeErr := w.triggers.Complete(persistCtx, event.ID); completeErr != nil {
+		if completeErr := w.triggers.Complete(persistCtx, event); completeErr != nil {
 			logger.Errorf("RuleTriggerWorker failed to complete event %s: %v", event.ID, completeErr)
 			return
 		}
@@ -178,7 +178,7 @@ func (w *RuleTriggerWorker) process(event *interfaces.RuleTriggerEvent) {
 		// Shutdown interrupted the event; release it promptly instead of waiting for the lease.
 		nextRetryAt = now.Add(ruleTriggerRetryDelay(1)).UnixMilli()
 	}
-	if failErr := w.triggers.Fail(persistCtx, event.ID, status, nextRetryAt,
+	if failErr := w.triggers.Fail(persistCtx, event, status, nextRetryAt,
 		ruleTriggerErrorSummary(err)); failErr != nil {
 		logger.Errorf("RuleTriggerWorker failed to persist event %s failure: %v", event.ID, failErr)
 		return

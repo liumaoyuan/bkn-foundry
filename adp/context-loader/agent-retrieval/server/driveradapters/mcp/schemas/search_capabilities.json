@@ -69,11 +69,11 @@
                 "function",
                 "mcp_tool"
               ],
-              "description": "决定下一步怎么用：function / mcp_tool 用 execute_tool 调用；skill 用 get_skill_content 读取、execute_skill 执行"
+              "description": "代码函数使用 execute_function，API 和 MCP 工具使用 execute_tool，技能使用 get_skill_content 或 execute_skill。"
             },
             "owner_id": {
               "type": "string",
-              "description": "函数工具是所属工具箱 ID，MCP 工具是 MCP Server ID，Skill 为空。调 execute_tool 时作为 toolbox_id 传入"
+              "description": "执行函数或工具时作为 toolbox_id 传入，取值为工具箱 ID 或 MCP Server ID。技能为空。"
             },
             "capability_id": {
               "type": "string",
@@ -97,7 +97,7 @@
             },
             "input_schema": {
               "type": "object",
-              "description": "业务入参契约，仅工具类有；execute_tool 的 arguments 按它填。Skill 不带，它是读的不是调的"
+              "description": "按此契约填写 execute_function 或 execute_tool 的 arguments。技能不含此字段。"
             },
             "call": {
               "type": "object",

@@ -698,12 +698,12 @@
     "group": "tool",
     "group_title": "工具",
     "order": 555,
-    "description": "检索某个知识网络已挂载的全部能力：Skill、函数工具（含 API 工具）与 MCP 工具，在同一个排序空间里竞争，按相关度混排返回。想找「能做某件事的东西」时用它，不必先猜是 Skill 还是工具。\n每条带 capability_type，据此决定下一步：function / mcp_tool 用 execute_tool 调用（返回带 input_schema），skill 用 get_skill_content 读取、execute_skill 执行。\n可选 types 收窄到 skill / function / mcp_tool；函数工具还可用 metadata_types 再分 openapi（API 工具）与 function。需要该知识网络本身的查看权限；只有对象类等子资源权限或单独的 Skill / 工具授权会被拒绝。范围是该网络挂载的能力，当前账户看不到的函数工具不返回，未挂载则返回空。",
+    "description": "检索某个知识网络已挂载的全部能力：Skill、函数工具（含 API 工具）与 MCP 工具，在同一个排序空间里竞争，按相关度混排返回。想找「能做某件事的东西」时用它，不必先猜是 Skill 还是工具。\n根据 call.tool 选择下一步，代码函数用 execute_function，API 和 MCP 工具用 execute_tool，按 input_schema 填写参数。技能用 get_skill_content 读取、execute_skill 执行。\n可选 types 收窄到 skill / function / mcp_tool；函数工具还可用 metadata_types 再分 openapi（API 工具）与 function。需要该知识网络本身的查看权限；只有对象类等子资源权限或单独的 Skill / 工具授权会被拒绝。范围是该网络挂载的能力，当前账户看不到的函数工具不返回，未挂载则返回空。",
     "gateway": {
       "summary": "查找知识网络挂载的已发布函数、技能和外部工具，返回它们的 ID、用途和入参定义。",
       "use_when": "业务计算（例如可售数量、齐套与缺料、产能、交期、替代料）或需要使用网络挂载的技能、外部工具时；这类口径以已发布函数为准。",
       "not_for": "本服务自带的查询能力用 search_native_tools 找。",
-      "next_step": "找到函数后用 execute_tool 执行：toolbox_id 取 owner_id，tool_id 取 capability_id，arguments 按返回的 input_schema 填写。",
+      "next_step": "代码函数用 execute_function，其他工具用 execute_tool：toolbox_id 取 owner_id，tool_id 取 capability_id，arguments 按返回的 input_schema 填写。",
       "keywords": [
         "函数",
         "已发布函数",
@@ -728,6 +728,33 @@
       "example_arguments": {
         "kn_id": "kn_demo",
         "query": "齐套 缺料"
+      }
+    }
+  },
+  "execute_function": {
+    "name": "execute_function",
+    "title": "调用函数",
+    "group": "tool",
+    "group_title": "工具",
+    "order": 565,
+    "description": "调用当前知识网络已挂载、已发布并启用的代码函数。需要网络执行权限。先用 search_capabilities 筛选 metadata_types=[\"function\"]，用 owner_id、capability_id 和 input_schema 构造请求。函数可能写入真实数据，请先确认操作意图。",
+    "gateway": {
+      "summary": "调用一个已挂载的代码函数并返回原始结果。",
+      "use_when": "已确认要执行的代码函数及其参数。",
+      "not_for": "API 和 MCP 工具使用 execute_tool。",
+      "next_step": "检查 status_code 及 body.exit_code，确认函数是否执行成功。",
+      "keywords": [
+        "执行函数",
+        "调用函数",
+        "运行函数",
+        "execute function",
+        "call function"
+      ],
+      "example_arguments": {
+        "kn_id": "kn_demo",
+        "toolbox_id": "tb_demo",
+        "tool_id": "tool_demo",
+        "arguments": {}
       }
     }
   },
@@ -786,6 +813,56 @@
     "order": 730,
     "description": "执行一个按需工具：name 是目标工具名，arguments 按 describe_native_tool 返回的可执行参数 schema 填写，不要放 bkn_context。目标可以是本入口没有直接公布的任何工具，包括会修改数据或调用外部系统的工具（执行行动、挂载函数等），执行前先确认用户的意图。参数不合法时，错误中附目标的可执行参数 schema 和出错字段，可据此修正后重试。本入口直接公布的工具请直接调用。"
   },
+  "list_fixed_actions": {
+    "name": "list_fixed_actions",
+    "group": "instance_write",
+    "order": 243,
+    "title": "列出固定动作",
+    "group_title": "实例操作",
+    "description": "列出知识网络中可见对象类的创建、删除、修改实例动作和创建对象类、关系类、关系实例的全局动作。返回动作 ID、参数名称、类型、必填项和主键。执行时仍需校验写权限。",
+    "gateway": {
+      "summary": "发现可手动调用的固定动作和参数。",
+      "use_when": "需要确定动作 ID、主键或参数结构。",
+      "not_for": "查询实例用 query_object_instance。",
+      "next_step": "确认目标和参数后使用 execute_fixed_action。",
+      "keywords": [
+        "固定动作",
+        "动作列表",
+        "list_fixed_actions"
+      ],
+      "example_arguments": {
+        "kn_id": "kn_demo"
+      }
+    }
+  },
+  "execute_fixed_action": {
+    "name": "execute_fixed_action",
+    "group": "instance_write",
+    "order": 244,
+    "title": "调用固定动作",
+    "group_title": "实例操作",
+    "description": "在指定知识网络执行一次固定动作，真实写入并可能触发规则。先用 list_fixed_actions 获取 ID 和参数，确认用户意图后调用。创建关系实例时 source_instance 和 target_instance 各传完整主键对象，资源关联省略 write_side。删除不可恢复。succeeded 表示本次动作执行成功，检查 warnings 和 rule_feedback.final_properties 确认最终值，未确认时只查询，不要重复写入。",
+    "gateway": {
+      "summary": "执行固定动作，写入实例、模型或关系。",
+      "use_when": "用户已经确认本次动作、写入目标和参数。",
+      "not_for": "查询或试运行不能使用本工具。历史异步行动使用 execute_action。",
+      "next_step": "检查规则反馈和警告，必要时查询目标实例。",
+      "keywords": [
+        "固定动作",
+        "动作调用",
+        "execute_fixed_action"
+      ],
+      "example_arguments": {
+        "kn_id": "kn_demo",
+        "action_id": "builtin:update_instance:orders",
+        "parameters": {
+          "id": "O1",
+          "status": "paid"
+        },
+        "confirmed": true
+      }
+    }
+  },
   "create_object_instance": {
     "name": "create_object_instance",
     "title": "新建对象实例",
@@ -821,12 +898,12 @@
     "group": "instance_write",
     "group_title": "实例操作",
     "order": 265,
-    "description": "把一个或多个属性值写回对象类的单个实例。用 primary_key_values（对象类主键属性名到值的映射，复合主键全部提供、按 AND 组合）定位实例，property_values 给出属性名到新值的映射；只更新给出的属性，主键属性不可更新。实例不存在时返回 404 且不会创建；主键匹配多个实例返回 409；可选 expected_current_values（必须是 property_values 的子集）与当前值不一致时返回 409 且不写入，这是尽力而为的并发保护，不是原子比较交换。调用者需要对象类的 modify 权限，底层数据集还需要 data_write 权限。典型用法：先 run_rule 得到结论，再把结论写入实例属性。",
+    "description": "把一个或多个属性值写回对象类的单个实例。用 primary_key_values（对象类主键属性名到值的映射，复合主键全部提供、按 AND 组合）定位实例，property_values 给出属性名到新值的映射；只更新给出的属性，主键属性不可更新。实例不存在时返回 404 且不会创建；主键匹配多个实例返回 409；可选 expected_current_values（必须是 property_values 的子集）与当前值不一致时返回 409 且不写入，这是尽力而为的并发保护，不是原子比较交换。调用者需要对象类的 modify 权限，底层数据集还需要 data_write 权限。典型用法：先 run_rule 得到结论，再把结论写入实例属性。 updated_properties 仅表示本次写入。以 rule_feedback.final_properties 为准，若 differing_fields 非空，结合 runs 中的规则名称、状态和 updated_fields 说明哪些值被改写。pending、unknown 或缺少最终值时说明尚未确认，稍后查询，禁止自动重写或推断字段只读。",
     "gateway": {
       "summary": "把工具结果写回对象实例的属性：按主键定位一个实例，只更新给出的属性。",
       "use_when": "已经得到要写入的值（例如规则测试结论、查询结果），需要把它保存到某个实例的属性上。",
       "not_for": "读取实例或规则结论用 query_object_instance 与 run_rule；只读操作不要用本工具。",
-      "next_step": "传 ot_id、primary_key_values 和 property_values；若担心并发覆盖，再传 expected_current_values。",
+      "next_step": "传 ot_id、primary_key_values 和 property_values；若担心并发覆盖，再传 expected_current_values。 检查 rule_feedback 的规则执行结果和最终值。未确认时只查询，不要反复写入。",
       "keywords": [
         "更新实例属性",
         "写回属性",

@@ -7,7 +7,7 @@ info:
     在沙箱里跑起来、看输出。围绕它还有依赖查询、代码模板与 AI 生成三组辅助接口。
 
     函数是执行工厂里最基础的能力形态——算子（operator）、工具箱里的工具、Skill
-    最终都可能落到一次沙箱内的函数执行。本文件只描述**直接执行任意代码**这条路径；
+    最终都可能落到一次沙箱内的函数执行。本文件还描述知识网络迁移使用的内部函数归档接口。
     把函数注册成可复用的算子见 [operator.yaml](operator.yaml)。
 
     **执行是隔离的、无状态的**：每次调用从会话池取一个沙箱会话，跑完即释放，
@@ -38,6 +38,79 @@ security:
   - OAuth2: []
   - AppKey: []
 paths:
+  /function-archives/export:
+    servers:
+      - url: /api/agent-operator-integration/internal-v1
+    post:
+      summary: 为知识网络导出指定函数（服务内部）
+      description: 仅允许可信服务转发原调用者身份。按函数箱检查查看权限，只返回选中的代码函数。外部 API 工具返回 external 标记。
+      security:
+        - InternalAccount: []
+      parameters:
+        - $ref: '#/components/parameters/ArchiveAccountType'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [box_id, tool_ids]
+              properties:
+                box_id: { type: string }
+                tool_ids:
+                  type: array
+                  minItems: 1
+                  items: { type: string }
+      responses:
+        '200':
+          description: 函数箱定义或外部工具标记
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/NetworkFunctionBox'
+                  - type: object
+                    required: [external]
+                    properties:
+                      external: { type: boolean, enum: [true] }
+        '403':
+          description: 无查看权限
+        '409':
+          description: 指定函数缺少代码或元数据
+  /function-archives/import:
+    servers:
+      - url: /api/agent-operator-integration/internal-v1
+    post:
+      summary: 恢复知识网络中的函数定义（服务内部）
+      description: 知识网络服务为目标网络分配全新的函数箱和函数标识后传入各函数箱的 definition。按原调用者权限创建独立副本，覆盖导入也不会改写旧函数箱。
+      security:
+        - InternalAccount: []
+      parameters:
+        - $ref: '#/components/parameters/ArchiveAccountType'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              minItems: 1
+              items:
+                $ref: '#/components/schemas/NetworkFunctionBox'
+      responses:
+        '200':
+          description: 本次新建的函数箱数量
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  created: { type: integer, minimum: 0 }
+        '400':
+          description: 函数归档无效
+        '403':
+          description: 无查看或创建权限
+        '409':
+          description: 新函数箱标识或名称冲突
   /function/execute:
     post:
       tags:
@@ -158,6 +231,45 @@ paths:
             application/json:
               schema:
                 $ref: '../_shared/errors.yaml#/components/schemas/ErrorCompact'
+
+  /function/sandbox:
+    post:
+      tags:
+        - Function
+      summary: 在不注入 BKN 凭据的沙箱中测试函数
+      operationId: functionSandbox
+      description: |
+        需要 function/adhoc 的 execute 权限。与 /function/execute 共用沙箱执行器和参数契约。
+        请求认证只用于鉴权和账号追踪。执行环境中的 BKN 令牌、会话、交互及父操作标识
+        一律清空，忽略请求体中的对应字段。代码仍受部署环境的网络策略约束。
+        读取 exit_code 判断执行是否成功，错误输出在 stderr 中。
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FunctionExecuteRequest'
+      responses:
+        '200':
+          description: 沙箱执行结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FunctionExecuteResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ExecuteForbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/AuthorizationUnavailable'
+        '504':
+          description: 沙箱函数执行超时
 
   /function/infer-schema:
     post:
@@ -598,6 +710,11 @@ paths:
 
 components:
   securitySchemes:
+    InternalAccount:
+      type: apiKey
+      in: header
+      name: X-Account-ID
+      description: 可信服务转发的调用者标识，仅限内部网络。
     OAuth2:
       $ref: '../_shared/auth.yaml#/components/securitySchemes/OAuth2'
     AppKey:
@@ -671,6 +788,11 @@ components:
             link: 无
 
   parameters:
+    ArchiveAccountType:
+      name: X-Account-Type
+      in: header
+      required: true
+      schema: { type: string }
     AcceptLanguage:
       name: Accept-Language
       in: header
@@ -690,6 +812,22 @@ components:
         type: string
 
   schemas:
+    NetworkFunctionBox:
+      description: 执行工厂导出的函数箱配置，包含函数元数据、签名、依赖和代码。导入前按目标网络重新分配函数箱和函数标识。
+      type: object
+      required: [box_id, metadata_type, tools]
+      properties:
+        box_id: { type: string }
+        metadata_type: { type: string, enum: [function] }
+        tools:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [tool_id, code]
+            properties:
+              tool_id: { type: string }
+              code: { type: string }
     FunctionExecuteRequest:
       type: object
       required:

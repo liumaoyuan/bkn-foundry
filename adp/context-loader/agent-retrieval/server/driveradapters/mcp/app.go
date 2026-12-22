@@ -50,6 +50,8 @@ const (
 	toolKeyQueryMetric              = "query_metric"
 	toolKeyDrillThroughMetric       = "drill_through_metric"
 	toolKeyGetActionInfo            = "get_action_info"
+	toolKeyListFixedActions         = "list_fixed_actions"
+	toolKeyExecuteFixedAction      = "execute_fixed_action"
 	toolKeyExecuteAction            = "execute_action"
 	toolKeyGetActionExecution       = "get_action_execution"
 	toolKeyListActionExecutions     = "list_action_executions"
@@ -67,6 +69,7 @@ const (
 	toolKeyExecuteSkill             = "execute_skill"
 	toolKeySearchCapabilities       = "search_capabilities"
 	toolKeyExecuteTool              = "execute_tool"
+	toolKeyExecuteFunction          = "execute_function"
 	toolKeyListRules                = "list_rules"
 	toolKeyGetRule                  = "get_rule"
 	toolKeyRunRule                  = "run_rule"
@@ -220,10 +223,9 @@ func newMCPServerForProfile(
 	b.add(toolKeyListRules, handleListRules(bknBackend))
 	b.add(toolKeyGetRule, handleGetRule(bknBackend))
 	b.add(toolKeyRunRule, handleRunRule(bknBackend))
-	// Instance write-back: the three writes on this surface. Each runs under the
-	// caller's own identity, so bkn-backend requires modify on the object type and
-	// data_write on its dataset. The read half of the same CRUD is
-	// query_object_instance above; there is deliberately no second update tool.
+	b.add(toolKeyListFixedActions, handleListFixedActions(bknBackend))
+	b.add(toolKeyExecuteFixedAction, handleExecuteFixedAction(bknBackend))
+	// Direct instance operations use the same caller identity as fixed actions.
 	b.add(toolKeyCreateObjectInstance, handleCreateObjectInstance(bknBackend))
 	b.add(toolKeyUpdateInstanceProperty, handleUpdateInstanceProperty(bknBackend))
 	b.add(toolKeyDeleteObjectInstance, handleDeleteObjectInstance(bknBackend))
@@ -257,6 +259,7 @@ func newMCPServerForProfile(
 	// with types pinned and were removed once callers moved (#1401).
 	b.add(toolKeySearchCapabilities, handleSearchCapabilities(toolsService))
 	b.add(toolKeyExecuteTool, handleExecuteTool(toolsService))
+	b.add(toolKeyExecuteFunction, handleExecuteFunction(toolsService))
 
 	// The lifecycle tools are registered straight onto the server by the tracing
 	// adapter rather than through the builder. Claim their advertised names all

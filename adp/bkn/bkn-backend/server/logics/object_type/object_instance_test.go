@@ -68,6 +68,42 @@ func Test_objectTypeService_UpdateObjectInstanceProperties(t *testing.T) {
 			expectDatasetCapability(vbs)
 		}
 
+		Convey("Feedback correlates one event and reads the stored value after a rule overwrites it", func() {
+			expectPermission()
+			queue := &completedUpdateQueue{}
+			service.events = queue
+			rules := bmock.NewMockRuleAccess(mockCtrl)
+			service.rules = rules
+			rules.EXPECT().ListRules(gomock.Any(), interfaces.RuleDefinitionsQueryParams{
+				KNID: "kn1", Branch: interfaces.MAIN_BRANCH, Status: interfaces.RULE_STATUS_ENABLED, TransitionOnly: true,
+			}).Return([]*interfaces.RuleDefinition{{Branches: []*interfaces.RuleBranch{{
+				ObjectTypeID: "ot1", OnlyOnEnter: true,
+				Condition: &interfaces.RuleCondition{Field: "status", Operation: "==", Value: "manual"},
+			}}}}, nil)
+			ps.EXPECT().CheckPermission(gomock.Any(), gomock.Any(), []string{interfaces.OPERATION_TYPE_VIEW_DETAIL}).Return(nil)
+			for _, value := range []string{"initial", "assigned"} {
+				vbs.EXPECT().QueryResourceData(gomock.Any(), "dataset1", gomock.Any()).Return(&interfaces.DatasetQueryResponse{
+					Entries: []map[string]any{{"_id": "doc-1", "order_id": json.Number("1001"), "order_status": value}},
+				}, nil)
+			}
+			vbs.EXPECT().PatchDatasetDocument(gomock.Any(), "dataset1", "doc-1", gomock.Any()).Return(nil)
+			result, err := service.UpdateObjectInstanceProperties(ctx, "kn1", interfaces.MAIN_BRANCH, "ot1",
+				&interfaces.ObjectInstancePropertyUpdateRequest{
+					PrimaryKeyValues: map[string]any{"order_id": json.Number("1001")},
+					Properties:       map[string]any{"status": "manual"},
+					WaitForRules:     true,
+				})
+			So(err, ShouldBeNil)
+			So(queue.events, ShouldHaveLength, 1)
+			So(queue.events[0].Before, ShouldResemble, map[string]any{"status": "initial"})
+			So(queue.events[0].Changes, ShouldResemble, map[string]any{"status": "manual"})
+			So(result.UpdatedProperties["status"], ShouldEqual, "manual")
+			So(result.RuleFeedback.FinalProperties["status"], ShouldEqual, "assigned")
+			So(result.RuleFeedback.DifferingFields, ShouldResemble, []string{"status"})
+			So(result.RuleFeedback.Runs[0].RuleID, ShouldEqual, "dispatch")
+			So(result.RuleFeedback.Runs[0].UpdatedFields, ShouldResemble, []string{"status"})
+		})
+
 		Convey("Writes only the requested property into the mapped dataset field\n", func() {
 			expectPermission()
 			vbs.EXPECT().QueryResourceData(gomock.Any(), "dataset1", gomock.Any()).
@@ -288,4 +324,44 @@ func Test_objectTypeService_UpdateObjectInstanceProperties(t *testing.T) {
 			So(err.(*rest.HTTPError).BaseError.ErrorDetails, ShouldEqual, "write privilege denied (source error 1142)")
 		})
 	})
+}
+
+type completedUpdateQueue struct {
+	recordingOutbox
+}
+
+func (q *completedUpdateQueue) TriggerStatus(_ context.Context, id string) (string, error) {
+	if id != q.events[0].ID || id == "" {
+		return "", nil
+	}
+	return interfaces.RULE_TRIGGER_STATUS_SUCCEEDED, nil
+}
+
+func (q *completedUpdateQueue) ListRunLogs(_ context.Context, query interfaces.RuleRunLogQueryParams) ([]*interfaces.RuleRunLog, int, error) {
+	if query.TriggerID != q.events[0].ID || query.KNID != "kn1" || query.ObjectTypeID != "ot1" {
+		return nil, 0, nil
+	}
+	return []*interfaces.RuleRunLog{{
+		RuleID: "dispatch", Matched: true, Status: "succeeded",
+		Result: json.RawMessage(`{"results":[{"action":{"updates":[{"object_type_id":"ot1","target_kind":"subject","status":"succeeded","properties":[{"property":"status"},{"property":"private"}]}]}}]}`),
+	}}, 1, nil
+}
+
+func TestUpdateFeedbackDoesNotClaimPendingWriteIsFinal(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	queue := &completedUpdateQueue{}
+	event := &interfaces.RuleTriggerEvent{ID: "evt"}
+	queue.events = []*interfaces.RuleTriggerEvent{event}
+	svc := &objectTypeService{events: queue}
+	result := &interfaces.ObjectInstancePropertyUpdateResult{}
+	svc.observeInstanceUpdate(ctx, event, result, nil, nil, nil, nil)
+	if result.RuleFeedback.Status != "pending" || result.RuleFeedback.FinalProperties != nil {
+		t.Fatalf("unexpected feedback: %+v", result.RuleFeedback)
+	}
+	result.EventWarning = "instance_event_not_queued"
+	svc.observeInstanceUpdate(context.Background(), event, result, nil, nil, nil, nil)
+	if result.RuleFeedback.Status != "not_queued" || result.RuleFeedback.TriggerID != "" {
+		t.Fatalf("a failed enqueue must not be polled: %+v", result.RuleFeedback)
+	}
 }

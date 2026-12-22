@@ -40,257 +40,39 @@ func MockNewActionTypeRestHandler(appSetting *common.AppSetting,
 	return r
 }
 
-func Test_ActionTypeRestHandler_CreateActionTypes(t *testing.T) {
-	Convey("Test ActionTypeHandler CreateActionTypes\n", t, func() {
-		test := setGinMode()
-		defer test()
-
-		engine := gin.New()
-		engine.Use(gin.Recovery())
-
-		mockCtrl := gomock.NewController(t)
-		defer mockCtrl.Finish()
-
-		appSetting := &common.AppSetting{}
-		as := bmock.NewMockAuthService(mockCtrl)
-		ats := bmock.NewMockActionTypeService(mockCtrl)
-		kns := bmock.NewMockKNService(mockCtrl)
-
-		handler := MockNewActionTypeRestHandler(appSetting, as, ats, kns)
-		handler.RegisterPublic(engine)
-
-		as.EXPECT().VerifyToken(gomock.Any(), gomock.Any()).AnyTimes().Return(hydra.Visitor{}, nil)
-
-		knID := "kn1"
-		url := "/api/bkn-backend/v1/knowledge-networks/" + knID + "/action-types"
-
-		actionType := &interfaces.ActionType{
-			ActionTypeWithKeyField: interfaces.ActionTypeWithKeyField{
-				ATID:         "at1",
-				ATName:       "action1",
-				ObjectTypeID: "ot1",
-				ActionType:   interfaces.ACTION_TYPE_ADD,
-			},
-		}
-		requestData := struct {
-			Entries []*interfaces.ActionType `json:"entries"`
-		}{
-			Entries: []*interfaces.ActionType{actionType},
-		}
-
-		Convey("Success CreateActionTypes \n", func() {
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-			ats.EXPECT().CreateActionTypes(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]string{"at1"}, nil)
-
-			reqParamByte, _ := sonic.Marshal(requestData)
-			req := httptest.NewRequest(http.MethodPost, url, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-
-			So(w.Result().StatusCode, ShouldEqual, http.StatusCreated)
-		})
-
-		Convey("Failed CreateActionTypes ShouldBind Error\n", func() {
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-
-			reqParamByte, _ := sonic.Marshal([]interfaces.ActionType{*actionType})
-			req := httptest.NewRequest(http.MethodPost, url, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-
-			So(w.Result().StatusCode, ShouldEqual, http.StatusBadRequest)
-		})
-
-		Convey("Empty entries\n", func() {
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-
-			emptyRequestData := struct {
-				Entries []*interfaces.ActionType `json:"entries"`
-			}{
-				Entries: []*interfaces.ActionType{},
-			}
-			reqParamByte, _ := sonic.Marshal(emptyRequestData)
-			req := httptest.NewRequest(http.MethodPost, url, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-
-			So(w.Result().StatusCode, ShouldEqual, http.StatusBadRequest)
-		})
-
-		Convey("KN not found\n", func() {
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return("", false, nil)
-
-			reqParamByte, _ := sonic.Marshal(requestData)
-			req := httptest.NewRequest(http.MethodPost, url, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-
-			So(w.Result().StatusCode, ShouldEqual, http.StatusNotFound)
-		})
-
-		Convey("CheckKNExistByID failed\n", func() {
-			expectedErr := &rest.HTTPError{
-				HTTPCode: http.StatusInternalServerError,
-				Language: rest.DefaultLanguage,
-				BaseError: rest.BaseError{
-					ErrorCode: berrors.BknBackend_ActionType_InternalError,
-				},
-			}
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return("", false, expectedErr)
-
-			reqParamByte, _ := sonic.Marshal(requestData)
-			req := httptest.NewRequest(http.MethodPost, url, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-
-			So(w.Result().StatusCode, ShouldEqual, http.StatusInternalServerError)
-		})
-
-		Convey("CreateActionTypes failed\n", func() {
-			err := &rest.HTTPError{
-				HTTPCode: http.StatusInternalServerError,
-				Language: rest.DefaultLanguage,
-				BaseError: rest.BaseError{
-					ErrorCode: berrors.BknBackend_ActionType_InternalError,
-				},
-			}
-
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-			ats.EXPECT().CreateActionTypes(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, err)
-
-			reqParamByte, _ := sonic.Marshal(requestData)
-			req := httptest.NewRequest(http.MethodPost, url, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-
-			So(w.Result().StatusCode, ShouldEqual, http.StatusInternalServerError)
-		})
-
-		Convey("CreateActionTypesByIn - Success\n", func() {
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-			ats.EXPECT().CreateActionTypes(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]string{"at1"}, nil)
-
-			urlIn := "/api/bkn-backend/in/v1/knowledge-networks/" + knID + "/action-types"
-			reqParamByte, _ := sonic.Marshal(requestData)
-			req := httptest.NewRequest(http.MethodPost, urlIn, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			req.Header.Set(interfaces.HTTP_HEADER_ACCOUNT_ID, "user1")
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-
-			So(w.Result().StatusCode, ShouldEqual, http.StatusCreated)
-		})
-	})
-}
-
-func Test_ActionTypeRestHandler_UpdateActionType(t *testing.T) {
-	Convey("Test ActionTypeHandler UpdateActionType\n", t, func() {
-		test := setGinMode()
-		defer test()
-
-		engine := gin.New()
-		engine.Use(gin.Recovery())
-
-		mockCtrl := gomock.NewController(t)
-		defer mockCtrl.Finish()
-
-		appSetting := &common.AppSetting{}
-		as := bmock.NewMockAuthService(mockCtrl)
-		ats := bmock.NewMockActionTypeService(mockCtrl)
-		kns := bmock.NewMockKNService(mockCtrl)
-
-		handler := MockNewActionTypeRestHandler(appSetting, as, ats, kns)
-		handler.RegisterPublic(engine)
-
-		as.EXPECT().VerifyToken(gomock.Any(), gomock.Any()).AnyTimes().Return(hydra.Visitor{}, nil)
-
-		knID := "kn1"
-		atID := "at1"
-		url := "/api/bkn-backend/v1/knowledge-networks/" + knID + "/action-types/" + atID
-
-		actionType := interfaces.ActionType{
-			ActionTypeWithKeyField: interfaces.ActionTypeWithKeyField{
-				ATID:         atID,
-				ATName:       "action1",
-				ObjectTypeID: "ot1",
-				ActionType:   interfaces.ACTION_TYPE_MODIFY,
-			},
-		}
-
-		Convey("Success UpdateActionType\n", func() {
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-			ats.EXPECT().CheckActionTypeExistByID(gomock.Any(), knID, gomock.Any(), atID).Return("old_action1", true, nil)
-			ats.EXPECT().CheckActionTypeExistByName(gomock.Any(), knID, gomock.Any(), actionType.ATName).Return("", false, nil)
-			ats.EXPECT().UpdateActionType(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-
-			reqParamByte, _ := sonic.Marshal(actionType)
-			req := httptest.NewRequest(http.MethodPut, url, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-
-			So(w.Result().StatusCode, ShouldEqual, http.StatusNoContent)
-		})
-
-		Convey("Failed UpdateActionType ShouldBind Error\n", func() {
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-
-			req := httptest.NewRequest(http.MethodPut, url, bytes.NewReader([]byte("invalid json")))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-
-			So(w.Result().StatusCode, ShouldEqual, http.StatusBadRequest)
-		})
-
-		Convey("KN not found\n", func() {
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return("", false, nil)
-
-			reqParamByte, _ := sonic.Marshal(actionType)
-			req := httptest.NewRequest(http.MethodPut, url, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-
-			So(w.Result().StatusCode, ShouldEqual, http.StatusNotFound)
-		})
-
-		Convey("ActionType not found\n", func() {
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-			ats.EXPECT().CheckActionTypeExistByID(gomock.Any(), knID, gomock.Any(), atID).Return("", false, nil)
-
-			reqParamByte, _ := sonic.Marshal(actionType)
-			req := httptest.NewRequest(http.MethodPut, url, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-
-			So(w.Result().StatusCode, ShouldEqual, http.StatusNotFound)
-		})
-
-		Convey("UpdateActionTypeByIn - Success\n", func() {
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-			ats.EXPECT().CheckActionTypeExistByID(gomock.Any(), knID, gomock.Any(), atID).Return("old_action1", true, nil)
-			ats.EXPECT().CheckActionTypeExistByName(gomock.Any(), knID, gomock.Any(), actionType.ATName).Return("", false, nil)
-			ats.EXPECT().UpdateActionType(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-
-			urlIn := "/api/bkn-backend/in/v1/knowledge-networks/" + knID + "/action-types/" + atID
-			reqParamByte, _ := sonic.Marshal(actionType)
-			req := httptest.NewRequest(http.MethodPut, urlIn, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			req.Header.Set(interfaces.HTTP_HEADER_ACCOUNT_ID, "user1")
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-
-			So(w.Result().StatusCode, ShouldEqual, http.StatusNoContent)
-		})
-	})
+func TestFixedActionCatalog(t *testing.T) {
+	defer setGinMode()()
+	handler, ctrl, engine, _, kns := newActionTypeTestHandler(t)
+	defer ctrl.Finish()
+	ots := bmock.NewMockObjectTypeService(ctrl)
+	handler.ots = ots
+	objects := []*interfaces.ObjectType{{ObjectTypeWithKeyField: interfaces.ObjectTypeWithKeyField{
+		OTID: "order", OTName: "Order", PrimaryKeys: []string{"id"},
+		DataProperties: []*interfaces.DataProperty{{Name: "id", Type: "string"}},
+	}}}
+	kns.EXPECT().CheckKNExistByID(gomock.Any(), "kn1", "main").Return("kn1", true, nil)
+	ots.EXPECT().ListObjectTypes(gomock.Any(), nil, gomock.Any()).Return(objects, 1, nil)
+	ots.EXPECT().FilterObjectTypesForRead(gomock.Any(), "kn1", objects).Return(objects, nil)
+	base := "/api/bkn-backend/in/v1/knowledge-networks/kn1/action-types"
+	req := httptest.NewRequest(http.MethodGet, base+"?catalog=fixed", nil)
+	req.Header.Set(interfaces.HTTP_HEADER_ACCOUNT_ID, "user1")
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	var catalog struct {
+		Entries []struct{ ID string } `json:"entries"`
+	}
+	if w.Code != http.StatusOK || sonic.Unmarshal(w.Body.Bytes(), &catalog) != nil ||
+		len(catalog.Entries) != 6 || catalog.Entries[3].ID != "builtin:create_instance:order" {
+		t.Fatalf("unexpected action catalog: %s", w.Body)
+	}
+	req = httptest.NewRequest(http.MethodPut, base+"/at1", bytes.NewBufferString("{}"))
+	req.Header.Set(interfaces.HTTP_HEADER_ACCOUNT_ID, "user1")
+	req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("manual edits must be rejected, got %d", w.Code)
+	}
 }
 
 func Test_ActionTypeRestHandler_DeleteActionTypes(t *testing.T) {
@@ -616,17 +398,14 @@ func Test_ActionTypeRestHandler_HandleActionTypeGetOverride(t *testing.T) {
 			Entries: []*interfaces.ActionType{actionType},
 		}
 
-		Convey("HandleActionTypeGetOverrideByEx - Success with POST method (default)\n", func() {
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-			ats.EXPECT().CreateActionTypes(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]string{"at1"}, nil)
-
+		Convey("HandleActionTypeGetOverrideByEx - Reject manual POST\n", func() {
 			reqParamByte, _ := sonic.Marshal(requestData)
 			req := httptest.NewRequest(http.MethodPost, urlEx, bytes.NewReader(reqParamByte))
 			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
 			w := httptest.NewRecorder()
 			engine.ServeHTTP(w, req)
 
-			So(w.Result().StatusCode, ShouldEqual, http.StatusCreated)
+			So(w.Result().StatusCode, ShouldEqual, http.StatusMethodNotAllowed)
 		})
 
 		Convey("HandleActionTypeGetOverrideByEx - Success with GET override method\n", func() {
@@ -671,80 +450,6 @@ func newActionTypeTestHandler(t *testing.T) (*restHandler, *gomock.Controller, *
 	handler := MockNewActionTypeRestHandler(appSetting, as, ats, kns)
 	handler.RegisterPublic(engine)
 	return handler, mockCtrl, engine, ats, kns
-}
-
-func Test_ActionTypeRestHandler_CreateActionTypesByIn(t *testing.T) {
-	Convey("Test ActionTypeHandler CreateActionTypesByIn\n", t, func() {
-		test := setGinMode()
-		defer test()
-		_, mockCtrl, engine, ats, kns := newActionTypeTestHandler(t)
-		defer mockCtrl.Finish()
-
-		knID := "kn1"
-
-		Convey("Success\n", func() {
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-			ats.EXPECT().CreateActionTypes(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]string{"at1"}, nil)
-
-			actionType := &interfaces.ActionType{
-				ActionTypeWithKeyField: interfaces.ActionTypeWithKeyField{
-					ATID:         "at1",
-					ATName:       "action1",
-					ObjectTypeID: "ot1",
-					ActionType:   interfaces.ACTION_TYPE_ADD,
-				},
-			}
-			requestData := struct {
-				Entries []*interfaces.ActionType `json:"entries"`
-			}{
-				Entries: []*interfaces.ActionType{actionType},
-			}
-			reqParamByte, _ := sonic.Marshal(requestData)
-			req := httptest.NewRequest(http.MethodPost, "/api/bkn-backend/in/v1/knowledge-networks/"+knID+"/action-types", bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			req.Header.Set(interfaces.HTTP_HEADER_ACCOUNT_ID, "user1")
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-
-			So(w.Result().StatusCode, ShouldEqual, http.StatusCreated)
-		})
-	})
-}
-
-func Test_ActionTypeRestHandler_UpdateActionTypeByIn(t *testing.T) {
-	Convey("Test ActionTypeHandler UpdateActionTypeByIn\n", t, func() {
-		test := setGinMode()
-		defer test()
-		_, mockCtrl, engine, ats, kns := newActionTypeTestHandler(t)
-		defer mockCtrl.Finish()
-
-		knID := "kn1"
-		atID := "at1"
-
-		Convey("Success\n", func() {
-			actionType := interfaces.ActionType{
-				ActionTypeWithKeyField: interfaces.ActionTypeWithKeyField{
-					ATID:         atID,
-					ATName:       "action1",
-					ObjectTypeID: "ot1",
-					ActionType:   interfaces.ACTION_TYPE_MODIFY,
-				},
-			}
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-			ats.EXPECT().CheckActionTypeExistByID(gomock.Any(), knID, gomock.Any(), atID).Return("old_action1", true, nil)
-			ats.EXPECT().CheckActionTypeExistByName(gomock.Any(), knID, gomock.Any(), actionType.ATName).Return("", false, nil)
-			ats.EXPECT().UpdateActionType(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-
-			reqParamByte, _ := sonic.Marshal(actionType)
-			req := httptest.NewRequest(http.MethodPut, "/api/bkn-backend/in/v1/knowledge-networks/"+knID+"/action-types/"+atID, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			req.Header.Set(interfaces.HTTP_HEADER_ACCOUNT_ID, "user1")
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-
-			So(w.Result().StatusCode, ShouldEqual, http.StatusNoContent)
-		})
-	})
 }
 
 func Test_ActionTypeRestHandler_ListActionTypesByIn(t *testing.T) {
@@ -845,10 +550,7 @@ func Test_ActionTypeRestHandler_HandleActionTypeGetOverrideByIn(t *testing.T) {
 			Entries: []*interfaces.ActionType{actionType},
 		}
 
-		Convey("HandleActionTypeGetOverrideByIn - Success with POST method (default)\n", func() {
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-			ats.EXPECT().CreateActionTypes(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]string{"at1"}, nil)
-
+		Convey("HandleActionTypeGetOverrideByIn - Reject manual POST\n", func() {
 			reqParamByte, _ := sonic.Marshal(requestData)
 			req := httptest.NewRequest(http.MethodPost, urlIn, bytes.NewReader(reqParamByte))
 			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
@@ -856,7 +558,7 @@ func Test_ActionTypeRestHandler_HandleActionTypeGetOverrideByIn(t *testing.T) {
 			w := httptest.NewRecorder()
 			engine.ServeHTTP(w, req)
 
-			So(w.Result().StatusCode, ShouldEqual, http.StatusCreated)
+			So(w.Result().StatusCode, ShouldEqual, http.StatusMethodNotAllowed)
 		})
 
 		Convey("HandleActionTypeGetOverrideByIn - Success with GET override method\n", func() {
@@ -887,144 +589,6 @@ func Test_ActionTypeRestHandler_HandleActionTypeGetOverrideByIn(t *testing.T) {
 			engine.ServeHTTP(w, req)
 
 			So(w.Result().StatusCode, ShouldEqual, http.StatusBadRequest)
-		})
-	})
-}
-
-func Test_ActionTypeRestHandler_UpdateActionType_extraCases(t *testing.T) {
-	Convey("Test ActionTypeHandler UpdateActionType extra cases\n", t, func() {
-		test := setGinMode()
-		defer test()
-
-		engine := gin.New()
-		engine.Use(gin.Recovery())
-
-		mockCtrl := gomock.NewController(t)
-		defer mockCtrl.Finish()
-
-		appSetting := &common.AppSetting{}
-		as := bmock.NewMockAuthService(mockCtrl)
-		ats := bmock.NewMockActionTypeService(mockCtrl)
-		kns := bmock.NewMockKNService(mockCtrl)
-
-		handler := MockNewActionTypeRestHandler(appSetting, as, ats, kns)
-		handler.RegisterPublic(engine)
-
-		as.EXPECT().VerifyToken(gomock.Any(), gomock.Any()).AnyTimes().Return(hydra.Visitor{}, nil)
-
-		knID := "kn1"
-		atID := "at1"
-		url := "/api/bkn-backend/v1/knowledge-networks/" + knID + "/action-types/" + atID
-
-		actionType := interfaces.ActionType{
-			ActionTypeWithKeyField: interfaces.ActionTypeWithKeyField{
-				ATID:         atID,
-				ATName:       "action1",
-				ObjectTypeID: "ot1",
-				ActionType:   interfaces.ACTION_TYPE_MODIFY,
-			},
-		}
-
-		Convey("Failed when CheckKNExistByID returns error\n", func() {
-			httpErr := &rest.HTTPError{
-				HTTPCode:  http.StatusInternalServerError,
-				Language:  rest.DefaultLanguage,
-				BaseError: rest.BaseError{ErrorCode: berrors.BknBackend_ActionType_InternalError},
-			}
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return("", false, httpErr)
-
-			reqParamByte, _ := sonic.Marshal(actionType)
-			req := httptest.NewRequest(http.MethodPut, url, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-			So(w.Result().StatusCode, ShouldEqual, http.StatusInternalServerError)
-		})
-
-		Convey("Failed when CheckActionTypeExistByID returns error\n", func() {
-			httpErr := &rest.HTTPError{
-				HTTPCode:  http.StatusInternalServerError,
-				Language:  rest.DefaultLanguage,
-				BaseError: rest.BaseError{ErrorCode: berrors.BknBackend_ActionType_InternalError},
-			}
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-			ats.EXPECT().CheckActionTypeExistByID(gomock.Any(), knID, gomock.Any(), atID).Return("", false, httpErr)
-
-			reqParamByte, _ := sonic.Marshal(actionType)
-			req := httptest.NewRequest(http.MethodPut, url, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-			So(w.Result().StatusCode, ShouldEqual, http.StatusInternalServerError)
-		})
-
-		Convey("Failed ValidateActionType with empty ATName\n", func() {
-			atNoName := interfaces.ActionType{
-				ActionTypeWithKeyField: interfaces.ActionTypeWithKeyField{
-					ATID:         atID,
-					ObjectTypeID: "ot1",
-					ActionType:   interfaces.ACTION_TYPE_MODIFY,
-				},
-			}
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-			ats.EXPECT().CheckActionTypeExistByID(gomock.Any(), knID, gomock.Any(), atID).Return("old_action1", true, nil)
-
-			reqParamByte, _ := sonic.Marshal(atNoName)
-			req := httptest.NewRequest(http.MethodPut, url, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-			So(w.Result().StatusCode, ShouldEqual, http.StatusBadRequest)
-		})
-
-		Convey("Failed when CheckActionTypeExistByName returns error\n", func() {
-			httpErr := &rest.HTTPError{
-				HTTPCode:  http.StatusInternalServerError,
-				Language:  rest.DefaultLanguage,
-				BaseError: rest.BaseError{ErrorCode: berrors.BknBackend_ActionType_InternalError},
-			}
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-			ats.EXPECT().CheckActionTypeExistByID(gomock.Any(), knID, gomock.Any(), atID).Return("old_name", true, nil)
-			ats.EXPECT().CheckActionTypeExistByName(gomock.Any(), knID, gomock.Any(), actionType.ATName).Return("", false, httpErr)
-
-			reqParamByte, _ := sonic.Marshal(actionType)
-			req := httptest.NewRequest(http.MethodPut, url, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-			So(w.Result().StatusCode, ShouldEqual, http.StatusInternalServerError)
-		})
-
-		Convey("Failed when action type name already exists\n", func() {
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-			ats.EXPECT().CheckActionTypeExistByID(gomock.Any(), knID, gomock.Any(), atID).Return("old_name", true, nil)
-			ats.EXPECT().CheckActionTypeExistByName(gomock.Any(), knID, gomock.Any(), actionType.ATName).Return(atID, true, nil)
-
-			reqParamByte, _ := sonic.Marshal(actionType)
-			req := httptest.NewRequest(http.MethodPut, url, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-			So(w.Result().StatusCode, ShouldEqual, http.StatusForbidden)
-		})
-
-		Convey("Failed when UpdateActionType service returns error\n", func() {
-			httpErr := &rest.HTTPError{
-				HTTPCode:  http.StatusInternalServerError,
-				Language:  rest.DefaultLanguage,
-				BaseError: rest.BaseError{ErrorCode: berrors.BknBackend_ActionType_InternalError},
-			}
-			kns.EXPECT().CheckKNExistByID(gomock.Any(), knID, gomock.Any()).Return(knID, true, nil)
-			ats.EXPECT().CheckActionTypeExistByID(gomock.Any(), knID, gomock.Any(), atID).Return("old_name", true, nil)
-			ats.EXPECT().CheckActionTypeExistByName(gomock.Any(), knID, gomock.Any(), actionType.ATName).Return("", false, nil)
-			ats.EXPECT().UpdateActionType(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(httpErr)
-
-			reqParamByte, _ := sonic.Marshal(actionType)
-			req := httptest.NewRequest(http.MethodPut, url, bytes.NewReader(reqParamByte))
-			req.Header.Set(interfaces.CONTENT_TYPE_NAME, interfaces.CONTENT_TYPE_JSON)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, req)
-			So(w.Result().StatusCode, ShouldEqual, http.StatusInternalServerError)
 		})
 	})
 }

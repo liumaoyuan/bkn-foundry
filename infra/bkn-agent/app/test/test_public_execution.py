@@ -1016,7 +1016,7 @@ def test_token_dependency_outage_and_malformed_response_fail_closed(monkeypatch)
 
 @pytest.mark.parametrize(
     "name",
-    ["run_code", "run_shell", "execute_tool", "execute_skill", "execute_native_tool"],
+    ["run_code", "run_shell", "execute_function", "execute_tool", "execute_skill", "execute_native_tool"],
 )
 def test_code_cannot_become_scoped_by_advertising_a_network_field(name):
     async def run():

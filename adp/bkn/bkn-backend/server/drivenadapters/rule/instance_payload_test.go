@@ -34,3 +34,32 @@ func TestInstanceEventRoundtrip(t *testing.T) {
 		}
 	}
 }
+
+func TestCleanupOnlySurvivesOutbox(t *testing.T) {
+	e := &interfaces.RuleTriggerEvent{Event: "delete", CleanupOnly: true}
+	raw, err := encodeInstancePayload(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := &interfaces.RuleTriggerEvent{Event: "delete"}
+	if err := decodeInstancePayload(raw, got); err != nil || !got.CleanupOnly {
+		t.Fatalf("automatic delete marker lost: %v", err)
+	}
+}
+
+func TestUpdateEventKeepsTransitionInputs(t *testing.T) {
+	event := &interfaces.RuleTriggerEvent{
+		Event: "update", InstanceIdentity: map[string]any{"id": "a"},
+		Before: map[string]any{"amount": json.Number("9007199254740993")},
+		Changes: map[string]any{"amount": json.Number("9007199254740994")},
+	}
+	raw, err := encodeInstancePayload(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := &interfaces.RuleTriggerEvent{Event: "update"}
+	if err = decodeInstancePayload(raw, got); err != nil || got.InstanceIdentity["id"] != "a" ||
+		got.Before["amount"] != event.Before["amount"] || got.Changes["amount"] != event.Changes["amount"] {
+		t.Fatalf("update snapshot was not preserved: %+v, %v", got, err)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	sq "github.com/Masterminds/squirrel"
+	"github.com/go-sql-driver/mysql"
 	libdb "github.com/openbkn-ai/bkn-foundry/comm-go/db"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/oteltrace"
 	"go.opentelemetry.io/otel/codes"
@@ -49,12 +50,14 @@ func NewRuleTriggerAccess(appSetting *common.AppSetting) interfaces.RuleTriggerA
 }
 
 var ruleTriggerEventColumns = []string{
+	"f_chain_id", "f_parent_run_id", "f_depth",
 	"f_id", "f_kn_id", "f_branch", "f_object_type_id", "f_event", "f_instance_identity",
 	"f_account_id", "f_account_type", "f_status", "f_attempt_count", "f_next_retry_at",
 	"f_lease_owner", "f_lease_until", "f_last_error", "f_create_time", "f_update_time",
 }
 
 var ruleRunLogColumns = []string{
+	"f_chain_id", "f_parent_run_id", "f_depth", "f_skip_reason",
 	"f_id", "f_kn_id", "f_branch", "f_trigger_id", "f_rule_id", "f_rule_name", "f_rule_version",
 	"f_trigger_source", "f_trigger_event", "f_object_type_id", "f_instance_id", "f_instance_display",
 	"f_status", "f_matched", "f_branch_index", "f_action_kind", "f_error", "f_result",
@@ -72,7 +75,8 @@ func (a *ruleTriggerAccess) Enqueue(ctx context.Context, event *interfaces.RuleT
 	}
 	sqlStr, vals, err := sq.Insert(RULE_TRIGGER_OUTBOX_TABLE_NAME).
 		Columns(ruleTriggerEventColumns...).
-		Values(event.ID, event.KNID, event.Branch, event.ObjectTypeID, event.Event, string(identity),
+		Values(event.ChainID, event.ParentRunID, event.Depth,
+			event.ID, event.KNID, event.Branch, event.ObjectTypeID, event.Event, string(identity),
 			event.Account.ID, event.Account.Type, interfaces.RULE_TRIGGER_STATUS_PENDING, 0,
 			event.CreateTime, "", int64(0), "", event.CreateTime, event.UpdateTime).
 		ToSql()
@@ -105,7 +109,7 @@ func (a *ruleTriggerAccess) Claim(ctx context.Context, owner string, now int64,
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	const claimSQL = `SELECT f_id, f_kn_id, f_branch, f_object_type_id, f_event, f_instance_identity,
+	const claimSQL = `SELECT f_chain_id, f_parent_run_id, f_depth, f_id, f_kn_id, f_branch, f_object_type_id, f_event, f_instance_identity,
        f_account_id, f_account_type, f_attempt_count, f_create_time
 FROM t_rule_trigger_outbox
 WHERE (f_status = 'pending' AND f_next_retry_at <= ? AND f_lease_until <= ?)
@@ -121,7 +125,7 @@ LIMIT ? FOR UPDATE SKIP LOCKED`
 	for rows.Next() {
 		event := &interfaces.RuleTriggerEvent{Status: interfaces.RULE_TRIGGER_STATUS_PROCESSING}
 		var identity []byte
-		if err = rows.Scan(&event.ID, &event.KNID, &event.Branch, &event.ObjectTypeID, &event.Event,
+		if err = rows.Scan(&event.ChainID, &event.ParentRunID, &event.Depth, &event.ID, &event.KNID, &event.Branch, &event.ObjectTypeID, &event.Event,
 			&identity, &event.Account.ID, &event.Account.Type, &event.AttemptCount,
 			&event.CreateTime); err != nil {
 			_ = rows.Close()
@@ -178,20 +182,37 @@ LIMIT ? FOR UPDATE SKIP LOCKED`
 	return events, nil
 }
 
-func (a *ruleTriggerAccess) Complete(ctx context.Context, id string) error {
+// Terminal events retain the original update identity, never the transient
+// condition values. A pending retry must keep its complete payload.
+func discardUpdateSnapshot(builder sq.UpdateBuilder, event *interfaces.RuleTriggerEvent) (sq.UpdateBuilder, error) {
+	if event.Event != interfaces.RULE_TRIGGER_EVENT_UPDATE || len(event.Changes) == 0 {
+		return builder, nil
+	}
+	keys, err := json.Marshal(event.InstanceIdentity)
+	if err != nil {
+		return builder, err
+	}
+	return builder.Set("f_instance_identity", string(keys)), nil
+}
+
+func (a *ruleTriggerAccess) Complete(ctx context.Context, event *interfaces.RuleTriggerEvent) error {
 	_, span := oteltrace.StartNamedClientSpan(ctx, "CompleteRuleTrigger")
 	defer span.End()
 
-	sqlStr, vals, err := sq.Update(RULE_TRIGGER_OUTBOX_TABLE_NAME).
-		SetMap(map[string]any{
-			// Drop the deleted row once both cleanup and rule processing have finished.
-			"f_instance_identity": sq.Expr("CASE WHEN f_event = ? THEN NULL ELSE f_instance_identity END", interfaces.RULE_TRIGGER_EVENT_DELETE),
-			"f_status":           interfaces.RULE_TRIGGER_STATUS_SUCCEEDED,
-			"f_lease_owner": "",
-			"f_lease_until": int64(0),
-			"f_last_error":  "",
-		}).
-		Where(sq.Eq{"f_id": id, "f_status": interfaces.RULE_TRIGGER_STATUS_PROCESSING}).
+	builder, err := discardUpdateSnapshot(sq.Update(RULE_TRIGGER_OUTBOX_TABLE_NAME), event)
+	if err != nil {
+		return err
+	}
+	if event.Event == interfaces.RULE_TRIGGER_EVENT_DELETE {
+		builder = builder.Set("f_instance_identity", nil)
+	}
+	sqlStr, vals, err := builder.SetMap(map[string]any{
+		"f_status":      interfaces.RULE_TRIGGER_STATUS_SUCCEEDED,
+		"f_lease_owner": "",
+		"f_lease_until": int64(0),
+		"f_last_error":  "",
+	}).
+		Where(sq.Eq{"f_id": event.ID, "f_status": interfaces.RULE_TRIGGER_STATUS_PROCESSING}).
 		ToSql()
 	if err != nil {
 		span.SetStatus(codes.Error, "Build sql failed")
@@ -205,7 +226,7 @@ func (a *ruleTriggerAccess) Complete(ctx context.Context, id string) error {
 	return nil
 }
 
-func (a *ruleTriggerAccess) Fail(ctx context.Context, id string, status string, nextRetryAt int64,
+func (a *ruleTriggerAccess) Fail(ctx context.Context, event *interfaces.RuleTriggerEvent, status string, nextRetryAt int64,
 	message string) error {
 	_, span := oteltrace.StartNamedClientSpan(ctx, "FailRuleTrigger")
 	defer span.End()
@@ -213,15 +234,22 @@ func (a *ruleTriggerAccess) Fail(ctx context.Context, id string, status string, 
 	if status != interfaces.RULE_TRIGGER_STATUS_PENDING && status != interfaces.RULE_TRIGGER_STATUS_FAILED {
 		return errors.New("invalid rule trigger failure status")
 	}
-	sqlStr, vals, err := sq.Update(RULE_TRIGGER_OUTBOX_TABLE_NAME).
-		SetMap(map[string]any{
-			"f_status":        status,
-			"f_next_retry_at": nextRetryAt,
-			"f_lease_owner":   "",
-			"f_lease_until":   int64(0),
-			"f_last_error":    message,
-		}).
-		Where(sq.Eq{"f_id": id, "f_status": interfaces.RULE_TRIGGER_STATUS_PROCESSING}).
+	builder := sq.Update(RULE_TRIGGER_OUTBOX_TABLE_NAME)
+	if status == interfaces.RULE_TRIGGER_STATUS_FAILED {
+		var err error
+		builder, err = discardUpdateSnapshot(builder, event)
+		if err != nil {
+			return err
+		}
+	}
+	sqlStr, vals, err := builder.SetMap(map[string]any{
+		"f_status":        status,
+		"f_next_retry_at": nextRetryAt,
+		"f_lease_owner":   "",
+		"f_lease_until":   int64(0),
+		"f_last_error":    message,
+	}).
+		Where(sq.Eq{"f_id": event.ID, "f_status": interfaces.RULE_TRIGGER_STATUS_PROCESSING}).
 		ToSql()
 	if err != nil {
 		span.SetStatus(codes.Error, "Build sql failed")
@@ -243,7 +271,8 @@ func (a *ruleTriggerAccess) CreateRunLog(ctx context.Context, log *interfaces.Ru
 	sqlStr, vals, err := sq.Insert(RULE_RUN_LOG_TABLE_NAME).
 		Options("IGNORE").
 		Columns(ruleRunLogColumns...).
-		Values(log.ID, log.KNID, log.Branch, log.TriggerID, log.RuleID, log.RuleName, log.RuleVersion,
+		Values(log.ChainID, log.ParentRunID, log.Depth, log.SkipReason,
+			log.ID, log.KNID, log.Branch, log.TriggerID, log.RuleID, log.RuleName, log.RuleVersion,
 			log.TriggerSource, log.TriggerEvent, log.ObjectTypeID, log.InstanceID, log.InstanceDisplay,
 			log.Status, log.Matched, log.BranchIndex, log.ActionKind, log.Error, []byte(log.Result),
 			log.AccountID, log.AccountType, log.CreateTime, log.UpdateTime).
@@ -266,6 +295,22 @@ func (a *ruleTriggerAccess) CreateRunLog(ctx context.Context, log *interfaces.Ru
 	return rowsAffected > 0, nil
 }
 
+// The unique index arbitrates concurrent branches before either can write.
+// NULL remains available for unmatched, transition-skipped and duplicate runs.
+func (a *ruleTriggerAccess) ClaimRuleAction(ctx context.Context, runID string, key [32]byte) (bool, error) {
+	res, err := a.db.ExecContext(ctx, `UPDATE t_rule_run_log SET f_action_key = ?
+WHERE f_id = ? AND f_action_key IS NULL AND f_status = 'running'`, key[:], runID)
+	if err != nil {
+		var duplicate *mysql.MySQLError
+		if errors.As(err, &duplicate) && duplicate.Number == 1062 {
+			return false, nil
+		}
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 func (a *ruleTriggerAccess) UpdateRunLog(ctx context.Context, log *interfaces.RuleRunLog) error {
 	_, span := oteltrace.StartNamedClientSpan(ctx, "UpdateRuleRunLog")
 	defer span.End()
@@ -273,6 +318,7 @@ func (a *ruleTriggerAccess) UpdateRunLog(ctx context.Context, log *interfaces.Ru
 	sqlStr, vals, err := sq.Update(RULE_RUN_LOG_TABLE_NAME).
 		SetMap(map[string]any{
 			"f_status":           log.Status,
+			"f_skip_reason":      log.SkipReason,
 			"f_matched":          log.Matched,
 			"f_branch_index":     log.BranchIndex,
 			"f_action_kind":      log.ActionKind,
@@ -326,7 +372,10 @@ func (a *ruleTriggerAccess) ListRunLogs(ctx context.Context,
 		span.SetStatus(codes.Error, "Build order by failed")
 		return nil, 0, err
 	}
-	builder = builder.OrderBy(orderBy)
+	if query.ChainID != "" {
+		builder = builder.OrderBy("f_depth ASC")
+	}
+	builder = builder.OrderBy(orderBy, "f_id ASC")
 	if query.Limit > 0 {
 		builder = builder.Limit(uint64(query.Limit))
 		if query.Offset > 0 {
@@ -393,6 +442,12 @@ func processRuleRunLogQueryCondition(query interfaces.RuleRunLogQueryParams,
 	if query.ObjectTypeID != "" {
 		builder = builder.Where(sq.Eq{"f_object_type_id": query.ObjectTypeID})
 	}
+	if query.ChainID != "" {
+		builder = builder.Where(sq.Eq{"f_chain_id": query.ChainID})
+	}
+	if query.TriggerID != "" {
+		builder = builder.Where(sq.Eq{"f_trigger_id": query.TriggerID})
+	}
 	if query.TriggerEvent != "" {
 		builder = builder.Where(sq.Eq{"f_trigger_event": query.TriggerEvent})
 	}
@@ -406,6 +461,7 @@ func scanRuleRunLog(row rowScanner) (*interfaces.RuleRunLog, error) {
 	log := &interfaces.RuleRunLog{}
 	var result []byte
 	if err := row.Scan(
+		&log.ChainID, &log.ParentRunID, &log.Depth, &log.SkipReason,
 		&log.ID, &log.KNID, &log.Branch, &log.TriggerID, &log.RuleID, &log.RuleName,
 		&log.RuleVersion, &log.TriggerSource, &log.TriggerEvent, &log.ObjectTypeID,
 		&log.InstanceID, &log.InstanceDisplay, &log.Status, &log.Matched, &log.BranchIndex,
@@ -420,16 +476,31 @@ func scanRuleRunLog(row rowScanner) (*interfaces.RuleRunLog, error) {
 	return log, nil
 }
 
-// Keep the original wire shape for existing create/update events. Delete has a separate
-// event discriminator and stores a snapshot in the same LONGTEXT column.
-type deletedInstancePayload struct {
-	Keys   map[string]any `json:"primary_key_values"`
-	Before map[string]any `json:"before"`
+func (a *ruleTriggerAccess) TriggerStatus(ctx context.Context, id string) (string, error) {
+	var status string
+	// A child is enqueued before its parent completes, so no open leaf can be missed.
+	err := a.db.QueryRowContext(ctx, `SELECT CASE
+WHEN COUNT(*) = 0 THEN 'unknown'
+WHEN SUM(f_status IN ('pending','processing')) > 0 THEN 'pending'
+WHEN SUM(f_status = 'failed') > 0 THEN 'failed'
+ELSE 'succeeded' END FROM t_rule_trigger_outbox WHERE f_chain_id = ? OR f_id = ?`, id, id).Scan(&status)
+	return status, err
+}
+
+// Create and legacy update payloads are bare primary keys. A snapshot has
+// nested keys, which cannot collide with a scalar primary key of the same name.
+type instanceSnapshot struct {
+	CleanupOnly bool           `json:"cleanup_only,omitempty"`
+	Keys        map[string]any `json:"primary_key_values"`
+	Before      map[string]any `json:"before"`
+	Changes     map[string]any `json:"changes,omitempty"`
 }
 
 func encodeInstancePayload(e *interfaces.RuleTriggerEvent) ([]byte, error) {
-	if e.Event == interfaces.RULE_TRIGGER_EVENT_DELETE {
-		return json.Marshal(deletedInstancePayload{Keys: e.InstanceIdentity, Before: e.Before})
+	if e.Event == interfaces.RULE_TRIGGER_EVENT_DELETE || (e.Event == interfaces.RULE_TRIGGER_EVENT_UPDATE && len(e.Changes) > 0) {
+		return json.Marshal(instanceSnapshot{
+			Keys: e.InstanceIdentity, Before: e.Before, Changes: e.Changes, CleanupOnly: e.CleanupOnly,
+		})
 	}
 	return json.Marshal(e.InstanceIdentity)
 }
@@ -438,12 +509,21 @@ func decodeInstancePayload(data []byte, e *interfaces.RuleTriggerEvent) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	if e.Event != interfaces.RULE_TRIGGER_EVENT_DELETE {
-		return decoder.Decode(&e.InstanceIdentity)
+		if err := decoder.Decode(&e.InstanceIdentity); err != nil {
+			return err
+		}
+		keys, ok := e.InstanceIdentity["primary_key_values"].(map[string]any)
+		if e.Event == interfaces.RULE_TRIGGER_EVENT_UPDATE && ok {
+			e.Before, _ = e.InstanceIdentity["before"].(map[string]any)
+			e.Changes, _ = e.InstanceIdentity["changes"].(map[string]any)
+			e.InstanceIdentity = keys
+		}
+		return nil
 	}
-	var payload deletedInstancePayload
+	var payload instanceSnapshot
 	if err := decoder.Decode(&payload); err != nil {
 		return err
 	}
-	e.InstanceIdentity, e.Before = payload.Keys, payload.Before
+	e.InstanceIdentity, e.Before, e.CleanupOnly = payload.Keys, payload.Before, payload.CleanupOnly
 	return nil
 }

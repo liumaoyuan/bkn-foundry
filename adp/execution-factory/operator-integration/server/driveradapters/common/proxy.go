@@ -28,6 +28,7 @@ import (
 type UnifiedProxyHandler interface {
 	FunctionExecuteProxy(c *gin.Context)
 	FunctionExecute(c *gin.Context)
+	FunctionSandbox(c *gin.Context)
 	// Deriving parameter definitions from function code.
 	FunctionInferSchema(c *gin.Context)
 	// Query dependency version from PyPI source.
@@ -71,6 +72,22 @@ func NewUnifiedProxyHandler() UnifiedProxyHandler {
 // Permissions (see #345). There has been no authorization determination on the public face before, and any account holding a valid token - including those with empty permission sets.
 // Account - you can use this to gain code execution capabilities in the sandbox.
 func (h *unifiedProxyHandler) FunctionExecute(c *gin.Context) {
+	h.executeCode(c, buildFunctionExecutionEnv)
+}
+
+// FunctionSandbox runs saved code without lending it the caller's BKN credentials.
+// Select the environment by route so an older server cannot silently ignore a flag.
+func (h *unifiedProxyHandler) FunctionSandbox(c *gin.Context) {
+	h.executeCode(c, func(c *gin.Context, _ *interfaces.FunctionProxyExecuteCodeReq) map[string]any {
+		env := newExecutionEnv()
+		env["source"] = "function_sandbox"
+		return fillExecutionAccountFromRequest(env, c)
+	})
+}
+
+func (h *unifiedProxyHandler) executeCode(c *gin.Context,
+	buildEnv func(*gin.Context, *interfaces.FunctionProxyExecuteCodeReq) map[string]any,
+) {
 	var err error
 	if err = requireFunctionPermission(c.Request.Context(), h.AuthService,
 		interfaces.AuthOperationTypeExecute); err != nil {
@@ -102,7 +119,7 @@ func (h *unifiedProxyHandler) FunctionExecute(c *gin.Context) {
 		Language:              req.Language,
 		Timeout:               req.Timeout,
 		WorkingDirectory:      req.WorkingDirectory,
-		EnvVars:               buildFunctionExecutionEnv(c, req),
+		EnvVars:               buildEnv(c, req),
 		Dependencies:          req.Dependencies,
 		PythonPackageIndexURL: req.DependenciesURL,
 	}

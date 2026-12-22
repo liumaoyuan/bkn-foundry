@@ -29,6 +29,7 @@ const (
 
 // Rule action value sources.
 const (
+	RULE_ACTION_VALUE_SOURCE_BRANCH_INSTANCE   = "branch_instance"
 	RULE_ACTION_VALUE_SOURCE_CONST             = "const"
 	RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY = "instance_property"
 	RULE_ACTION_VALUE_SOURCE_TARGET_PROPERTY   = "target_property"
@@ -118,6 +119,7 @@ const RuleRunTraceLimitMax = 100
 
 // RuleActionValueSource is a constant or an instance property reference used by an action.
 type RuleActionValueSource struct {
+	Scope    *RuleScope `json:"scope,omitempty" mapstructure:"scope"`
 	Kind     string `json:"kind" mapstructure:"kind"`
 	Value    any    `json:"value,omitempty" mapstructure:"value"`
 	Property string `json:"property,omitempty" mapstructure:"property"`
@@ -166,6 +168,7 @@ type RuleAction struct {
 // subject is derived from the first condition leaf and persisted as an anchor. The first matching
 // branch wins; branches are evaluated in order.
 type RuleBranch struct {
+	OnlyOnEnter  bool           `json:"only_on_enter,omitempty" mapstructure:"only_on_enter"`
 	TriggerEvent string         `json:"trigger_event,omitempty" mapstructure:"trigger_event"`
 	ObjectTypeID string         `json:"object_type_id" mapstructure:"object_type_id"`
 	Condition    *RuleCondition `json:"condition" mapstructure:"condition"`
@@ -197,6 +200,7 @@ type RuleDefinition struct {
 
 // RuleDefinitionsQueryParams contains rule-definition query parameters.
 type RuleDefinitionsQueryParams struct {
+	TransitionOnly bool
 	PaginationQueryParameters
 	NamePattern string
 	Status      string
@@ -335,6 +339,8 @@ const RULE_EXECUTE_TRIGGER_TYPE = "rule"
 // RuleExecuteRequest is the body of a real rule execution. It accepts neither trace nor source
 // options: every matched instance is executed and its outcome is returned in full.
 type RuleExecuteRequest struct {
+	// Only the outbox processor supplies the mutation that caused this execution.
+	Trigger *RuleTriggerEvent `json:"-" mapstructure:"-"`
 	// Only a trusted outbox worker may supply a deleted row.
 	DeletedSnapshot    map[string]any   `json:"-" mapstructure:"-"`
 	Branch             string           `json:"branch,omitempty"`
@@ -356,8 +362,17 @@ type RuleCreatedInstance struct {
 	PrimaryKeyValues map[string]any `json:"primary_key_values,omitempty"`
 }
 
+// FixedActionRequest binds literal values only. The server derives the scope from the action ID.
+type FixedActionRequest struct {
+	ActionID   string         `json:"action_id"`
+	Parameters map[string]any `json:"parameters"`
+	Confirmed  bool           `json:"confirmed"`
+}
+
 // RuleActionExecution is the real outcome of one action applied to one matched instance.
 type RuleActionExecution struct {
+	RuleFeedback *InstanceRuleFeedback `json:"rule_feedback,omitempty"`
+	ActionTypeID string `json:"action_type_id,omitempty"`
 	Kind        string                       `json:"kind"`
 	Status      string                       `json:"status"`
 	Updates     []*RuleActionExecutionUpdate `json:"updates,omitempty"`
