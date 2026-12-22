@@ -538,6 +538,9 @@ def _refresh_dataset_publication_aggregate_safely(
     last_error: Exception | None = None
     for _attempt in range(3):
         try:
+            db.rollback()
+            if db.get(Dataset, dataset_id) is None:
+                return ""
             status = _refresh_dataset_publication_aggregate(db, dataset_id)
             db.commit()
             return status
@@ -2122,6 +2125,81 @@ async def _publish_dataset_table_locked(
     access_token = (
         authorization[7:].strip() if authorization.startswith("Bearer ") else ""
     )
+    resource_id = (
+        f"data-ingestion:table:{space.id}:{dataset_id}:{table_id}"
+    )
+    actor = (
+        str(getattr(getattr(request.state, "caller", None), "subject", "") or "")
+        or "system:data-ingestion"
+    )
+
+    def target_removed() -> bool:
+        db.expire_all()
+        return (
+            db.get(Dataset, dataset_id) is None
+            or db.get(DatasetTable, table_id) is None
+        )
+
+    def record_publish_failure(error: Exception) -> None:
+        db.rollback()
+        if target_removed():
+            raise HTTPException(
+                status_code=404,
+                detail="目标表不存在或不属于当前数据集",
+            ) from error
+        failed_publication = db.get(DatasetTablePublication, table_id)
+        if failed_publication is None:
+            failed_publication = DatasetTablePublication(
+                table_id=table_id,
+                dataset_id=dataset_id,
+                resource_id=resource_id,
+            )
+            db.add(failed_publication)
+        failed_publication.status = "failed"
+        failed_publication.last_error = f"{type(error).__name__}: {error}"
+        failed_publication.last_published_at = utc_now()
+        failed_table = db.get(DatasetTable, table_id)
+        if failed_table is not None:
+            failed_table.publication_status = "failed"
+        db.flush()
+        write_audit_log(
+            db,
+            dataset_id=dataset_id,
+            table_id=table_id,
+            action="table_publish_failed",
+            actor=actor,
+            object_type="dataset_table",
+            object_id=table_id,
+            details={"error": failed_publication.last_error[:1000]},
+        )
+        db.commit()
+        _refresh_dataset_publication_aggregate_safely(db, dataset_id)
+        raise HTTPException(
+            status_code=502,
+            detail=failed_publication.last_error,
+        ) from error
+
+    try:
+        result = await sync_catalog_serialized(
+            space,
+            access_token=access_token,
+            resource_name=table.physical_table,
+        )
+    except Exception as error:
+        record_publish_failure(error)
+
+    # Catalog sync awaits an external service. A concurrent permanent delete
+    # can remove the table during that await, so close the old read snapshot
+    # and reload the target before persisting publication state.
+    db.rollback()
+    db.expire_all()
+    table = db.get(DatasetTable, table_id)
+    dataset = db.get(Dataset, dataset_id)
+    if table is None or dataset is None:
+        raise HTTPException(
+            status_code=404,
+            detail="目标表不存在或不属于当前数据集",
+        )
     publication = db.get(DatasetTablePublication, table_id)
     if publication is None:
         publication = DatasetTablePublication(
@@ -2129,19 +2207,8 @@ async def _publish_dataset_table_locked(
             dataset_id=dataset_id,
         )
         db.add(publication)
-    publication.resource_id = (
-        f"data-ingestion:table:{space.id}:{dataset_id}:{table_id}"
-    )
-    actor = (
-        str(getattr(getattr(request.state, "caller", None), "subject", "") or "")
-        or "system:data-ingestion"
-    )
+    publication.resource_id = resource_id
     try:
-        result = await sync_catalog_serialized(
-            space,
-            access_token=access_token,
-            resource_name=table.physical_table,
-        )
         publication.catalog_id = str(result.get("catalog_id") or "")
         publication.discovery_started = bool(result.get("discovery_started"))
         publication.status = (
@@ -2174,37 +2241,7 @@ async def _publish_dataset_table_locked(
         _refresh_dataset_publication_aggregate_safely(db, dataset_id)
         return serialize_table_publication(publication, table)
     except Exception as error:
-        db.rollback()
-        publication = db.get(DatasetTablePublication, table_id)
-        if publication is None:
-            publication = DatasetTablePublication(
-                table_id=table_id,
-                dataset_id=dataset_id,
-                resource_id=(
-                    f"data-ingestion:table:{space.id}:{dataset_id}:{table_id}"
-                ),
-            )
-            db.add(publication)
-        publication.status = "failed"
-        publication.last_error = f"{type(error).__name__}: {error}"
-        publication.last_published_at = utc_now()
-        table = db.get(DatasetTable, table_id)
-        if table is not None:
-            table.publication_status = "failed"
-        db.flush()
-        write_audit_log(
-            db,
-            dataset_id=dataset_id,
-            table_id=table_id,
-            action="table_publish_failed",
-            actor=actor,
-            object_type="dataset_table",
-            object_id=table_id,
-            details={"error": publication.last_error[:1000]},
-        )
-        db.commit()
-        _refresh_dataset_publication_aggregate_safely(db, dataset_id)
-        raise HTTPException(status_code=502, detail=publication.last_error) from error
+        record_publish_failure(error)
 
 
 @app.get("/api/datasets/{dataset_id}/contract")

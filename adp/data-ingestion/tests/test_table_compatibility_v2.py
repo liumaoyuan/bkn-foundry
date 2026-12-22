@@ -96,6 +96,9 @@ class TableCompatibilityV2Test(unittest.TestCase):
             upsert_keys=["item_id"],
         )
         self.db.commit()
+        self.dataset_id = self.dataset.id
+        self.orders_id = self.orders.id
+        self.items_id = self.items.id
         self.physical_tables = [
             self.orders.physical_table,
             self.items.physical_table,
@@ -104,26 +107,26 @@ class TableCompatibilityV2Test(unittest.TestCase):
     def tearDown(self) -> None:
         self.db.rollback()
         for table in (
-            self.db.get(DatasetTable, self.orders.id),
-            self.db.get(DatasetTable, self.items.id),
+            self.db.get(DatasetTable, self.orders_id),
+            self.db.get(DatasetTable, self.items_id),
         ):
             if table is not None:
                 for physical in {table.physical_table}:
                     if physical:
                         drop_dedicated_table(self.db.get_bind(), physical)
         self.db.query(DatasetAuditLog).filter(
-            DatasetAuditLog.dataset_id == self.dataset.id
+            DatasetAuditLog.dataset_id == self.dataset_id
         ).delete(synchronize_session=False)
         self.db.query(DatasetTablePublication).filter(
-            DatasetTablePublication.dataset_id == self.dataset.id
+            DatasetTablePublication.dataset_id == self.dataset_id
         ).delete(synchronize_session=False)
         self.db.query(DatasetPublication).filter(
-            DatasetPublication.dataset_id == self.dataset.id
+            DatasetPublication.dataset_id == self.dataset_id
         ).delete(synchronize_session=False)
         self.db.query(DatasetTable).filter(
-            DatasetTable.dataset_id == self.dataset.id
+            DatasetTable.dataset_id == self.dataset_id
         ).delete(synchronize_session=False)
-        self.db.query(Dataset).filter(Dataset.id == self.dataset.id).delete(
+        self.db.query(Dataset).filter(Dataset.id == self.dataset_id).delete(
             synchronize_session=False
         )
         self.db.commit()
@@ -285,6 +288,72 @@ class TableCompatibilityV2Test(unittest.TestCase):
             publication = self.db.get(DatasetTablePublication, table_id)
             self.assertIsNotNone(publication)
             self.assertEqual(publication.status, "ready")
+
+    def test_table_publish_aborts_cleanly_when_target_is_deleted_during_sync(
+        self,
+    ) -> None:
+        request = request_for_space()
+
+        async def delete_during_sync(
+            space,
+            *,
+            access_token,
+            resource_name,
+        ):
+            cleanup = SessionLocal()
+            try:
+                cleanup.query(DatasetTablePublication).filter(
+                    DatasetTablePublication.dataset_id == self.dataset_id
+                ).delete(synchronize_session=False)
+                cleanup.query(DatasetPublication).filter(
+                    DatasetPublication.dataset_id == self.dataset_id
+                ).delete(synchronize_session=False)
+                cleanup.query(DatasetTable).filter(
+                    DatasetTable.dataset_id == self.dataset_id
+                ).delete(synchronize_session=False)
+                cleanup.query(Dataset).filter(
+                    Dataset.id == self.dataset_id
+                ).delete(synchronize_session=False)
+                cleanup.commit()
+            finally:
+                cleanup.close()
+            return {
+                "catalog_id": "catalog-deleted",
+                "discovery_started": False,
+                "resource_id": "resource-deleted",
+            }
+
+        with (
+            patch(
+                "app.main.resolve_data_space",
+                return_value=SimpleNamespace(id="default"),
+            ),
+            patch(
+                "app.main.sync_catalog_serialized",
+                new=AsyncMock(side_effect=delete_during_sync),
+            ),
+        ):
+            with self.assertRaises(HTTPException) as context:
+                asyncio.run(
+                    publish_dataset_table(
+                        self.dataset_id,
+                        self.orders_id,
+                        request,
+                        self.db,
+                    )
+                )
+
+        self.assertEqual(context.exception.status_code, 404)
+        self.db.expire_all()
+        self.assertIsNone(
+            self.db.get(DatasetTable, self.orders_id),
+        )
+        self.assertIsNone(
+            self.db.get(DatasetTablePublication, self.orders_id),
+        )
+        self.assertIsNone(
+            self.db.get(DatasetPublication, self.dataset_id),
+        )
 
     def test_dataset_publish_publishes_all_tables_for_compatibility(self) -> None:
         request = request_for_space()
