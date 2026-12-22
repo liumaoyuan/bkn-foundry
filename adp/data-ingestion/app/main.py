@@ -598,6 +598,40 @@ def iter_dataset_payloads(dataset: Dataset, db: Session):
     yield from db.scalars(statement)
 
 
+_TABLE_TYPE_PIPELINE_CODES = {
+    "tabular": "tabular_standard",
+    "document": "document_standard",
+    "ocr": "ocr_standard",
+    "media": "media_standard",
+}
+
+
+def quality_pipeline_code(
+    *,
+    table: DatasetTable | None = None,
+    latest_run: IngestionRun | None = None,
+    dataset: Dataset | None = None,
+) -> str:
+    if table is not None:
+        metadata = dict(table.source_metadata or {})
+        return (
+            str(
+                (latest_run.template_code if latest_run is not None else "")
+                or metadata.get("pipeline_code")
+                or ""
+            ).strip()
+            or _TABLE_TYPE_PIPELINE_CODES.get(str(table.table_type or ""), "")
+        )
+    if dataset is not None:
+        return {
+            "tabular": "tabular_standard",
+            "document": "document_standard",
+            "ocr": "ocr_standard",
+            "media": "media_standard",
+        }.get(str(dataset.data_type or ""), "")
+    return ""
+
+
 def run_full_quality_check(
     check_id: str,
     dataset_id: str,
@@ -670,6 +704,11 @@ def run_full_quality_check(
                 duplicate_count=latest_run.duplicate_count if latest_run else 0,
                 error_count=latest_run.error_count if latest_run else 0,
                 scope="full",
+                pipeline_code=quality_pipeline_code(
+                    table=table,
+                    latest_run=latest_run,
+                    dataset=dataset if table is None else None,
+                ),
             )
             check.total_records = total
             check.report = report
@@ -1668,6 +1707,10 @@ def dataset_quality(
         primary_key_fields=dataset.upsert_keys or [],
         duplicate_count=latest_run.duplicate_count if latest_run else 0,
         error_count=latest_run.error_count if latest_run else 0,
+        pipeline_code=quality_pipeline_code(
+            latest_run=latest_run,
+            dataset=dataset,
+        ),
     )
 
 
@@ -2190,6 +2233,10 @@ async def dataset_contract(
             primary_key_fields=table.upsert_keys or [],
             duplicate_count=latest_run.duplicate_count if latest_run else 0,
             error_count=latest_run.error_count if latest_run else 0,
+            pipeline_code=quality_pipeline_code(
+                table=table,
+                latest_run=latest_run,
+            ),
         )
         return contract_schema, contract_quality
 

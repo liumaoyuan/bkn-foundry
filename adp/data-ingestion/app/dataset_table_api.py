@@ -1203,6 +1203,7 @@ def dataset_table_contract(
         primary_key_fields=list(table.upsert_keys or []),
         duplicate_count=latest_run.duplicate_count if latest_run else 0,
         error_count=latest_run.error_count if latest_run else 0,
+        pipeline_code=_table_pipeline_code(db, table),
     )
     publication = db.get(DatasetTablePublication, table.id)
     return {

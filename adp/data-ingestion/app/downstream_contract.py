@@ -8,7 +8,7 @@ import base64
 import binascii
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -18,6 +18,13 @@ from .models import DatasetRecord
 
 SCHEMA_VERSION = "inferred-v1"
 CURSOR_VERSION = 1
+_PIPELINE_QUALITY_MODES = {
+    "tabular_standard": "business",
+    "structured_standard": "business",
+    "document_standard": "document",
+    "ocr_standard": "ocr",
+    "media_standard": "media",
+}
 
 
 @dataclass(frozen=True)
@@ -58,6 +65,8 @@ def _summarize_types(types: set[str]) -> str:
 
 def _accumulate_fields(
     records: Iterable[DatasetRecord],
+    *,
+    field_filter: Callable[[dict[str, Any], str], bool] | None = None,
 ) -> tuple[int, dict[str, dict[str, Any]]]:
     sampled_count = 0
     fields: dict[str, dict[str, Any]] = {}
@@ -66,6 +75,8 @@ def _accumulate_fields(
         payload = record.payload if isinstance(record.payload, dict) else {}
         for name, value in payload.items():
             if str(name).startswith("__"):
+                continue
+            if field_filter is not None and not field_filter(payload, str(name)):
                 continue
             field = fields.setdefault(
                 str(name),
@@ -152,6 +163,33 @@ def infer_dataset_schema(
     )
 
 
+def _quality_field_filter(pipeline_code: str):
+    mode = _PIPELINE_QUALITY_MODES.get(
+        str(pipeline_code or "").strip().lower()
+    )
+    if not mode:
+        return None
+
+    def included(payload: dict[str, Any], name: str) -> bool:
+        if mode == "business":
+            return True
+        if mode == "media":
+            return False
+        if mode == "document":
+            primary = "content" if "content" in payload else "recognized_text"
+            return name == primary
+        if mode == "ocr":
+            primary = (
+                "recognized_text"
+                if "recognized_text" in payload
+                else "text"
+            )
+            return name == primary
+        return True
+
+    return included
+
+
 def build_quality_report(
     records: Iterable[DatasetRecord],
     *,
@@ -160,9 +198,13 @@ def build_quality_report(
     duplicate_count: int = 0,
     error_count: int = 0,
     scope: str = "sample",
+    pipeline_code: str = "",
 ) -> dict[str, Any]:
     primary_keys = list(primary_key_fields or [])
-    sampled_count, fields = _accumulate_fields(records)
+    sampled_count, fields = _accumulate_fields(
+        records,
+        field_filter=_quality_field_filter(pipeline_code),
+    )
     schema = _serialize_schema(
         fields,
         sampled_count=sampled_count,

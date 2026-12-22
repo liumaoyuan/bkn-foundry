@@ -89,6 +89,101 @@ class DownstreamContractTest(unittest.TestCase):
             any(issue["code"] == "field_missing" for issue in report["issues"])
         )
 
+    def test_quality_report_uses_business_fields_for_each_pipeline(self) -> None:
+        media_report = build_quality_report(
+            [
+                SimpleNamespace(
+                    payload={
+                        "record_type": "media",
+                        "mediaId": "media-1",
+                        "filename": "photo.png",
+                        "recognized_text": "",
+                        "text_preview": "",
+                        "artifact_path": "",
+                    }
+                )
+            ],
+            total_records=1,
+            pipeline_code="media_standard",
+        )
+        self.assertEqual(media_report["field_count"], 0)
+        self.assertEqual(media_report["completeness"], 1.0)
+        self.assertEqual(media_report["issues"], [])
+        self.assertEqual(media_report["score"], 100)
+
+        document_report = build_quality_report(
+            [
+                SimpleNamespace(
+                    payload={
+                        "record_type": "document_chunk",
+                        "content": "recognized body",
+                        "recognized_text": "recognized body",
+                        "text_preview": "recognized body",
+                        "artifact_path": "/tmp/document.txt",
+                        "chunkIndex": 0,
+                        "pageNumber": None,
+                    }
+                )
+            ],
+            total_records=1,
+            pipeline_code="document_standard",
+        )
+        self.assertEqual(document_report["field_count"], 1)
+        self.assertEqual(document_report["completeness"], 1.0)
+        self.assertEqual(document_report["issues"], [])
+
+        ocr_report = build_quality_report(
+            [
+                SimpleNamespace(
+                    payload={
+                        "record_type": "ocr_page",
+                        "recognized_text": "OCR text",
+                        "text": "OCR text",
+                        "text_preview": "OCR text",
+                        "artifact_path": "/tmp/page.png",
+                        "ocr_engine": "rapidocr",
+                        "ocr_confidence": 0.9,
+                    }
+                )
+            ],
+            total_records=1,
+            pipeline_code="ocr_standard",
+        )
+        self.assertEqual(ocr_report["field_count"], 1)
+        self.assertEqual(ocr_report["completeness"], 1.0)
+        self.assertEqual(ocr_report["issues"], [])
+
+        for pipeline_code in ("tabular_standard", "structured_standard"):
+            business_report = build_quality_report(
+                [
+                    SimpleNamespace(
+                        payload={
+                            "id": "1",
+                            "name": "alpha",
+                            "__sheet_name": "Orders",
+                        }
+                    ),
+                    SimpleNamespace(
+                        payload={
+                            "id": "2",
+                            "name": "",
+                            "__sheet_index": 0,
+                        }
+                    ),
+                ],
+                total_records=2,
+                pipeline_code=pipeline_code,
+            )
+            self.assertEqual(business_report["field_count"], 2)
+            self.assertEqual(business_report["completeness"], 0.75)
+            self.assertTrue(
+                any(
+                    issue["code"] == "field_missing"
+                    and issue["field"] == "name"
+                    for issue in business_report["issues"]
+                )
+            )
+
     def test_stable_record_id_is_content_and_dataset_scoped(self) -> None:
         first = stable_record_id("dataset-a", "fingerprint-1")
         second = stable_record_id("dataset-a", "fingerprint-1")

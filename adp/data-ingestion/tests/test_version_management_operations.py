@@ -1545,6 +1545,131 @@ class VersionManagementOperationsTest(unittest.TestCase):
         db2.close()
         db3.close()
 
+    def test_table_contract_quality_only_checks_pipeline_business_fields(
+        self,
+    ) -> None:
+        cases: list[tuple[str, str, str, int]] = []
+
+        db, tabular_dataset = self._dataset("Quality tabular")
+        tabular_table, _ = self._ingest(
+            db,
+            tabular_dataset,
+            filename="quality-orders.csv",
+            content=b"id,name\n1,alpha\n2,beta\n",
+            template_code="tabular_standard",
+        )
+        cases.append(
+            (
+                tabular_dataset.id,
+                tabular_dataset.name,
+                tabular_table.id,
+                2,
+            )
+        )
+        db.close()
+
+        db, structured_dataset = self._dataset("Quality structured")
+        structured_table, _ = self._ingest(
+            db,
+            structured_dataset,
+            filename="quality-events.json",
+            content=b'[{"id":"1","name":"alpha"}]',
+            template_code="structured_standard",
+        )
+        cases.append(
+            (
+                structured_dataset.id,
+                structured_dataset.name,
+                structured_table.id,
+                2,
+            )
+        )
+        db.close()
+
+        db, document_dataset = self._dataset("Quality document")
+        document_table, _ = self._ingest(
+            db,
+            document_dataset,
+            filename="quality-guide.md",
+            content=b"# Guide\n\nComplete document content.",
+            template_code="document_standard",
+        )
+        cases.append(
+            (
+                document_dataset.id,
+                document_dataset.name,
+                document_table.id,
+                1,
+            )
+        )
+        db.close()
+
+        db, ocr_dataset = self._dataset("Quality OCR")
+        ocr_table, _ = self._ingest_ocr_pages(
+            db,
+            ocr_dataset,
+            filename="quality-scan.png",
+            color=(20, 30, 40),
+            texts=["Recognized OCR text"],
+        )
+        cases.append(
+            (
+                ocr_dataset.id,
+                ocr_dataset.name,
+                ocr_table.id,
+                1,
+            )
+        )
+        db.close()
+
+        db, media_dataset = self._dataset("Quality media")
+        media_table, _ = self._ingest(
+            db,
+            media_dataset,
+            filename="quality-photo.png",
+            content=_image_bytes((50, 60, 70)),
+            template_code="media_standard",
+        )
+        cases.append(
+            (
+                media_dataset.id,
+                media_dataset.name,
+                media_table.id,
+                0,
+            )
+        )
+        db.close()
+
+        with (
+            patch("app.auth.AUTH_ENABLED", False),
+            TestClient(app) as client,
+        ):
+            for dataset_id, dataset_name, table_id, expected_fields in cases:
+                response = client.get(
+                    (
+                        f"/api/datasets/{dataset_id}/tables/"
+                        f"{table_id}/contract"
+                    ),
+                    headers={"x-data-ingestion-space": "default"},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                quality = response.json()["quality"]
+                self.assertEqual(
+                    quality["field_count"],
+                    expected_fields,
+                    (dataset_name, quality),
+                )
+                self.assertEqual(
+                    quality["completeness"],
+                    1.0,
+                    (dataset_name, quality),
+                )
+                self.assertEqual(
+                    quality["issues"],
+                    [],
+                    (dataset_name, quality),
+                )
+
     def test_auto_scan_does_not_silently_overwrite_manual_edit(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
