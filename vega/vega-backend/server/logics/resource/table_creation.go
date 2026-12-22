@@ -254,6 +254,36 @@ func (rs *resourceService) extendObjectTable(ctx context.Context, resource *inte
 	return nil
 }
 
+// BKN creates object tables from logical types. The first discovery supplies
+// native types that were unknown at build time. Adjust only the comparison
+// baseline so discovery still persists those types for future drift checks.
+func discoveryBaselineFingerprint(current, discovered *interfaces.Resource) (string, error) {
+	network, _ := current.SourceMetadata[ownerNetwork].(string)
+	object, _ := current.SourceMetadata[ownerObject].(string)
+	if current.Category != interfaces.ResourceCategoryTable || network == "" || object == "" {
+		return ResourceIndexConfigFingerprint(current)
+	}
+	baseline, err := BuildIndexConfigContract(current)
+	if err != nil {
+		return "", err
+	}
+	columns := make(map[string]*interfaces.Property, len(discovered.SchemaDefinition))
+	for _, column := range discovered.SchemaDefinition {
+		if column != nil {
+			columns[column.Name] = column
+		}
+	}
+	for i := range baseline.Fields {
+		field := &baseline.Fields[i]
+		column := columns[field.Name]
+		if field.OriginalType == "" && column != nil &&
+			column.OriginalName == field.OriginalName && column.Type == field.Type {
+			field.OriginalType = column.OriginalType
+		}
+	}
+	return IndexConfigFingerprint(baseline)
+}
+
 // Discovery updates physical information (including OriginalDescription).
 // User-facing labels and descriptions belong to the managed resource.
 func preserveObjectTableLabels(current, discovered *interfaces.Resource) {

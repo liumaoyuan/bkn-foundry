@@ -1402,7 +1402,7 @@ func (rs *resourceService) InternalUpdateDiscoveryMetadata(ctx context.Context, 
 		resource.SourceMetadata[ownerObject] = current.SourceMetadata[ownerObject]
 		preserveObjectTableLabels(current, resource)
 	}
-	previousFingerprint, err := ResourceIndexConfigFingerprint(current)
+	previousFingerprint, err := discoveryBaselineFingerprint(current, resource)
 	if err != nil {
 		span.SetStatus(codes.Error, "Fingerprint current discovered resource failed")
 		return rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).
