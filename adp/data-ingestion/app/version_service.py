@@ -90,6 +90,54 @@ def _record_edit_mode(pipeline_code: str, target: dict[str, Any]) -> str:
     return "table"
 
 
+def _logical_document_group_key(
+    mode: str,
+    target: dict[str, Any],
+) -> str:
+    if mode not in {"document", "ocr"}:
+        return ""
+    payload = target.get("payload") or {}
+    return str(
+        payload.get("documentId")
+        or payload.get("document_id")
+        or ""
+    ).strip()
+
+
+def _validate_document_delete_groups(
+    *,
+    pipeline_code: str,
+    current_records: list[dict[str, Any]],
+    targets: list[dict[str, Any]],
+    target_ids: set[str],
+) -> None:
+    groups: dict[tuple[str, str], set[str]] = {}
+    for record in current_records:
+        mode = _record_edit_mode(pipeline_code, record)
+        document_id = _logical_document_group_key(mode, record)
+        record_id = str(record.get("id") or "")
+        if document_id and record_id:
+            groups.setdefault((mode, document_id), set()).add(record_id)
+    for target in targets:
+        mode = _record_edit_mode(pipeline_code, target)
+        document_id = _logical_document_group_key(mode, target)
+        if not document_id:
+            continue
+        record_id = str(target.get("id") or "")
+        group_ids = groups.get((mode, document_id), {record_id})
+        if not record_id or (target_ids & group_ids) == group_ids:
+            continue
+        if mode == "ocr":
+            raise ValueError(
+                f"该 OCR 文档包含 {len(group_ids)} 个页面，"
+                "不能只删除部分记录，请删除整份识别文档"
+            )
+        raise ValueError(
+            f"该文档包含 {len(group_ids)} 个分块，"
+            "不能只删除部分记录，请删除整篇文档"
+        )
+
+
 def _updated_record_payload(
     *,
     pipeline_code: str,
@@ -735,7 +783,6 @@ def update_table_records(
         table,
         expected_current_run_id=expected_current_run_id,
     )
-    _mark_manual_override(locked)
     current_records = current_table_records(db, locked)
     next_records = [deepcopy(item) for item in current_records]
     pipeline_code = _table_pipeline_code(db, locked)
@@ -909,6 +956,13 @@ def delete_table_records(
     target_fingerprints = {
         str(item.get("fingerprint") or "") for item in targets
     }
+    _validate_document_delete_groups(
+        pipeline_code=_table_pipeline_code(db, locked),
+        current_records=current_records,
+        targets=targets,
+        target_ids=target_ids,
+    )
+    _mark_manual_override(locked)
     outcomes = [
         {
             "change_type": "deleted",

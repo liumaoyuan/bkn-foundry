@@ -140,6 +140,77 @@ class VersionManagementOperationsTest(unittest.TestCase):
         db.expire_all()
         return db.get(DatasetTable, table.id), db.get(IngestionRun, run.id)
 
+    def _ingest_ocr_pages(
+        self,
+        db,
+        dataset: Dataset,
+        *,
+        filename: str,
+        color: tuple[int, int, int],
+        texts: list[str],
+    ) -> tuple[DatasetTable, IngestionRun]:
+        content = _image_bytes(color)
+        inspection = inspect_file(filename, content)
+        table, _, _ = match_or_create_dataset_table(
+            db,
+            dataset=dataset,
+            inspection=inspection,
+            filename=filename,
+            template_code="ocr_standard",
+            source_object=filename,
+            ambiguous_policy="first",
+        )
+        run = create_ingestion_run(
+            db,
+            filename=filename,
+            content=content,
+            dataset_id=dataset.id,
+            table_id=table.id,
+            template_code="ocr_standard",
+            source_object=filename,
+            source_context={"kind": "file", "filename": filename},
+            inspection_override=inspection,
+        )
+        digest = __import__("hashlib").sha256(content).hexdigest()
+        pages = [
+            {
+                "record_type": "ocr_page",
+                "source_file": filename,
+                "sha256": digest,
+                "media_type": "image/png",
+                "page_number": index,
+                "page_count": len(texts),
+                "width": 8,
+                "height": 8,
+                "recognized_text": text,
+                "text_preview": text,
+                "text_length": len(text),
+                "text_truncated": False,
+                "ocr_raw_text": text,
+                "ocr_engine": "rapidocr",
+                "ocr_language": "eng",
+                "ocr_confidence": 0.9,
+                "ocr_status": "success",
+                "ocr_warnings": [],
+                "blocks": [],
+                "cleaning": {},
+            }
+            for index, text in enumerate(texts, start=1)
+        ]
+        metadata = {
+            "ocr": {
+                "page_count": len(pages),
+                "engine": "rapidocr",
+                "language": "eng",
+            },
+            "extraction_status": "success",
+            "warnings": [],
+        }
+        with patch("app.ocr_ingestion.ocr_content", return_value=(pages, metadata)):
+            run_pipeline(run.id, "default")
+        db.expire_all()
+        return db.get(DatasetTable, table.id), db.get(IngestionRun, run.id)
+
     def test_partial_table_edit_creates_versions_and_keeps_history(self) -> None:
         db, dataset = self._dataset("Version edit")
         table, first_run = self._ingest(
@@ -701,6 +772,208 @@ class VersionManagementOperationsTest(unittest.TestCase):
             )
         )
         self.assertEqual(remaining_snapshots, 0)
+        db.close()
+
+    def test_long_document_delete_requires_all_chunks(self) -> None:
+        db, dataset = self._dataset("Long document group delete")
+        table, _ = self._ingest(
+            db,
+            dataset,
+            filename="long-group.md",
+            content=(
+                "# Long guide\n\n"
+                + ("A" * 4200)
+                + "\n\n# End\n\nLast section"
+            ).encode("utf-8"),
+            template_code="document_standard",
+        )
+        records = current_table_records(db, table)
+        self.assertGreaterEqual(len(records), 2)
+
+        with self.assertRaisesRegex(ValueError, "请删除整篇文档"):
+            delete_table_records(
+                db,
+                table=table,
+                identifiers=[records[0]["id"]],
+                expected_current_run_id=table.current_run_id,
+                reason="尝试只删除一个分块",
+                actor="tester",
+                confirm=True,
+            )
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        self.assertEqual(table.current_version_number, 1)
+        self.assertEqual(len(current_table_records(db, table)), len(records))
+
+        result = delete_table_records(
+            db,
+            table=table,
+            identifiers=[item["id"] for item in records],
+            expected_current_run_id=table.current_run_id,
+            reason="删除整篇长文档",
+            actor="tester",
+            confirm=True,
+        )
+        self.assertEqual(result["deleted_count"], len(records))
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        self.assertEqual(table.record_count, 0)
+        self.assertEqual(table.current_version_number, 2)
+        self.assertEqual(current_table_records(db, table), [])
+        db.close()
+
+    def test_deleting_one_long_document_keeps_other_documents(self) -> None:
+        db, dataset = self._dataset("Delete one document group")
+        table, first_run = self._ingest(
+            db,
+            dataset,
+            filename="first-long.md",
+            content=(
+                "# First document\n\n"
+                + ("A" * 4200)
+                + "\n\n# Tail\n\nFirst tail"
+            ).encode("utf-8"),
+            template_code="document_standard",
+        )
+        first_records = current_table_records(db, table)
+        self.assertGreaterEqual(len(first_records), 2)
+
+        table, second_run = self._ingest(
+            db,
+            dataset,
+            filename="second-long.md",
+            content=(
+                "# Second document\n\n"
+                + ("B" * 4200)
+                + "\n\n# Tail\n\nSecond tail"
+            ).encode("utf-8"),
+            template_code="document_standard",
+        )
+        all_records = current_table_records(db, table)
+        first_group = [
+            item
+            for item in all_records
+            if item["payload"].get("documentId") == first_run.fingerprint
+        ]
+        second_group = [
+            item
+            for item in all_records
+            if item["payload"].get("documentId") == second_run.fingerprint
+        ]
+        self.assertEqual(len(first_group), len(first_records))
+        self.assertGreaterEqual(len(second_group), 2)
+
+        with self.assertRaisesRegex(ValueError, "请删除整篇文档"):
+            delete_table_records(
+                db,
+                table=table,
+                identifiers=[
+                    *[item["id"] for item in first_group],
+                    second_group[0]["id"],
+                ],
+                expected_current_run_id=table.current_run_id,
+                reason="混合选择包含另一文档的单个分块",
+                actor="tester",
+                confirm=True,
+            )
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        self.assertEqual(table.current_version_number, 2)
+        self.assertEqual(len(current_table_records(db, table)), len(all_records))
+
+        result = delete_table_records(
+            db,
+            table=table,
+            identifiers=[item["id"] for item in first_group],
+            expected_current_run_id=table.current_run_id,
+            reason="删除整篇第一篇文档",
+            actor="tester",
+            confirm=True,
+        )
+        self.assertEqual(result["deleted_count"], len(first_group))
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        remaining = current_table_records(db, table)
+        self.assertEqual(
+            {item["payload"].get("documentId") for item in remaining},
+            {second_run.fingerprint},
+        )
+        self.assertEqual(len(remaining), len(second_group))
+        self.assertEqual(table.current_version_number, 3)
+        db.close()
+
+    def test_short_document_delete_removes_whole_document(self) -> None:
+        db, dataset = self._dataset("Short document delete")
+        table, _ = self._ingest(
+            db,
+            dataset,
+            filename="short-guide.md",
+            content=b"# Short guide\n\nOne complete document.",
+            template_code="document_standard",
+        )
+        records = current_table_records(db, table)
+        self.assertEqual(len(records), 1)
+        result = delete_table_records(
+            db,
+            table=table,
+            identifiers=[records[0]["id"]],
+            expected_current_run_id=table.current_run_id,
+            reason="删除短文档",
+            actor="tester",
+            confirm=True,
+        )
+        self.assertEqual(result["deleted_count"], 1)
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        self.assertEqual(table.record_count, 0)
+        self.assertEqual(table.current_version_number, 2)
+        db.close()
+
+    def test_ocr_multi_page_delete_requires_all_pages(self) -> None:
+        db, dataset = self._dataset("OCR group delete")
+        table, _ = self._ingest_ocr_pages(
+            db,
+            dataset,
+            filename="two-pages.png",
+            color=(10, 20, 30),
+            texts=["First page", "Second page"],
+        )
+        records = current_table_records(db, table)
+        self.assertEqual(len(records), 2)
+        self.assertEqual(
+            len({item["payload"]["documentId"] for item in records}),
+            1,
+        )
+
+        with self.assertRaisesRegex(ValueError, "请删除整份识别文档"):
+            delete_table_records(
+                db,
+                table=table,
+                identifiers=[records[0]["id"]],
+                expected_current_run_id=table.current_run_id,
+                reason="尝试只删除 OCR 单页",
+                actor="tester",
+                confirm=True,
+            )
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        self.assertEqual(table.current_version_number, 1)
+        self.assertEqual(len(current_table_records(db, table)), 2)
+
+        result = delete_table_records(
+            db,
+            table=table,
+            identifiers=[item["id"] for item in records],
+            expected_current_run_id=table.current_run_id,
+            reason="删除整份 OCR 文档",
+            actor="tester",
+            confirm=True,
+        )
+        self.assertEqual(result["deleted_count"], 2)
+        db.expire_all()
+        table = db.get(DatasetTable, table.id)
+        self.assertEqual(table.record_count, 0)
+        self.assertEqual(table.current_version_number, 2)
         db.close()
 
     def test_logical_table_and_dataset_delete_are_restorable(self) -> None:
