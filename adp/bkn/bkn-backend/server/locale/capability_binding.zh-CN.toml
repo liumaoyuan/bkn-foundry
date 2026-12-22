@@ -71,7 +71,7 @@ ErrorLink = ""
 
 [BknBackend.CapabilityBinding.TargetNotAvailable]
 Description = "能力存在但当前不可用"
-Solution = "请先在执行工厂发布该工具箱 / 技能，或启用该工具，再挂载。"
+Solution = "请先在执行工厂发布该工具箱 / 技能，或启用该工具，再重试。"
 ErrorLink = ""
 
 [BknBackend.CapabilityBinding.EmptyToolBox]
@@ -101,5 +101,5 @@ ErrorLink = ""
 
 [BknBackend.CapabilityBinding.FunctionExportMissing]
 Description = "找不到函数箱 {{.boxID}} 或其中引用的函数定义"
-Solution = "请检查函数挂载和规则、对象属性、行动类中的函数引用。"
+Solution = "请检查函数与知识网络的绑定关系，以及规则、对象属性和行动类中的函数引用。"
 ErrorLink = ""

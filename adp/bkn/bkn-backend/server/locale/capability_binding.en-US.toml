@@ -71,7 +71,7 @@ ErrorLink = ""
 
 [BknBackend.CapabilityBinding.TargetNotAvailable]
 Description = "The capability exists but is not usable"
-Solution = "Publish the tool box or skill in the execution factory, or enable the tool, then mount it."
+Solution = "Publish the tool box or skill in the execution factory, or enable the tool, then try again."
 ErrorLink = ""
 
 [BknBackend.CapabilityBinding.EmptyToolBox]
@@ -101,5 +101,5 @@ ErrorLink = ""
 
 [BknBackend.CapabilityBinding.FunctionExportMissing]
 Description = "Toolbox {{.boxID}} or a referenced function definition is missing"
-Solution = "Check function mounts and references in rules, object properties and action types."
+Solution = "Check function bindings and references in rules, object properties and action types."
 ErrorLink = ""
