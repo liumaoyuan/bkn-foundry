@@ -746,6 +746,7 @@ def _infer_field_types(
         date_hint = _is_date_hint(column)
         numeric_hint = _is_numeric_hint(column)
         integer_hint = _is_integer_hint(column)
+        enum_hint = _is_enum_field(column)
         numerator = len(values)
         declared_boolean = schema_type in {"boolean", "bool"}
         declared_date = schema_type in {"date", "datetime"}
@@ -791,6 +792,11 @@ def _infer_field_types(
                 inferred[column] = "integer"
             elif declared_number:
                 inferred[column] = "number"
+            elif enum_hint and number_values / numerator < 0.6:
+                # A name such as stock_level contains the numeric token stock,
+                # but level is an enum cue. Keep predominantly textual values
+                # as text instead of rejecting every row during conversion.
+                continue
             elif integer_hint and integer_values / numerator >= 0.6:
                 inferred[column] = "integer"
             elif integer_hint and number_values > 0:

@@ -50,6 +50,26 @@ def _cleaned(
 
 
 class DirtyDataCleaningTest(unittest.TestCase):
+    def test_enum_level_column_with_stock_prefix_keeps_text_values(self) -> None:
+        rows = [
+            {"inventory_id": "INV001", "stock_level": "normal"},
+            {"inventory_id": "INV002", "stock_level": "low"},
+            {"inventory_id": "INV003", "stock_level": "out_of_stock"},
+        ]
+
+        result = _cleaned(rows)
+
+        self.assertEqual(result.stats["output_rows"], 3)
+        self.assertEqual(result.stats["rejected_count"], 0)
+        self.assertNotIn(
+            result.config["field_types"].get("stock_level"),
+            {"integer", "number"},
+        )
+        self.assertEqual(
+            [row["stock_level"] for row in result.rows],
+            ["normal", "low", "out_of_stock"],
+        )
+
     def test_clean_data_without_date_columns_is_accepted(self) -> None:
         rows = [
             {"id": "A1", "name": "alpha", "amount": "12.50"},
