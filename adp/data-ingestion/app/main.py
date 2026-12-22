@@ -235,6 +235,20 @@ def _catalog_conflict(error: Exception) -> bool:
     )
 
 
+def _publication_auth_failure(error: Exception) -> bool:
+    message = str(error).casefold()
+    return any(
+        marker in message
+        for marker in (
+            "认证失败",
+            "unauthorized",
+            "access token is not valid",
+            "oauth info is not active",
+            "http 401",
+        )
+    )
+
+
 async def sync_catalog_serialized(
     space: Any,
     *,
@@ -2068,8 +2082,13 @@ async def publish_dataset(
     except Exception as error:
         db.rollback()
         publication = _ensure_dataset_publication(db, dataset_id)
-        publication.status = "failed"
-        publication.last_error = f"{type(error).__name__}: {error}"
+        auth_failure = _publication_auth_failure(error)
+        publication.status = "pending" if auth_failure else "failed"
+        publication.last_error = (
+            "发布认证已失效，等待登录令牌刷新后重试"
+            if auth_failure
+            else f"{type(error).__name__}: {error}"
+        )
         publication.last_published_at = utc_now()
         db.commit()
         message = (
@@ -2211,12 +2230,17 @@ async def _publish_dataset_table_locked(
                 resource_id=resource_id,
             )
             db.add(failed_publication)
-        failed_publication.status = "failed"
-        failed_publication.last_error = f"{type(error).__name__}: {error}"
+        auth_failure = _publication_auth_failure(error)
+        failed_publication.status = "pending" if auth_failure else "failed"
+        failed_publication.last_error = (
+            "发布认证已失效，等待登录令牌刷新后重试"
+            if auth_failure
+            else f"{type(error).__name__}: {error}"
+        )
         failed_publication.last_published_at = utc_now()
         failed_table = db.get(DatasetTable, table_id)
         if failed_table is not None:
-            failed_table.publication_status = "failed"
+            failed_table.publication_status = failed_publication.status
         db.flush()
         write_audit_log(
             db,

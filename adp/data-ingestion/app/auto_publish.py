@@ -16,13 +16,14 @@ from .models import (
 )
 from .publication_context import (
     PublicationContext,
+    latest_publication_context,
     remembered_publication_context,
 )
 
 
 logger = logging.getLogger(__name__)
 
-_AUTO_PUBLISH_ATTEMPTS = 3
+_AUTO_PUBLISH_ATTEMPTS = 8
 _AUTO_PUBLISH_TIMEOUT_SECONDS = 120.0
 
 
@@ -43,9 +44,38 @@ def _mark_table_publication_pending(
             ),
         )
         db.add(publication)
-    publication.status = "pending"
+    if publication.status not in {"ready", "discovering", "catalog_ready"}:
+        publication.status = "pending"
     publication.last_error = ""
-    table.publication_status = "pending"
+    table.publication_status = publication.status
+    db.commit()
+
+
+def _record_table_publication_retry(
+    db: Session,
+    *,
+    space_id: str,
+    table_id: str,
+    error: str,
+) -> None:
+    table = db.get(DatasetTable, table_id)
+    if table is None:
+        return
+    publication = db.get(DatasetTablePublication, table_id)
+    if publication is None:
+        publication = DatasetTablePublication(
+            table_id=table_id,
+            dataset_id=table.dataset_id,
+            resource_id=(
+                f"data-ingestion:table:{space_id}:"
+                f"{table.dataset_id}:{table_id}"
+            ),
+        )
+        db.add(publication)
+    if publication.status not in {"ready", "discovering", "catalog_ready"}:
+        publication.status = "pending"
+        publication.last_error = error[:500]
+    table.publication_status = publication.status
     db.commit()
 
 
@@ -62,7 +92,9 @@ def auto_publish_completed_run(
     calls that API with the initiating caller's short-lived access token.
     """
 
-    context = publish_context or remembered_publication_context(space_id)
+    context = latest_publication_context(space_id, publish_context)
+    if context is None:
+        context = remembered_publication_context(space_id)
     if context is None or not context.access_token:
         return ""
 
@@ -93,12 +125,16 @@ def auto_publish_completed_run(
         f"{MCP_API_URL}/api/datasets/{quote(dataset_id, safe='')}"
         f"/tables/{quote(table_id, safe='')}/publish"
     )
-    headers = {
-        "Authorization": f"Bearer {context.access_token}",
-        "X-Data-Ingestion-Space": space_id,
-    }
     last_failure = ""
     for attempt in range(_AUTO_PUBLISH_ATTEMPTS):
+        context = latest_publication_context(space_id, context)
+        if context is None or not context.access_token:
+            last_failure = "publication authentication context is unavailable"
+            break
+        headers = {
+            "Authorization": f"Bearer {context.access_token}",
+            "X-Data-Ingestion-Space": space_id,
+        }
         try:
             response = httpx.post(
                 url,
@@ -112,14 +148,40 @@ def auto_publish_completed_run(
             last_failure = (
                 f"HTTP {response.status_code}: {response.text[:500]}"
             )
-            # 4xx responses are deterministic and should be retried by the
-            # visible manual publish fallback after the caller refreshes auth.
+            if response.status_code == 401:
+                # The browser refreshes an expired token on its next request.
+                # Keep retrying with the newest remembered context so a short
+                # expiry window does not leave a table stuck in failed state.
+                if attempt + 1 < _AUTO_PUBLISH_ATTEMPTS:
+                    time.sleep(min(2.0, 0.5 * (attempt + 1)))
+                continue
             if response.status_code < 500:
                 break
         except Exception as error:
             last_failure = f"{type(error).__name__}: {error}"
         if attempt + 1 < _AUTO_PUBLISH_ATTEMPTS:
-            time.sleep(0.5 * (attempt + 1))
+            time.sleep(min(2.0, 0.5 * (attempt + 1)))
+    retry_message = (
+        "发布认证已失效，已保留待发布状态并等待登录令牌刷新后重试"
+        if "401" in last_failure or "UNAUTHORIZED" in last_failure.upper()
+        else f"自动发布待重试：{last_failure[:400]}"
+    )
+    try:
+        db = session_for_space(space_id)
+        try:
+            _record_table_publication_retry(
+                db,
+                space_id=space_id,
+                table_id=table_id,
+                error=retry_message,
+            )
+        finally:
+            db.close()
+    except Exception:
+        logger.exception(
+            "Failed to record automatic publication retry state table_id=%s",
+            table_id,
+        )
     logger.warning(
         "Automatic publication failed run_id=%s table_id=%s: %s",
         run_id,

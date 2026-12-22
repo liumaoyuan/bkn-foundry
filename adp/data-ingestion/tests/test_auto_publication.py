@@ -193,6 +193,74 @@ class AutoPublicationTest(unittest.TestCase):
         self.assertEqual(status, "discovering")
         self.assertEqual(post.call_count, 2)
 
+    def test_401_retries_with_refreshed_remembered_token(self) -> None:
+        old_context = PublicationContext(
+            access_token="expired-token",
+            subject="user-1",
+        )
+        fresh_context = PublicationContext(
+            access_token="fresh-token",
+            subject="user-1",
+        )
+        failed = Mock(status_code=401, text="token expired")
+        succeeded = Mock(status_code=200, text='{"status":"ready"}')
+        succeeded.json.return_value = {"status": "ready"}
+
+        def post_side_effect(*_args, **kwargs):
+            if kwargs["headers"]["Authorization"] == "Bearer expired-token":
+                remember_publication_context("default", fresh_context)
+                return failed
+            return succeeded
+
+        with (
+            patch(
+                "app.auto_publish.httpx.post",
+                side_effect=post_side_effect,
+            ) as post,
+            patch("app.auto_publish.time.sleep"),
+        ):
+            status = auto_publish_completed_run(
+                self.run_id,
+                "default",
+                publish_context=old_context,
+            )
+
+        self.assertEqual(status, "ready")
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(
+            post.call_args.kwargs["headers"]["Authorization"],
+            "Bearer fresh-token",
+        )
+
+    def test_expired_auth_keeps_table_pending_for_automatic_retry(self) -> None:
+        failed = Mock(status_code=401, text="token expired")
+        context = PublicationContext(
+            access_token="expired-token",
+            subject="user-1",
+        )
+
+        with (
+            patch(
+                "app.auto_publish.httpx.post",
+                return_value=failed,
+            ) as post,
+            patch("app.auto_publish.time.sleep"),
+        ):
+            status = auto_publish_completed_run(
+                self.run_id,
+                "default",
+                publish_context=context,
+            )
+
+        self.assertEqual(status, "")
+        self.assertEqual(post.call_count, 8)
+        self.db.expire_all()
+        table = self.db.get(DatasetTable, self.table_id)
+        publication = self.db.get(DatasetTablePublication, self.table_id)
+        self.assertEqual(table.publication_status, "pending")
+        self.assertEqual(publication.status, "pending")
+        self.assertIn("等待登录令牌刷新", publication.last_error)
+
 
 if __name__ == "__main__":
     unittest.main()
