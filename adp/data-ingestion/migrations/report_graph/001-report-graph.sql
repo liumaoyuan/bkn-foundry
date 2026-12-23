@@ -63,12 +63,34 @@ CREATE TABLE IF NOT EXISTS report_graph_collection (
   name VARCHAR(160) NOT NULL,
   description TEXT NOT NULL,
   status VARCHAR(24) NOT NULL,
+  lifecycle_status VARCHAR(24) NOT NULL DEFAULT 'active',
+  current_version_number INTEGER NOT NULL DEFAULT 1,
   is_default BOOLEAN NOT NULL DEFAULT FALSE,
   created_by VARCHAR(128) NOT NULL,
+  deleted_at DATETIME NULL,
+  deleted_by VARCHAR(128) NOT NULL DEFAULT '',
+  delete_reason VARCHAR(1000) NOT NULL DEFAULT '',
   created_at DATETIME NOT NULL,
   updated_at DATETIME NOT NULL,
   PRIMARY KEY (id),
   CONSTRAINT uq_report_graph_collection_name UNIQUE (space_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS report_graph_collection_version (
+  id VARCHAR(32) NOT NULL,
+  space_id VARCHAR(64) NOT NULL,
+  graph_id VARCHAR(32) NOT NULL,
+  version_number INTEGER NOT NULL,
+  operation_type VARCHAR(32) NOT NULL,
+  lifecycle_status VARCHAR(24) NOT NULL,
+  reason TEXT NOT NULL,
+  actor VARCHAR(128) NOT NULL,
+  snapshot_json JSON NOT NULL,
+  created_at DATETIME NOT NULL,
+  PRIMARY KEY (id),
+  CONSTRAINT uq_report_graph_collection_version UNIQUE (
+    space_id, graph_id, version_number
+  )
 );
 
 CREATE TABLE IF NOT EXISTS report_graph_report (
@@ -866,6 +888,11 @@ CREATE INDEX IF NOT EXISTS ix_report_graph_report_space_issued
 
 CREATE INDEX IF NOT EXISTS ix_report_graph_collection_space_status
   ON report_graph_collection (space_id, status);
+CREATE INDEX IF NOT EXISTS ix_report_graph_collection_space_lifecycle
+  ON report_graph_collection (space_id, lifecycle_status);
+
+CREATE INDEX IF NOT EXISTS ix_report_graph_collection_version_graph
+  ON report_graph_collection_version (space_id, graph_id, created_at);
 
 CREATE INDEX IF NOT EXISTS ix_report_graph_report_graph_id
   ON report_graph_report (graph_id);

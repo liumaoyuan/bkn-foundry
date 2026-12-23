@@ -1001,10 +1001,15 @@ def _ensure_auto_scan_columns(target_engine: Engine) -> None:
 
 def _ensure_report_graph_columns(target_engine: Engine) -> None:
     """Add report-graph columns introduced after the initial schema."""
-    from .report_graph.models import FactRevision, ReportDerivedState
+    from .report_graph.models import (
+        FactRevision,
+        ReportDerivedState,
+        ReportGraphCollectionVersion,
+    )
 
     FactRevision.__table__.create(bind=target_engine, checkfirst=True)
     ReportDerivedState.__table__.create(bind=target_engine, checkfirst=True)
+    ReportGraphCollectionVersion.__table__.create(bind=target_engine, checkfirst=True)
     inspector = inspect(target_engine)
     additions = (
         (
@@ -1012,6 +1017,36 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
             "is_default",
             "BOOLEAN NOT NULL DEFAULT FALSE",
             "FALSE",
+        ),
+        (
+            "report_graph_collection",
+            "lifecycle_status",
+            "VARCHAR(24) NOT NULL DEFAULT 'active'",
+            "'active'",
+        ),
+        (
+            "report_graph_collection",
+            "current_version_number",
+            "INTEGER NOT NULL DEFAULT 1",
+            "1",
+        ),
+        (
+            "report_graph_collection",
+            "deleted_at",
+            "DATETIME NULL",
+            "NULL",
+        ),
+        (
+            "report_graph_collection",
+            "deleted_by",
+            "VARCHAR(128) NOT NULL DEFAULT ''",
+            "''",
+        ),
+        (
+            "report_graph_collection",
+            "delete_reason",
+            "VARCHAR(1000) NOT NULL DEFAULT ''",
+            "''",
         ),
         (
             "report_graph_report",
@@ -1251,6 +1286,62 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
                     f"WHERE {column_name} IS NULL"
                 )
             )
+        if inspector.has_table("report_graph_collection"):
+            collections = connection.execute(
+                text(
+                    "SELECT id, space_id, name, description, status, is_default, "
+                    "created_by, lifecycle_status, current_version_number, "
+                    "created_at, updated_at "
+                    "FROM report_graph_collection"
+                )
+            ).mappings().all()
+            for collection in collections:
+                version_number = int(collection["current_version_number"] or 1)
+                exists = connection.execute(
+                    text(
+                        "SELECT 1 FROM report_graph_collection_version "
+                        "WHERE space_id = :space_id AND graph_id = :graph_id "
+                        "AND version_number = :version_number LIMIT 1"
+                    ),
+                    {
+                        "space_id": collection["space_id"],
+                        "graph_id": collection["id"],
+                        "version_number": version_number,
+                    },
+                ).first()
+                if exists:
+                    continue
+                snapshot = {
+                    "id": collection["id"],
+                    "space_id": collection["space_id"],
+                    "name": collection["name"],
+                    "description": collection["description"] or "",
+                    "status": collection["status"] or "active",
+                    "lifecycle_status": collection["lifecycle_status"] or "active",
+                    "current_version_number": version_number,
+                    "is_default": bool(collection["is_default"]),
+                    "created_by": collection["created_by"] or "",
+                }
+                connection.execute(
+                    text(
+                        "INSERT INTO report_graph_collection_version "
+                        "(id, space_id, graph_id, version_number, operation_type, "
+                        "lifecycle_status, reason, actor, snapshot_json, created_at) "
+                        "VALUES (:id, :space_id, :graph_id, :version_number, "
+                        "'create_collection', :lifecycle_status, '', :actor, "
+                        ":snapshot_json, :created_at)"
+                    ),
+                    {
+                        "id": new_id(),
+                        "space_id": collection["space_id"],
+                        "graph_id": collection["id"],
+                        "version_number": version_number,
+                        "lifecycle_status": collection["lifecycle_status"] or "active",
+                        "actor": collection["created_by"] or "system",
+                        "snapshot_json": json.dumps(snapshot, ensure_ascii=False),
+                        "created_at": collection["created_at"] or utc_now(),
+                    },
+                )
         if inspector.has_table("report_graph_assertion"):
             connection.execute(
                 text(
@@ -1304,10 +1395,11 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
                 connection.execute(
                     text(
                         "INSERT INTO report_graph_collection "
-                        "(id, space_id, name, description, status, is_default, created_by, "
-                        "created_at, updated_at) "
-                        "SELECT :id, :space_id, :name, :description, 'active', TRUE, "
-                        "'system', :created_at, :updated_at "
+                        "(id, space_id, name, description, status, lifecycle_status, "
+                        "current_version_number, is_default, created_by, deleted_by, "
+                        "delete_reason, created_at, updated_at) "
+                        "SELECT :id, :space_id, :name, :description, 'active', 'active', "
+                        "1, TRUE, 'system', '', '', :created_at, :updated_at "
                         "WHERE NOT EXISTS ("
                         "SELECT 1 FROM report_graph_collection WHERE space_id = :space_id"
                         ")"
@@ -1328,6 +1420,38 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
                         "AND (graph_id IS NULL OR graph_id = '')"
                     ),
                     {"space_id": space_id},
+                )
+                connection.execute(
+                    text(
+                        "INSERT INTO report_graph_collection_version "
+                        "(id, space_id, graph_id, version_number, operation_type, "
+                        "lifecycle_status, reason, actor, snapshot_json, created_at) "
+                        "SELECT :version_id, :space_id, 'default', 1, "
+                        "'create_collection', 'active', '', 'system', :snapshot_json, "
+                        ":created_at WHERE NOT EXISTS ("
+                        "SELECT 1 FROM report_graph_collection_version "
+                        "WHERE space_id = :space_id AND graph_id = 'default' AND "
+                        "version_number = 1)"
+                    ),
+                    {
+                        "version_id": new_id(),
+                        "space_id": space_id,
+                        "snapshot_json": json.dumps(
+                            {
+                                "id": "default",
+                                "space_id": space_id,
+                                "name": "默认图谱",
+                                "description": "升级前已有报文所属的默认图谱库",
+                                "status": "active",
+                                "lifecycle_status": "active",
+                                "current_version_number": 1,
+                                "is_default": True,
+                                "created_by": "system",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        "created_at": now,
+                    },
                 )
         _ensure_versioned_unique_index(
             connection,

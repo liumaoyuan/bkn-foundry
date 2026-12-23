@@ -188,6 +188,7 @@ def data_assets(
     request: Request,
     q: Annotated[str, Query()] = "",
     asset_type: Annotated[str, Query()] = "",
+    include_deleted: Annotated[bool, Query()] = False,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=200)] = 50,
     db: Session = Depends(get_db),
@@ -201,6 +202,7 @@ def data_assets(
         database_label=space.database_label,
         q=q,
         asset_type=asset_type,
+        include_deleted=include_deleted,
         page=page,
         page_size=page_size,
     )

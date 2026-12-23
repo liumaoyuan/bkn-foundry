@@ -105,6 +105,7 @@ from .models import (
     ReportVersion,
 )
 from .schemas import ReportIngestOptions
+from .repository import record_graph_ingest_version
 from ..query_safety import ordered_models
 from .security import Viewer, audit, initial_acl
 from .rules import compile_rule_metadata, execution_plan_for_metadata
@@ -795,6 +796,17 @@ def create_report_run(
                 existing_run.finished_at = None
                 report.parse_status = "queued"
                 report.parse_error = ""
+                record_graph_ingest_version(
+                    db,
+                    space_id=space_id,
+                    graph_id=options.graph_id,
+                    viewer=viewer,
+                    filename=filename,
+                    report_id=report.id,
+                    report_version_id=existing_run.report_version_id,
+                    run_id=existing_run.id,
+                    operation_type="ingest_retry",
+                )
                 db.commit()
                 db.refresh(existing_run)
                 db.refresh(report)
@@ -804,6 +816,17 @@ def create_report_run(
                     reused=False,
                     counts={},
                 )
+            record_graph_ingest_version(
+                db,
+                space_id=space_id,
+                graph_id=options.graph_id,
+                viewer=viewer,
+                filename=filename,
+                report_id=report.id,
+                report_version_id=existing_run.report_version_id,
+                run_id=existing_run.id,
+                operation_type="ingest_reingest",
+            )
             db.commit()
             db.refresh(existing_run)
             db.refresh(report)
@@ -1072,6 +1095,17 @@ def create_report_run(
             "report_version_number": version.version_number,
             "extraction_run_id": run.id,
         },
+    )
+    record_graph_ingest_version(
+        db,
+        space_id=space_id,
+        graph_id=options.graph_id,
+        viewer=viewer,
+        filename=filename,
+        report_id=report.id,
+        report_version_id=version.id,
+        run_id=run.id,
+        operation_type="ingest_report",
     )
     db.commit()
     db.refresh(report)

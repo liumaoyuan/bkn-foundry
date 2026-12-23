@@ -183,10 +183,52 @@ class DataAssetApiTest(unittest.TestCase):
             by_type["report_graph_collection"]["metrics"]["reports"],
             1,
         )
+        self.assertFalse(by_type["report_graph_collection"]["can_delete"])
+        self.assertFalse(by_type["report_graph_collection"]["can_restore"])
+        self.assertEqual(
+            by_type["report_graph_collection"]["current_version_number"], 1
+        )
         self.assertEqual(
             by_type["dataset"]["id"],
             by_type["dataset"]["asset_key"].split(":", 1)[1],
         )
+
+    def test_data_assets_include_soft_deleted_graph_collections_on_request(
+        self,
+    ) -> None:
+        collection = self.db.get(ReportGraphCollection, "graph-main")
+        assert collection is not None
+        collection.status = "deleted"
+        collection.lifecycle_status = "deleted"
+        collection.current_version_number = 2
+        collection.is_default = False
+        self.db.commit()
+
+        with patch(
+            "app.data_asset_api.resolve_data_space",
+            return_value=SimpleNamespace(
+                id=SPACE_ID,
+                name="资产测试空间",
+                database_label="sqlite:///test.db",
+            ),
+        ):
+            hidden = self.client().get("/api/data-assets")
+            visible = self.client().get(
+                "/api/data-assets",
+                params={"include_deleted": "true"},
+            )
+
+        self.assertEqual(hidden.status_code, 200, hidden.text)
+        self.assertNotIn(
+            "report_graph_collection",
+            {item["asset_type"] for item in hidden.json()["items"]},
+        )
+        self.assertEqual(visible.status_code, 200, visible.text)
+        by_type = {item["asset_type"]: item for item in visible.json()["items"]}
+        graph = by_type["report_graph_collection"]
+        self.assertEqual(graph["status"], "deleted")
+        self.assertTrue(graph["can_restore"])
+        self.assertEqual(graph["current_version_number"], 2)
 
     def test_hides_legacy_alias_dataset_from_assets(self) -> None:
         parent = Dataset(

@@ -72,6 +72,10 @@ from .record_storage import (
     page_dedicated_records,
     sample_dedicated_records,
 )
+from .report_graph.models import (
+    ReportGraphCollection,
+    ReportGraphCollectionVersion,
+)
 from .schemas import (
     DatasetRecordBatchDeleteRequest,
     DatasetRecordBatchUpdateRequest,
@@ -584,6 +588,7 @@ def list_dataset_tables(
 
 @router.get("/versions")
 def list_versions(
+    request: Request,
     dataset_id: Annotated[str | None, Query()] = None,
     table_id: Annotated[str | None, Query()] = None,
     scope: Annotated[str | None, Query()] = None,
@@ -594,6 +599,7 @@ def list_versions(
     page_size: Annotated[int, Query(ge=1, le=200)] = 20,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    space_id = current_space_id(request)
     statement = select(IngestionRun).outerjoin(
         DatasetTable,
         DatasetTable.id == IngestionRun.table_id,
@@ -705,27 +711,25 @@ def list_versions(
         ).all()
     } if dataset_ids else {}
     offset = (page - 1) * page_size
-    current_count = sum(1 for group in groups if group_is_current(group))
-    history_count = sum(
-        1
-        for group in groups
-        if not group_is_current(group)
-        and group["representative"].status == "success"
-    )
     duplicate_skips = sum(int(run.duplicate_count or 0) for run in runs)
-    latest = max((run.finished_at or run.created_at for run in runs), default=None)
-    page_items: list[dict[str, Any]] = []
-    for group in filtered[offset : offset + page_size]:
+    latest = max(
+        (run.finished_at or run.created_at for run in runs),
+        key=str,
+        default=None,
+    )
+    all_items: list[dict[str, Any]] = []
+    for group in filtered:
         run = group["representative"]
         group_runs = sorted(
             group["runs"],
             key=lambda item: (item.created_at, item.id),
         )
         file_names = _version_group_files(group_runs)
-        page_items.append(
+        all_items.append(
             {
                 "id": run.id,
                 "run_id": run.id,
+                "asset_type": "dataset",
                 "dataset_id": run.dataset_id,
                 "dataset_name": datasets.get(run.dataset_id).name
                 if run.dataset_id in datasets
@@ -790,9 +794,132 @@ def list_versions(
                 "run_ids": [item.id for item in group_runs],
             }
         )
+
+    graph_version_count = 0
+    graph_current_count = 0
+    graph_history_count = 0
+    graph_asset_ids: set[str] = set()
+    if not dataset_id and not table_id and normalized_source in {"", "report_graph"}:
+        collections = list(
+            db.scalars(
+                select(ReportGraphCollection).where(
+                    ReportGraphCollection.space_id == space_id
+                )
+            ).all()
+        )
+        collection_by_id = {item.id: item for item in collections}
+        graph_versions = list(
+            db.scalars(
+                select(ReportGraphCollectionVersion)
+                .where(ReportGraphCollectionVersion.space_id == space_id)
+                .order_by(
+                    ReportGraphCollectionVersion.created_at.desc(),
+                    ReportGraphCollectionVersion.id.desc(),
+                )
+            ).all()
+        )
+        for version in graph_versions:
+            collection = collection_by_id.get(version.graph_id)
+            if collection is None:
+                continue
+            is_current = int(version.version_number or 0) == int(
+                collection.current_version_number or 1
+            )
+            created = version.created_at
+            if normalized_scope == "current" and not is_current:
+                continue
+            if normalized_scope == "history" and is_current:
+                continue
+            if normalized_scope in {"failed", "duplicate"}:
+                continue
+            if lower is not None and created is not None and created < lower:
+                continue
+            if upper is not None and created is not None and created > upper:
+                continue
+            graph_version_count += 1
+            graph_asset_ids.add(collection.id)
+            if is_current:
+                graph_current_count += 1
+            else:
+                graph_history_count += 1
+            if latest is None or (
+                created is not None and str(created) > str(latest)
+            ):
+                latest = created
+            all_items.append(
+                {
+                    "id": f"graph:{version.id}",
+                    "run_id": version.id,
+                    "asset_type": "report_graph_collection",
+                    "dataset_id": "",
+                    "dataset_name": collection.name,
+                    "graph_id": collection.id,
+                    "table_id": "",
+                    "table_name": "",
+                    "status": "success",
+                    "version_number": int(version.version_number or 0),
+                    "dataset_version_number": int(version.version_number or 0),
+                    "is_current": is_current,
+                    "resource_key": f"report_graph:{collection.id}",
+                    "member_key": version.id,
+                    "template_code": "report_graph_collection",
+                    "pipeline_signature": "report_graph_collection",
+                    "original_name": version.reason or collection.name,
+                    "source_object": version.operation_type,
+                    "file_names": [],
+                    "file_count": 0,
+                    "source_type": "report_graph",
+                    "inserted_count": 0,
+                    "updated_count": 0,
+                    "duplicate_count": 0,
+                    "deleted_count": 0,
+                    "error_count": 0,
+                    "operation_type": version.operation_type,
+                    "change_reason": version.reason or "",
+                    "snapshot_record_count": 0,
+                    "can_restore": (
+                        version.operation_type == "delete_collection"
+                        and collection.lifecycle_status == "deleted"
+                        and not collection.is_default
+                    ),
+                    "restored_from_run_id": "",
+                    "restore_mode": "",
+                    "raw_snapshot_path": "",
+                    "raw_snapshot_status": "",
+                    "created_at": created,
+                    "started_at": created,
+                    "finished_at": created,
+                    "error_message": "",
+                    "run_ids": [version.id],
+                    "actor": version.actor or "",
+                    "lifecycle_status": version.lifecycle_status,
+                }
+            )
+
+    all_items.sort(
+        key=lambda item: (
+            str(item.get("created_at") or ""),
+            str(item.get("id") or ""),
+        ),
+        reverse=True,
+    )
+    page_items = all_items[offset : offset + page_size]
+    current_count = (
+        sum(1 for group in groups if group_is_current(group))
+        + graph_current_count
+    )
+    history_count = (
+        sum(
+            1
+            for group in groups
+            if not group_is_current(group)
+            and group["representative"].status == "success"
+        )
+        + graph_history_count
+    )
     return {
         "items": page_items,
-        "total": len(filtered),
+        "total": len(all_items),
         "page": page,
         "page_size": page_size,
         "stats": {
@@ -802,7 +929,10 @@ def list_versions(
                     for group in groups
                     if group["representative"].version_number
                 }
-            ),
+            )
+            + len(graph_asset_ids),
+            "graph_libraries_with_versions": len(graph_asset_ids),
+            "graph_versions": graph_version_count,
             "current_versions": current_count,
             "history_versions": history_count,
             "duplicate_skips": duplicate_skips,

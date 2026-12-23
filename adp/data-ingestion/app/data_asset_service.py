@@ -45,6 +45,9 @@ class DataAssetOut(BaseModel):
     space_name: str
     storage_location: str
     detail_path: str
+    can_delete: bool = False
+    can_restore: bool = False
+    current_version_number: int = 0
     metrics: DataAssetMetrics = Field(default_factory=DataAssetMetrics)
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -125,6 +128,8 @@ def _page_metric_counts(
         )
         .group_by(column)
     )
+    if model is Report:
+        statement = statement.where(Report.report_type != "manual_edit")
     return {
         str(graph_id): int(count) for graph_id, count in db.execute(statement).all()
     }
@@ -138,6 +143,7 @@ def list_data_assets(
     database_label: str,
     q: str = "",
     asset_type: str = "",
+    include_deleted: bool = False,
     page: int = 1,
     page_size: int = 50,
 ) -> dict[str, Any]:
@@ -179,6 +185,9 @@ def list_data_assets(
                 literal(0).label("entity_count"),
                 literal(0).label("relation_count"),
                 literal(0).label("event_count"),
+                literal(False).label("can_delete"),
+                literal(False).label("can_restore"),
+                Dataset.current_version_number.label("current_version_number"),
                 Dataset.created_at.label("created_at"),
                 func.coalesce(
                     Dataset.last_ingested_at,
@@ -194,6 +203,8 @@ def list_data_assets(
         )
     if not asset_type or asset_type == "report_graph_collection":
         filters = [ReportGraphCollection.space_id == space_id]
+        if not include_deleted:
+            filters.append(ReportGraphCollection.lifecycle_status != "deleted")
         if keyword:
             filters.append(
                 or_(
@@ -207,13 +218,24 @@ def list_data_assets(
                 ReportGraphCollection.id.label("source_id"),
                 ReportGraphCollection.name.label("name"),
                 ReportGraphCollection.description.label("description"),
-                ReportGraphCollection.status.label("status"),
+                ReportGraphCollection.lifecycle_status.label("status"),
                 literal("report_graph_*").label("storage_location"),
                 literal(0).label("record_count"),
                 literal(0).label("report_count"),
                 literal(0).label("entity_count"),
                 literal(0).label("relation_count"),
                 literal(0).label("event_count"),
+                ReportGraphCollection.is_default.is_(False).label("can_delete"),
+                case(
+                    (
+                        ReportGraphCollection.lifecycle_status == "deleted",
+                        ReportGraphCollection.is_default.is_(False),
+                    ),
+                    else_=False,
+                ).label("can_restore"),
+                ReportGraphCollection.current_version_number.label(
+                    "current_version_number"
+                ),
                 ReportGraphCollection.created_at.label("created_at"),
                 ReportGraphCollection.updated_at.label("updated_at"),
             ).where(*filters)
@@ -288,6 +310,9 @@ def list_data_assets(
                     detail_path=(
                         f"/data-ingestion/catalog?dataset={asset_id}&space={space_id}"
                     ),
+                    can_delete=False,
+                    can_restore=False,
+                    current_version_number=int(row.current_version_number or 0),
                     metrics=DataAssetMetrics(records=int(row.record_count or 0)),
                     created_at=row.created_at,
                     updated_at=row.updated_at,
@@ -310,6 +335,9 @@ def list_data_assets(
                         else "report_graph_*"
                     ),
                     detail_path=(f"/report-graph?space={space_id}&graph={asset_id}"),
+                    can_delete=bool(row.can_delete),
+                    can_restore=bool(row.can_restore),
+                    current_version_number=int(row.current_version_number or 1),
                     metrics=DataAssetMetrics(
                         reports=report_counts.get(asset_id, 0),
                         entities=entity_counts.get(asset_id, 0),

@@ -377,6 +377,54 @@ class ReportGraphCollectionRequest(BaseModel):
     description: str = Field(default="", max_length=4000)
 
 
+class ManualEntityCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    entity_type: str = Field(min_length=1, max_length=32)
+    canonical_name: str = Field(min_length=1, max_length=500)
+    attributes: dict[str, Any] = Field(default_factory=dict)
+    reason: str = Field(default="", max_length=1000)
+
+
+class ManualEntityUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    entity_type: str | None = Field(default=None, max_length=32)
+    canonical_name: str | None = Field(default=None, max_length=500)
+    attributes: dict[str, Any] | None = None
+    reason: str = Field(default="", max_length=1000)
+
+
+class ManualAssertionCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subject_entity_id: str = Field(min_length=1, max_length=32)
+    predicate: str = Field(min_length=1, max_length=120)
+    object_entity_id: str | None = Field(default=None, max_length=32)
+    occurred_at: datetime | None = None
+    valid_from: datetime | None = None
+    valid_to: datetime | None = None
+    modality: str = Field(default="actual", max_length=24)
+    source_stance: str = Field(default="unconfirmed", max_length=32)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    reason: str = Field(default="", max_length=1000)
+
+
+class ManualAssertionUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subject_entity_id: str | None = Field(default=None, max_length=32)
+    predicate: str | None = Field(default=None, max_length=120)
+    object_entity_id: str | None = Field(default=None, max_length=32)
+    occurred_at: datetime | None = None
+    valid_from: datetime | None = None
+    valid_to: datetime | None = None
+    modality: str | None = Field(default=None, max_length=24)
+    source_stance: str | None = Field(default=None, max_length=32)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    reason: str = Field(default="", max_length=1000)
+
+
 class EntityMergeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

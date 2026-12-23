@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import os
+from pathlib import Path
 from typing import Any, Iterable
 
 from sqlalchemy import String, and_, cast, delete, func, or_, select
@@ -59,6 +60,7 @@ from .models import (
     ReportDerivedState,
     ReportEvent,
     ReportGraphCollection,
+    ReportGraphCollectionVersion,
     ReportVersion,
     ReviewDecision,
     TermLexicon,
@@ -67,6 +69,8 @@ from ..query_safety import count_models, ordered_models
 from .schemas import (
     CANONICAL_ENTITY_TYPES,
     ENTITY_TYPES,
+    MODALITIES,
+    SOURCE_STANCES,
     EntityAlignmentDecisionRequest,
     EntityMergeRequest,
     EntitySplitRequest,
@@ -74,6 +78,10 @@ from .schemas import (
     EventAlignmentDecisionRequest,
     HardCaseRequest,
     LexiconEntryInput,
+    ManualAssertionCreateRequest,
+    ManualAssertionUpdateRequest,
+    ManualEntityCreateRequest,
+    ManualEntityUpdateRequest,
     ReportAclRequest,
     ReviewRequest,
 )
@@ -118,6 +126,7 @@ GRAPH_OVERVIEW_ENTITY_LIMIT = max(
     100,
     min(10_000, int(os.getenv("REPORT_GRAPH_OVERVIEW_ENTITY_LIMIT", "5000"))),
 )
+MANUAL_EDIT_REPORT_TYPE = "manual_edit"
 GRAPH_OVERVIEW_RELATION_LIMIT = max(
     100,
     min(10_000, int(os.getenv("REPORT_GRAPH_OVERVIEW_RELATION_LIMIT", "5000"))),
@@ -736,6 +745,70 @@ def compare_extraction_runs(
 DEFAULT_GRAPH_ID = "default"
 
 
+def _graph_collection_snapshot(collection: ReportGraphCollection) -> dict[str, Any]:
+    return {
+        "id": collection.id,
+        "space_id": collection.space_id,
+        "name": collection.name,
+        "description": collection.description or "",
+        "status": collection.status or "active",
+        "lifecycle_status": collection.lifecycle_status or "active",
+        "current_version_number": int(collection.current_version_number or 1),
+        "is_default": bool(collection.is_default),
+        "created_by": collection.created_by or "",
+        "deleted_at": _dt(collection.deleted_at),
+        "deleted_by": collection.deleted_by or "",
+        "delete_reason": collection.delete_reason or "",
+    }
+
+
+def _record_graph_collection_version(
+    db: Session,
+    *,
+    collection: ReportGraphCollection,
+    operation_type: str,
+    reason: str,
+    actor: str,
+    details: dict[str, Any] | None = None,
+) -> ReportGraphCollectionVersion:
+    snapshot = _graph_collection_snapshot(collection)
+    if details:
+        snapshot["change"] = details
+    version = ReportGraphCollectionVersion(
+        space_id=collection.space_id,
+        graph_id=collection.id,
+        version_number=int(collection.current_version_number or 1),
+        operation_type=operation_type,
+        lifecycle_status=collection.lifecycle_status or "active",
+        reason=reason.strip(),
+        actor=actor.strip(),
+        snapshot_json=snapshot,
+    )
+    db.add(version)
+    return version
+
+
+def _bump_graph_collection_version(
+    db: Session,
+    *,
+    collection: ReportGraphCollection,
+    operation_type: str,
+    reason: str,
+    actor: str,
+    details: dict[str, Any] | None = None,
+) -> int:
+    collection.current_version_number = int(collection.current_version_number or 1) + 1
+    _record_graph_collection_version(
+        db,
+        collection=collection,
+        operation_type=operation_type,
+        reason=reason,
+        actor=actor,
+        details=details,
+    )
+    return collection.current_version_number
+
+
 def ensure_default_graph_collection(
     db: Session,
     *,
@@ -757,6 +830,8 @@ def ensure_default_graph_collection(
         name="默认图谱",
         description="系统默认图谱库",
         status="active",
+        lifecycle_status="active",
+        current_version_number=1,
         is_default=not bool(
             db.scalar(
                 select(func.count(ReportGraphCollection.id)).where(
@@ -769,6 +844,14 @@ def ensure_default_graph_collection(
         created_by="system",
     )
     db.add(collection)
+    db.flush()
+    _record_graph_collection_version(
+        db,
+        collection=collection,
+        operation_type="create_collection",
+        reason="系统初始化默认图谱库",
+        actor="system",
+    )
     db.commit()
     db.refresh(collection)
     return collection
@@ -779,12 +862,19 @@ def list_graph_collections(
     *,
     space_id: str,
     viewer: Viewer | None = None,
+    include_deleted: bool = False,
 ) -> list[dict[str, Any]]:
     ensure_default_graph_collection(db, space_id=space_id)
+    statement = select(ReportGraphCollection).where(
+        ReportGraphCollection.space_id == space_id
+    )
+    if not include_deleted:
+        statement = statement.where(
+            ReportGraphCollection.lifecycle_status != "deleted"
+        )
     collections = list(
         db.scalars(
-            select(ReportGraphCollection)
-            .where(ReportGraphCollection.space_id == space_id)
+            statement
             .order_by(
                 ReportGraphCollection.is_default.desc(),
                 ReportGraphCollection.created_at.asc(),
@@ -796,6 +886,7 @@ def list_graph_collections(
         .where(
             Report.space_id == space_id,
             Report.deleted_at.is_(None),
+            Report.report_type != MANUAL_EDIT_REPORT_TYPE,
         )
         .group_by(Report.graph_id)
     )
@@ -811,9 +902,14 @@ def list_graph_collections(
             "name": collection.name,
             "description": collection.description,
             "status": collection.status,
+            "lifecycle_status": collection.lifecycle_status or "active",
+            "current_version_number": int(collection.current_version_number or 1),
             "is_default": collection.is_default,
             "report_count": int(counts.get(collection.id, 0)),
             "created_by": collection.created_by,
+            "deleted_at": _dt(collection.deleted_at),
+            "deleted_by": collection.deleted_by or "",
+            "delete_reason": collection.delete_reason or "",
             "created_at": _dt(collection.created_at),
             "updated_at": _dt(collection.updated_at),
         }
@@ -847,11 +943,20 @@ def create_graph_collection(
         name=normalized,
         description=description.strip(),
         status="active",
+        lifecycle_status="active",
+        current_version_number=1,
         is_default=False,
         created_by=viewer.subject,
     )
     db.add(collection)
     db.flush()
+    _record_graph_collection_version(
+        db,
+        collection=collection,
+        operation_type="create_collection",
+        reason=description.strip(),
+        actor=viewer.subject,
+    )
     audit(
         db,
         space_id=space_id,
@@ -869,11 +974,336 @@ def create_graph_collection(
         "name": collection.name,
         "description": collection.description,
         "status": collection.status,
+        "lifecycle_status": collection.lifecycle_status or "active",
+        "current_version_number": int(collection.current_version_number or 1),
         "is_default": collection.is_default,
         "report_count": 0,
         "created_by": collection.created_by,
         "created_at": _dt(collection.created_at),
         "updated_at": _dt(collection.updated_at),
+    }
+
+
+def _get_graph_collection(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+) -> ReportGraphCollection:
+    if graph_id == DEFAULT_GRAPH_ID:
+        ensure_default_graph_collection(db, space_id=space_id)
+    collection = db.get(ReportGraphCollection, graph_id)
+    if collection is None or collection.space_id != space_id:
+        raise LookupError("图谱库不存在")
+    return collection
+
+
+def _authorize_graph_collection_mutation(
+    collection: ReportGraphCollection,
+    viewer: Viewer,
+) -> None:
+    if not viewer.is_admin and collection.created_by != viewer.subject:
+        raise PermissionError("只能管理自己创建的图谱库")
+
+
+def _active_graph_report_run(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+) -> str | None:
+    return db.scalar(
+        select(ExtractionRun.id)
+        .join(Report, Report.id == ExtractionRun.report_id)
+        .where(
+            ExtractionRun.space_id == space_id,
+            Report.space_id == space_id,
+            Report.graph_id == graph_id,
+            ExtractionRun.status.in_(("queued", "running", "cancelling")),
+        )
+        .limit(1)
+    )
+
+
+def soft_delete_graph_collection(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    viewer: Viewer,
+    reason: str,
+) -> dict[str, Any]:
+    collection = _get_graph_collection(db, space_id=space_id, graph_id=graph_id)
+    if collection.is_default or collection.id == DEFAULT_GRAPH_ID:
+        raise ValueError("默认图谱库不能删除")
+    _authorize_graph_collection_mutation(collection, viewer)
+    if collection.lifecycle_status == "deleted":
+        raise ValueError("图谱库已在已删除列表")
+    normalized_reason = reason.strip()
+    if not normalized_reason:
+        raise ValueError("删除图谱库需要填写原因")
+    if _active_graph_report_run(db, space_id=space_id, graph_id=graph_id):
+        raise ValueError("图谱库内仍有运行中的报文抽取任务")
+
+    now = utc_now()
+    collection.status = "deleted"
+    collection.lifecycle_status = "deleted"
+    collection.deleted_at = now
+    collection.deleted_by = viewer.subject
+    collection.delete_reason = normalized_reason
+    collection.current_version_number = int(collection.current_version_number or 1) + 1
+    _record_graph_collection_version(
+        db,
+        collection=collection,
+        operation_type="delete_collection",
+        reason=normalized_reason,
+        actor=viewer.subject,
+    )
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.graph_collection.delete",
+        target_type="graph_collection",
+        target_id=graph_id,
+        detail={
+            "name": collection.name,
+            "mode": "soft",
+            "reason": normalized_reason,
+            "version": collection.current_version_number,
+        },
+    )
+    db.commit()
+    db.refresh(collection)
+    return {
+        "deleted_graph_id": graph_id,
+        "name": collection.name,
+        "mode": "soft",
+        "lifecycle_status": "deleted",
+        "current_version_number": int(collection.current_version_number or 1),
+        "deleted_at": _dt(collection.deleted_at),
+    }
+
+
+def restore_graph_collection(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    viewer: Viewer,
+    reason: str = "",
+) -> dict[str, Any]:
+    collection = _get_graph_collection(db, space_id=space_id, graph_id=graph_id)
+    if collection.is_default or collection.id == DEFAULT_GRAPH_ID:
+        raise ValueError("默认图谱库无需恢复")
+    _authorize_graph_collection_mutation(collection, viewer)
+    if collection.lifecycle_status != "deleted" or collection.deleted_at is None:
+        raise ValueError("图谱库未删除，无需恢复")
+
+    normalized_reason = reason.strip() or "恢复已删除图谱库"
+    collection.status = "active"
+    collection.lifecycle_status = "active"
+    collection.deleted_at = None
+    collection.deleted_by = ""
+    collection.delete_reason = ""
+    collection.current_version_number = int(collection.current_version_number or 1) + 1
+    _record_graph_collection_version(
+        db,
+        collection=collection,
+        operation_type="restore_collection",
+        reason=normalized_reason,
+        actor=viewer.subject,
+    )
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.graph_collection.restore",
+        target_type="graph_collection",
+        target_id=graph_id,
+        detail={
+            "name": collection.name,
+            "reason": normalized_reason,
+            "version": collection.current_version_number,
+        },
+    )
+    db.commit()
+    db.refresh(collection)
+    return {
+        "restored_graph_id": graph_id,
+        "name": collection.name,
+        "lifecycle_status": "active",
+        "current_version_number": int(collection.current_version_number or 1),
+    }
+
+
+def list_graph_collection_versions(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    viewer: Viewer,
+) -> list[dict[str, Any]]:
+    _get_graph_collection(db, space_id=space_id, graph_id=graph_id)
+    versions = list(
+        db.scalars(
+            select(ReportGraphCollectionVersion)
+            .where(
+                ReportGraphCollectionVersion.space_id == space_id,
+                ReportGraphCollectionVersion.graph_id == graph_id,
+            )
+            .order_by(
+                ReportGraphCollectionVersion.version_number.desc(),
+                ReportGraphCollectionVersion.created_at.desc(),
+            )
+        ).all()
+    )
+    return [
+        {
+            "id": item.id,
+            "space_id": item.space_id,
+            "graph_id": item.graph_id,
+            "version_number": int(item.version_number or 0),
+            "operation_type": item.operation_type,
+            "lifecycle_status": item.lifecycle_status,
+            "reason": item.reason or "",
+            "actor": item.actor or "",
+            "snapshot": item.snapshot_json or {},
+            "created_at": _dt(item.created_at),
+        }
+        for item in versions
+    ]
+
+
+def delete_graph_collection(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    viewer: Viewer,
+    reason: str,
+) -> dict[str, Any]:
+    collection = _get_graph_collection(db, space_id=space_id, graph_id=graph_id)
+    if collection.is_default or collection.id == DEFAULT_GRAPH_ID:
+        raise ValueError("默认图谱库不能删除")
+    _authorize_graph_collection_mutation(collection, viewer)
+    normalized_reason = reason.strip()
+    if not normalized_reason:
+        raise ValueError("彻底删除图谱库需要填写原因")
+    if _active_graph_report_run(db, space_id=space_id, graph_id=graph_id):
+        raise ValueError("图谱库内仍有运行中的报文抽取任务")
+
+    reports = list(
+        db.scalars(
+            select(Report)
+            .where(
+                Report.space_id == space_id,
+                Report.graph_id == graph_id,
+            )
+            .order_by(Report.created_at, Report.id)
+        ).all()
+    )
+    source_uris: set[str] = set()
+    deleted_report_ids: list[str] = []
+    deleted_entity_ids: set[str] = set()
+    deleted_assertion_ids: set[str] = set()
+    deleted_event_ids: set[str] = set()
+    # The collection-level ownership check above is the authorization boundary.
+    # Individual reports in the collection may belong to other editors, and the
+    # internal manual-edit anchor may have been created before its owner was
+    # recorded. Delete those children under the already-authorized actor.
+    collection_delete_viewer = Viewer(
+        subject=viewer.subject,
+        is_admin=True,
+        trace_id=viewer.trace_id,
+        roles=viewer.roles,
+        permissions=viewer.permissions,
+    )
+    for report in reports:
+        # Soft-deleted reports cannot be passed to delete_report(); restore the
+        # internal marker only long enough to run the normal hard-delete path.
+        if report.deleted_at is not None:
+            report.deleted_at = None
+            db.flush()
+        result = delete_report(
+            db,
+            space_id=space_id,
+            report_id=report.id,
+            viewer=collection_delete_viewer,
+        )
+        if report.report_type != MANUAL_EDIT_REPORT_TYPE:
+            deleted_report_ids.append(report.id)
+        source_uris.update(str(uri) for uri in result.get("source_uris", []) if uri)
+        deleted_entity_ids.update(str(item) for item in result.get("deleted_entity_ids", []))
+        deleted_assertion_ids.update(
+            str(item) for item in result.get("deleted_assertion_ids", [])
+        )
+        deleted_event_ids.update(str(item) for item in result.get("deleted_event_ids", []))
+
+    purge_result = purge_orphan_graph_records(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+    )
+    remaining_reports = int(
+        db.scalar(
+            select(func.count(Report.id)).where(
+                Report.space_id == space_id,
+                Report.graph_id == graph_id,
+            )
+        )
+        or 0
+    )
+    if remaining_reports:
+        raise ValueError(f"图谱库仍有 {remaining_reports} 份报文，未删除图谱库")
+
+    collection_name = collection.name
+    version_count = int(
+        db.scalar(
+            select(func.count(ReportGraphCollectionVersion.id)).where(
+                ReportGraphCollectionVersion.space_id == space_id,
+                ReportGraphCollectionVersion.graph_id == graph_id,
+            )
+        )
+        or 0
+    )
+    db.execute(
+        delete(ReportGraphCollectionVersion).where(
+            ReportGraphCollectionVersion.space_id == space_id,
+            ReportGraphCollectionVersion.graph_id == graph_id,
+        )
+    )
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.graph_collection.hard_delete",
+        target_type="graph_collection",
+        target_id=graph_id,
+        detail={
+            "name": collection_name,
+            "reason": normalized_reason,
+            "versions": version_count,
+            "reports": len(deleted_report_ids),
+            "entities": len(deleted_entity_ids),
+            "assertions": len(deleted_assertion_ids),
+            "events": len(deleted_event_ids),
+        },
+    )
+    db.delete(collection)
+    db.commit()
+    return {
+        "deleted_graph_id": graph_id,
+        "name": collection_name,
+        "mode": "hard",
+        "deleted_reports": len(deleted_report_ids),
+        "deleted_report_ids": deleted_report_ids,
+        "deleted_entities": len(deleted_entity_ids),
+        "deleted_assertions": len(deleted_assertion_ids),
+        "deleted_events": len(deleted_event_ids),
+        "deleted_versions": version_count,
+        "orphan_cleanup": purge_result,
+        "source_uris": sorted(source_uris),
     }
 
 
@@ -909,6 +1339,7 @@ def list_reports(
     filters = [
         Report.space_id == space_id,
         Report.deleted_at.is_(None),
+        Report.report_type != MANUAL_EDIT_REPORT_TYPE,
     ]
     visible_clause = _visible_report_clause(
         db,
@@ -3571,11 +4002,17 @@ def list_entities(
         )
     else:
         if visible is not None:
+            # Report visibility is enforced through mentions for extracted
+            # entities. Manually maintained entities have no mention by
+            # design, so keep them visible in their graph collection.
             statement = statement.where(
-                Entity.id.in_(
-                    select(EntityMention.entity_id).where(
-                        EntityMention.report_id.in_(visible)
-                    )
+                or_(
+                    Entity.id.in_(
+                        select(EntityMention.entity_id).where(
+                            EntityMention.report_id.in_(visible)
+                        )
+                    ),
+                    Entity.attributes_json["_manual"].as_boolean().is_(True),
                 )
             )
     total = count_models(db, statement, model=Entity)
@@ -3720,7 +4157,13 @@ def entity_detail(
         order_by=(EntityMention.created_at.desc(),),
         limit=200,
     )
-    if visible is not None and not mentions and entity.status != "merged":
+    manual_entity = bool((entity.attributes_json or {}).get("_manual"))
+    if (
+        visible is not None
+        and not mentions
+        and entity.status != "merged"
+        and not manual_entity
+    ):
         raise LookupError("实体不存在")
     provenance_filters = [
         EntityMention.space_id == space_id,
@@ -3869,7 +4312,7 @@ def entity_detail(
     public_attributes = {
         key: value
         for key, value in (entity.attributes_json or {}).items()
-        if key != "_attribute_evidence"
+        if not str(key).startswith("_")
     }
     return {
         **next(
@@ -8904,6 +9347,885 @@ def _queue_delete(
                 "deleted": True,
             },
         )
+    )
+
+
+def _manual_graph_anchor(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    viewer: Viewer,
+) -> tuple[Report, ReportVersion, ExtractionRun]:
+    fingerprint = f"manual-edit:{graph_id}"
+    report = db.scalar(
+        select(Report)
+        .where(
+            Report.space_id == space_id,
+            Report.graph_id == graph_id,
+            Report.report_type == MANUAL_EDIT_REPORT_TYPE,
+            Report.file_fingerprint == fingerprint,
+            Report.deleted_at.is_(None),
+        )
+        .limit(1)
+    )
+    now = utc_now()
+    if report is None:
+        report = Report(
+            space_id=space_id,
+            graph_id=graph_id,
+            title="人工修改",
+            report_type=MANUAL_EDIT_REPORT_TYPE,
+            issuer="",
+            receiver="",
+            issued_at=now,
+            received_at=now,
+            source_uri="",
+            file_fingerprint=fingerprint,
+            media_type="application/x-manual-edit",
+            page_count=0,
+            classification="internal",
+            security_scope="default",
+            parse_status="success",
+            parse_error="",
+            extraction_model="manual",
+            extraction_version="manual-v1",
+            prompt_version="",
+            lexicon_version="",
+            ontology_version="",
+            owner_subject=viewer.subject,
+        )
+        db.add(report)
+        db.flush()
+    elif not report.owner_subject:
+        report.owner_subject = viewer.subject
+    version = db.get(ReportVersion, report.current_version_id or "")
+    if version is None:
+        version = db.scalar(
+            select(ReportVersion)
+            .where(ReportVersion.report_id == report.id)
+            .order_by(ReportVersion.version_number.desc())
+            .limit(1)
+        )
+    if version is None:
+        version = ReportVersion(
+            report_id=report.id,
+            version_number=1,
+            original_name="人工修改",
+            source_uri="",
+            file_fingerprint=fingerprint,
+            media_type="application/x-manual-edit",
+            file_size=0,
+            parser_version="manual",
+            pipeline_version="manual-v1",
+            model_version="manual",
+            status="active",
+            activated_at=now,
+            parse_metadata={"manual": True},
+            parse_warnings=[],
+        )
+        db.add(version)
+        db.flush()
+    if report.current_version_id != version.id:
+        report.current_version_id = version.id
+    run = db.scalar(
+        select(ExtractionRun)
+        .where(
+            ExtractionRun.space_id == space_id,
+            ExtractionRun.report_id == report.id,
+            ExtractionRun.report_version_id == version.id,
+        )
+        .order_by(ExtractionRun.created_at.desc())
+        .limit(1)
+    )
+    if run is None:
+        run = ExtractionRun(
+            space_id=space_id,
+            report_id=report.id,
+            report_version_id=version.id,
+            pipeline_code="manual_graph_edit",
+            pipeline_version="manual-v1",
+            parser_version="manual",
+            model_version="manual",
+            timezone="Asia/Shanghai",
+            dedupe_key=fingerprint,
+            status="success",
+            current_stage="done",
+            stage_status={"manual_edit": {"status": "success"}},
+            counts={},
+            warnings=[],
+            started_at=now,
+            finished_at=now,
+        )
+        db.add(run)
+        db.flush()
+    return report, version, run
+
+
+def _manual_graph_collection(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    viewer: Viewer,
+) -> ReportGraphCollection:
+    collection = _get_graph_collection(db, space_id=space_id, graph_id=graph_id)
+    if collection.lifecycle_status == "deleted":
+        raise ValueError("图谱库已删除，请先恢复后再编辑")
+    return collection
+
+
+def _manual_entities(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    entity_ids: Iterable[str | None],
+) -> dict[str, Entity]:
+    normalized = [str(item).strip() for item in entity_ids if str(item or "").strip()]
+    if not normalized:
+        return {}
+    rows = list(
+        db.scalars(
+            select(Entity).where(
+                Entity.space_id == space_id,
+                Entity.graph_id == graph_id,
+                Entity.id.in_(normalized),
+                Entity.deleted_at.is_(None),
+            )
+        ).all()
+    )
+    by_id = {item.id: item for item in rows}
+    missing = [item for item in normalized if item not in by_id]
+    if missing:
+        raise LookupError(f"实体不存在：{missing[0]}")
+    return by_id
+
+
+def _manual_predicate(
+    db: Session,
+    *,
+    space_id: str,
+    name: str,
+    subject: Entity,
+    obj: Entity | None,
+) -> Predicate:
+    normalized = name.strip()
+    if not normalized:
+        raise ValueError("关系类型不能为空")
+    predicate = db.scalar(
+        select(Predicate)
+        .where(
+            Predicate.space_id == space_id,
+            Predicate.canonical_name == normalized,
+        )
+        .limit(1)
+    )
+    if predicate is not None:
+        return predicate
+    predicate = Predicate(
+        space_id=space_id,
+        canonical_name=normalized,
+        source_type_constraint=[subject.entity_type],
+        target_type_constraint=[obj.entity_type] if obj is not None else [],
+        review_status="approved",
+        version=1,
+    )
+    db.add(predicate)
+    db.flush()
+    return predicate
+
+
+def _manual_assertion_keys(assertion: Assertion) -> tuple[str, str, str]:
+    role_digest = hashlib.sha256(b"[]").hexdigest()
+    fact_key = hashlib.sha256(
+        "\0".join(
+            (
+                assertion.subject_entity_id,
+                assertion.predicate_id,
+                assertion.object_entity_id or "",
+                assertion.event_id or "",
+                assertion.valid_from.isoformat() if assertion.valid_from else "",
+                assertion.valid_to.isoformat() if assertion.valid_to else "",
+                role_digest,
+            )
+        ).encode("utf-8")
+    ).hexdigest()
+    assertion_key = hashlib.sha256(
+        "\0".join(
+            (
+                fact_key,
+                assertion.modality,
+                assertion.source_stance,
+                "",
+            )
+        ).encode("utf-8")
+    ).hexdigest()
+    return role_digest, fact_key, assertion_key
+
+
+def create_manual_entity(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    viewer: Viewer,
+    payload: ManualEntityCreateRequest,
+) -> dict[str, Any]:
+    collection = _manual_graph_collection(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        viewer=viewer,
+    )
+    entity_type = payload.entity_type.strip()
+    canonical_name = payload.canonical_name.strip()
+    if entity_type not in ENTITY_TYPES:
+        raise ValueError(f"不支持的实体类型：{entity_type}")
+    if not canonical_name:
+        raise ValueError("实体名称不能为空")
+    canonical_key = canonical_entity_key(entity_type, canonical_name)
+    duplicate = db.scalar(
+        select(Entity.id)
+        .where(
+            Entity.space_id == space_id,
+            Entity.graph_id == graph_id,
+            Entity.entity_type == entity_type,
+            Entity.canonical_key == canonical_key,
+            Entity.deleted_at.is_(None),
+        )
+        .limit(1)
+    )
+    if duplicate:
+        raise ValueError("图谱库中已存在同名同类型实体")
+    entity = Entity(
+        space_id=space_id,
+        graph_id=graph_id,
+        entity_type=entity_type,
+        canonical_name=canonical_name,
+        canonical_key=canonical_key,
+        attributes_json={**(payload.attributes or {}), "_manual": True},
+        status="active",
+        confidence=1.0,
+        version=1,
+        review_status="approved",
+        graph_sync_status="pending",
+    )
+    db.add(entity)
+    db.flush()
+    _queue_entity(db, entity, space_id=space_id)
+    reason = payload.reason.strip() or "人工新增节点"
+    version = _bump_graph_collection_version(
+        db,
+        collection=collection,
+        operation_type="manual_entity_create",
+        reason=reason,
+        actor=viewer.subject,
+        details={"entity_id": entity.id, "name": entity.canonical_name},
+    )
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.entity.manual_create",
+        target_type="entity",
+        target_id=entity.id,
+        detail={"graph_id": graph_id, "version": version, "reason": reason},
+    )
+    db.commit()
+    return entity_detail(
+        db,
+        space_id=space_id,
+        entity_id=entity.id,
+        viewer=viewer,
+        graph_id=graph_id,
+    )
+
+
+def update_manual_entity(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    entity_id: str,
+    viewer: Viewer,
+    payload: ManualEntityUpdateRequest,
+) -> dict[str, Any]:
+    collection = _manual_graph_collection(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        viewer=viewer,
+    )
+    entity = _manual_entities(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        entity_ids=[entity_id],
+    ).get(entity_id)
+    if entity is None:
+        raise LookupError("实体不存在")
+    before = {
+        "entity_type": entity.entity_type,
+        "canonical_name": entity.canonical_name,
+        "attributes": dict(entity.attributes_json or {}),
+    }
+    correction: dict[str, Any] = {}
+    if payload.entity_type is not None:
+        correction["entity_type"] = payload.entity_type.strip()
+    if payload.canonical_name is not None:
+        correction["canonical_name"] = payload.canonical_name.strip()
+    if correction:
+        correction_payload = ReviewRequest(
+            target_type="entity",
+            target_id=entity.id,
+            decision="correct_type",
+            correction=correction,
+            reason=payload.reason.strip() or "人工编辑节点",
+        )
+        _apply_entity_correction(db, entity, correction_payload)
+    if payload.attributes is not None:
+        entity.attributes_json = {**payload.attributes, "_manual": True}
+    else:
+        entity.attributes_json = {
+            **(entity.attributes_json or {}),
+            "_manual": True,
+        }
+    entity.status = "active"
+    entity.review_status = "approved"
+    entity.version += 1
+    entity.graph_sync_status = "pending"
+    _queue_entity(db, entity, space_id=space_id)
+    reason = payload.reason.strip() or "人工编辑节点"
+    after = {
+        "entity_type": entity.entity_type,
+        "canonical_name": entity.canonical_name,
+        "attributes": dict(entity.attributes_json or {}),
+    }
+    version = _bump_graph_collection_version(
+        db,
+        collection=collection,
+        operation_type="manual_entity_update",
+        reason=reason,
+        actor=viewer.subject,
+        details={
+            "entity_id": entity.id,
+            "before": before,
+            "after": after,
+        },
+    )
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.entity.manual_update",
+        target_type="entity",
+        target_id=entity.id,
+        detail={"graph_id": graph_id, "version": version, "reason": reason},
+    )
+    db.commit()
+    return entity_detail(
+        db,
+        space_id=space_id,
+        entity_id=entity.id,
+        viewer=viewer,
+        graph_id=graph_id,
+    )
+
+
+def delete_manual_entity(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    entity_id: str,
+    viewer: Viewer,
+    reason: str,
+) -> dict[str, Any]:
+    collection = _manual_graph_collection(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        viewer=viewer,
+    )
+    entity = _manual_entities(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        entity_ids=[entity_id],
+    ).get(entity_id)
+    if entity is None:
+        raise LookupError("实体不存在")
+    normalized_reason = reason.strip() or "人工删除节点"
+    now = utc_now()
+    related_assertions = list(
+        db.scalars(
+            select(Assertion).where(
+                Assertion.space_id == space_id,
+                Assertion.graph_id == graph_id,
+                Assertion.deleted_at.is_(None),
+                or_(
+                    Assertion.subject_entity_id == entity.id,
+                    Assertion.object_entity_id == entity.id,
+                    Assertion.speaker_entity_id == entity.id,
+                ),
+            )
+        ).all()
+    )
+    for assertion in related_assertions:
+        before = assertion_snapshot(db, assertion)
+        assertion.status = "withdrawn"
+        assertion.version += 1
+        assertion.graph_sync_status = "pending"
+        assertion.deleted_at = now
+        after = assertion_snapshot(db, assertion)
+        record_fact_revision(
+            db,
+            target=assertion,
+            change_type="manual_delete",
+            changed_fields=_snapshot_changed_fields(before, after),
+            before_snapshot=before,
+            after_snapshot=after,
+            changed_by=viewer.subject,
+            change_reason=normalized_reason,
+            report_version_id=assertion.report_version_id,
+        )
+        _queue_delete(
+            db,
+            space_id=space_id,
+            graph_id=graph_id,
+            aggregate_type="assertion",
+            aggregate_id=assertion.id,
+            version=assertion.version,
+        )
+    updated_events = 0
+    related_events = list(
+        db.scalars(
+            select(ReportEvent).where(
+                ReportEvent.space_id == space_id,
+                ReportEvent.graph_id == graph_id,
+                ReportEvent.deleted_at.is_(None),
+            )
+        ).all()
+    )
+    for event in related_events:
+        participants = list(event.participant_entity_ids or [])
+        changed = event.location_entity_id == entity.id or entity.id in participants
+        if not changed:
+            continue
+        if event.location_entity_id == entity.id:
+            event.location_entity_id = None
+        event.participant_entity_ids = [item for item in participants if item != entity.id]
+        event.version += 1
+        event.graph_sync_status = "pending"
+        _queue_event(db, event, space_id=space_id)
+        updated_events += 1
+    entity.status = "withdrawn"
+    entity.review_status = "withdrawn"
+    entity.version += 1
+    entity.graph_sync_status = "pending"
+    entity.deleted_at = now
+    _queue_delete(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        aggregate_type="entity",
+        aggregate_id=entity.id,
+        version=entity.version,
+    )
+    version = _bump_graph_collection_version(
+        db,
+        collection=collection,
+        operation_type="manual_entity_delete",
+        reason=normalized_reason,
+        actor=viewer.subject,
+        details={
+            "entity_id": entity.id,
+            "name": entity.canonical_name,
+            "removed_relations": len(related_assertions),
+            "updated_events": updated_events,
+        },
+    )
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.entity.manual_delete",
+        target_type="entity",
+        target_id=entity.id,
+        detail={
+            "graph_id": graph_id,
+            "version": version,
+            "reason": normalized_reason,
+            "removed_relations": len(related_assertions),
+            "updated_events": updated_events,
+        },
+    )
+    db.commit()
+    return {
+        "deleted_entity_id": entity.id,
+        "graph_id": graph_id,
+        "removed_relations": len(related_assertions),
+        "updated_events": updated_events,
+        "current_version_number": version,
+    }
+
+
+def create_manual_assertion(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    viewer: Viewer,
+    payload: ManualAssertionCreateRequest,
+) -> dict[str, Any]:
+    collection = _manual_graph_collection(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        viewer=viewer,
+    )
+    entity_ids = [payload.subject_entity_id, payload.object_entity_id]
+    entities = _manual_entities(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        entity_ids=entity_ids,
+    )
+    subject = entities[payload.subject_entity_id]
+    obj = entities.get(payload.object_entity_id or "")
+    if payload.object_entity_id and obj is None:
+        raise LookupError("关系终点实体不存在")
+    modality = payload.modality.strip() or "actual"
+    source_stance = payload.source_stance.strip() or "unconfirmed"
+    if modality not in MODALITIES:
+        raise ValueError(f"不支持的情态：{modality}")
+    if source_stance not in SOURCE_STANCES:
+        raise ValueError(f"不支持的信息来源立场：{source_stance}")
+    predicate = _manual_predicate(
+        db,
+        space_id=space_id,
+        name=payload.predicate,
+        subject=subject,
+        obj=obj,
+    )
+    report, report_version, run = _manual_graph_anchor(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        viewer=viewer,
+    )
+    assertion = Assertion(
+        space_id=space_id,
+        graph_id=graph_id,
+        subject_entity_id=subject.id,
+        predicate_id=predicate.id,
+        object_entity_id=obj.id if obj is not None else None,
+        extraction_run_id=run.id,
+        report_version_id=report_version.id,
+        valid_from=payload.valid_from,
+        valid_to=payload.valid_to,
+        occurred_at=payload.occurred_at,
+        validity_state="closed" if payload.valid_to is not None else "unknown",
+        modality=modality,
+        source_stance=source_stance,
+        certainty=payload.confidence,
+        confidence=payload.confidence,
+        credibility=payload.confidence,
+        status="published",
+        evidence_count=0,
+        assertion_key="",
+        version=1,
+        revision_no=1,
+        time_granularity="unknown",
+        time_precision="unknown",
+        asserted_at=utc_now(),
+        graph_sync_status="pending",
+    )
+    role_digest, fact_key, assertion_key = _manual_assertion_keys(assertion)
+    assertion.relation_role_digest = role_digest
+    assertion.fact_key = fact_key
+    assertion.assertion_key = assertion_key
+    duplicate = db.scalar(
+        select(Assertion.id)
+        .where(
+            Assertion.space_id == space_id,
+            Assertion.graph_id == graph_id,
+            Assertion.assertion_key == assertion_key,
+            Assertion.deleted_at.is_(None),
+        )
+        .limit(1)
+    )
+    if duplicate:
+        raise ValueError("图谱库中已存在相同关系事实")
+    db.add(assertion)
+    db.flush()
+    _queue_assertion(db, assertion, space_id=space_id)
+    reason = payload.reason.strip() or "人工新增关系"
+    version = _bump_graph_collection_version(
+        db,
+        collection=collection,
+        operation_type="manual_assertion_create",
+        reason=reason,
+        actor=viewer.subject,
+        details={"assertion_id": assertion.id},
+    )
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.assertion.manual_create",
+        target_type="assertion",
+        target_id=assertion.id,
+        detail={"graph_id": graph_id, "version": version, "reason": reason},
+    )
+    db.commit()
+    return assertion_detail(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        assertion_id=assertion.id,
+        graph_id=graph_id,
+    )
+
+
+def update_manual_assertion(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    assertion_id: str,
+    viewer: Viewer,
+    payload: ManualAssertionUpdateRequest,
+) -> dict[str, Any]:
+    collection = _manual_graph_collection(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        viewer=viewer,
+    )
+    assertion = db.get(Assertion, assertion_id)
+    if (
+        assertion is None
+        or assertion.space_id != space_id
+        or assertion.graph_id != graph_id
+        or assertion.deleted_at is not None
+    ):
+        raise LookupError("关系事实不存在")
+    subject_id = payload.subject_entity_id or assertion.subject_entity_id
+    object_id = (
+        payload.object_entity_id
+        if payload.object_entity_id is not None
+        else assertion.object_entity_id
+    )
+    entities = _manual_entities(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        entity_ids=[subject_id, object_id],
+    )
+    subject = entities[subject_id]
+    obj = entities.get(object_id or "")
+    if object_id and obj is None:
+        raise LookupError("关系终点实体不存在")
+    current_predicate = db.get(Predicate, assertion.predicate_id)
+    predicate_name = (
+        payload.predicate.strip()
+        if payload.predicate is not None
+        else (current_predicate.canonical_name if current_predicate else "")
+    )
+    predicate = _manual_predicate(
+        db,
+        space_id=space_id,
+        name=predicate_name,
+        subject=subject,
+        obj=obj,
+    )
+    modality = payload.modality.strip() if payload.modality is not None else assertion.modality
+    source_stance = (
+        payload.source_stance.strip()
+        if payload.source_stance is not None
+        else assertion.source_stance
+    )
+    if modality not in MODALITIES:
+        raise ValueError(f"不支持的情态：{modality}")
+    if source_stance not in SOURCE_STANCES:
+        raise ValueError(f"不支持的信息来源立场：{source_stance}")
+    before = assertion_snapshot(db, assertion)
+    assertion.subject_entity_id = subject.id
+    assertion.predicate_id = predicate.id
+    assertion.object_entity_id = obj.id if obj is not None else None
+    if "occurred_at" in payload.model_fields_set:
+        assertion.occurred_at = payload.occurred_at
+    if "valid_from" in payload.model_fields_set:
+        assertion.valid_from = payload.valid_from
+    if "valid_to" in payload.model_fields_set:
+        assertion.valid_to = payload.valid_to
+        assertion.validity_state = "closed" if payload.valid_to is not None else "unknown"
+    assertion.modality = modality
+    assertion.source_stance = source_stance
+    if payload.confidence is not None:
+        assertion.confidence = payload.confidence
+        assertion.certainty = payload.confidence
+        assertion.credibility = payload.confidence
+    assertion.status = "published"
+    assertion.deleted_at = None
+    assertion.version += 1
+    assertion.revision_no = int(assertion.revision_no or 1) + 1
+    assertion.graph_sync_status = "pending"
+    _rebuild_assertion_identity(db, assertion)
+    after = assertion_snapshot(db, assertion)
+    record_fact_revision(
+        db,
+        target=assertion,
+        change_type="manual_edit",
+        changed_fields=_snapshot_changed_fields(before, after),
+        before_snapshot=before,
+        after_snapshot=after,
+        changed_by=viewer.subject,
+        change_reason=payload.reason.strip() or "人工编辑关系",
+        report_version_id=assertion.report_version_id,
+    )
+    _queue_assertion(db, assertion, space_id=space_id)
+    reason = payload.reason.strip() or "人工编辑关系"
+    version = _bump_graph_collection_version(
+        db,
+        collection=collection,
+        operation_type="manual_assertion_update",
+        reason=reason,
+        actor=viewer.subject,
+        details={
+            "assertion_id": assertion.id,
+            "before": before,
+            "after": after,
+        },
+    )
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.assertion.manual_update",
+        target_type="assertion",
+        target_id=assertion.id,
+        detail={"graph_id": graph_id, "version": version, "reason": reason},
+    )
+    db.commit()
+    return assertion_detail(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        assertion_id=assertion.id,
+        graph_id=graph_id,
+    )
+
+
+def delete_manual_assertion(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    assertion_id: str,
+    viewer: Viewer,
+    reason: str,
+) -> dict[str, Any]:
+    collection = _manual_graph_collection(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        viewer=viewer,
+    )
+    assertion = db.get(Assertion, assertion_id)
+    if (
+        assertion is None
+        or assertion.space_id != space_id
+        or assertion.graph_id != graph_id
+        or assertion.deleted_at is not None
+    ):
+        raise LookupError("关系事实不存在")
+    normalized_reason = reason.strip() or "人工删除关系"
+    before = assertion_snapshot(db, assertion)
+    assertion.status = "withdrawn"
+    assertion.deleted_at = utc_now()
+    assertion.version += 1
+    assertion.revision_no = int(assertion.revision_no or 1) + 1
+    assertion.graph_sync_status = "pending"
+    after = assertion_snapshot(db, assertion)
+    record_fact_revision(
+        db,
+        target=assertion,
+        change_type="manual_delete",
+        changed_fields=_snapshot_changed_fields(before, after),
+        before_snapshot=before,
+        after_snapshot=after,
+        changed_by=viewer.subject,
+        change_reason=normalized_reason,
+        report_version_id=assertion.report_version_id,
+    )
+    _queue_delete(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        aggregate_type="assertion",
+        aggregate_id=assertion.id,
+        version=assertion.version,
+    )
+    version = _bump_graph_collection_version(
+        db,
+        collection=collection,
+        operation_type="manual_assertion_delete",
+        reason=normalized_reason,
+        actor=viewer.subject,
+        details={"assertion_id": assertion.id},
+    )
+    audit(
+        db,
+        space_id=space_id,
+        viewer=viewer,
+        action="report.assertion.manual_delete",
+        target_type="assertion",
+        target_id=assertion.id,
+        detail={"graph_id": graph_id, "version": version, "reason": normalized_reason},
+    )
+    db.commit()
+    return {
+        "deleted_assertion_id": assertion.id,
+        "graph_id": graph_id,
+        "current_version_number": version,
+    }
+
+
+def record_graph_ingest_version(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    viewer: Viewer,
+    filename: str,
+    report_id: str,
+    report_version_id: str,
+    run_id: str,
+    operation_type: str,
+) -> int | None:
+    if graph_id == DEFAULT_GRAPH_ID:
+        ensure_default_graph_collection(db, space_id=space_id)
+    collection = db.get(ReportGraphCollection, graph_id)
+    if collection is None or collection.space_id != space_id:
+        return None
+    if collection.lifecycle_status == "deleted":
+        raise ValueError("图谱库已删除，不能继续入库")
+    reason = f"入库报文：{Path(filename).name}" if filename else "报文入库"
+    return _bump_graph_collection_version(
+        db,
+        collection=collection,
+        operation_type=operation_type,
+        reason=reason,
+        actor=viewer.subject,
+        details={
+            "report_id": report_id,
+            "report_version_id": report_version_id,
+            "extraction_run_id": run_id,
+            "filename": filename,
+        },
     )
 
 

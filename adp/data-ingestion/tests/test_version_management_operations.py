@@ -49,6 +49,10 @@ from app.models import (
     utc_now,
 )
 from app.pipeline import run_pipeline
+from app.report_graph.models import (
+    ReportGraphCollection,
+    ReportGraphCollectionVersion,
+)
 from app.record_contract import RecordValidationError
 from app.seed import seed_database
 from app.table_record_service import (
@@ -2967,6 +2971,111 @@ class VersionManagementOperationsTest(unittest.TestCase):
             run.change_reason,
             "人工调整字段契约：字段改名 name→title；同步修改 1 条记录",
         )
+        db.close()
+
+    def test_versions_endpoint_merges_graph_collection_history(self) -> None:
+        db = SessionLocal()
+        graph_id = f"g{uuid4().hex[:8]}"
+        other_space_graph_id = f"g{uuid4().hex[:8]}"
+        collection = ReportGraphCollection(
+            id=graph_id,
+            space_id="default",
+            name=f"图谱版本测试 {graph_id}",
+            description="",
+            status="active",
+            lifecycle_status="active",
+            current_version_number=2,
+            is_default=False,
+            created_by="tester",
+        )
+        other_space_collection = ReportGraphCollection(
+            id=other_space_graph_id,
+            space_id="other-space",
+            name=f"其他空间图谱 {other_space_graph_id}",
+            description="",
+            status="active",
+            lifecycle_status="active",
+            current_version_number=1,
+            is_default=False,
+            created_by="tester",
+        )
+        db.add_all([collection, other_space_collection])
+        db.flush()
+        db.add_all(
+            [
+                ReportGraphCollectionVersion(
+                    space_id="default",
+                    graph_id=graph_id,
+                    version_number=1,
+                    operation_type="create_collection",
+                    lifecycle_status="active",
+                    reason="创建",
+                    actor="tester",
+                    snapshot_json={},
+                ),
+                ReportGraphCollectionVersion(
+                    space_id="default",
+                    graph_id=graph_id,
+                    version_number=2,
+                    operation_type="manual_entity_update",
+                    lifecycle_status="active",
+                    reason="人工修订节点",
+                    actor="tester",
+                    snapshot_json={},
+                ),
+                ReportGraphCollectionVersion(
+                    space_id="other-space",
+                    graph_id=other_space_graph_id,
+                    version_number=1,
+                    operation_type="create_collection",
+                    lifecycle_status="active",
+                    reason="其他空间",
+                    actor="tester",
+                    snapshot_json={},
+                ),
+            ]
+        )
+        db.commit()
+
+        with (
+            patch("app.auth.AUTH_ENABLED", False),
+            TestClient(app) as client,
+        ):
+            response = client.get(
+                "/api/versions",
+                params={"source_type": "report_graph", "page_size": 50},
+                headers={"x-data-ingestion-space": "default"},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        items = [
+            item
+            for item in body["items"]
+            if item.get("graph_id") == graph_id
+        ]
+        self.assertEqual(len(items), 2)
+        self.assertEqual(
+            [item["operation_type"] for item in items],
+            ["manual_entity_update", "create_collection"],
+        )
+        self.assertEqual(items[0]["asset_type"], "report_graph_collection")
+        self.assertTrue(items[0]["is_current"])
+        self.assertEqual(items[0]["dataset_name"], collection.name)
+        self.assertNotIn(
+            other_space_graph_id,
+            {item.get("graph_id") for item in body["items"]},
+        )
+
+        db.query(ReportGraphCollectionVersion).filter(
+            ReportGraphCollectionVersion.graph_id.in_(
+                [graph_id, other_space_graph_id]
+            )
+        ).delete(synchronize_session=False)
+        db.query(ReportGraphCollection).filter(
+            ReportGraphCollection.id.in_([graph_id, other_space_graph_id])
+        ).delete(synchronize_session=False)
+        db.commit()
         db.close()
 
 

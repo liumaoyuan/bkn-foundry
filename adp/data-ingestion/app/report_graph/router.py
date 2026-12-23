@@ -105,6 +105,8 @@ from .models import (
 from .repository import (
     create_term,
     compare_extraction_runs,
+    create_manual_assertion,
+    create_manual_entity,
     current_report_run,
     assertion_detail,
     create_hard_case,
@@ -112,6 +114,9 @@ from .repository import (
     decide_review,
     decide_entity_alignment,
     decide_event_alignment,
+    delete_graph_collection,
+    delete_manual_assertion,
+    delete_manual_entity,
     delete_report,
     entity_detail,
     event_detail,
@@ -127,6 +132,7 @@ from .repository import (
     list_event_alignments,
     list_events,
     list_graph_collections,
+    list_graph_collection_versions,
     list_hard_cases,
     list_reports,
     list_terms,
@@ -141,12 +147,16 @@ from .repository import (
     report_mentions_page,
     replace_event_identity,
     resolve_hard_case,
+    restore_graph_collection,
     set_report_acl,
     split_entity,
+    soft_delete_graph_collection,
     subgraph,
     sync_overview,
     timeline,
     update_term,
+    update_manual_assertion,
+    update_manual_entity,
 )
 from .schemas import (
     ENTITY_TYPES,
@@ -158,6 +168,10 @@ from .schemas import (
     EventReplacementRequest,
     EventAlignmentDecisionRequest,
     LexiconEntryInput,
+    ManualAssertionCreateRequest,
+    ManualAssertionUpdateRequest,
+    ManualEntityCreateRequest,
+    ManualEntityUpdateRequest,
     OutboxProcessRequest as OutboxRequest,
     RebuildRequest,
     ReportAclRequest,
@@ -2339,12 +2353,14 @@ async def ingest_report(
 @router.get("/graph-collections")
 def graph_collections(
     request: Request,
+    include_deleted: Annotated[bool, Query()] = False,
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
     return list_graph_collections(
         db,
         space_id=current_space_id(request),
         viewer=viewer_from_request(request),
+        include_deleted=include_deleted,
     )
 
 
@@ -2364,6 +2380,149 @@ def create_graph_collection_route(
         )
     except Exception as error:
         raise _lookup_error(error) from error
+
+
+@router.get("/graph-collections/{graph_id}/versions")
+def graph_collection_versions(
+    graph_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    try:
+        return list_graph_collection_versions(
+            db,
+            space_id=current_space_id(request),
+            graph_id=graph_id.strip(),
+            viewer=viewer_from_request(request),
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.post("/graph-collections/{graph_id}/restore")
+def restore_graph_collection_route(
+    graph_id: str,
+    request: Request,
+    confirm: Annotated[bool, Query()] = False,
+    reason: Annotated[str, Query(max_length=1000)] = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    if not confirm:
+        raise HTTPException(status_code=400, detail="恢复图谱库需要明确确认")
+    space_id = current_space_id(request)
+    normalized_graph_id = graph_id.strip()
+    if not normalized_graph_id:
+        raise HTTPException(status_code=400, detail="图谱库 ID 不能为空")
+    with graph_write_guard(
+        db,
+        space_id=space_id,
+        graph_id=normalized_graph_id,
+        owner_key=f"graph-restore:{space_id}:{normalized_graph_id}:{time.time_ns()}",
+    ):
+        try:
+            return restore_graph_collection(
+                db,
+                space_id=space_id,
+                graph_id=normalized_graph_id,
+                viewer=viewer_from_request(request),
+                reason=reason,
+            )
+        except (LookupError, PermissionError) as error:
+            raise _lookup_error(error) from error
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except Exception as error:
+            raise _lookup_error(error) from error
+
+
+@router.delete("/graph-collections/{graph_id}")
+def delete_graph_collection_route(
+    graph_id: str,
+    request: Request,
+    confirm: Annotated[bool, Query()] = False,
+    permanent: Annotated[bool, Query()] = False,
+    reason: Annotated[str, Query(max_length=1000)] = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    if not confirm:
+        raise HTTPException(status_code=400, detail="删除图谱库需要明确确认")
+    space_id = current_space_id(request)
+    normalized_graph_id = graph_id.strip()
+    if not normalized_graph_id:
+        raise HTTPException(status_code=400, detail="图谱库 ID 不能为空")
+
+    result: dict[str, Any]
+    with graph_write_guard(
+        db,
+        space_id=space_id,
+        graph_id=normalized_graph_id,
+        owner_key=f"graph-delete:{space_id}:{normalized_graph_id}:{time.time_ns()}",
+    ):
+        try:
+            if permanent:
+                result = delete_graph_collection(
+                    db,
+                    space_id=space_id,
+                    graph_id=normalized_graph_id,
+                    viewer=viewer_from_request(request),
+                    reason=reason,
+                )
+            else:
+                result = soft_delete_graph_collection(
+                    db,
+                    space_id=space_id,
+                    graph_id=normalized_graph_id,
+                    viewer=viewer_from_request(request),
+                    reason=reason,
+                )
+        except LookupError as error:
+            raise _lookup_error(error) from error
+        except PermissionError as error:
+            raise _lookup_error(error) from error
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except Exception as error:
+            raise _lookup_error(error) from error
+
+        if permanent:
+            try:
+                sync_result = _sync_projection_now(
+                    db,
+                    space_id=space_id,
+                    graph_id=normalized_graph_id,
+                    access_token=_request_access_token(request),
+                    trigger="graph_delete",
+                )
+                result["sync"] = sync_result.__dict__
+            except Exception as error:
+                logger.exception(
+                    "Failed to process graph deletion projection: %s",
+                    normalized_graph_id,
+                )
+                result["sync"] = {
+                    "processed": 0,
+                    "succeeded": 0,
+                    "skipped": 0,
+                    "failed": 1,
+                    "dead_lettered": 0,
+                    "error": f"{type(error).__name__}: {error}",
+                }
+
+    storage_errors: list[str] = []
+    if permanent:
+        for uri in result.pop("source_uris", []):
+            try:
+                storage.delete(uri)
+            except Exception as error:
+                storage_errors.append(f"{uri}: {type(error).__name__}: {error}")
+        if storage_errors:
+            logger.warning(
+                "Failed to delete graph source objects for %s: %s",
+                normalized_graph_id,
+                storage_errors,
+            )
+    result["storage_errors"] = storage_errors
+    return result
 
 
 @router.get("/reports")
@@ -3403,6 +3562,64 @@ def graph_overview_route(
         raise _lookup_error(error) from error
 
 
+@router.post("/entities", status_code=201)
+def create_entity_route(
+    payload: ManualEntityCreateRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return create_manual_entity(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            viewer=viewer_from_request(request),
+            payload=payload,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.put("/entities/{entity_id}")
+def update_entity_route(
+    entity_id: str,
+    payload: ManualEntityUpdateRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return update_manual_entity(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            entity_id=entity_id,
+            viewer=viewer_from_request(request),
+            payload=payload,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.delete("/entities/{entity_id}")
+def delete_entity_route(
+    entity_id: str,
+    request: Request,
+    reason: Annotated[str, Query(max_length=1000)] = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return delete_manual_entity(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            entity_id=entity_id,
+            viewer=viewer_from_request(request),
+            reason=reason,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
 @router.post("/entities/merge")
 def merge(
     payload: EntityMergeRequest,
@@ -3434,6 +3651,64 @@ def split(
             graph_id=current_graph_id(request),
             viewer=viewer_from_request(request),
             payload=payload,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.post("/assertions", status_code=201)
+def create_assertion_route(
+    payload: ManualAssertionCreateRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return create_manual_assertion(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            viewer=viewer_from_request(request),
+            payload=payload,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.put("/assertions/{assertion_id}")
+def update_assertion_route(
+    assertion_id: str,
+    payload: ManualAssertionUpdateRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return update_manual_assertion(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            assertion_id=assertion_id,
+            viewer=viewer_from_request(request),
+            payload=payload,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.delete("/assertions/{assertion_id}")
+def delete_assertion_route(
+    assertion_id: str,
+    request: Request,
+    reason: Annotated[str, Query(max_length=1000)] = "",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return delete_manual_assertion(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            assertion_id=assertion_id,
+            viewer=viewer_from_request(request),
+            reason=reason,
         )
     except Exception as error:
         raise _lookup_error(error) from error

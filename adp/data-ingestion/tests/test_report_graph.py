@@ -83,10 +83,13 @@ from app.report_graph.models import (
     ReportAcl,
     ReportChunk,
     ReportEvent,
+    ReportGraphCollection,
+    ReportGraphCollectionVersion,
     ReportVersion,
     TermLexicon,
 )
 from app.report_graph.repository import (
+    MANUAL_EDIT_REPORT_TYPE,
     _serialize_evidence,
     decide_review,
     decide_entity_alignment,
@@ -4130,6 +4133,401 @@ class ReportGraphTest(unittest.TestCase):
         }
         self.assertEqual(scoped_collections["default"]["report_count"], 0)
         self.assertEqual(scoped_collections[graph_id]["report_count"], 1)
+
+    def test_delete_graph_collection_requires_confirmation_and_removes_graph_data(
+        self,
+    ) -> None:
+        self.ingest()
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=False,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        client = TestClient(app)
+
+        default_delete = client.delete(
+            "/api/report-graph/graph-collections/default",
+            params={"confirm": "true"},
+        )
+        self.assertEqual(default_delete.status_code, 409, default_delete.text)
+        self.assertIn("默认图谱库不能删除", default_delete.json()["detail"])
+
+        created = client.post(
+            "/api/report-graph/graph-collections",
+            json={"name": "待清理图谱库", "description": "删除能力测试"},
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        graph_id = created.json()["id"]
+
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://delete-graph-{len(self.storage_values) + 1}"
+            self.storage_values[uri] = content
+            return uri
+
+        with (
+            patch.object(storage, "save_bytes", side_effect=save_bytes),
+            patch.object(
+                storage,
+                "read_bytes",
+                side_effect=lambda uri: self.storage_values[uri],
+            ),
+        ):
+            scoped = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="delete-graph-report.txt",
+                content=SAMPLE_TEXT,
+                options=ReportIngestOptions(
+                    title="待随图谱删除的报文",
+                    graph_id=graph_id,
+                    issued_at=ANCHOR,
+                    received_at=ANCHOR,
+                ),
+                viewer=VIEWER,
+            )
+        for run in self.db.scalars(
+            select(ExtractionRun).where(ExtractionRun.report_id == scoped.report.id)
+        ).all():
+            run.status = "success"
+            run.current_stage = "verify"
+        self.db.commit()
+
+        missing_confirm = client.delete(
+            f"/api/report-graph/graph-collections/{graph_id}"
+        )
+        self.assertEqual(missing_confirm.status_code, 400, missing_confirm.text)
+
+        missing_reason = client.delete(
+            f"/api/report-graph/graph-collections/{graph_id}",
+            params={"confirm": "true"},
+        )
+        self.assertEqual(missing_reason.status_code, 409, missing_reason.text)
+
+        soft_deleted = client.delete(
+            f"/api/report-graph/graph-collections/{graph_id}",
+            params={"confirm": "true", "reason": "测试软删除"},
+        )
+        self.assertEqual(soft_deleted.status_code, 200, soft_deleted.text)
+        self.assertEqual(soft_deleted.json()["mode"], "soft")
+        self.db.expire_all()
+        collection = self.db.get(ReportGraphCollection, graph_id)
+        self.assertIsNotNone(collection)
+        self.assertEqual(collection.lifecycle_status, "deleted")
+        self.assertEqual(collection.delete_reason, "测试软删除")
+        self.assertIsNotNone(self.db.get(Report, scoped.report.id))
+
+        active_ids = {
+            item["id"]
+            for item in client.get("/api/report-graph/graph-collections").json()
+        }
+        self.assertNotIn(graph_id, active_ids)
+        all_ids = {
+            item["id"]
+            for item in client.get(
+                "/api/report-graph/graph-collections",
+                params={"include_deleted": "true"},
+            ).json()
+        }
+        self.assertIn(graph_id, all_ids)
+
+        versions = client.get(
+            f"/api/report-graph/graph-collections/{graph_id}/versions"
+        )
+        self.assertEqual(versions.status_code, 200, versions.text)
+        self.assertEqual(
+            [item["operation_type"] for item in versions.json()[:3]],
+            ["delete_collection", "ingest_report", "create_collection"],
+        )
+
+        restored = client.post(
+            f"/api/report-graph/graph-collections/{graph_id}/restore",
+            params={"confirm": "true", "reason": "测试恢复"},
+        )
+        self.assertEqual(restored.status_code, 200, restored.text)
+        self.assertEqual(restored.json()["lifecycle_status"], "active")
+        self.db.expire_all()
+        self.assertEqual(
+            self.db.get(ReportGraphCollection, graph_id).lifecycle_status,
+            "active",
+        )
+
+        self.assertEqual(
+            client.delete(
+                f"/api/report-graph/graph-collections/{graph_id}",
+                params={"confirm": "true", "reason": "再次移入已删除"},
+            ).status_code,
+            200,
+        )
+        with patch.object(storage, "delete") as storage_delete:
+            deleted = client.delete(
+                f"/api/report-graph/graph-collections/{graph_id}",
+                params={
+                    "confirm": "true",
+                    "permanent": "true",
+                    "reason": "永久清理测试图谱",
+                },
+            )
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        body = deleted.json()
+        self.assertEqual(body["mode"], "hard")
+        self.assertEqual(body["deleted_graph_id"], graph_id)
+        self.assertEqual(body["deleted_reports"], 1)
+        self.assertIn(scoped.report.id, body["deleted_report_ids"])
+        storage_delete.assert_called_once()
+
+        self.db.expire_all()
+        self.assertIsNone(self.db.get(ReportGraphCollection, graph_id))
+        self.assertIsNone(self.db.get(Report, scoped.report.id))
+        self.assertEqual(
+            self.db.scalar(
+                select(func.count(ReportGraphCollectionVersion.id)).where(
+                    ReportGraphCollectionVersion.space_id == SPACE_ID,
+                    ReportGraphCollectionVersion.graph_id == graph_id,
+                )
+            ),
+            0,
+        )
+        remaining_ids = {
+            item["id"]
+            for item in client.get("/api/report-graph/graph-collections").json()
+        }
+        self.assertNotIn(graph_id, remaining_ids)
+
+    def test_manual_graph_edits_create_versions_and_hide_internal_anchor(self) -> None:
+        self.ingest()
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def set_context(request, call_next):
+            request.state.data_space_id = SPACE_ID
+            request.state.caller = SimpleNamespace(
+                subject=VIEWER.subject,
+                is_admin=False,
+                access_token="token",
+            )
+            return await call_next(request)
+
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        client = TestClient(app)
+
+        created_graph = client.post(
+            "/api/report-graph/graph-collections",
+            json={"name": "人工编辑测试图谱", "description": "manual graph"},
+        )
+        self.assertEqual(created_graph.status_code, 201, created_graph.text)
+        graph_id = created_graph.json()["id"]
+        graph_headers = {"x-data-ingestion-graph": graph_id}
+
+        left = client.post(
+            "/api/report-graph/entities",
+            headers=graph_headers,
+            json={
+                "entity_type": "Organization",
+                "canonical_name": "人工节点甲",
+                "attributes": {"code": "M-1"},
+                "reason": "人工建点",
+            },
+        )
+        self.assertEqual(left.status_code, 201, left.text)
+        right = client.post(
+            "/api/report-graph/entities",
+            headers=graph_headers,
+            json={
+                "entity_type": "Facility",
+                "canonical_name": "人工节点乙",
+                "reason": "人工建点",
+            },
+        )
+        self.assertEqual(right.status_code, 201, right.text)
+        left_id = left.json()["id"]
+        right_id = right.json()["id"]
+        listed_before_update = client.get(
+            "/api/report-graph/entities",
+            headers=graph_headers,
+        )
+        self.assertEqual(listed_before_update.status_code, 200, listed_before_update.text)
+        self.assertEqual(listed_before_update.json()["total"], 2)
+        self.assertEqual(
+            {
+                item["canonical_name"]
+                for item in listed_before_update.json()["entries"]
+            },
+            {"人工节点甲", "人工节点乙"},
+        )
+
+        updated = client.put(
+            f"/api/report-graph/entities/{left_id}",
+            headers=graph_headers,
+            json={
+                "canonical_name": "人工节点甲（修订）",
+                "attributes": {"code": "M-2", "note": "人工修改"},
+                "reason": "人工修订节点",
+            },
+        )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["canonical_name"], "人工节点甲（修订）")
+        self.assertEqual(updated.json()["attributes"]["code"], "M-2")
+
+        relation = client.post(
+            "/api/report-graph/assertions",
+            headers=graph_headers,
+            json={
+                "subject_entity_id": left_id,
+                "predicate": "驻泊于",
+                "object_entity_id": right_id,
+                "confidence": 0.8,
+                "reason": "人工建关系",
+            },
+        )
+        self.assertEqual(relation.status_code, 201, relation.text)
+        assertion_id = relation.json()["id"]
+        updated_relation = client.put(
+            f"/api/report-graph/assertions/{assertion_id}",
+            headers=graph_headers,
+            json={
+                "predicate": "位于",
+                "confidence": 0.9,
+                "reason": "人工修订关系",
+            },
+        )
+        self.assertEqual(updated_relation.status_code, 200, updated_relation.text)
+        self.assertEqual(updated_relation.json()["predicate"], "位于")
+
+        deleted_relation = client.delete(
+            f"/api/report-graph/assertions/{assertion_id}",
+            headers=graph_headers,
+            params={"reason": "人工删除关系"},
+        )
+        self.assertEqual(deleted_relation.status_code, 200, deleted_relation.text)
+        deleted_entity = client.delete(
+            f"/api/report-graph/entities/{right_id}",
+            headers=graph_headers,
+            params={"reason": "人工删除节点"},
+        )
+        self.assertEqual(deleted_entity.status_code, 200, deleted_entity.text)
+
+        versions = client.get(
+            f"/api/report-graph/graph-collections/{graph_id}/versions"
+        )
+        self.assertEqual(versions.status_code, 200, versions.text)
+        operations = [item["operation_type"] for item in versions.json()]
+        self.assertEqual(
+            operations[:8],
+            [
+                "manual_entity_delete",
+                "manual_assertion_delete",
+                "manual_assertion_update",
+                "manual_assertion_create",
+                "manual_entity_update",
+                "manual_entity_create",
+                "manual_entity_create",
+                "create_collection",
+            ],
+        )
+
+        graph_list = client.get("/api/report-graph/graph-collections").json()
+        graph_row = next(item for item in graph_list if item["id"] == graph_id)
+        self.assertEqual(graph_row["current_version_number"], 8)
+        self.assertEqual(graph_row["report_count"], 0)
+        reports = client.get(
+            "/api/report-graph/reports",
+            headers={"x-data-ingestion-graph": graph_id},
+        )
+        self.assertEqual(reports.status_code, 200, reports.text)
+        self.assertEqual(reports.json()["total"], 0)
+
+        def save_bytes(_kind, _run_id, _filename, content):
+            uri = f"memory://manual-graph-ingest-{len(self.storage_values) + 1}"
+            self.storage_values[uri] = content
+            return uri
+
+        with (
+            patch.object(storage, "save_bytes", side_effect=save_bytes),
+            patch.object(
+                storage,
+                "read_bytes",
+                side_effect=lambda uri: self.storage_values[uri],
+            ),
+        ):
+            ingested = create_report_run(
+                self.db,
+                space_id=SPACE_ID,
+                filename="manual-graph-ingest.txt",
+                content=SAMPLE_TEXT + b"\nmanual graph ingest",
+                options=ReportIngestOptions(
+                    title="人工编辑图谱入库",
+                    graph_id=graph_id,
+                    issued_at=ANCHOR,
+                    received_at=ANCHOR,
+                ),
+                viewer=VIEWER,
+            )
+        for run in self.db.scalars(
+            select(ExtractionRun).where(
+                ExtractionRun.report_id == ingested.report.id
+            )
+        ).all():
+            run.status = "success"
+            run.current_stage = "verify"
+        self.db.commit()
+        versions_after_ingest = client.get(
+            f"/api/report-graph/graph-collections/{graph_id}/versions"
+        ).json()
+        self.assertEqual(
+            versions_after_ingest[0]["operation_type"],
+            "ingest_report",
+        )
+        self.assertEqual(
+            versions_after_ingest[0]["snapshot"]["change"]["filename"],
+            "manual-graph-ingest.txt",
+        )
+
+        anchor = self.db.scalar(
+            select(Report).where(
+                Report.space_id == SPACE_ID,
+                Report.graph_id == graph_id,
+                Report.report_type == MANUAL_EDIT_REPORT_TYPE,
+            )
+        )
+        self.assertIsNotNone(anchor)
+        self.assertEqual(anchor.owner_subject, VIEWER.subject)
+        # Simulate an internal anchor created by the previous implementation
+        # (empty owner) or by a different editor. The collection owner can
+        # still permanently remove the whole graph.
+        anchor.owner_subject = ""
+        self.db.commit()
+
+        self.assertEqual(
+            client.delete(
+                f"/api/report-graph/graph-collections/{graph_id}",
+                params={"confirm": "true", "reason": "人工编辑图谱软删除"},
+            ).status_code,
+            200,
+        )
+        with patch.object(storage, "delete"):
+            deleted = client.delete(
+                f"/api/report-graph/graph-collections/{graph_id}",
+                params={
+                    "confirm": "true",
+                    "permanent": "true",
+                    "reason": "人工编辑图谱硬删除",
+                },
+            )
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual(deleted.json()["mode"], "hard")
+        self.assertEqual(deleted.json()["deleted_reports"], 1)
+        self.db.expire_all()
+        self.assertIsNone(self.db.get(ReportGraphCollection, graph_id))
 
     def test_router_and_sql_migration_cover_all_new_tables(self) -> None:
         paths = {item.path for item in router.routes if hasattr(item, "path")}
