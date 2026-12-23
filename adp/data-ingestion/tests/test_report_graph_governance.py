@@ -46,6 +46,8 @@ from app.report_graph.repository import (
     decide_event_alignment,
     decide_review,
     entity_detail,
+    ensure_default_graph_collection,
+    graph_overview,
     list_hard_cases,
     list_entities,
     list_reports,
@@ -330,7 +332,32 @@ class ReportGraphGovernanceTest(unittest.TestCase):
                 status="candidate",
             )
         )
+        endpoint_assertion = self.db.scalar(
+            select(Assertion)
+            .where(
+                Assertion.space_id == SPACE_ID,
+                Assertion.report_version_id == source_mention.report_version_id,
+            )
+            .limit(1)
+        )
+        self.assertIsNotNone(endpoint_assertion)
+        endpoint_assertion.object_entity_id = event_only_entity.id
         self.db.commit()
+        overview = graph_overview(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=OWNER,
+            graph_id=created.report.graph_id,
+            include_unreviewed=True,
+            include_events=False,
+        )
+        event_entity_node = next(
+            item
+            for item in overview["nodes"]
+            if item["id"] == event_only_entity.id
+        )
+        self.assertEqual(event_entity_node["kind"], "entity")
+        self.assertEqual(event_entity_node["entity_type"], "Event")
 
         refreshed = list_reports(
             self.db,
@@ -645,6 +672,7 @@ class ReportGraphGovernanceTest(unittest.TestCase):
     def test_retry_reuses_failed_run_and_succeeds_after_input_repair(self) -> None:
         save_patch, read_patch = self._storage_context()
         with save_patch, read_patch:
+            ensure_default_graph_collection(self.db, space_id=SPACE_ID)
             created = create_report_run(
                 self.db,
                 space_id=SPACE_ID,
@@ -662,10 +690,6 @@ class ReportGraphGovernanceTest(unittest.TestCase):
                 space_id=SPACE_ID,
             )
             self.assertEqual(failed.run.status, "failed")
-            version = self.db.get(ReportVersion, created.run.report_version_id)
-            version.original_name = "repaired.txt"
-            self.storage_values[version.source_uri] = CONTENT
-            self.db.commit()
             before_retry = self.db.scalar(
                 select(ReportGraphCollection).where(
                     ReportGraphCollection.space_id == SPACE_ID,
@@ -673,6 +697,29 @@ class ReportGraphGovernanceTest(unittest.TestCase):
                 )
             )
             version_before_retry = int(before_retry.current_version_number or 1)
+            still_failed = retry_extraction_run(
+                self.db,
+                run_id=created.run.id,
+                space_id=SPACE_ID,
+                viewer=OWNER,
+            )
+            self.assertEqual(still_failed.run.status, "failed")
+            self.assertEqual(still_failed.run.retry_count, 1)
+            self.db.expire_all()
+            collection = self.db.scalar(
+                select(ReportGraphCollection).where(
+                    ReportGraphCollection.space_id == SPACE_ID,
+                    ReportGraphCollection.id == "default",
+                )
+            )
+            self.assertEqual(
+                collection.current_version_number,
+                version_before_retry,
+            )
+            version = self.db.get(ReportVersion, created.run.report_version_id)
+            version.original_name = "repaired.txt"
+            self.storage_values[version.source_uri] = CONTENT
+            self.db.commit()
             retried = retry_extraction_run(
                 self.db,
                 run_id=created.run.id,
@@ -680,7 +727,7 @@ class ReportGraphGovernanceTest(unittest.TestCase):
                 viewer=OWNER,
             )
             self.assertTrue(retried.run.status.startswith("success"))
-            self.assertEqual(retried.run.retry_count, 1)
+            self.assertEqual(retried.run.retry_count, 2)
             self.db.expire_all()
             collection = self.db.scalar(
                 select(ReportGraphCollection).where(
@@ -719,15 +766,6 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             "app.report_graph.service.process_extraction_run",
             return_value=replacement,
         ) as process:
-            collection_before = self.db.scalar(
-                select(ReportGraphCollection).where(
-                    ReportGraphCollection.space_id == SPACE_ID,
-                    ReportGraphCollection.id == "default",
-                )
-            )
-            version_before_retry = int(
-                collection_before.current_version_number or 1
-            )
             result = retry_extraction_run(
                 self.db,
                 run_id=original.run.id,
@@ -743,16 +781,13 @@ class ReportGraphGovernanceTest(unittest.TestCase):
         self.assertIsNotNone(retried_run)
         self.assertEqual(retried_run.model_version, "deepseek")
         self.assertEqual(retried_run.status, "queued")
-        self.db.expire_all()
-        collection = self.db.scalar(
-            select(ReportGraphCollection).where(
-                ReportGraphCollection.space_id == SPACE_ID,
-                ReportGraphCollection.id == "default",
-            )
-        )
         self.assertEqual(
-            collection.current_version_number,
-            version_before_retry + 1,
+            process.call_args.kwargs["graph_version_operation"],
+            "ingest_retry",
+        )
+        self.assertIs(
+            process.call_args.kwargs["graph_version_actor"],
+            OWNER,
         )
 
     def test_auto_agent_pipeline_records_actual_model_without_quality_gate(

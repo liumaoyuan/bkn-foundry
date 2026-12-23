@@ -796,17 +796,6 @@ def create_report_run(
                 existing_run.finished_at = None
                 report.parse_status = "queued"
                 report.parse_error = ""
-                record_graph_ingest_version(
-                    db,
-                    space_id=space_id,
-                    graph_id=options.graph_id,
-                    viewer=viewer,
-                    filename=filename,
-                    report_id=report.id,
-                    report_version_id=existing_run.report_version_id,
-                    run_id=existing_run.id,
-                    operation_type="ingest_retry",
-                )
                 db.commit()
                 db.refresh(existing_run)
                 db.refresh(report)
@@ -1095,17 +1084,6 @@ def create_report_run(
             "report_version_number": version.version_number,
             "extraction_run_id": run.id,
         },
-    )
-    record_graph_ingest_version(
-        db,
-        space_id=space_id,
-        graph_id=options.graph_id,
-        viewer=viewer,
-        filename=filename,
-        report_id=report.id,
-        report_version_id=version.id,
-        run_id=run.id,
-        operation_type="ingest_report",
     )
     db.commit()
     db.refresh(report)
@@ -1481,6 +1459,8 @@ def process_extraction_run(
     model_runner: StructuredModelRunner | None = None,
     reranker: EntityReranker | None = None,
     timezone: str = "Asia/Shanghai",
+    graph_version_operation: str | None = None,
+    graph_version_actor: Viewer | None = None,
 ) -> ReportRunResult:
     return _process_extraction_run_impl(
         db,
@@ -1489,6 +1469,8 @@ def process_extraction_run(
         model_runner=model_runner,
         reranker=reranker,
         timezone=timezone,
+        graph_version_operation=graph_version_operation,
+        graph_version_actor=graph_version_actor,
     )
 
 
@@ -1500,6 +1482,8 @@ def _process_extraction_run_impl(
     model_runner: StructuredModelRunner | None = None,
     reranker: EntityReranker | None = None,
     timezone: str = "Asia/Shanghai",
+    graph_version_operation: str | None = None,
+    graph_version_actor: Viewer | None = None,
 ) -> ReportRunResult:
     run = db.get(ExtractionRun, run_id)
     if run is None or run.space_id != space_id:
@@ -1747,6 +1731,23 @@ def _process_extraction_run_impl(
             target_id=run.id,
             detail=counts,
         )
+        operation_type = graph_version_operation or (
+            "ingest_retry"
+            if int(run.retry_count or 0) > 0
+            else "ingest_report"
+        )
+        record_graph_ingest_version(
+            db,
+            space_id=space_id,
+            graph_id=report.graph_id,
+            viewer=graph_version_actor
+            or Viewer(subject=report.owner_subject or "system"),
+            filename=version.original_name or filename,
+            report_id=report.id,
+            report_version_id=version.id,
+            run_id=run.id,
+            operation_type=operation_type,
+        )
         db.commit()
         db.refresh(run)
         db.refresh(report)
@@ -1865,8 +1866,6 @@ def retry_extraction_run(
     if report is None:
         raise LookupError("报文不存在")
     viewer = viewer or Viewer(subject="system:report-retry")
-    version = db.get(ReportVersion, run.report_version_id)
-    filename = version.original_name if version is not None else report.title
     if run.status in {"queued", "running"}:
         raise ValueError("抽取运行仍在执行")
     if run.status == "success":
@@ -1902,18 +1901,6 @@ def retry_extraction_run(
         )
         report.extraction_model = current_model_version
         db.add(retry_run)
-        db.flush()
-        record_graph_ingest_version(
-            db,
-            space_id=space_id,
-            graph_id=report.graph_id,
-            viewer=viewer,
-            filename=filename,
-            report_id=report.id,
-            report_version_id=retry_run.report_version_id,
-            run_id=retry_run.id,
-            operation_type="ingest_retry",
-        )
         db.commit()
         db.refresh(retry_run)
         return process_extraction_run(
@@ -1923,6 +1910,8 @@ def retry_extraction_run(
             model_runner=model_runner,
             reranker=reranker,
             timezone=retry_run.timezone,
+            graph_version_operation="ingest_retry",
+            graph_version_actor=viewer,
         )
     timezone = run.timezone or timezone
     previous_stage_status = dict(run.stage_status or {})
@@ -1938,17 +1927,6 @@ def retry_extraction_run(
     run.retry_count += 1
     run.started_at = None
     run.finished_at = None
-    record_graph_ingest_version(
-        db,
-        space_id=space_id,
-        graph_id=report.graph_id,
-        viewer=viewer,
-        filename=filename,
-        report_id=report.id,
-        report_version_id=run.report_version_id,
-        run_id=run.id,
-        operation_type="ingest_retry",
-    )
     db.commit()
     return process_extraction_run(
         db,
@@ -1957,6 +1935,8 @@ def retry_extraction_run(
         model_runner=model_runner,
         reranker=reranker,
         timezone=timezone,
+        graph_version_operation="ingest_retry",
+        graph_version_actor=viewer,
     )
 
 

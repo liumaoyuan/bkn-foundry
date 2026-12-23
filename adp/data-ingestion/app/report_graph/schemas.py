@@ -425,6 +425,13 @@ class ManualAssertionUpdateRequest(BaseModel):
     reason: str = Field(default="", max_length=1000)
 
 
+class ManualAssertionBatchDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    assertion_ids: list[str] = Field(min_length=1, max_length=5000)
+    reason: str = Field(default="", max_length=1000)
+
+
 class EntityMergeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

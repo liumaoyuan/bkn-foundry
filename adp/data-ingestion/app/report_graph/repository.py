@@ -6184,7 +6184,7 @@ def subgraph(
     for item in entity_by_id.values():
         node_data[item.id] = {
             "id": item.id,
-            "kind": "event" if item.entity_type == "Event" else "entity",
+            "kind": "entity",
             "label": item.canonical_name,
             "entity_type": item.entity_type,
             "status": item.status,
@@ -7019,7 +7019,7 @@ def graph_overview(
     nodes_by_id: dict[str, dict[str, Any]] = {
         entity.id: {
             "id": entity.id,
-            "kind": "event" if entity.entity_type == "Event" else "entity",
+            "kind": "entity",
             "label": entity.canonical_name,
             "entity_type": entity.entity_type,
             "status": entity.status,
@@ -10132,67 +10132,116 @@ def delete_manual_assertion(
     viewer: Viewer,
     reason: str,
 ) -> dict[str, Any]:
+    result = delete_manual_assertions_batch(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        assertion_ids=[assertion_id],
+        viewer=viewer,
+        reason=reason,
+    )
+    return {
+        "deleted_assertion_id": assertion_id,
+        "graph_id": graph_id,
+        "current_version_number": result["current_version_number"],
+    }
+
+
+def delete_manual_assertions_batch(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    assertion_ids: list[str],
+    viewer: Viewer,
+    reason: str,
+) -> dict[str, Any]:
     collection = _manual_graph_collection(
         db,
         space_id=space_id,
         graph_id=graph_id,
         viewer=viewer,
     )
-    assertion = db.get(Assertion, assertion_id)
-    if (
-        assertion is None
-        or assertion.space_id != space_id
-        or assertion.graph_id != graph_id
-        or assertion.deleted_at is not None
-    ):
+    normalized_ids = list(
+        dict.fromkeys(item.strip() for item in assertion_ids if item.strip())
+    )
+    if not normalized_ids:
+        raise ValueError("至少选择一条关系事实")
+    assertions = list(
+        db.scalars(
+            select(Assertion).where(
+                Assertion.space_id == space_id,
+                Assertion.graph_id == graph_id,
+                Assertion.id.in_(normalized_ids),
+                Assertion.deleted_at.is_(None),
+            )
+        ).all()
+    )
+    if not assertions:
         raise LookupError("关系事实不存在")
-    normalized_reason = reason.strip() or "人工删除关系"
-    before = assertion_snapshot(db, assertion)
-    assertion.status = "withdrawn"
-    assertion.deleted_at = utc_now()
-    assertion.version += 1
-    assertion.revision_no = int(assertion.revision_no or 1) + 1
-    assertion.graph_sync_status = "pending"
-    after = assertion_snapshot(db, assertion)
-    record_fact_revision(
-        db,
-        target=assertion,
-        change_type="manual_delete",
-        changed_fields=_snapshot_changed_fields(before, after),
-        before_snapshot=before,
-        after_snapshot=after,
-        changed_by=viewer.subject,
-        change_reason=normalized_reason,
-        report_version_id=assertion.report_version_id,
+    normalized_reason = reason.strip() or (
+        "人工删除关系" if len(assertions) == 1 else "人工删除关系连线"
     )
-    _queue_delete(
-        db,
-        space_id=space_id,
-        graph_id=graph_id,
-        aggregate_type="assertion",
-        aggregate_id=assertion.id,
-        version=assertion.version,
-    )
+    now = utc_now()
+    deleted_ids: list[str] = []
+    for assertion in assertions:
+        before = assertion_snapshot(db, assertion)
+        assertion.status = "withdrawn"
+        assertion.deleted_at = now
+        assertion.version += 1
+        assertion.revision_no = int(assertion.revision_no or 1) + 1
+        assertion.graph_sync_status = "pending"
+        after = assertion_snapshot(db, assertion)
+        record_fact_revision(
+            db,
+            target=assertion,
+            change_type="manual_delete",
+            changed_fields=_snapshot_changed_fields(before, after),
+            before_snapshot=before,
+            after_snapshot=after,
+            changed_by=viewer.subject,
+            change_reason=normalized_reason,
+            report_version_id=assertion.report_version_id,
+        )
+        _queue_delete(
+            db,
+            space_id=space_id,
+            graph_id=graph_id,
+            aggregate_type="assertion",
+            aggregate_id=assertion.id,
+            version=assertion.version,
+        )
+        deleted_ids.append(assertion.id)
     version = _bump_graph_collection_version(
         db,
         collection=collection,
         operation_type="manual_assertion_delete",
         reason=normalized_reason,
         actor=viewer.subject,
-        details={"assertion_id": assertion.id},
+        details={
+            "assertion_ids": deleted_ids,
+            "deleted_count": len(deleted_ids),
+        },
     )
     audit(
         db,
         space_id=space_id,
         viewer=viewer,
-        action="report.assertion.manual_delete",
-        target_type="assertion",
-        target_id=assertion.id,
-        detail={"graph_id": graph_id, "version": version, "reason": normalized_reason},
+        action="report.assertion.manual_batch_delete",
+        target_type="graph_collection",
+        target_id=graph_id,
+        detail={
+            "graph_id": graph_id,
+            "version": version,
+            "reason": normalized_reason,
+            "deleted_count": len(deleted_ids),
+            "assertion_ids": deleted_ids,
+        },
     )
     db.commit()
     return {
-        "deleted_assertion_id": assertion.id,
+        "deleted_assertion_ids": deleted_ids,
+        "deleted_count": len(deleted_ids),
         "graph_id": graph_id,
         "current_version_number": version,
     }

@@ -116,6 +116,7 @@ from .repository import (
     decide_event_alignment,
     delete_graph_collection,
     delete_manual_assertion,
+    delete_manual_assertions_batch,
     delete_manual_entity,
     delete_report,
     entity_detail,
@@ -168,6 +169,7 @@ from .schemas import (
     EventReplacementRequest,
     EventAlignmentDecisionRequest,
     LexiconEntryInput,
+    ManualAssertionBatchDeleteRequest,
     ManualAssertionCreateRequest,
     ManualAssertionUpdateRequest,
     ManualEntityCreateRequest,
@@ -3710,6 +3712,25 @@ def delete_assertion_route(
             assertion_id=assertion_id,
             viewer=viewer_from_request(request),
             reason=reason,
+        )
+    except Exception as error:
+        raise _lookup_error(error) from error
+
+
+@router.post("/assertions/batch-delete")
+def delete_assertions_batch_route(
+    payload: ManualAssertionBatchDeleteRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return delete_manual_assertions_batch(
+            db,
+            space_id=current_space_id(request),
+            graph_id=current_graph_id(request),
+            assertion_ids=payload.assertion_ids,
+            viewer=viewer_from_request(request),
+            reason=payload.reason,
         )
     except Exception as error:
         raise _lookup_error(error) from error

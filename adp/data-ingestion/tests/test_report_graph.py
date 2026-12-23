@@ -91,9 +91,13 @@ from app.report_graph.models import (
 from app.report_graph.repository import (
     MANUAL_EDIT_REPORT_TYPE,
     _serialize_evidence,
+    create_graph_collection,
+    create_manual_assertion,
+    create_manual_entity,
     decide_review,
     decide_entity_alignment,
     decide_event_alignment,
+    delete_manual_assertions_batch,
     delete_report,
     event_detail,
     graph_overview,
@@ -121,6 +125,8 @@ from app.report_graph.router import (
 from app.report_graph.schemas import (
     EntityAlignmentDecisionRequest,
     EventAlignmentDecisionRequest,
+    ManualAssertionCreateRequest,
+    ManualEntityCreateRequest,
     ReportIngestOptions,
     ReviewRequest,
 )
@@ -4168,38 +4174,12 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(created.status_code, 201, created.text)
         graph_id = created.json()["id"]
 
-        def save_bytes(_kind, _run_id, _filename, content):
-            uri = f"memory://delete-graph-{len(self.storage_values) + 1}"
-            self.storage_values[uri] = content
-            return uri
-
-        with (
-            patch.object(storage, "save_bytes", side_effect=save_bytes),
-            patch.object(
-                storage,
-                "read_bytes",
-                side_effect=lambda uri: self.storage_values[uri],
-            ),
-        ):
-            scoped = create_report_run(
-                self.db,
-                space_id=SPACE_ID,
-                filename="delete-graph-report.txt",
-                content=SAMPLE_TEXT,
-                options=ReportIngestOptions(
-                    title="待随图谱删除的报文",
-                    graph_id=graph_id,
-                    issued_at=ANCHOR,
-                    received_at=ANCHOR,
-                ),
-                viewer=VIEWER,
-            )
-        for run in self.db.scalars(
-            select(ExtractionRun).where(ExtractionRun.report_id == scoped.report.id)
-        ).all():
-            run.status = "success"
-            run.current_stage = "verify"
-        self.db.commit()
+        scoped = self.ingest(
+            content=SAMPLE_TEXT,
+            title="待随图谱删除的报文",
+            graph_id=graph_id,
+            filename="delete-graph-report.txt",
+        )
 
         missing_confirm = client.delete(
             f"/api/report-graph/graph-collections/{graph_id}"
@@ -4453,40 +4433,12 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(reports.status_code, 200, reports.text)
         self.assertEqual(reports.json()["total"], 0)
 
-        def save_bytes(_kind, _run_id, _filename, content):
-            uri = f"memory://manual-graph-ingest-{len(self.storage_values) + 1}"
-            self.storage_values[uri] = content
-            return uri
-
-        with (
-            patch.object(storage, "save_bytes", side_effect=save_bytes),
-            patch.object(
-                storage,
-                "read_bytes",
-                side_effect=lambda uri: self.storage_values[uri],
-            ),
-        ):
-            ingested = create_report_run(
-                self.db,
-                space_id=SPACE_ID,
-                filename="manual-graph-ingest.txt",
-                content=SAMPLE_TEXT + b"\nmanual graph ingest",
-                options=ReportIngestOptions(
-                    title="人工编辑图谱入库",
-                    graph_id=graph_id,
-                    issued_at=ANCHOR,
-                    received_at=ANCHOR,
-                ),
-                viewer=VIEWER,
-            )
-        for run in self.db.scalars(
-            select(ExtractionRun).where(
-                ExtractionRun.report_id == ingested.report.id
-            )
-        ).all():
-            run.status = "success"
-            run.current_stage = "verify"
-        self.db.commit()
+        self.ingest(
+            content=SAMPLE_TEXT + b"\nmanual graph ingest",
+            title="人工编辑图谱入库",
+            graph_id=graph_id,
+            filename="manual-graph-ingest.txt",
+        )
         versions_after_ingest = client.get(
             f"/api/report-graph/graph-collections/{graph_id}/versions"
         ).json()
@@ -4536,10 +4488,92 @@ class ReportGraphTest(unittest.TestCase):
         self.db.expire_all()
         self.assertIsNone(self.db.get(ReportGraphCollection, graph_id))
 
+    def test_manual_assertion_batch_delete_creates_one_version(self) -> None:
+        collection = create_graph_collection(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            name="批量删除关系测试图谱",
+        )
+        graph_id = collection["id"]
+        left = create_manual_entity(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id=graph_id,
+            viewer=VIEWER,
+            payload=ManualEntityCreateRequest(
+                entity_type="Organization",
+                canonical_name="批量节点甲",
+                reason="测试建点",
+            ),
+        )
+        right = create_manual_entity(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id=graph_id,
+            viewer=VIEWER,
+            payload=ManualEntityCreateRequest(
+                entity_type="Facility",
+                canonical_name="批量节点乙",
+                reason="测试建点",
+            ),
+        )
+        first = create_manual_assertion(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id=graph_id,
+            viewer=VIEWER,
+            payload=ManualAssertionCreateRequest(
+                subject_entity_id=left["id"],
+                predicate="关联",
+                object_entity_id=right["id"],
+                reason="测试建关系一",
+            ),
+        )
+        second = create_manual_assertion(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id=graph_id,
+            viewer=VIEWER,
+            payload=ManualAssertionCreateRequest(
+                subject_entity_id=left["id"],
+                predicate="连接",
+                object_entity_id=right["id"],
+                reason="测试建关系二",
+            ),
+        )
+        result = delete_manual_assertions_batch(
+            self.db,
+            space_id=SPACE_ID,
+            graph_id=graph_id,
+            assertion_ids=[first["id"], second["id"]],
+            viewer=VIEWER,
+            reason="删除整条聚合连线",
+        )
+        self.assertEqual(result["deleted_count"], 2)
+        self.assertEqual(result["current_version_number"], 6)
+        self.db.expire_all()
+        for assertion_id in (first["id"], second["id"]):
+            assertion = self.db.get(Assertion, assertion_id)
+            self.assertEqual(assertion.status, "withdrawn")
+            self.assertIsNotNone(assertion.deleted_at)
+        latest = self.db.scalar(
+            select(ReportGraphCollectionVersion)
+            .where(
+                ReportGraphCollectionVersion.space_id == SPACE_ID,
+                ReportGraphCollectionVersion.graph_id == graph_id,
+            )
+            .order_by(ReportGraphCollectionVersion.version_number.desc())
+            .limit(1)
+        )
+        self.assertEqual(latest.operation_type, "manual_assertion_delete")
+        self.assertEqual(latest.snapshot_json["change"]["deleted_count"], 2)
+
     def test_router_and_sql_migration_cover_all_new_tables(self) -> None:
         paths = {item.path for item in router.routes if hasattr(item, "path")}
         self.assertIn("/api/report-graph/reports", paths)
         self.assertIn("/api/report-graph/entities/{entity_id}/subgraph", paths)
+        self.assertIn("/api/report-graph/assertions/batch-delete", paths)
         self.assertIn("/api/report-graph/sync/rebuild", paths)
         self.assertIn("/api/report-graph/reviews", paths)
         self.assertIn("/api/report-graph/reviews/batch", paths)
