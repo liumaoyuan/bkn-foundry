@@ -442,7 +442,79 @@ func TestRelationActionUpdatesTheExistingSourceThroughObjectService(t *testing.T
 	}).Return(&interfaces.ObjectInstancePropertyUpdateResult{}, nil)
 	result := rs.applyRuleAction(ctx, "kn1", "main", &ruleExecutionPlan{
 		instance: &ruleInstanceResult{PrimaryKeyValues: keys}, fixed: schema, action: action, subject: "ot1",
-	}, nil)
+	}, nil, nil)
 	require.Equal(t, interfaces.RULE_EXECUTE_STATUS_SUCCEEDED, result.Status)
 	require.Equal(t, 1, result.UpdateTotal)
+}
+
+func TestExecuteOrderedActionsStopsAtFailure(t *testing.T) {
+	rule := newSingleActionRule(nil)
+	rule.Branches[0].Actions = []*interfaces.RuleAction{
+		fixedOrderUpdate(), fixedOrderAction(deleteInstance + ":ot1"), fixedOrderAction(createInstance + ":ot1"),
+	}
+	hits := []interfaces.Hit{orderHit("o1", 1500)}
+	env := newRuleExecuteTestEnv(t, rule, hits, hits)
+	env.objectTypeAccess.EXPECT().GetObjectTypesByIDs(gomock.Any(), nil, "kn1", "main", []string{"ot1"}).
+		Return([]*interfaces.ObjectType{newRiskyOrderObjectType()}, nil)
+	service := env.service()
+	service.ots = env.ots
+	gomock.InOrder(
+		env.ots.EXPECT().UpdateObjectInstanceProperties(gomock.Any(), "kn1", "main", "ot1", gomock.Any()).
+			Return(&interfaces.ObjectInstancePropertyUpdateResult{}, nil),
+		env.ots.EXPECT().DeleteObjectInstance(gomock.Any(), "kn1", "main", "ot1", gomock.Any()).
+			Return(nil, errors.New("delete failed")),
+	)
+	result, err := service.ExecuteRule(context.Background(), "kn1", rule.RuleID, interfaces.RuleExecuteRequest{
+		InstanceIdentities: []map[string]any{{"order_id": "o1"}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Partial)
+	require.Equal(t, 1, result.Matched)
+	require.Len(t, result.Results, 1)
+	steps := result.Results[0].Actions
+	require.Len(t, steps, 3)
+	assert.Equal(t, "succeeded", steps[0].Status)
+	assert.Equal(t, "failed", steps[1].Status)
+	assert.Equal(t, "skipped", steps[2].Status)
+	assert.Contains(t, steps[2].Warnings, "previous_action_failed")
+}
+
+func TestRuleBranchRejectsAmbiguousOrIncompleteActions(t *testing.T) {
+	action := fixedOrderUpdate()
+	branch := &interfaces.RuleBranch{Action: action}
+	require.Equal(t, []*interfaces.RuleAction{action}, branch.ActionList())
+	branch.Actions = []*interfaces.RuleAction{action}
+	require.Empty(t, branch.ActionList())
+	branch.Action = nil
+	branch.Actions = append(branch.Actions, nil)
+	require.Empty(t, branch.ActionList())
+}
+
+func TestOrderedUpdatesAdvanceOnlyTheSubjectLock(t *testing.T) {
+	first, second := fixedOrderUpdate(), fixedOrderUpdate()
+	second.Parameters[1].Value.Value = 2500
+	rule := newSingleActionRule(nil)
+	rule.Branches[0].Actions = []*interfaces.RuleAction{first, second}
+	hits := []interfaces.Hit{orderHit("o1", 1500)}
+	env := newRuleExecuteTestEnv(t, rule, hits, hits)
+	env.objectTypeAccess.EXPECT().GetObjectTypesByIDs(gomock.Any(), nil, "kn1", "main", []string{"ot1"}).
+		Return([]*interfaces.ObjectType{newRiskyOrderObjectType()}, nil)
+	service := env.service()
+	service.ots = env.ots
+	keys := map[string]any{"order_id": "o1"}
+	update := func(previous, next int) *gomock.Call {
+		values := map[string]any{"amount": next}
+		return env.ots.EXPECT().UpdateObjectInstanceProperties(gomock.Any(), "kn1", "main", "ot1",
+			&interfaces.ObjectInstancePropertyUpdateRequest{
+				Branch: "main", PrimaryKeyValues: keys, Properties: values,
+				ExpectedCurrentValues: map[string]any{"amount": previous},
+			}).Return(&interfaces.ObjectInstancePropertyUpdateResult{UpdatedProperties: values}, nil)
+	}
+	gomock.InOrder(update(1500, 2000), update(2000, 2500))
+	result, err := service.ExecuteRule(context.Background(), "kn1", rule.RuleID, interfaces.RuleExecuteRequest{
+		InstanceIdentities: []map[string]any{keys},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Succeeded)
+	require.Len(t, result.Results[0].Actions, 2)
 }

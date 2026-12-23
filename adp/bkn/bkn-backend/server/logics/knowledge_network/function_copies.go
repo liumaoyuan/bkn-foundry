@@ -150,9 +150,11 @@ func remapFunctionReferences(kn *interfaces.KN, copies map[functionKey]functionK
 			continue
 		}
 		for _, branch := range def.Branches {
-			if branch != nil && branch.Action != nil && branch.Action.Function != nil {
-				ref := branch.Action.Function
-				remap(&ref.BoxID, &ref.ToolID)
+			for _, action := range branch.ActionList() {
+				if action.Function != nil {
+					ref := action.Function
+					remap(&ref.BoxID, &ref.ToolID)
+				}
 			}
 		}
 	}

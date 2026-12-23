@@ -254,10 +254,10 @@ func finishRunLog(ctx context.Context, store interfaces.RuleTriggerAccess, runLo
 			if instance.BranchIndex >= 0 {
 				runLog.BranchIndex = instance.BranchIndex
 			}
-			if instance.Action != nil {
-				runLog.ActionKind = instance.Action.Kind
-				if instance.Action.Status == interfaces.RULE_EXECUTE_STATUS_SKIPPED && len(instance.Action.Warnings) > 0 {
-					runLog.SkipReason = instance.Action.Warnings[0]
+			if actions := instance.ActionList(); len(actions) > 0 {
+				runLog.ActionKind = actions[0].Kind
+				if actions[0].Status == interfaces.RULE_EXECUTE_STATUS_SKIPPED && len(actions[0].Warnings) > 0 {
+					runLog.SkipReason = actions[0].Warnings[0]
 				}
 			}
 		}

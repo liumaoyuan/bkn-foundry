@@ -139,7 +139,7 @@ func applyRuleDefaults(ctx context.Context, rule *interfaces.RuleDefinition) err
 		if branch.Condition == nil {
 			return invalid("BranchConditionRequired", nil)
 		}
-		if branch.Action == nil {
+		if len(branch.ActionList()) == 0 {
 			return invalid("ActionRequired", nil)
 		}
 
@@ -165,14 +165,19 @@ func applyRuleDefaults(ctx context.Context, rule *interfaces.RuleDefinition) err
 		if err = validateRuleConditionTree(ctx, branch.Condition, derived); err != nil {
 			return err
 		}
-		normalizeRuleAction(branch.Action)
+		for _, action := range branch.ActionList() {
+			normalizeRuleAction(action)
+			if isDeleteRule(rule) && action.Kind == interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY {
+				return invalid("BranchInvalid", nil)
+			}
+		}
 		if branch.TriggerEvent != rule.Branches[0].TriggerEvent || (branch.TriggerEvent != "" && branch.TriggerEvent != interfaces.RULE_TRIGGER_EVENT_DELETE) {
 			return invalid("BranchInvalid", nil)
 		}
 		if branch.OnlyOnEnter && (isDeleteRule(rule) || !validTransitionCondition(branch.Condition)) {
 			return invalid("BranchInvalid", nil)
 		}
-		if isDeleteRule(rule) && (!validSnapshotCondition(branch.Condition) || branch.Action.Kind == interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY) {
+		if isDeleteRule(rule) && !validSnapshotCondition(branch.Condition) {
 			return invalid("BranchInvalid", nil)
 		}
 	}
@@ -318,118 +323,119 @@ func (rs *ruleService) validateRuleActionReferences(ctx context.Context, knID st
 			return err
 		}
 
-		action := branchDef.Action
-		if op, _ := fixedOperation(action.ActionTypeID); op != "" {
-			schema, resolveErr := rs.resolveFixedAction(ctx, knID, branch, action, cache)
-			if resolveErr != nil {
-				return resolveErr
-			}
-			types := make(map[string]string, len(schema.Parameters))
-			for _, p := range schema.Parameters {
-				if schema.ObjectTypeID != "" || p.Type == "string" {
-					types[p.Name] = p.Type
+		for _, action := range branchDef.ActionList() {
+			if op, _ := fixedOperation(action.ActionTypeID); op != "" {
+				schema, resolveErr := rs.resolveFixedAction(ctx, knID, branch, action, cache)
+				if resolveErr != nil {
+					return resolveErr
 				}
-			}
-			leaves := collectRuleConditionLeaves(branchDef.Condition)
-			for _, entry := range action.Parameters {
-				source := entry.Value
-				if source.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_BRANCH_INSTANCE {
-					if !branchHasInstance(leaves, branchDef.ObjectTypeID, source.Scope) {
-						return invalid("FixedEndpointInvalid", map[string]any{"name": entry.Name})
+				types := make(map[string]string, len(schema.Parameters))
+				for _, p := range schema.Parameters {
+					if schema.ObjectTypeID != "" || p.Type == "string" {
+						types[p.Name] = p.Type
 					}
-					continue
 				}
-				if source.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY {
-					// A same-object update or delete may bind its own key without a key predicate.
-					boundKey := (op == updateInstance || op == deleteInstance) && schema.ObjectTypeID == branchDef.ObjectTypeID &&
-						source.Scope == nil && source.Property == entry.Name && slices.Contains(objectType.PrimaryKeys, entry.Name)
-					if !boundKey && !branchHasActionProperty(leaves, branchDef.ObjectTypeID, source) {
-						return invalid("ActionBranchFieldInvalid", map[string]any{"property": source.Property})
-					}
-					// Every condition field was checked against its own object type above.
-					continue
-				}
-				if source.Scope != nil {
-					return invalid("ActionValueSourceInvalid", nil)
-				}
-				if err = validateRuleActionValue(ctx, source, properties, nil, types[entry.Name]); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		// Keep legacy definitions readable and allow an administrator to disable them.
-		if _, importing := ctx.Value(importModelKey{}).(*interfaces.KN); importing {
-			rule.Status = interfaces.RULE_STATUS_DISABLED
-		} else {
-			return invalid("FixedActionRequired", nil)
-		}
-		switch action.Kind {
-		case interfaces.RULE_ACTION_KIND_TEXT:
-			if err = validateRuleActionTemplate(ctx, action.Template, properties); err != nil {
-				return err
-			}
-		case interfaces.RULE_ACTION_KIND_CREATE_OBJECT:
-			target, loadErr := rs.loadRuleObjectType(ctx, knID, branch, action.ObjectTypeID, cache)
-			if loadErr != nil {
-				return loadErr
-			}
-			targetProperties := ruleObjectTypeProperties(target)
-			for _, entry := range action.Properties {
-				targetProperty, exists := targetProperties[strings.TrimSpace(entry.Property)]
-				if !exists {
-					return invalid("ActionPropertyInvalid", map[string]any{"property": entry.Property})
-				}
-				if err = validateRuleActionValue(ctx, entry.Value, properties, nil,
-					targetProperty.Type); err != nil {
-					return err
-				}
-			}
-		case interfaces.RULE_ACTION_KIND_EXECUTE_OPERATION:
-			if action.TargetType == interfaces.RULE_ACTION_TARGET_FUNCTION {
-				if err = rs.validateRuleActionFunction(ctx, action.Function); err != nil {
-					return err
-				}
+				leaves := collectRuleConditionLeaves(branchDef.Condition)
 				for _, entry := range action.Parameters {
-					if err = validateRuleActionValue(ctx, entry.Value, properties, nil, ""); err != nil {
+					source := entry.Value
+					if source.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_BRANCH_INSTANCE {
+						if !branchHasInstance(leaves, branchDef.ObjectTypeID, source.Scope) {
+							return invalid("FixedEndpointInvalid", map[string]any{"name": entry.Name})
+						}
+						continue
+					}
+					if source.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY {
+						// A same-object update or delete may bind its own key without a key predicate.
+						boundKey := (op == updateInstance || op == deleteInstance) && schema.ObjectTypeID == branchDef.ObjectTypeID &&
+							source.Scope == nil && source.Property == entry.Name && slices.Contains(objectType.PrimaryKeys, entry.Name)
+						if !boundKey && !branchHasActionProperty(leaves, branchDef.ObjectTypeID, source) {
+							return invalid("ActionBranchFieldInvalid", map[string]any{"property": source.Property})
+						}
+						// Every condition field was checked against its own object type above.
+						continue
+					}
+					if source.Scope != nil {
+						return invalid("ActionValueSourceInvalid", nil)
+					}
+					if err = validateRuleActionValue(ctx, source, properties, nil, types[entry.Name]); err != nil {
 						return err
 					}
 				}
 				continue
 			}
-			actionType, loadErr := rs.loadRuleActionType(ctx, knID, branch, action.ActionTypeID, cache)
-			if loadErr != nil {
-				return loadErr
+			// Keep legacy definitions readable and allow an administrator to disable them.
+			if _, importing := ctx.Value(importModelKey{}).(*interfaces.KN); importing {
+				rule.Status = interfaces.RULE_STATUS_DISABLED
+			} else {
+				return invalid("FixedActionRequired", nil)
 			}
-			parameters := map[string]*interfaces.Parameter{}
-			if actionType != nil {
-				for index := range actionType.Parameters {
-					parameter := &actionType.Parameters[index]
-					parameters[strings.TrimSpace(parameter.Name)] = parameter
-				}
-			}
-			for _, entry := range action.Parameters {
-				name := strings.TrimSpace(entry.Name)
-				if name == "" {
-					return invalid("ActionParameterNameRequired", nil)
-				}
-				parameter, exists := parameters[name]
-				if actionType != nil && !exists {
-					return invalid("ActionParameterInvalid", map[string]any{"name": name})
-				}
-				parameterType := ""
-				if parameter != nil {
-					parameterType = parameter.Type
-				}
-				if err = validateRuleActionValue(ctx, entry.Value, properties, nil,
-					parameterType); err != nil {
+			switch action.Kind {
+			case interfaces.RULE_ACTION_KIND_TEXT:
+				if err = validateRuleActionTemplate(ctx, action.Template, properties); err != nil {
 					return err
 				}
-			}
-		case interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY:
-			if err = rs.validateRuleUpdateAction(ctx, knID, branch, branchDef, properties,
-				cache); err != nil {
-				return err
+			case interfaces.RULE_ACTION_KIND_CREATE_OBJECT:
+				target, loadErr := rs.loadRuleObjectType(ctx, knID, branch, action.ObjectTypeID, cache)
+				if loadErr != nil {
+					return loadErr
+				}
+				targetProperties := ruleObjectTypeProperties(target)
+				for _, entry := range action.Properties {
+					targetProperty, exists := targetProperties[strings.TrimSpace(entry.Property)]
+					if !exists {
+						return invalid("ActionPropertyInvalid", map[string]any{"property": entry.Property})
+					}
+					if err = validateRuleActionValue(ctx, entry.Value, properties, nil,
+						targetProperty.Type); err != nil {
+						return err
+					}
+				}
+			case interfaces.RULE_ACTION_KIND_EXECUTE_OPERATION:
+				if action.TargetType == interfaces.RULE_ACTION_TARGET_FUNCTION {
+					if err = rs.validateRuleActionFunction(ctx, action.Function); err != nil {
+						return err
+					}
+					for _, entry := range action.Parameters {
+						if err = validateRuleActionValue(ctx, entry.Value, properties, nil, ""); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+				actionType, loadErr := rs.loadRuleActionType(ctx, knID, branch, action.ActionTypeID, cache)
+				if loadErr != nil {
+					return loadErr
+				}
+				parameters := map[string]*interfaces.Parameter{}
+				if actionType != nil {
+					for index := range actionType.Parameters {
+						parameter := &actionType.Parameters[index]
+						parameters[strings.TrimSpace(parameter.Name)] = parameter
+					}
+				}
+				for _, entry := range action.Parameters {
+					name := strings.TrimSpace(entry.Name)
+					if name == "" {
+						return invalid("ActionParameterNameRequired", nil)
+					}
+					parameter, exists := parameters[name]
+					if actionType != nil && !exists {
+						return invalid("ActionParameterInvalid", map[string]any{"name": name})
+					}
+					parameterType := ""
+					if parameter != nil {
+						parameterType = parameter.Type
+					}
+					if err = validateRuleActionValue(ctx, entry.Value, properties, nil,
+						parameterType); err != nil {
+						return err
+					}
+				}
+			case interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY:
+				if err = rs.validateRuleUpdateAction(ctx, knID, branch, branchDef, action, properties,
+					cache); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -518,14 +524,13 @@ func validateRuleRelationEndpoint(ctx context.Context, subjectObjectTypeID strin
 // The target is the branch subject or an object type directly related to the subject; it does not
 // need to appear in the branch condition. Primary keys cannot be modified.
 func (rs *ruleService) validateRuleUpdateAction(ctx context.Context, knID string, branch string,
-	branchDef *interfaces.RuleBranch, subjectProperties map[string]*interfaces.DataProperty,
+	branchDef *interfaces.RuleBranch, action *interfaces.RuleAction, subjectProperties map[string]*interfaces.DataProperty,
 	cache *ruleValidationCache) error {
 	invalid := func(key string, data map[string]any) error {
 		return rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
 			WithErrorDetails(ruleInvalidParameterDetail(ctx, key, data))
 	}
 
-	action := branchDef.Action
 	scope := interfaces.RuleScope{
 		ObjectTypeID:      strings.TrimSpace(action.UpdateTargetTypeID),
 		RelationTypeID:    strings.TrimSpace(action.UpdateTargetRelationTypeID),
