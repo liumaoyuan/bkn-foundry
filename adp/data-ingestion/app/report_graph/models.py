@@ -14,8 +14,9 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, validates
 
+from ..dataset_naming import normalize_resource_name
 from ..models import Base, UTCDateTime, new_id, utc_now
 
 
@@ -77,6 +78,11 @@ class ReportGraphCollection(Base, TimestampMixin):
     __table_args__ = (
         UniqueConstraint(
             "space_id",
+            "name_normalized",
+            name="uq_report_graph_collection_normalized_name",
+        ),
+        UniqueConstraint(
+            "space_id",
             "name",
             name="uq_report_graph_collection_name",
         ),
@@ -95,6 +101,11 @@ class ReportGraphCollection(Base, TimestampMixin):
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(160), nullable=False)
+    name_normalized: Mapped[str] = mapped_column(
+        String(200),
+        nullable=False,
+        default="",
+    )
     description: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(24), default="active", index=True)
     lifecycle_status: Mapped[str] = mapped_column(
@@ -108,6 +119,12 @@ class ReportGraphCollection(Base, TimestampMixin):
     deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), index=True)
     deleted_by: Mapped[str] = mapped_column(String(128), default="")
     delete_reason: Mapped[str] = mapped_column(Text, default="")
+
+    @validates("name")
+    def _sync_name_normalized(self, _key: str, value: str) -> str:
+        name = str(value or "").strip()
+        self.name_normalized = normalize_resource_name(name)
+        return name
 
 
 class ReportGraphCollectionVersion(Base):

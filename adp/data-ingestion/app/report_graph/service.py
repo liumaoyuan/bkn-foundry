@@ -111,6 +111,10 @@ from .security import Viewer, audit, initial_acl
 from .rules import compile_rule_metadata, execution_plan_for_metadata
 from .revisions import record_fact_revision
 from .review_policy import identity_signature
+from .temporal_coalescing import (
+    coalesce_graph_assertions,
+    resolve_current_assertion,
+)
 from .temporal import parse_temporal_expression
 from .template import PIPELINE_VERSION
 from .validation import validate_bundle, validate_chunks
@@ -2819,6 +2823,7 @@ def _persist_extraction(
                 )
                 .limit(1)
             )
+            assertion = resolve_current_assertion(db, assertion)
             legacy_published = None
             if assertion is None or assertion.status != "published":
                 legacy_published = _find_legacy_published_assertion(
@@ -3058,6 +3063,13 @@ def _persist_extraction(
                 projection_version=projection_version,
             ):
                 queued_assertions.add(affected.id)
+    coalesced = coalesce_graph_assertions(
+        db,
+        space_id=space_id,
+        graph_id=report.graph_id,
+        projection_version=projection_version,
+    )
+    queued_assertions.update(coalesced["merged_into"].values())
     _raise_if_cancelled(db, run)
     _set_stage(
         run,

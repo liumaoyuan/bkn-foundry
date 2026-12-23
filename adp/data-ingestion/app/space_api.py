@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .catalog_sync import CatalogSyncError, sync_space_catalog
@@ -22,6 +23,7 @@ from .database import (
     require_initialized_control_database,
     validate_database_url,
 )
+from .dataset_naming import normalize_resource_name
 from .models import DataSpace, InstanceMount, InstanceMountSource, new_id
 from .schemas import DataSpaceConnectionTest, DataSpaceCreate, DataSpaceOut
 from .secret_store import encrypt_secret
@@ -92,9 +94,18 @@ def read_data_spaces() -> list[DataSpace]:
 def create_data_space(payload: DataSpaceCreate) -> DataSpace:
     database_url = _validated_space_database_url(payload.database_url)
     label = database_label(database_url)
+    name = str(payload.name or "").strip()
+    normalized_name = normalize_resource_name(name)
+    if not normalized_name:
+        raise HTTPException(status_code=400, detail="数据空间名称不能为空")
     db = SessionLocal()
     space_id = new_id()
     try:
+        if any(
+            normalize_resource_name(item.name) == normalized_name
+            for item in db.scalars(select(DataSpace)).all()
+        ):
+            raise HTTPException(status_code=409, detail="数据空间名称已存在")
         duplicate = db.scalar(
             select(DataSpace.id).where(DataSpace.slug == payload.slug)
         )
@@ -103,7 +114,8 @@ def create_data_space(payload: DataSpaceCreate) -> DataSpace:
         _ensure_database_not_registered(db, label)
         space = DataSpace(
             id=space_id,
-            name=payload.name.strip(),
+            name=name,
+            name_normalized=normalized_name,
             slug=payload.slug.strip().lower(),
             database_url_encrypted=encrypt_secret(database_url),
             database_label=label,
@@ -137,6 +149,13 @@ def create_data_space(payload: DataSpaceCreate) -> DataSpace:
         return space
     except HTTPException:
         raise
+    except IntegrityError as error:
+        db.rollback()
+        invalidate_space_cache(space_id)
+        raise HTTPException(
+            status_code=409,
+            detail="数据空间名称或标识已存在",
+        ) from error
     except Exception as error:
         db.rollback()
         invalidate_space_cache(space_id)

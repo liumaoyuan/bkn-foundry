@@ -11,10 +11,15 @@ MAX_DATASET_SLUG_LENGTH = 120
 MAX_PHYSICAL_TABLE_LENGTH = 64
 
 
-def normalize_dataset_name(value: str) -> str:
-    """Normalize a dataset name for data-space uniqueness checks."""
+def normalize_resource_name(value: str) -> str:
+    """Normalize a user-visible resource name for uniqueness checks."""
     normalized = unicodedata.normalize("NFKC", str(value or ""))
     return " ".join(normalized.split()).casefold()
+
+
+def normalize_dataset_name(value: str) -> str:
+    """Normalize a dataset name for data-space uniqueness checks."""
+    return normalize_resource_name(value)
 
 
 def data_type_group_for_file(file_type: str) -> str:

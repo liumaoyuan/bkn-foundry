@@ -16,8 +16,16 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    mapped_column,
+    relationship,
+    validates,
+)
 from sqlalchemy.types import TypeDecorator
+
+from .dataset_naming import normalize_resource_name
 
 
 def utc_now() -> datetime:
@@ -58,6 +66,12 @@ class DataSpace(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
+    name_normalized: Mapped[str] = mapped_column(
+        String(160),
+        nullable=False,
+        default="",
+        unique=True,
+    )
     slug: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     database_url_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
     database_label: Mapped[str] = mapped_column(String(255), default="")
@@ -68,6 +82,12 @@ class DataSpace(Base):
         UTCDateTime(),
         default=utc_now,
     )
+
+    @validates("name")
+    def _sync_name_normalized(self, _key: str, value: str) -> str:
+        name = str(value or "").strip()
+        self.name_normalized = normalize_resource_name(name)
+        return name
 
 
 class DataSource(Base):

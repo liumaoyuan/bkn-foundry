@@ -9,9 +9,11 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from sqlalchemy import String, and_, cast, delete, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..config import TEXT_PREVIEW_MAX_CHARS
+from ..dataset_naming import normalize_resource_name
 from ..models import utc_now
 from .alignment import MEDIUM_THRESHOLD, canonical_entity_key
 from .graph_projection import (
@@ -66,6 +68,7 @@ from .models import (
     TermLexicon,
 )
 from ..query_safety import count_models, ordered_models
+from .temporal_coalescing import coalesce_graph_assertions
 from .schemas import (
     CANONICAL_ENTITY_TYPES,
     ENTITY_TYPES,
@@ -928,19 +931,25 @@ def create_graph_collection(
     normalized = name.strip()
     if not normalized:
         raise ValueError("图谱库名称不能为空")
-    existing = db.scalar(
-        select(ReportGraphCollection.id)
-        .where(
-            ReportGraphCollection.space_id == space_id,
-            ReportGraphCollection.name == normalized,
-        )
-        .limit(1)
+    normalized_name = normalize_resource_name(normalized)
+    existing = next(
+        (
+            item
+            for item in db.scalars(
+                select(ReportGraphCollection).where(
+                    ReportGraphCollection.space_id == space_id
+                )
+            )
+            if normalize_resource_name(item.name) == normalized_name
+        ),
+        None,
     )
     if existing is not None:
         raise ValueError("图谱库名称已存在")
     collection = ReportGraphCollection(
         space_id=space_id,
         name=normalized,
+        name_normalized=normalized_name,
         description=description.strip(),
         status="active",
         lifecycle_status="active",
@@ -948,25 +957,29 @@ def create_graph_collection(
         is_default=False,
         created_by=viewer.subject,
     )
-    db.add(collection)
-    db.flush()
-    _record_graph_collection_version(
-        db,
-        collection=collection,
-        operation_type="create_collection",
-        reason=description.strip(),
-        actor=viewer.subject,
-    )
-    audit(
-        db,
-        space_id=space_id,
-        viewer=viewer,
-        action="report.graph_collection.create",
-        target_type="graph_collection",
-        target_id=collection.id,
-        detail={"name": collection.name},
-    )
-    db.commit()
+    try:
+        db.add(collection)
+        db.flush()
+        _record_graph_collection_version(
+            db,
+            collection=collection,
+            operation_type="create_collection",
+            reason=description.strip(),
+            actor=viewer.subject,
+        )
+        audit(
+            db,
+            space_id=space_id,
+            viewer=viewer,
+            action="report.graph_collection.create",
+            target_type="graph_collection",
+            target_id=collection.id,
+            detail={"name": collection.name},
+        )
+        db.commit()
+    except IntegrityError as error:
+        db.rollback()
+        raise ValueError("图谱库名称已存在") from error
     db.refresh(collection)
     return {
         "id": collection.id,
@@ -4027,6 +4040,35 @@ def list_entities(
         offset=(page - 1) * page_size,
         limit=page_size,
     )
+    entity_ids = {entity.id for entity in entities}
+    relation_count_by_entity: dict[str, int] = {
+        entity_id: 0 for entity_id in entity_ids
+    }
+    if entity_ids:
+        relation_filters = [
+            Assertion.space_id == space_id,
+            Assertion.graph_id.in_({entity.graph_id for entity in entities}),
+            Assertion.deleted_at.is_(None),
+            Assertion.superseded_at.is_(None),
+            Assertion.status != "superseded",
+            or_(
+                Assertion.subject_entity_id.in_(entity_ids),
+                Assertion.object_entity_id.in_(entity_ids),
+            ),
+        ]
+        if visible is not None:
+            relation_filters.append(
+                Assertion.report_version_id.in_(
+                    select(ReportVersion.id).where(ReportVersion.report_id.in_(visible))
+                )
+            )
+        for assertion in db.scalars(select(Assertion).where(*relation_filters)).all():
+            for entity_id in {
+                assertion.subject_entity_id,
+                assertion.object_entity_id,
+            } & entity_ids:
+                relation_count_by_entity[entity_id] += 1
+
     entries = []
     for entity in entities:
         aliases = list(
@@ -4043,21 +4085,8 @@ def list_entities(
         mention_count_filters = [
             EntityMention.entity_id == entity.id,
         ]
-        relation_count_filters = [
-            Assertion.space_id == space_id,
-            Assertion.graph_id == entity.graph_id,
-            or_(
-                Assertion.subject_entity_id == entity.id,
-                Assertion.object_entity_id == entity.id,
-            ),
-        ]
         if visible is not None:
             mention_count_filters.append(EntityMention.report_id.in_(visible))
-            relation_count_filters.append(
-                Assertion.report_version_id.in_(
-                    select(ReportVersion.id).where(ReportVersion.report_id.in_(visible))
-                )
-            )
         source_report_count = (
             db.scalar(
                 select(func.count(func.distinct(EntityMention.report_id))).where(
@@ -4066,10 +4095,7 @@ def list_entities(
             )
             or 0
         )
-        relation_count = (
-            db.scalar(select(func.count(Assertion.id)).where(*relation_count_filters))
-            or 0
-        )
+        relation_count = relation_count_by_entity.get(entity.id, 0)
         entry = {
             "id": entity.id,
             "graph_id": entity.graph_id,
@@ -8781,6 +8807,17 @@ def decide_review(
                 else report.current_version_id
             ),
         )
+    if isinstance(target, Assertion) and target.status in {
+        "published",
+        "review",
+        "candidate",
+    }:
+        coalesce_graph_assertions(
+            db,
+            space_id=space_id,
+            graph_id=graph_id,
+            preferred_assertion_id=target.id,
+        )
     decision = ReviewDecision(
         space_id=space_id,
         target_type=payload.target_type,
@@ -9776,6 +9813,7 @@ def delete_manual_entity(
             )
         ).all()
     )
+    removed_relations = len(related_assertions)
     for assertion in related_assertions:
         before = assertion_snapshot(db, assertion)
         assertion.status = "withdrawn"
@@ -9846,7 +9884,7 @@ def delete_manual_entity(
         details={
             "entity_id": entity.id,
             "name": entity.canonical_name,
-            "removed_relations": len(related_assertions),
+            "removed_relations": removed_relations,
             "updated_events": updated_events,
         },
     )
@@ -9861,7 +9899,7 @@ def delete_manual_entity(
             "graph_id": graph_id,
             "version": version,
             "reason": normalized_reason,
-            "removed_relations": len(related_assertions),
+            "removed_relations": removed_relations,
             "updated_events": updated_events,
         },
     )
@@ -9869,7 +9907,7 @@ def delete_manual_entity(
     return {
         "deleted_entity_id": entity.id,
         "graph_id": graph_id,
-        "removed_relations": len(related_assertions),
+        "removed_relations": removed_relations,
         "updated_events": updated_events,
         "current_version_number": version,
     }
@@ -9965,6 +10003,13 @@ def create_manual_assertion(
     db.add(assertion)
     db.flush()
     _queue_assertion(db, assertion, space_id=space_id)
+    coalesced = coalesce_graph_assertions(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+    )
+    canonical_id = coalesced["merged_into"].get(assertion.id, assertion.id)
+    canonical = db.get(Assertion, canonical_id) or assertion
     reason = payload.reason.strip() or "人工新增关系"
     version = _bump_graph_collection_version(
         db,
@@ -9972,7 +10017,7 @@ def create_manual_assertion(
         operation_type="manual_assertion_create",
         reason=reason,
         actor=viewer.subject,
-        details={"assertion_id": assertion.id},
+        details={"assertion_id": canonical.id},
     )
     audit(
         db,
@@ -9980,7 +10025,7 @@ def create_manual_assertion(
         viewer=viewer,
         action="report.assertion.manual_create",
         target_type="assertion",
-        target_id=assertion.id,
+        target_id=canonical.id,
         detail={"graph_id": graph_id, "version": version, "reason": reason},
     )
     db.commit()
@@ -9988,7 +10033,7 @@ def create_manual_assertion(
         db,
         space_id=space_id,
         viewer=viewer,
-        assertion_id=assertion.id,
+        assertion_id=canonical.id,
         graph_id=graph_id,
     )
 
@@ -10014,6 +10059,8 @@ def update_manual_assertion(
         or assertion.space_id != space_id
         or assertion.graph_id != graph_id
         or assertion.deleted_at is not None
+        or assertion.superseded_at is not None
+        or assertion.status == "superseded"
     ):
         raise LookupError("关系事实不存在")
     subject_id = payload.subject_entity_id or assertion.subject_entity_id
@@ -10091,6 +10138,13 @@ def update_manual_assertion(
         report_version_id=assertion.report_version_id,
     )
     _queue_assertion(db, assertion, space_id=space_id)
+    coalesced = coalesce_graph_assertions(
+        db,
+        space_id=space_id,
+        graph_id=graph_id,
+        preferred_assertion_id=assertion.id,
+    )
+    canonical_id = coalesced["merged_into"].get(assertion.id, assertion.id)
     reason = payload.reason.strip() or "人工编辑关系"
     version = _bump_graph_collection_version(
         db,
@@ -10099,7 +10153,7 @@ def update_manual_assertion(
         reason=reason,
         actor=viewer.subject,
         details={
-            "assertion_id": assertion.id,
+            "assertion_id": canonical_id,
             "before": before,
             "after": after,
         },
@@ -10110,7 +10164,7 @@ def update_manual_assertion(
         viewer=viewer,
         action="report.assertion.manual_update",
         target_type="assertion",
-        target_id=assertion.id,
+        target_id=canonical_id,
         detail={"graph_id": graph_id, "version": version, "reason": reason},
     )
     db.commit()
@@ -10118,7 +10172,7 @@ def update_manual_assertion(
         db,
         space_id=space_id,
         viewer=viewer,
-        assertion_id=assertion.id,
+        assertion_id=canonical_id,
         graph_id=graph_id,
     )
 

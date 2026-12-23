@@ -531,6 +531,43 @@ class DataSpaceRoutingTest(unittest.TestCase):
                 control.close()
             delete_data_space(second.id)
 
+    def test_duplicate_space_name_is_rejected_after_normalization(self) -> None:
+        suffix = uuid4().hex[:8]
+        with tempfile.TemporaryDirectory() as temporary:
+            first_path = Path(temporary) / "first.db"
+            second_path = Path(temporary) / "second.db"
+            first = create_data_space(
+                DataSpaceCreate(
+                    name=f"Navy Fleet {suffix}",
+                    slug=f"navy-fleet-{suffix}",
+                    database_url=f"sqlite+pysqlite:///{first_path.as_posix()}",
+                )
+            )
+            try:
+                with self.assertRaises(HTTPException) as caught:
+                    create_data_space(
+                        DataSpaceCreate(
+                            name=f"  ＮＡＶＹ   ｆｌｅｅｔ {suffix}  ",
+                            slug=f"navy-fleet-copy-{suffix}",
+                            database_url=(
+                                f"sqlite+pysqlite:///{second_path.as_posix()}"
+                            ),
+                        )
+                    )
+                self.assertEqual(caught.exception.status_code, 409)
+                self.assertIn("名称已存在", str(caught.exception.detail))
+                control = SessionLocal()
+                try:
+                    self.assertIsNone(
+                        control.query(DataSpace)
+                        .filter(DataSpace.slug == f"navy-fleet-copy-{suffix}")
+                        .one_or_none()
+                    )
+                finally:
+                    control.close()
+            finally:
+                delete_data_space(first.id)
+
     def test_runtime_rejects_sqlite_control_database(self) -> None:
         with mock.patch.object(database_module, "APP_ENV", "development"):
             with mock.patch.object(

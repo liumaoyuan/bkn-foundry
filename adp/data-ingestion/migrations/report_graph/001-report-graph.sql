@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS report_graph_collection (
   id VARCHAR(32) NOT NULL,
   space_id VARCHAR(64) NOT NULL,
   name VARCHAR(160) NOT NULL,
+  name_normalized VARCHAR(200) NOT NULL,
   description TEXT NOT NULL,
   status VARCHAR(24) NOT NULL,
   lifecycle_status VARCHAR(24) NOT NULL DEFAULT 'active',
@@ -73,6 +74,8 @@ CREATE TABLE IF NOT EXISTS report_graph_collection (
   created_at DATETIME NOT NULL,
   updated_at DATETIME NOT NULL,
   PRIMARY KEY (id),
+  CONSTRAINT uq_report_graph_collection_normalized_name
+    UNIQUE (space_id, name_normalized),
   CONSTRAINT uq_report_graph_collection_name UNIQUE (space_id, name)
 );
 

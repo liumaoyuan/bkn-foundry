@@ -380,6 +380,89 @@ def create_space_schema(database_engine: Engine) -> None:
     Base.metadata.create_all(bind=database_engine, tables=tables)
 
 
+def _ensure_control_resource_name_uniqueness(target_engine: Engine) -> None:
+    inspector = inspect(target_engine)
+    if not inspector.has_table("data_spaces"):
+        return
+    columns = {column["name"] for column in inspector.get_columns("data_spaces")}
+    with target_engine.begin() as connection:
+        if "name_normalized" not in columns:
+            connection.execute(
+                text(
+                    "ALTER TABLE data_spaces ADD COLUMN "
+                    "name_normalized VARCHAR(160) NOT NULL DEFAULT ''"
+                )
+            )
+    from .dataset_naming import normalize_resource_name
+
+    with target_engine.begin() as connection:
+        rows = connection.execute(
+            text(
+                "SELECT id, name FROM data_spaces "
+                "WHERE name_normalized IS NULL OR name_normalized = ''"
+            )
+        ).mappings().all()
+        for row in rows:
+            connection.execute(
+                text(
+                    "UPDATE data_spaces SET name_normalized = :normalized "
+                    "WHERE id = :space_id"
+                ),
+                {
+                    "normalized": normalize_resource_name(row["name"]),
+                    "space_id": row["id"],
+                },
+            )
+        duplicates = connection.execute(
+            text(
+                "SELECT name_normalized, COUNT(*) AS total "
+                "FROM data_spaces GROUP BY name_normalized "
+                "HAVING COUNT(*) > 1"
+            )
+        ).mappings().all()
+        for duplicate in duplicates:
+            duplicate_rows = connection.execute(
+                text(
+                    "SELECT id FROM data_spaces "
+                    "WHERE name_normalized = :normalized "
+                    "ORDER BY created_at, id"
+                ),
+                {"normalized": duplicate["name_normalized"]},
+            ).scalars().all()
+            for duplicate_id in duplicate_rows[1:]:
+                replacement = (
+                    f"{duplicate['name_normalized']}::{duplicate_id}"
+                )[:160]
+                connection.execute(
+                    text(
+                        "UPDATE data_spaces SET name_normalized = :normalized "
+                        "WHERE id = :space_id"
+                    ),
+                    {
+                        "normalized": replacement,
+                        "space_id": duplicate_id,
+                    },
+                )
+
+    with target_engine.begin() as connection:
+        refreshed = inspect(target_engine)
+        unique_sets = {
+            tuple(item.get("column_names") or ())
+            for item in refreshed.get_unique_constraints("data_spaces")
+        }
+        if ("name_normalized",) not in unique_sets:
+            index_names = {
+                item["name"] for item in refreshed.get_indexes("data_spaces")
+            }
+            if "ux_data_spaces_name_normalized" not in index_names:
+                connection.execute(
+                    text(
+                        "CREATE UNIQUE INDEX ux_data_spaces_name_normalized "
+                        "ON data_spaces (name_normalized)"
+                    )
+                )
+
+
 def load_pipeline_template(
     template_code: str,
     *,
@@ -467,6 +550,7 @@ def _configure_control_database_from_environment() -> None:
 def init_database() -> None:
     configured_engine = require_control_database()
     create_control_schema(configured_engine)
+    _ensure_control_resource_name_uniqueness(configured_engine)
     _ensure_instance_mount_columns(configured_engine)
     _ensure_instance_mount_content_target_unique(configured_engine)
     from .data_source_service import migrate_plaintext_mcp_headers
@@ -503,11 +587,15 @@ def init_database() -> None:
                 repair_informational_report_statuses,
                 repair_legacy_iso_range_assertion_times,
             )
+            from .report_graph.temporal_coalescing import (
+                coalesce_space_assertions,
+            )
             from .report_graph.rules import migrate_rule_profile_modes
             from .ingestion_service import (
                 backfill_dataset_versions,
                 repair_excel_sheet_informational_warnings,
             )
+            from .dataset_service import merge_legacy_excel_sheet_datasets
 
             space_db = session_factory_for_space(space.id)()
             try:
@@ -517,8 +605,10 @@ def init_database() -> None:
                 recover_interrupted_extraction_runs(space_db)
                 repair_informational_report_statuses(space_db)
                 repair_legacy_iso_range_assertion_times(space_db)
+                coalesce_space_assertions(space_db, space_id=space.id)
                 backfill_dataset_versions(space_db)
                 repair_excel_sheet_informational_warnings(space_db)
+                merge_legacy_excel_sheet_datasets(space_db)
                 space_db.query(AgentSession).filter(
                     AgentSession.status == "running"
                 ).update(
@@ -549,6 +639,7 @@ def initialize_control_database_for_worker() -> None:
     """
     configured_engine = require_control_database()
     create_control_schema(configured_engine)
+    _ensure_control_resource_name_uniqueness(configured_engine)
     _ensure_instance_mount_columns(configured_engine)
     _ensure_instance_mount_content_target_unique(configured_engine)
     from .data_source_service import migrate_plaintext_mcp_headers
@@ -1033,6 +1124,12 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
         ),
         (
             "report_graph_collection",
+            "name_normalized",
+            "VARCHAR(200) NOT NULL DEFAULT ''",
+            "''",
+        ),
+        (
+            "report_graph_collection",
             "lifecycle_status",
             "VARCHAR(24) NOT NULL DEFAULT 'active'",
             "'active'",
@@ -1305,6 +1402,85 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
                     f"WHERE {column_name} IS NULL"
                 )
             )
+        if inspector.has_table("report_graph_collection"):
+            from .dataset_naming import normalize_resource_name
+
+            collection_names = connection.execute(
+                text(
+                    "SELECT id, name FROM report_graph_collection "
+                    "WHERE name_normalized IS NULL OR name_normalized = ''"
+                )
+            ).mappings().all()
+            for item in collection_names:
+                connection.execute(
+                    text(
+                        "UPDATE report_graph_collection "
+                        "SET name_normalized = :normalized WHERE id = :graph_id"
+                    ),
+                    {
+                        "normalized": normalize_resource_name(item["name"]),
+                        "graph_id": item["id"],
+                    },
+                )
+            duplicate_names = connection.execute(
+                text(
+                    "SELECT space_id, name_normalized, COUNT(*) AS total "
+                    "FROM report_graph_collection "
+                    "GROUP BY space_id, name_normalized "
+                    "HAVING COUNT(*) > 1"
+                )
+            ).mappings().all()
+            for duplicate_name in duplicate_names:
+                rows = connection.execute(
+                    text(
+                        "SELECT id FROM report_graph_collection "
+                        "WHERE space_id = :space_id "
+                        "AND name_normalized = :normalized "
+                        "ORDER BY created_at, id"
+                    ),
+                    {
+                        "space_id": duplicate_name["space_id"],
+                        "normalized": duplicate_name["name_normalized"],
+                    },
+                ).scalars().all()
+                for duplicate_id in rows[1:]:
+                    replacement = (
+                        f"{duplicate_name['name_normalized']}::{duplicate_id}"
+                    )[:200]
+                    connection.execute(
+                        text(
+                            "UPDATE report_graph_collection "
+                            "SET name_normalized = :normalized WHERE id = :graph_id"
+                        ),
+                        {
+                            "normalized": replacement,
+                            "graph_id": duplicate_id,
+                        },
+                    )
+            refreshed = inspect(target_engine)
+            unique_sets = {
+                tuple(item.get("column_names") or ())
+                for item in refreshed.get_unique_constraints(
+                    "report_graph_collection"
+                )
+            }
+            if ("space_id", "name_normalized") not in unique_sets:
+                index_names = {
+                    item["name"]
+                    for item in refreshed.get_indexes("report_graph_collection")
+                }
+                if (
+                    "uq_report_graph_collection_normalized_name"
+                    not in index_names
+                ):
+                    connection.execute(
+                        text(
+                            "CREATE UNIQUE INDEX "
+                            "uq_report_graph_collection_normalized_name "
+                            "ON report_graph_collection "
+                            "(space_id, name_normalized)"
+                        )
+                    )
         if entity_manual_flag_added:
             manual_entity_ids = list(
                 connection.scalars(
@@ -1440,10 +1616,10 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
                 connection.execute(
                     text(
                         "INSERT INTO report_graph_collection "
-                        "(id, space_id, name, description, status, lifecycle_status, "
+                        "(id, space_id, name, name_normalized, description, status, lifecycle_status, "
                         "current_version_number, is_default, created_by, deleted_by, "
                         "delete_reason, created_at, updated_at) "
-                        "SELECT :id, :space_id, :name, :description, 'active', 'active', "
+                        "SELECT :id, :space_id, :name, :name_normalized, :description, 'active', 'active', "
                         "1, TRUE, 'system', '', '', :created_at, :updated_at "
                         "WHERE NOT EXISTS ("
                         "SELECT 1 FROM report_graph_collection WHERE space_id = :space_id"
@@ -1453,6 +1629,7 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
                         "id": "default",
                         "space_id": space_id,
                         "name": "默认图谱",
+                        "name_normalized": normalize_resource_name("默认图谱"),
                         "description": "升级前已有报文所属的默认图谱库",
                         "created_at": now,
                         "updated_at": now,

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -30,8 +30,20 @@ from .ingestion_service import (
     validate_dataset_file_type,
 )
 from .models import (
+    AgentBatchRun,
+    AutoScanJob,
+    DataQualityCheck,
+    DataSourceRoute,
     Dataset,
+    DatasetAuditLog,
+    DatasetExportTask,
+    DatasetPublication,
+    DatasetRecord,
+    DatasetRecordDedupe,
+    DatasetRecordRevision,
+    DatasetRecordSnapshot,
     DatasetTable,
+    DatasetTablePublication,
     IngestionBatch,
     IngestionRun,
     utc_now,
@@ -40,6 +52,7 @@ from .query_safety import ordered_models
 from .dataset_table_service import (
     ensure_default_dataset_table,
     match_or_create_dataset_table,
+    recalculate_dataset_record_count,
 )
 from .record_storage import (
     drop_dedicated_table,
@@ -90,6 +103,124 @@ def dataset_name_conflict(
         if normalize_dataset_name(candidate.name) == normalized:
             return candidate
     return None
+
+
+def merge_legacy_excel_sheet_datasets(db: Session) -> int:
+    """Fold legacy per-sheet container datasets into their owning dataset."""
+    datasets = list(db.scalars(select(Dataset)).all())
+    by_id = {item.id: item for item in datasets}
+    merged = 0
+    for derived in sorted(datasets, key=lambda item: (item.created_at, item.id)):
+        metadata = (
+            dict(derived.source_metadata or {})
+            if isinstance(derived.source_metadata, dict)
+            else {}
+        )
+        if metadata.get("kind") != "excel_sheet":
+            continue
+        base_id = str(metadata.get("base_dataset_id") or "").strip()
+        base = by_id.get(base_id)
+        seen = {derived.id}
+        while base is not None:
+            base_metadata = (
+                dict(base.source_metadata or {})
+                if isinstance(base.source_metadata, dict)
+                else {}
+            )
+            if base_metadata.get("kind") != "excel_sheet":
+                break
+            if base.id in seen:
+                base = None
+                break
+            seen.add(base.id)
+            base = by_id.get(
+                str(base_metadata.get("base_dataset_id") or "").strip()
+            )
+        if base is None or base.id == derived.id:
+            continue
+        if db.scalar(
+            select(DatasetTable.id)
+            .where(DatasetTable.dataset_id == derived.id)
+            .limit(1)
+        ):
+            # Tables already attached to a derived container need an explicit
+            # conflict review; do not risk merging two real table sets.
+            continue
+        base_table_ids = set(
+            db.scalars(
+                select(DatasetTable.id).where(
+                    DatasetTable.dataset_id == base.id
+                )
+            ).all()
+        )
+        derived_runs = list(
+            db.scalars(
+                select(IngestionRun).where(
+                    IngestionRun.dataset_id == derived.id
+                )
+            ).all()
+        )
+        if any(
+            run.table_id and run.table_id not in base_table_ids
+            for run in derived_runs
+        ):
+            continue
+        for model in (
+            IngestionRun,
+            IngestionBatch,
+            DatasetRecord,
+            DatasetRecordRevision,
+            DatasetRecordSnapshot,
+            DatasetRecordDedupe,
+            DatasetTablePublication,
+            DataQualityCheck,
+            DatasetAuditLog,
+            DatasetExportTask,
+            AutoScanJob,
+            DataSourceRoute,
+            AgentBatchRun,
+        ):
+            target_column = (
+                DataSourceRoute.target_dataset_id
+                if model is DataSourceRoute
+                else model.dataset_id
+            )
+            db.execute(
+                update(model)
+                .where(target_column == derived.id)
+                .values({target_column.key: base.id})
+            )
+        for publication in db.scalars(
+            select(DatasetPublication).where(
+                DatasetPublication.dataset_id == derived.id
+            )
+        ).all():
+            db.delete(publication)
+        db.flush()
+        db.delete(derived)
+        by_id.pop(derived.id, None)
+        db.flush()
+        base_metadata = dict(base.source_metadata or {})
+        base_metadata["dataset_role"] = "container"
+        base.source_metadata = base_metadata
+        version_numbers = [
+            int(item.dataset_version_number or item.version_number or 0)
+            for item in db.scalars(
+                select(IngestionRun).where(
+                    IngestionRun.dataset_id == base.id,
+                    IngestionRun.status == "success",
+                )
+            ).all()
+        ]
+        base.current_version_number = max(
+            int(base.current_version_number or 0),
+            max(version_numbers, default=0),
+        )
+        recalculate_dataset_record_count(db, base)
+        merged += 1
+    if merged:
+        db.commit()
+    return merged
 
 
 def targetable_dataset_ids(db: Session) -> set[str]:
