@@ -4351,6 +4351,13 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(right.status_code, 201, right.text)
         left_id = left.json()["id"]
         right_id = right.json()["id"]
+        left_row = self.db.get(Entity, left_id)
+        self.assertIsNotNone(left_row)
+        self.assertTrue(left_row.is_manual)
+        # Visibility must be based on the indexed boolean column, not a
+        # JSON_EXTRACT expression that can exhaust MySQL's sort buffer.
+        left_row.attributes_json = {"code": "M-1"}
+        self.db.commit()
         listed_before_update = client.get(
             "/api/report-graph/entities",
             headers=graph_headers,

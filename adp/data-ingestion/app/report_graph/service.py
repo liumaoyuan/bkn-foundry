@@ -1856,24 +1856,25 @@ def retry_extraction_run(
     model_runner: StructuredModelRunner | None = None,
     reranker: EntityReranker | None = None,
     timezone: str = "Asia/Shanghai",
+    viewer: Viewer | None = None,
 ) -> ReportRunResult:
     run = db.get(ExtractionRun, run_id)
     if run is None or run.space_id != space_id:
         raise LookupError("抽取运行不存在")
+    report = db.get(Report, run.report_id)
+    if report is None:
+        raise LookupError("报文不存在")
+    viewer = viewer or Viewer(subject="system:report-retry")
+    version = db.get(ReportVersion, run.report_version_id)
+    filename = version.original_name if version is not None else report.title
     if run.status in {"queued", "running"}:
         raise ValueError("抽取运行仍在执行")
     if run.status == "success":
-        report = db.get(Report, run.report_id)
-        if report is None:
-            raise LookupError("报文不存在")
         return ReportRunResult(report, run, True, run.counts or {})
     current_model_version = str(
         getattr(model_runner, "model_name", "") or run.model_version
     )
     if run.status == "success_with_warnings":
-        report = db.get(Report, run.report_id)
-        if report is None:
-            raise LookupError("报文不存在")
         retry_run = ExtractionRun(
             space_id=space_id,
             report_id=run.report_id,
@@ -1901,6 +1902,18 @@ def retry_extraction_run(
         )
         report.extraction_model = current_model_version
         db.add(retry_run)
+        db.flush()
+        record_graph_ingest_version(
+            db,
+            space_id=space_id,
+            graph_id=report.graph_id,
+            viewer=viewer,
+            filename=filename,
+            report_id=report.id,
+            report_version_id=retry_run.report_version_id,
+            run_id=retry_run.id,
+            operation_type="ingest_retry",
+        )
         db.commit()
         db.refresh(retry_run)
         return process_extraction_run(
@@ -1925,6 +1938,17 @@ def retry_extraction_run(
     run.retry_count += 1
     run.started_at = None
     run.finished_at = None
+    record_graph_ingest_version(
+        db,
+        space_id=space_id,
+        graph_id=report.graph_id,
+        viewer=viewer,
+        filename=filename,
+        report_id=report.id,
+        report_version_id=run.report_version_id,
+        run_id=run.id,
+        operation_type="ingest_retry",
+    )
     db.commit()
     return process_extraction_run(
         db,

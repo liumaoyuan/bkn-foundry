@@ -36,6 +36,8 @@ from app.report_graph.models import (
     Report,
     ReportAcl,
     ReportEvent,
+    ReportGraphCollection,
+    ReportGraphCollectionVersion,
     ReportVersion,
     TermLexicon,
 )
@@ -664,13 +666,42 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             version.original_name = "repaired.txt"
             self.storage_values[version.source_uri] = CONTENT
             self.db.commit()
+            before_retry = self.db.scalar(
+                select(ReportGraphCollection).where(
+                    ReportGraphCollection.space_id == SPACE_ID,
+                    ReportGraphCollection.id == "default",
+                )
+            )
+            version_before_retry = int(before_retry.current_version_number or 1)
             retried = retry_extraction_run(
                 self.db,
                 run_id=created.run.id,
                 space_id=SPACE_ID,
+                viewer=OWNER,
             )
             self.assertTrue(retried.run.status.startswith("success"))
             self.assertEqual(retried.run.retry_count, 1)
+            self.db.expire_all()
+            collection = self.db.scalar(
+                select(ReportGraphCollection).where(
+                    ReportGraphCollection.space_id == SPACE_ID,
+                    ReportGraphCollection.id == "default",
+                )
+            )
+            self.assertEqual(
+                collection.current_version_number,
+                version_before_retry + 1,
+            )
+            latest_version = self.db.scalar(
+                select(ReportGraphCollectionVersion)
+                .where(
+                    ReportGraphCollectionVersion.space_id == SPACE_ID,
+                    ReportGraphCollectionVersion.graph_id == "default",
+                )
+                .order_by(ReportGraphCollectionVersion.version_number.desc())
+                .limit(1)
+            )
+            self.assertEqual(latest_version.operation_type, "ingest_retry")
 
     def test_retry_warning_result_creates_new_model_run(self) -> None:
         _, original = self._ingest()
@@ -688,11 +719,21 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             "app.report_graph.service.process_extraction_run",
             return_value=replacement,
         ) as process:
+            collection_before = self.db.scalar(
+                select(ReportGraphCollection).where(
+                    ReportGraphCollection.space_id == SPACE_ID,
+                    ReportGraphCollection.id == "default",
+                )
+            )
+            version_before_retry = int(
+                collection_before.current_version_number or 1
+            )
             result = retry_extraction_run(
                 self.db,
                 run_id=original.run.id,
                 space_id=SPACE_ID,
                 model_runner=runner,
+                viewer=OWNER,
             )
 
         self.assertIs(result, replacement)
@@ -702,6 +743,17 @@ class ReportGraphGovernanceTest(unittest.TestCase):
         self.assertIsNotNone(retried_run)
         self.assertEqual(retried_run.model_version, "deepseek")
         self.assertEqual(retried_run.status, "queued")
+        self.db.expire_all()
+        collection = self.db.scalar(
+            select(ReportGraphCollection).where(
+                ReportGraphCollection.space_id == SPACE_ID,
+                ReportGraphCollection.id == "default",
+            )
+        )
+        self.assertEqual(
+            collection.current_version_number,
+            version_before_retry + 1,
+        )
 
     def test_auto_agent_pipeline_records_actual_model_without_quality_gate(
         self,

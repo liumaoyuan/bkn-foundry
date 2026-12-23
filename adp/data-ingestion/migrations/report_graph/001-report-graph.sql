@@ -221,6 +221,7 @@ CREATE TABLE IF NOT EXISTS report_graph_entity (
   canonical_name VARCHAR(500) NOT NULL,
   canonical_key VARCHAR(128) NOT NULL,
   attributes_json JSON NOT NULL,
+  is_manual BOOLEAN NOT NULL DEFAULT FALSE,
   status VARCHAR(24) NOT NULL,
   confidence FLOAT NOT NULL,
   version INTEGER NOT NULL,
@@ -910,6 +911,8 @@ CREATE INDEX IF NOT EXISTS ix_report_graph_entity_space_type
   ON report_graph_entity (space_id, entity_type);
 CREATE INDEX IF NOT EXISTS ix_report_graph_entity_space_status
   ON report_graph_entity (space_id, status);
+CREATE INDEX IF NOT EXISTS ix_report_graph_entity_space_manual
+  ON report_graph_entity (space_id, graph_id, is_manual);
 CREATE INDEX IF NOT EXISTS ix_report_graph_alias_lookup
   ON report_graph_entity_alias (space_id, alias);
 CREATE INDEX IF NOT EXISTS ix_report_graph_mention_space_entity

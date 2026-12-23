@@ -4012,7 +4012,7 @@ def list_entities(
                             EntityMention.report_id.in_(visible)
                         )
                     ),
-                    Entity.attributes_json["_manual"].as_boolean().is_(True),
+                    Entity.is_manual.is_(True),
                 )
             )
     total = count_models(db, statement, model=Entity)
@@ -4157,7 +4157,9 @@ def entity_detail(
         order_by=(EntityMention.created_at.desc(),),
         limit=200,
     )
-    manual_entity = bool((entity.attributes_json or {}).get("_manual"))
+    manual_entity = bool(
+        entity.is_manual or (entity.attributes_json or {}).get("_manual")
+    )
     if (
         visible is not None
         and not mentions
@@ -9605,6 +9607,7 @@ def create_manual_entity(
         canonical_name=canonical_name,
         canonical_key=canonical_key,
         attributes_json={**(payload.attributes or {}), "_manual": True},
+        is_manual=True,
         status="active",
         confidence=1.0,
         version=1,
@@ -9691,6 +9694,7 @@ def update_manual_entity(
             **(entity.attributes_json or {}),
             "_manual": True,
         }
+    entity.is_manual = True
     entity.status = "active"
     entity.review_status = "approved"
     entity.version += 1

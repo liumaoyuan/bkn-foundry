@@ -11,7 +11,7 @@ import time
 from typing import Any
 
 from fastapi import HTTPException, Request
-from sqlalchemy import create_engine, event, inspect, select, text
+from sqlalchemy import create_engine, event, inspect, select, text, update
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session, sessionmaker
@@ -1002,6 +1002,7 @@ def _ensure_auto_scan_columns(target_engine: Engine) -> None:
 def _ensure_report_graph_columns(target_engine: Engine) -> None:
     """Add report-graph columns introduced after the initial schema."""
     from .report_graph.models import (
+        Entity,
         FactRevision,
         ReportDerivedState,
         ReportGraphCollectionVersion,
@@ -1011,6 +1012,18 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
     ReportDerivedState.__table__.create(bind=target_engine, checkfirst=True)
     ReportGraphCollectionVersion.__table__.create(bind=target_engine, checkfirst=True)
     inspector = inspect(target_engine)
+    entity_columns_before = (
+        {
+            column["name"]
+            for column in inspector.get_columns("report_graph_entity")
+        }
+        if inspector.has_table("report_graph_entity")
+        else set()
+    )
+    entity_manual_flag_added = (
+        inspector.has_table("report_graph_entity")
+        and "is_manual" not in entity_columns_before
+    )
     additions = (
         (
             "report_graph_collection",
@@ -1077,6 +1090,12 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
             "graph_id",
             "VARCHAR(32) NOT NULL DEFAULT 'default'",
             "'default'",
+        ),
+        (
+            "report_graph_entity",
+            "is_manual",
+            "BOOLEAN NOT NULL DEFAULT FALSE",
+            "FALSE",
         ),
         (
             "report_graph_entity_alias",
@@ -1286,6 +1305,32 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
                     f"WHERE {column_name} IS NULL"
                 )
             )
+        if entity_manual_flag_added:
+            manual_entity_ids = list(
+                connection.scalars(
+                    select(Entity.id).where(
+                        Entity.attributes_json["_manual"].as_boolean().is_(True)
+                    )
+                ).all()
+            )
+            if manual_entity_ids:
+                connection.execute(
+                    update(Entity)
+                    .where(Entity.id.in_(manual_entity_ids))
+                    .values(is_manual=True)
+                )
+        if inspector.has_table("report_graph_entity"):
+            entity_index_names = {
+                item["name"]
+                for item in inspector.get_indexes("report_graph_entity")
+            }
+            if "ix_report_graph_entity_space_manual" not in entity_index_names:
+                connection.execute(
+                    text(
+                        "CREATE INDEX ix_report_graph_entity_space_manual "
+                        "ON report_graph_entity (space_id, graph_id, is_manual)"
+                    )
+                )
         if inspector.has_table("report_graph_collection"):
             collections = connection.execute(
                 text(

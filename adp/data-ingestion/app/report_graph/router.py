@@ -2639,6 +2639,7 @@ async def retry_run(
                 space_id=current_space_id(request),
                 model_runner=runner,
                 reranker=reranker,
+                viewer=viewer_from_request(request),
             )
             retry_sync = _sync_projection_now(
                 db,

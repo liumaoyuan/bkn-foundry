@@ -387,6 +387,12 @@ class Entity(Base, TimestampMixin):
             "space_id",
             "entity_type",
         ),
+        Index(
+            "ix_report_graph_entity_space_manual",
+            "space_id",
+            "graph_id",
+            "is_manual",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
@@ -401,6 +407,7 @@ class Entity(Base, TimestampMixin):
     canonical_name: Mapped[str] = mapped_column(String(500), nullable=False)
     canonical_key: Mapped[str] = mapped_column(String(128), nullable=False)
     attributes_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    is_manual: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="candidate", index=True)
     confidence: Mapped[float] = mapped_column(Float, default=0.0)
     version: Mapped[int] = mapped_column(Integer, default=1)
