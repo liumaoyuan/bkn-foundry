@@ -8,7 +8,7 @@ info:
     branch derives its subject object type from the first condition leaf; every leaf names the object
     type that owns its field and, for a related object type, the direct relation and direction that
     lead to it from the branch subject.
-    Each match selects one fixed action. Discover actions and their parameters with GET
+    Each match selects an ordered sequence of fixed actions. Discover actions and their parameters with GET
     /knowledge-networks/{kn_id}/action-types?catalog=fixed. Trial runs only resolve parameters.
     Execution is synchronous and reports an independent result for each matched instance.
     Legacy branches can be read but must be remapped to fixed actions before execution.
@@ -383,7 +383,7 @@ paths:
         accepted and duplicates are evaluated once. The whole run fails with 404 when any named
         instance does not exist, so a successful response always covers every requested instance.
         The returned trace is capped by trace_limit (default 20, max 100). The rule must be in
-        enabled status. A matched branch only produces an action preview: nothing is written, no
+        enabled status. A matched branch only produces action previews: nothing is written, no
         object is created, and no action type or function is called. Use /execute to apply the
         actions for real.
       operationId: runRule
@@ -549,7 +549,7 @@ components:
           type: string
         conclusion_type:
           type: string
-          description: Always action; every branch produces an action.
+          description: Always action; every branch produces at least one action.
           enum:
             - action
           default: action
@@ -687,13 +687,15 @@ components:
       type: object
       description: >-
         One ordered branch. It applies only to instances of object_type_id; the first branch of the
-        evaluated object type whose condition matches wins and its action is previewed. The subject
+        evaluated object type whose condition matches wins. All its actions are previewed in order. The subject
         is the object type of the first condition leaf and is persisted as an anchor; every
         subject-scope leaf must use the same object type.
       required:
         - object_type_id
         - condition
-        - action
+      oneOf:
+        - required: [action]
+        - required: [actions]
       properties:
         only_on_enter:
           type: boolean
@@ -725,6 +727,15 @@ components:
           $ref: "#/components/schemas/Condition"
         action:
           $ref: "#/components/schemas/RuleAction"
+        actions:
+          type: array
+          minItems: 1
+          description: >-
+            Ordered alternative to action. All steps read the original match. Preflight checks
+            all steps before writing. The first failed step skips remaining steps for that
+            instance without rolling back completed writes. One cascade claim covers all steps.
+          items:
+            $ref: "#/components/schemas/RuleAction"
     RuleAction:
       $ref: "#/components/schemas/RuleExecuteOperationAction"
     RuleExecuteOperationAction:
@@ -973,6 +984,11 @@ components:
           type: integer
           description: >-
             Index of the matched branch in the rule's full branch list; -1 when no branch matched.
+        actions:
+          type: array
+          description: Ordered results for a multi-action branch. Counters remain per instance.
+          items:
+            $ref: "#/components/schemas/RuleActionPreview"
         action:
           description: Resolved action preview, or null when no branch matched.
           allOf:
@@ -1042,6 +1058,11 @@ components:
         branch_index:
           type: integer
           description: Index of the matched branch in the rule's full branch list; -1 when no branch matched.
+        actions:
+          type: array
+          description: Ordered results for a multi-action branch. Counters remain per instance.
+          items:
+            $ref: "#/components/schemas/RuleActionPreview"
         action:
           description: Resolved action preview, or null when no branch matched.
           allOf:
@@ -1192,6 +1213,11 @@ components:
         branch_index:
           type: integer
           description: Index of the matched branch in the rule's full branch list; -1 when no branch matched.
+        actions:
+          type: array
+          description: Ordered results for a multi-action branch. Counters remain per instance.
+          items:
+            $ref: "#/components/schemas/RuleActionExecution"
         action:
           description: Outcome of the applied action, or absent when no branch matched.
           allOf:

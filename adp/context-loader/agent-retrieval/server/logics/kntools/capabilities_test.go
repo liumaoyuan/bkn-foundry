@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	infraErr "github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/infra/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/interfaces"
 )
 
@@ -178,10 +179,8 @@ func TestListingSurvivesAnUnreachableIndex(t *testing.T) {
 	}
 }
 
-// TestRankingStillFailsWhenTheIndexIsDown guards the other half: a query is a ranking request, and
-// there is nothing to degrade to. Answering it from the bindings would return the mounted set in
-// declaration order and call it a search result.
-func TestRankingStillFailsWhenTheIndexIsDown(t *testing.T) {
+// Unclassified errors must not be converted to a successful search.
+func TestRankingPropagatesUnclassifiedError(t *testing.T) {
 	op := &fakeOperator{hitsErr: errors.New("dataset resource has no available local index")}
 	bkn := &fakeBkn{refs: skillRefs("s-fx")}
 	svc := NewKnToolsServiceWith(op, bkn, &fakeKnAuthz{})
@@ -586,5 +585,48 @@ func TestUnknownEnablementIsNotReadAsDisabled(t *testing.T) {
 	}
 	if len(resp.Capabilities) != 1 {
 		t.Fatalf("启用集只是前缀时,不在前缀里的工具该保留而不是当停用, got %+v", resp.Capabilities)
+	}
+}
+
+func TestCapabilitySearchFallbackRanksVisibleMountedFunctions(t *testing.T) {
+	ctx := context.Background()
+	box := tools("box", "other", "duration", "disabled", "unbound")
+	box.Tools[0].Description = "运输时长风险"
+	for i := 1; i < len(box.Tools); i++ {
+		box.Tools[i].Name = "calculate_shipping_duration"
+	}
+	op := &fakeOperator{
+		hitsErr:          infraErr.DefaultHTTPError(ctx, 502, "index unavailable"),
+		toolsByBox:       map[string]*interfaces.ListPublishedToolsResponse{"box": box},
+		boxDisabledTools: map[string]map[string]bool{"box": {"disabled": true}},
+	}
+	bkn := &fakeBkn{refs: functionRefs("box/other", "box/disabled", "box/duration")}
+	svc := NewKnToolsServiceWith(op, bkn, &fakeKnAuthz{})
+	req := &SearchCapabilitiesReq{
+		KnID: "kn1", Query: "calculate_shipping_duration 运输时长", Limit: 1,
+		MetadataTypes: []string{"function"},
+	}
+	resp, err := svc.SearchCapabilities(ctx, req)
+	if err != nil || len(resp.Capabilities) != 1 || resp.TotalMatched != 2 || !resp.Truncated {
+		t.Fatalf("unexpected fallback page: %+v, %v", resp, err)
+	}
+	got := resp.Capabilities[0]
+	if got.CapabilityID != "duration" || got.MetadataType != "function" || got.InputSchema == nil {
+		t.Fatalf("expected callable exact match, got %+v", got)
+	}
+	req.MetadataTypes = []string{"openapi"}
+	resp, err = svc.SearchCapabilities(ctx, req)
+	if err != nil || len(resp.Capabilities) != 0 {
+		t.Fatalf("metadata filter ignored: %+v, %v", resp, err)
+	}
+	req.MetadataTypes = nil
+	req.Query = "unknown_identifier"
+	resp, err = svc.SearchCapabilities(ctx, req)
+	if err != nil || len(resp.Capabilities) != 0 {
+		t.Fatalf("unrelated bindings returned: %+v, %v", resp, err)
+	}
+	op.hitsErr = infraErr.DefaultHTTPError(ctx, 403, "denied")
+	if _, err := svc.SearchCapabilities(ctx, req); err != op.hitsErr {
+		t.Fatalf("authorization error was masked: %v", err)
 	}
 }

@@ -128,27 +128,31 @@ func summarizeUpdateRun(run *interfaces.RuleRunLog, ot string, requested map[str
 		return outcome
 	}
 	instance := execution.Results[0]
-	if instance == nil || instance.Action == nil {
-		return outcome
-	}
-	if run.Status == interfaces.RULE_EXECUTE_STATUS_SKIPPED {
-		for _, warning := range instance.Action.Warnings {
-			if warning == "no_condition_transition" || warning == "duplicate_rule_instance" {
-				outcome.SkipReason = warning
-			}
-		}
-	}
-	for _, change := range instance.Action.Updates {
-		if change == nil || change.RuleActionPreviewUpdate == nil || change.TargetKind != "subject" ||
-			change.ObjectTypeID != ot || change.Status != interfaces.RULE_EXECUTE_STATUS_SUCCEEDED {
+	seen := map[string]bool{}
+	for _, action := range instance.ActionList() {
+		if action == nil {
 			continue
 		}
-		for _, field := range change.Properties {
-			if field == nil {
+		if run.Status == interfaces.RULE_EXECUTE_STATUS_SKIPPED {
+			for _, warning := range action.Warnings {
+				if warning == "no_condition_transition" || warning == "duplicate_rule_instance" {
+					outcome.SkipReason = warning
+				}
+			}
+		}
+		for _, change := range action.Updates {
+			if change == nil || change.RuleActionPreviewUpdate == nil || change.TargetKind != "subject" ||
+				change.ObjectTypeID != ot || change.Status != interfaces.RULE_EXECUTE_STATUS_SUCCEEDED {
 				continue
 			}
-			if _, ok := requested[field.Property]; ok {
-				outcome.UpdatedFields = append(outcome.UpdatedFields, field.Property)
+			for _, field := range change.Properties {
+				if field == nil {
+					continue
+				}
+				if _, ok := requested[field.Property]; ok && !seen[field.Property] {
+					seen[field.Property] = true
+					outcome.UpdatedFields = append(outcome.UpdatedFields, field.Property)
+				}
 			}
 		}
 	}

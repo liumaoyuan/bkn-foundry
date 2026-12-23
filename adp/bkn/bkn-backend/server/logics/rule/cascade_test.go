@@ -108,11 +108,12 @@ func TestCascadeDepthAndDuplicateSkipBeforeWrite(t *testing.T) {
 	require.NoError(t, err)
 	store.claims[key] = true
 	service := &ruleService{triggers: store}
-	out := service.claimAndApply(ctx, "kn1", "main", run, &ruleExecutionPlan{
+	out := service.claimAndApply(ctx, "kn1", "main", run, []*ruleExecutionPlan{{
 		instance: &ruleInstanceResult{PrimaryKeyValues: event.InstanceIdentity}, action: def.Branches[0].Action,
-	}, nil)
-	require.Equal(t, "skipped", out.Status)
-	require.Contains(t, out.Warnings, "duplicate_rule_instance")
+	}, {action: def.Branches[0].Action}}, nil)
+	require.Len(t, out, 2)
+	require.Equal(t, "skipped", out[0].Status)
+	require.Contains(t, out[1].Warnings, "duplicate_rule_instance")
 	event.Depth++
 	blocked, err := worker.createRunningRunLog(ctx, event, def, 0)
 	require.NoError(t, err)
@@ -177,5 +178,22 @@ func TestFixedActionArchiveUsesTargetModel(t *testing.T) {
 		ctx := WithImportModel(context.Background(), network)
 		require.NoError(t, (&ruleService{}).validateRuleActionReferences(ctx, "kn2", "main", def, cache))
 		require.Equal(t, interfaces.RULE_STATUS_ENABLED, def.Status)
+	}
+}
+
+func TestMultiActionArchivePreservesStepOrder(t *testing.T) {
+	rule := newSingleActionRule(nil)
+	rule.Branches[0].Actions = []*interfaces.RuleAction{fixedOrderUpdate(), fixedOrderAction(deleteInstance + ":ot1")}
+	network := &interfaces.KN{}
+	network.Rules = []*interfaces.RuleDefinition{rule}
+	for _, payload := range []any{network, network.NetworkAutomation} {
+		raw, err := json.Marshal(payload)
+		require.NoError(t, err)
+		var restored interfaces.NetworkAutomation
+		require.NoError(t, json.Unmarshal(raw, &restored))
+		steps := restored.Rules[0].Branches[0].ActionList()
+		require.Len(t, steps, 2)
+		require.Equal(t, updateInstance+":ot1", steps[0].ActionTypeID)
+		require.Equal(t, deleteInstance+":ot1", steps[1].ActionTypeID)
 	}
 }

@@ -38,20 +38,15 @@ func displayTriggerKeys(keys map[string]any) string {
 
 // Reserve only after a condition matches. Unmatched evaluations and unchanged
 // transitions must not prevent a later change in the same chain from matching.
-func (rs *ruleService) applyCascadeAction(ctx context.Context, kn, branch string, def *interfaces.RuleDefinition,
-	plan *ruleExecutionPlan, mapping map[string]string) *interfaces.RuleActionExecution {
+func (rs *ruleService) applyCascadeActions(ctx context.Context, kn, branch string, def *interfaces.RuleDefinition,
+	plans []*ruleExecutionPlan, mapping map[string]string) []*interfaces.RuleActionExecution {
+	plan := plans[0]
 	run := logics.CurrentRuleRun(ctx)
 	if rs.triggers == nil && run == nil {
-		return rs.applyRuleAction(ctx, kn, branch, plan, mapping)
-	}
-	failure := func() *interfaces.RuleActionExecution {
-		return &interfaces.RuleActionExecution{
-			Kind: plan.action.Kind, ActionTypeID: plan.action.ActionTypeID,
-			Status: interfaces.RULE_EXECUTE_STATUS_FAILED, Error: "cascade_reservation_failed",
-		}
+		return rs.applyActions(ctx, kn, branch, plans, mapping, "")
 	}
 	if rs.triggers == nil {
-		return failure()
+		return reservationFailure(plans)
 	}
 	manual := run == nil
 	if manual {
@@ -59,7 +54,7 @@ func (rs *ruleService) applyCascadeAction(ctx context.Context, kn, branch string
 		// that can immediately re-enter that same rule.
 		id, err := uuid.NewV7()
 		if err != nil {
-			return failure()
+			return reservationFailure(plans)
 		}
 		now := time.Now().UnixMilli()
 		account := ruleAccountInfo(ctx)
@@ -72,11 +67,11 @@ func (rs *ruleService) applyCascadeAction(ctx context.Context, kn, branch string
 			Status: interfaces.RULE_RUN_LOG_STATUS_RUNNING, BranchIndex: plan.instance.BranchIndex,
 		}
 		if created, err := rs.triggers.CreateRunLog(ctx, run); err != nil || !created {
-			return failure()
+			return reservationFailure(plans)
 		}
 		ctx = logics.WithRuleRun(ctx, run)
 	}
-	action := rs.claimAndApply(ctx, kn, branch, run, plan, mapping)
+	outcomes := rs.claimAndApply(ctx, kn, branch, run, plans, mapping)
 	if manual {
 		instance := plan.instance
 		result := &interfaces.RuleExecuteResult{
@@ -84,10 +79,10 @@ func (rs *ruleService) applyCascadeAction(ctx context.Context, kn, branch string
 			ObjectTypeID: plan.subject, Scanned: 1, Matched: 1,
 			Results: []*interfaces.RuleExecuteInstanceResult{{
 				InstanceID: instance.InstanceID, InstanceDisplay: instance.Display, ObjectTypeID: plan.subject,
-				BranchIndex: instance.BranchIndex, Matched: true, Action: action,
+				BranchIndex: instance.BranchIndex, Matched: true,
 			}},
 		}
-		switch action.Status {
+		switch setActionResults(result.Results[0], outcomes) {
 		case interfaces.RULE_EXECUTE_STATUS_SUCCEEDED:
 			result.Succeeded = 1
 		case interfaces.RULE_EXECUTE_STATUS_SKIPPED:
@@ -101,27 +96,33 @@ func (rs *ruleService) applyCascadeAction(ctx context.Context, kn, branch string
 		}
 		finishRunLog(ctx, rs.triggers, run, instance.BranchIndex, result, nil)
 	}
-	return action
+	return outcomes
 }
 
 func (rs *ruleService) claimAndApply(ctx context.Context, kn, branch string, run *interfaces.RuleRunLog,
-	plan *ruleExecutionPlan, mapping map[string]string) *interfaces.RuleActionExecution {
+	plans []*ruleExecutionPlan, mapping map[string]string) []*interfaces.RuleActionExecution {
+	plan := plans[0]
 	key, err := cascadeKey(run, plan.instance.PrimaryKeyValues)
 	var claimed bool
 	if err == nil {
 		claimed, err = rs.triggers.ClaimRuleAction(ctx, run.ID, key)
 	}
 	if err != nil {
-		return &interfaces.RuleActionExecution{
-			Kind: plan.action.Kind, ActionTypeID: plan.action.ActionTypeID,
-			Status: interfaces.RULE_EXECUTE_STATUS_FAILED, Error: "cascade_reservation_failed",
-		}
+		return reservationFailure(plans)
 	}
 	if !claimed {
-		return &interfaces.RuleActionExecution{
-			Kind: plan.action.Kind, ActionTypeID: plan.action.ActionTypeID,
-			Status: interfaces.RULE_EXECUTE_STATUS_SKIPPED, Warnings: []string{"duplicate_rule_instance"},
-		}
+		return rs.applyActions(ctx, kn, branch, plans, mapping, "duplicate_rule_instance")
 	}
-	return rs.applyRuleAction(ctx, kn, branch, plan, mapping)
+	return rs.applyActions(ctx, kn, branch, plans, mapping, "")
+}
+
+func reservationFailure(plans []*ruleExecutionPlan) []*interfaces.RuleActionExecution {
+	outcomes := make([]*interfaces.RuleActionExecution, 0, len(plans))
+	for _, plan := range plans {
+		outcomes = append(outcomes, &interfaces.RuleActionExecution{
+			Kind: plan.action.Kind, ActionTypeID: plan.action.ActionTypeID,
+			Status: interfaces.RULE_EXECUTE_STATUS_FAILED, Error: "cascade_reservation_failed",
+		})
+	}
+	return outcomes
 }

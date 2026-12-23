@@ -136,7 +136,12 @@ func (rs *ruleService) executeDeleteRule(ctx context.Context, kn, branch, id str
 		if b == nil || b.ObjectTypeID != ot.OTID {
 			continue
 		}
-		if b.TriggerEvent != interfaces.RULE_TRIGGER_EVENT_DELETE || b.Action == nil || b.Action.Kind == interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY || !validSnapshotCondition(b.Condition) {
+		for _, action := range b.ActionList() {
+			if action.Kind == interfaces.RULE_ACTION_KIND_UPDATE_PROPERTY {
+				return nil, errors.New("unsupported delete action")
+			}
+		}
+		if b.TriggerEvent != interfaces.RULE_TRIGGER_EVENT_DELETE || len(b.ActionList()) == 0 || !validSnapshotCondition(b.Condition) {
 			return nil, errors.New("unsupported delete rule")
 		}
 		if matchesSnapshot(b.Condition, instance.Source) {
