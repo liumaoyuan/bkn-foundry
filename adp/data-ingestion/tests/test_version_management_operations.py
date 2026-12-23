@@ -3066,6 +3066,42 @@ class VersionManagementOperationsTest(unittest.TestCase):
             other_space_graph_id,
             {item.get("graph_id") for item in body["items"]},
         )
+        self.assertEqual(items[0]["snapshot"], {})
+
+        with (
+            patch("app.auth.AUTH_ENABLED", False),
+            TestClient(app) as client,
+        ):
+            filtered_response = client.get(
+                "/api/versions",
+                params={
+                    "asset_type": "report_graph",
+                    "graph_id": graph_id,
+                    "operation_type": "manual_entity_update",
+                    "page_size": 50,
+                },
+                headers={"x-data-ingestion-space": "default"},
+            )
+            dataset_response = client.get(
+                "/api/versions",
+                params={"asset_type": "dataset", "page_size": 50},
+                headers={"x-data-ingestion-space": "default"},
+            )
+
+        self.assertEqual(filtered_response.status_code, 200, filtered_response.text)
+        filtered = filtered_response.json()
+        self.assertEqual(filtered["total"], 1)
+        self.assertEqual(
+            filtered["items"][0]["operation_type"],
+            "manual_entity_update",
+        )
+        self.assertEqual(dataset_response.status_code, 200, dataset_response.text)
+        self.assertFalse(
+            any(
+                item.get("asset_type") == "report_graph_collection"
+                for item in dataset_response.json()["items"]
+            )
+        )
 
         db.query(ReportGraphCollectionVersion).filter(
             ReportGraphCollectionVersion.graph_id.in_(

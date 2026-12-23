@@ -591,8 +591,11 @@ def list_versions(
     request: Request,
     dataset_id: Annotated[str | None, Query()] = None,
     table_id: Annotated[str | None, Query()] = None,
+    asset_type: Annotated[str | None, Query()] = None,
+    graph_id: Annotated[str | None, Query()] = None,
     scope: Annotated[str | None, Query()] = None,
     source_type: Annotated[str | None, Query()] = None,
+    operation_type: Annotated[str | None, Query()] = None,
     started_after: Annotated[str | None, Query()] = None,
     started_before: Annotated[str | None, Query()] = None,
     page: Annotated[int, Query(ge=1)] = 1,
@@ -617,7 +620,14 @@ def list_versions(
             IngestionRun.id.desc(),
         ),
     )
-    groups = _group_version_runs(runs)
+    normalized_asset_type = str(asset_type or "").strip().casefold()
+    if normalized_asset_type not in {"", "dataset", "report_graph"}:
+        raise HTTPException(status_code=400, detail="不支持的版本资产类型")
+    normalized_graph_id = str(graph_id or "").strip()
+    normalized_operation = str(operation_type or "").strip().casefold()
+    graph_only = normalized_asset_type == "report_graph" or bool(normalized_graph_id)
+    dataset_only = normalized_asset_type == "dataset"
+    groups = [] if graph_only else _group_version_runs(runs)
 
     def parse_time(value: str | None) -> datetime | None:
         if not value:
@@ -681,6 +691,11 @@ def list_versions(
             return False
         if normalized_source and source_kind(run) != normalized_source:
             return False
+        if (
+            normalized_operation
+            and str(run.operation_type or "ingest").casefold() != normalized_operation
+        ):
+            return False
         created = run.started_at or run.created_at
         if lower is not None and created is not None and created < lower:
             return False
@@ -701,6 +716,16 @@ def list_versions(
             select(DatasetTable).where(DatasetTable.id.in_(table_ids))
         ).all()
     } if table_ids else {}
+    snapshot_counts = dict(
+        db.execute(
+            select(
+                DatasetRecordSnapshot.run_id,
+                func.count(DatasetRecordSnapshot.id),
+            )
+            .where(DatasetRecordSnapshot.table_id.in_(table_ids))
+            .group_by(DatasetRecordSnapshot.run_id)
+        ).all()
+    ) if table_ids else {}
     dataset_ids = {
         run.dataset_id for run in representatives if run.dataset_id
     }
@@ -711,11 +736,17 @@ def list_versions(
         ).all()
     } if dataset_ids else {}
     offset = (page - 1) * page_size
-    duplicate_skips = sum(int(run.duplicate_count or 0) for run in runs)
-    latest = max(
-        (run.finished_at or run.created_at for run in runs),
-        key=str,
-        default=None,
+    duplicate_skips = 0 if graph_only else sum(
+        int(run.duplicate_count or 0) for run in runs
+    )
+    latest = (
+        None
+        if graph_only
+        else max(
+            (run.finished_at or run.created_at for run in runs),
+            key=str,
+            default=None,
+        )
     )
     all_items: list[dict[str, Any]] = []
     for group in filtered:
@@ -769,6 +800,11 @@ def list_versions(
                 ),
                 "operation_type": str(run.operation_type or "ingest"),
                 "change_reason": str(run.change_reason or ""),
+                "snapshot_record_count": int(snapshot_counts.get(run.id, 0)),
+                "can_restore": bool(
+                    run.status == "success"
+                    and int(snapshot_counts.get(run.id, 0)) > 0
+                ),
                 "restored_from_run_id": str(run.restored_from_run_id or ""),
                 "restore_mode": str(run.restore_mode or ""),
                 "raw_snapshot_path": str(run.raw_snapshot_path or ""),
@@ -799,7 +835,12 @@ def list_versions(
     graph_current_count = 0
     graph_history_count = 0
     graph_asset_ids: set[str] = set()
-    if not dataset_id and not table_id and normalized_source in {"", "report_graph"}:
+    if (
+        not dataset_only
+        and not dataset_id
+        and not table_id
+        and normalized_source in {"", "report_graph"}
+    ):
         collections = list(
             db.scalars(
                 select(ReportGraphCollection).where(
@@ -821,6 +862,13 @@ def list_versions(
         for version in graph_versions:
             collection = collection_by_id.get(version.graph_id)
             if collection is None:
+                continue
+            if normalized_graph_id and collection.id != normalized_graph_id:
+                continue
+            if (
+                normalized_operation
+                and str(version.operation_type or "").casefold() != normalized_operation
+            ):
                 continue
             is_current = int(version.version_number or 0) == int(
                 collection.current_version_number or 1
@@ -876,6 +924,7 @@ def list_versions(
                     "error_count": 0,
                     "operation_type": version.operation_type,
                     "change_reason": version.reason or "",
+                    "snapshot": version.snapshot_json or {},
                     "snapshot_record_count": 0,
                     "can_restore": (
                         version.operation_type == "delete_collection"
