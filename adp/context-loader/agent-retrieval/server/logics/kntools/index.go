@@ -46,6 +46,7 @@ const (
 // Skill does not carry. search_capabilities folds it into CapabilityEntry rather than answering in
 // two shapes.
 type ToolEntry struct {
+	MetadataType string         `json:"metadata_type,omitempty"`
 	ToolID      string         `json:"tool_id"`
 	ToolboxID   string         `json:"toolbox_id"`
 	ToolboxName string         `json:"toolbox_name,omitempty"`
@@ -347,9 +348,10 @@ func (s *knToolsService) describeCapabilityHits(ctx context.Context,
 			// resolving it would mean walking the account's whole toolbox directory — the fan-out
 			// this design exists to remove. execute_tool needs the ids, and those are exact.
 			entries = append(entries, ToolEntry{
-				ToolID:      hit.CapabilityID,
-				ToolboxID:   hit.OwnerID,
-				Name:        tool.Name,
+				MetadataType: hit.MetadataType,
+				ToolID:       hit.CapabilityID,
+				ToolboxID:    hit.OwnerID,
+				Name:         tool.Name,
 				Description: tool.Description,
 				UseRule:     tool.UseRule,
 				InputSchema: tool.InputSchema,
@@ -423,6 +425,7 @@ func (s *knToolsService) dropWithdrawnOwners(ctx context.Context,
 	published := make([]bool, len(order))
 	enabled := make([]map[string]struct{}, len(order))
 	enabledKnown := make([]bool, len(order))
+	metadataTypes := make([]string, len(order))
 	slots := make(chan struct{}, toolboxFanoutConcurrency)
 	var wg sync.WaitGroup
 	for i, key := range order {
@@ -446,6 +449,7 @@ func (s *knToolsService) dropWithdrawnOwners(ctx context.Context,
 				return
 			}
 			published[i] = true
+			metadataTypes[i] = state.MetadataType
 			enabled[i] = state.EnabledTools
 			enabledKnown[i] = state.EnabledKnown
 		}(i, key)
@@ -478,6 +482,9 @@ func (s *knToolsService) dropWithdrawnOwners(ctx context.Context,
 				dropped++
 				continue
 			}
+		}
+		if hit.CapabilityType == interfaces.CapabilityTypeFunction && hit.MetadataType == "" {
+			hit.MetadataType = metadataTypes[i]
 		}
 		kept = append(kept, hit)
 	}
