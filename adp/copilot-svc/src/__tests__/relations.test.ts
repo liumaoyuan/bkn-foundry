@@ -43,6 +43,36 @@ describe("dedupeRelations", () => {
     expect(result.relations).toHaveLength(2);
   });
 
+  it("合并同一对对象的反向重复关系", () => {
+    const result = dedupeRelations([
+      relation("r1", "关联", "order", "customer"),
+      relation("r2", "由客户下单", "customer", "order"),
+    ]);
+
+    expect(result.relations).toHaveLength(1);
+    expect(result.relations[0]?.name).toBe("关联");
+    expect(result.removed).toBe(1);
+  });
+
+  it("反向重复时优先保留带真实字段映射的关系", () => {
+    const result = dedupeRelations([
+      relation("r1", "由客户下单", "customer", "order"),
+      {
+        ...relation("r2", "关联", "order", "customer"),
+        mapping: [{ sourceProperty: "customer_id", targetProperty: "customer_id" }],
+      },
+    ]);
+
+    expect(result.relations).toHaveLength(1);
+    expect(result.relations[0]).toMatchObject({
+      id: "r2",
+      name: "关联",
+      source: "order",
+      target: "customer",
+      mapping: [{ sourceProperty: "customer_id", targetProperty: "customer_id" }],
+    });
+  });
+
   it("完全相同的关系也只保留一条", () => {
     const result = dedupeRelations([
       relation("r1", "部署于", "missile", "position"),

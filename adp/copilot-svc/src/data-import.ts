@@ -1809,9 +1809,38 @@ function normalizedLinkValue(value: unknown): string {
   return normalized;
 }
 
+function isBatchJoinColumn(column: string): boolean {
+  const raw = column.trim();
+  const lower = raw.toLowerCase();
+  return (
+    /(^|_)(batch|batch_id|batch_no|ingest_batch|etl_batch|load_batch)(_|$)/i.test(lower) ||
+    /^(批次|批次号|批次编号|入库批次|导入批次)$/.test(raw)
+  );
+}
+
+function isNonBusinessMergeColumn(column: string): boolean {
+  if (isBatchJoinColumn(column)) return true;
+  const raw = column.trim();
+  const lower = raw.toLowerCase();
+  // 入库时间、系统来源、状态等列在不同表里经常取相同值，不能作为业务连接列。
+  if (
+    /(^|_)(created_at|updated_at|recorded_at|inserted_at|ingested_at|collected_at|modified_at|changed_at|timestamp|ts|date|time)(_|$)/i.test(
+      lower,
+    )
+  ) {
+    return true;
+  }
+  if (/(^|_)(source_system|source|status|state|level)$/i.test(lower)) return true;
+  return /^(创建时间|更新时间|记录时间|入库时间|时间|日期|来源系统|状态|等级)$/.test(raw);
+}
+
 function linkColumnFamily(column: string): string {
   const raw = column.trim();
   const lower = raw.toLowerCase();
+  // 入库批次字段通常在所有表里取同一个值，只能说明“同批导入”，不能代表业务关系。
+  if (isBatchJoinColumn(column)) {
+    return "";
+  }
   if (
     /(^id$)|(_id$)|(_no$)|(_code$)|(_key$)|(?:ID|Id)$/.test(raw) ||
     /编号|编码|代码|序号|号码|号$/.test(raw)
@@ -1983,28 +2012,59 @@ function stripInternal(record: Record<string, unknown>) {
   return output;
 }
 
-function pickJoinKey(tables: Array<Array<Record<string, unknown>>>): string {
+const MIN_MERGE_JOIN_COVERAGE = 0.8;
+
+/**
+ * 选择合并导入的连接列：
+ * - 排除入库批次列（同名同值只能说明同批导入，不能代表业务关联）；
+ * - 要求每一张被合并的表与基准表双向唯一值覆盖率都足够高，避免 id / 名称偶然重合导致错合并。
+ */
+export function pickJoinKey(tables: Array<Array<Record<string, unknown>>>): string {
   const [base, ...others] = tables;
   if (!base || others.length === 0) return "";
-  const common = Object.keys(base[0] ?? {}).filter((key) =>
-    others.every((table) => table.some((row) => key in row)),
+  const uniqueValues = (rows: Array<Record<string, unknown>>, key: string) =>
+    new Set(
+      rows
+        .map((row) => String(row[key] ?? ""))
+        .filter((value) => value !== ""),
+    );
+  const common = Object.keys(base[0] ?? {}).filter(
+    (key) =>
+      !isNonBusinessMergeColumn(key) &&
+      others.every((table) => table.some((row) => key in row)),
   );
   let best = "";
   let bestScore = 0;
   for (const key of common) {
-    const values = base
-      .map((row) => String(row[key] ?? ""))
-      .filter((value) => value !== "");
-    if (values.length === 0) continue;
+    const baseValues = uniqueValues(base, key);
+    if (baseValues.size === 0) continue;
+    let usable = true;
     let score = 0;
     for (const table of others) {
-      const set = new Set(
-        table.map((row) => String(row[key] ?? "")).filter((value) => value !== ""),
+      const otherValues = uniqueValues(table, key);
+      if (otherValues.size === 0) {
+        usable = false;
+        break;
+      }
+      let baseHits = 0;
+      for (const value of baseValues) {
+        if (otherValues.has(value)) baseHits += 1;
+      }
+      let otherHits = 0;
+      for (const value of otherValues) {
+        if (baseValues.has(value)) otherHits += 1;
+      }
+      const coverage = Math.min(
+        baseHits / baseValues.size,
+        otherHits / otherValues.size,
       );
-      const hit = values.filter((value) => set.has(value)).length;
-      score += hit / values.length;
+      if (coverage < MIN_MERGE_JOIN_COVERAGE) {
+        usable = false;
+        break;
+      }
+      score += coverage;
     }
-    if (score > bestScore) {
+    if (usable && score > bestScore) {
       bestScore = score;
       best = key;
     }

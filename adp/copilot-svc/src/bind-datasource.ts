@@ -60,6 +60,14 @@ const normalize = (raw: string): string => {
 
 const isCjk = (text: string): boolean => /[\u4e00-\u9fa5]/.test(text);
 
+const displayNameFromTable = (tableName: string): string | undefined => {
+  const segments = tableName
+    .split(/[_\-\s]+/)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length >= 2 && segment.length <= 16 && isCjk(segment));
+  return segments.at(-1);
+};
+
 const nameMatches = (left: string, right: string): boolean => {
   const a = normalize(left);
   const b = normalize(right);
@@ -207,21 +215,58 @@ export const foreignKeyTargets = (
     if (!(PK_NAME_PATTERN.test(header) || PK_CJK_PATTERN.test(header))) continue;
     if (header === primaryKeys.get(table.name)) continue;
     const childValues = columnValues(table, header);
+    const headerNorm = normalize(header);
+    const headerBase = headerNorm.replace(/(id|code|no|编号|编码|代码)$/i, "");
+    const candidates: Array<{
+      column: string;
+      parentTable: ExtractedTable;
+      parentColumn: string;
+      score: number;
+    }> = [];
     for (const parent of tables) {
       if (parent.name === table.name) continue;
       const parentPk = primaryKeys.get(parent.name);
-      if (!parentPk) continue;
       const parentNorm = normalize(parent.name);
-      const headerNorm = normalize(header);
-      const nameMatched =
-        headerNorm === normalize(parentPk) ||
-        (parentNorm.length >= 2 && headerNorm.includes(parentNorm)) ||
-        (parentNorm.length >= 2 && parentNorm.includes(headerNorm.replace(/(id|code|no|编号|编码|代码)$/i, "")));
-      const valueMatched = valueOverlap(childValues, columnValues(parent, parentPk)) >= 0.6;
-      if (nameMatched || valueMatched) {
-        result.push({ column: header, parentTable: parent, parentColumn: parentPk });
-        break;
+      const parentColumns = new Map<string, boolean>();
+      if (parentPk) parentColumns.set(parentPk, true);
+      for (const parentHeader of parent.headers) {
+        if (!(PK_NAME_PATTERN.test(parentHeader) || PK_CJK_PATTERN.test(parentHeader))) continue;
+        if (parentColumns.has(parentHeader)) continue;
+        if (isUniqueColumn(parent, parentHeader)) parentColumns.set(parentHeader, false);
       }
+      for (const [parentColumn, isPrimary] of parentColumns) {
+        const parentValues = columnValues(parent, parentColumn);
+        const overlap = valueOverlap(childValues, parentValues);
+        const valuesAvailable = childValues.length > 0 && parentValues.length > 0;
+        const parentColumnNorm = normalize(parentColumn);
+        const exactColumn = headerNorm === parentColumnNorm;
+        const tableNameMatched =
+          parentNorm.length >= 2 &&
+          (headerNorm.includes(parentNorm) ||
+            (headerBase.length >= 2 && parentNorm.includes(headerBase)));
+        // 有样例值时必须以真实值重合为准，避免仅凭 order_no / order_line_id 的名称相似误连。
+        if (valuesAvailable && overlap < 0.6) continue;
+        if (!valuesAvailable && !exactColumn && !tableNameMatched) continue;
+        const score =
+          overlap * 100 +
+          (exactColumn ? 30 : 0) +
+          (tableNameMatched ? 10 : 0) +
+          (isPrimary ? 2 : 0);
+        candidates.push({
+          column: header,
+          parentTable: parent,
+          parentColumn,
+          score,
+        });
+      }
+    }
+    const best = candidates.sort((left, right) => right.score - left.score)[0];
+    if (best) {
+      result.push({
+        column: best.column,
+        parentTable: best.parentTable,
+        parentColumn: best.parentColumn,
+      });
     }
   }
   return result;
@@ -360,7 +405,18 @@ export function inferIrBindings(ir: OntologyIr, tables: ExtractedTable[]): Bindi
 
     boundObjects += 1;
     objectDetails.push(detail);
-    return { ...object, sourceTable: table.name, primaryKey, properties: nextProperties };
+    const needsDisplayName =
+      !isCjk(object.name) || normalize(object.name) === normalize(object.id);
+    const repairedName = needsDisplayName
+      ? displayNameFromTable(table.name) ?? object.name
+      : object.name;
+    return {
+      ...object,
+      name: repairedName,
+      sourceTable: table.name,
+      primaryKey,
+      properties: nextProperties,
+    };
   });
 
   // 模型可能遗漏包含独立编号的明细表。对已有主键、但没有任何对象绑定的表，
@@ -638,6 +694,33 @@ export function inferIrBindings(ir: OntologyIr, tables: ExtractedTable[]): Bindi
     }
 
     if (mapping.length > 0) {
+      const relationVerb = normalize(relation.name);
+      const isContainment = ["包含", "含有", "包括"].some((verb) =>
+        relationVerb.startsWith(verb),
+      );
+      const firstMapping = mapping[0];
+      const childToParent =
+        Boolean(firstMapping) &&
+        Boolean(sourceObject.primaryKey) &&
+        firstMapping.sourceProperty !== sourceObject.primaryKey &&
+        firstMapping.targetProperty === targetObject.primaryKey;
+      if (isContainment && childToParent) {
+        const reversedMapping = mapping.map((item) => ({
+          sourceProperty: item.targetProperty,
+          targetProperty: item.sourceProperty,
+        }));
+        inferredRelations += 1;
+        detail.sourceTable = targetTable?.name;
+        detail.targetTable = sourceTable.name;
+        detail.mapping = reversedMapping;
+        relationDetails.push(detail);
+        return {
+          ...relation,
+          source: targetObject.id,
+          target: sourceObject.id,
+          mapping: reversedMapping,
+        };
+      }
       inferredRelations += 1;
       detail.mapping = mapping;
       relationDetails.push(detail);
@@ -713,8 +796,8 @@ export function inferIrBindings(ir: OntologyIr, tables: ExtractedTable[]): Bindi
     }
   }
 
-  // 模型把明细表并入主表后，常留下“主表直接指向明细目标”的捷径关系。
-  // 如果已有明细对象通过真实字段分别连接两端，就移除这条无物理映射的伪捷径。
+  // 两端都已绑定真实数据表、却无法验证任何连接字段的关系，只会成为实例图空边；
+  // 在导入前剔除，保留业务模型中的有效关系。
   if (usable.length > 0) {
     const removedRelationIds = new Set<string>();
     for (let index = relations.length - 1; index >= 0; index -= 1) {
@@ -723,25 +806,6 @@ export function inferIrBindings(ir: OntologyIr, tables: ExtractedTable[]): Bindi
       const sourceBound = Boolean(objectById.get(relation.source)?.sourceTable);
       const targetBound = Boolean(objectById.get(relation.target)?.sourceTable);
       if (!sourceBound || !targetBound) continue;
-      const bypassedByBridgeObject = objectTypes.some(
-        (bridge) =>
-          bridge.id !== relation.source &&
-          bridge.id !== relation.target &&
-          Boolean(bridge.sourceTable) &&
-          relations.some(
-            (candidate) =>
-              candidate.source === bridge.id &&
-              candidate.target === relation.source &&
-              (candidate.mapping?.length ?? 0) > 0,
-          ) &&
-          relations.some(
-            (candidate) =>
-              candidate.source === bridge.id &&
-              candidate.target === relation.target &&
-              (candidate.mapping?.length ?? 0) > 0,
-          ),
-      );
-      if (!bypassedByBridgeObject) continue;
       removedRelationIds.add(relation.id);
       relations.splice(index, 1);
     }
