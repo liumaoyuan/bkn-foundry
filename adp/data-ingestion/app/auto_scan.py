@@ -311,6 +311,8 @@ class AutoScanScheduler:
     async def scan_due_jobs(self) -> int:
         job_refs: list[tuple[str, str]] = []
         for space in list_data_spaces():
+            if str(space.status or "") != "ready":
+                continue
             try:
                 job_refs.extend(
                     (space.id, job_id) for job_id in self._claim_due_jobs(space.id)

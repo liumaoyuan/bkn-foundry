@@ -101,6 +101,8 @@ _control_database_url = ""
 _control_database_source = "uninitialized"
 _control_database_initialized = False
 _control_database_error = ""
+_space_cache_lock = threading.RLock()
+_space_initialization_locks: dict[str, threading.RLock] = {}
 _space_engine_cache: dict[str, Engine] = {}
 _space_session_cache: dict[str, sessionmaker[Session]] = {}
 _engine_connection_limits: dict[int, int] = {}
@@ -111,14 +113,47 @@ def _engine_is_sqlite(value: str) -> bool:
     return value.strip().lower().startswith("sqlite")
 
 
+def _space_initialization_lock(space_id: str) -> threading.RLock:
+    with _space_cache_lock:
+        lock = _space_initialization_locks.get(space_id)
+        if lock is None:
+            lock = threading.RLock()
+            _space_initialization_locks[space_id] = lock
+        return lock
+
+
+def _build_space_session_factory(
+    configured_engine: Engine,
+) -> sessionmaker[Session]:
+    return sessionmaker(
+        bind=configured_engine,
+        class_=Session,
+        autoflush=False,
+        autocommit=False,
+        expire_on_commit=False,
+    )
+
+
+def _cache_space_session_factory(
+    space_id: str,
+    configured_engine: Engine,
+) -> sessionmaker[Session]:
+    configured_factory = _build_space_session_factory(configured_engine)
+    with _space_cache_lock:
+        _space_session_cache[space_id] = configured_factory
+    return configured_factory
+
+
 def _configured_connection_budget() -> int:
     with _control_database_lock:
+        with _space_cache_lock:
+            managed_engines = [engine, *_space_engine_cache.values()]
         return sum(
             limit
             for engine_id, limit in _engine_connection_limits.items()
             if engine_id in {
                 id(value)
-                for value in [engine, *_space_engine_cache.values()]
+                for value in managed_engines
                 if value is not None
             }
         )
@@ -302,10 +337,12 @@ def reset_control_database() -> None:
         _control_database_initialized = False
         _control_database_error = ""
         SessionLocal.configure(bind=None)
-        for configured_engine in _space_engine_cache.values():
+        with _space_cache_lock:
+            space_engines = list(_space_engine_cache.values())
+            _space_engine_cache.clear()
+            _space_session_cache.clear()
+        for configured_engine in space_engines:
             configured_engine.dispose()
-        _space_engine_cache.clear()
-        _space_session_cache.clear()
         if previous is not None:
             _dispose_managed_engine(previous)
 
@@ -600,49 +637,72 @@ def connect_space_database(space: DataSpace) -> Engine:
     pre-provisioned runtime account whose only permission is to read and write
     the tables that an administrator created.
     """
-    configured_engine = _space_engine_cache.get(space.id)
-    if configured_engine is None:
-        database_url = _space_database_url(space)
-        configured_engine = _create_managed_engine(database_url)
-        _space_engine_cache[space.id] = configured_engine
-    try:
-        with configured_engine.connect() as connection:
-            connection.execute(text("SELECT 1"))
-    except Exception:
-        invalidate_space_cache(space.id)
-        raise
-    return configured_engine
+    with _space_initialization_lock(space.id):
+        with _space_cache_lock:
+            configured_engine = _space_engine_cache.get(space.id)
+        if configured_engine is None:
+            database_url = _space_database_url(space)
+            candidate = _create_managed_engine(database_url)
+            with _space_cache_lock:
+                configured_engine = _space_engine_cache.get(space.id)
+                if configured_engine is None:
+                    _space_engine_cache[space.id] = candidate
+                    configured_engine = candidate
+                else:
+                    _dispose_managed_engine(candidate)
+        try:
+            with configured_engine.connect() as connection:
+                connection.execute(text("SELECT 1"))
+        except Exception:
+            invalidate_space_cache(space.id)
+            raise
+        return configured_engine
 
 
 def initialize_space_database(space: DataSpace) -> Engine:
-    configured_engine = connect_space_database(space)
-    try:
-        create_space_schema(configured_engine)
-        _ensure_report_graph_columns(configured_engine)
-        _ensure_auto_scan_columns(configured_engine)
-        _ensure_agent_session_columns(configured_engine)
-        _ensure_agent_message_columns(configured_engine)
-        _ensure_agent_approval_columns(configured_engine)
-        _ensure_dataset_storage_columns(configured_engine)
-        _ensure_ingestion_columns(configured_engine)
-        _ensure_dataset_table_columns(configured_engine)
-        _ensure_instance_mount_columns(configured_engine)
-        _ensure_instance_mount_content_target_unique(configured_engine)
-        from .dataset_table_service import backfill_dataset_tables
+    with _space_initialization_lock(space.id):
+        with _space_cache_lock:
+            cached_factory = _space_session_cache.get(space.id)
+            cached_engine = _space_engine_cache.get(space.id)
+        if cached_factory is not None and cached_engine is not None:
+            try:
+                with cached_engine.connect() as connection:
+                    connection.execute(text("SELECT 1"))
+            except Exception:
+                invalidate_space_cache(space.id)
+                raise
+            if space.status != "ready" or space.last_error:
+                _set_space_status(space.id, "ready")
+            return cached_engine
+        configured_engine = connect_space_database(space)
+        try:
+            create_space_schema(configured_engine)
+            _ensure_report_graph_columns(configured_engine)
+            _ensure_auto_scan_columns(configured_engine)
+            _ensure_agent_session_columns(configured_engine)
+            _ensure_agent_message_columns(configured_engine)
+            _ensure_agent_approval_columns(configured_engine)
+            _ensure_dataset_storage_columns(configured_engine)
+            _ensure_ingestion_columns(configured_engine)
+            _ensure_dataset_table_columns(configured_engine)
+            _ensure_instance_mount_columns(configured_engine)
+            _ensure_instance_mount_content_target_unique(configured_engine)
+            from .dataset_table_service import backfill_dataset_tables
 
-        with Session(configured_engine) as migration_db:
-            backfill_dataset_tables(
-                migration_db,
-                space_id=space.id,
-            )
-    except Exception:
-        # A failed migration can leave a partially cached engine and make the
-        # next request appear healthy even though the schema is still broken.
-        invalidate_space_cache(space.id)
-        raise
-    if space.status != "ready" or space.last_error:
-        _set_space_status(space.id, "ready")
-    return configured_engine
+            with Session(configured_engine) as migration_db:
+                backfill_dataset_tables(
+                    migration_db,
+                    space_id=space.id,
+                )
+        except Exception:
+            # A failed migration can leave a partially cached engine and make
+            # the next request appear healthy even though the schema is broken.
+            invalidate_space_cache(space.id)
+            raise
+        _cache_space_session_factory(space.id, configured_engine)
+        if space.status != "ready" or space.last_error:
+            _set_space_status(space.id, "ready")
+        return configured_engine
 
 
 def _migrate_legacy_platform_metadata() -> None:
@@ -771,31 +831,47 @@ def session_factory_for_space(
     if not reference:
         raise ValueError("必须选择数据空间")
     space = resolve_data_space(reference)
-    cached = _space_session_cache.get(space.id)
-    if cached is not None:
-        if space.status != "ready" or space.last_error:
+    with _space_initialization_lock(space.id):
+        with _space_cache_lock:
+            cached = _space_session_cache.get(space.id)
             configured_engine = _space_engine_cache.get(space.id)
-            try:
-                if configured_engine is None:
-                    raise RuntimeError("数据空间连接缓存缺失")
-                with configured_engine.connect() as connection:
-                    connection.execute(text("SELECT 1"))
-            except Exception as error:
-                invalidate_space_cache(space.id)
-                _set_space_status(space.id, "error", _safe_error(error))
-                raise
-            _set_space_status(space.id, "ready")
-        return cached
-    configured_engine = initialize_space_database(space)
-    configured_factory = sessionmaker(
-        bind=configured_engine,
-        class_=Session,
-        autoflush=False,
-        autocommit=False,
-        expire_on_commit=False,
-    )
-    _space_session_cache[space.id] = configured_factory
-    return configured_factory
+        if cached is not None:
+            if space.status != "ready" or space.last_error:
+                try:
+                    if configured_engine is None:
+                        raise RuntimeError("数据空间连接缓存缺失")
+                    with configured_engine.connect() as connection:
+                        connection.execute(text("SELECT 1"))
+                except Exception as error:
+                    invalidate_space_cache(space.id)
+                    _set_space_status(space.id, "error", _safe_error(error))
+                    raise
+                _set_space_status(space.id, "ready")
+            return cached
+
+        # Re-read after waiting for another request's initialization so
+        # concurrent first loads share one migration/backfill pass.
+        refreshed_space = resolve_data_space(reference)
+        with _space_cache_lock:
+            cached = _space_session_cache.get(refreshed_space.id)
+        if cached is not None:
+            return cached
+        try:
+            configured_engine = initialize_space_database(refreshed_space)
+        except Exception as error:
+            invalidate_space_cache(refreshed_space.id)
+            _set_space_status(
+                refreshed_space.id,
+                "error",
+                _safe_error(error),
+            )
+            raise
+        with _space_cache_lock:
+            cached = _space_session_cache.get(refreshed_space.id)
+        return cached or _cache_space_session_factory(
+            refreshed_space.id,
+            configured_engine,
+        )
 
 
 def session_for_space(space_reference: str | None = None) -> Session:
@@ -842,10 +918,12 @@ def current_space_id(request: Request) -> str:
 
 
 def invalidate_space_cache(space_id: str) -> None:
-    configured_engine = _space_engine_cache.pop(space_id, None)
-    if configured_engine is not None:
-        _dispose_managed_engine(configured_engine)
-    _space_session_cache.pop(space_id, None)
+    with _space_initialization_lock(space_id):
+        with _space_cache_lock:
+            configured_engine = _space_engine_cache.pop(space_id, None)
+            _space_session_cache.pop(space_id, None)
+        if configured_engine is not None:
+            _dispose_managed_engine(configured_engine)
 
 
 def _set_space_status(space_id: str, status: str, error: str = "") -> None:

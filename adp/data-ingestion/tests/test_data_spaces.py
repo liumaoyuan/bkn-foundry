@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from unittest import mock
@@ -181,6 +183,103 @@ class DataSpaceRoutingTest(unittest.TestCase):
                         control.commit()
                 finally:
                     control.close()
+
+    def test_reconnect_warms_session_cache_for_immediate_reads(self) -> None:
+        suffix = uuid4().hex[:8]
+        with tempfile.TemporaryDirectory() as temporary:
+            database_path = Path(temporary) / "warm-reconnect.db"
+            space = create_data_space(
+                DataSpaceCreate(
+                    name=f"热连接恢复 {suffix}",
+                    slug=f"warm-reconnect-{suffix}",
+                    database_url=(
+                        f"sqlite+pysqlite:///{database_path.as_posix()}"
+                    ),
+                )
+            )
+            try:
+                invalidate_space_cache(space.id)
+                with mock.patch(
+                    "app.space_api.initialize_space_database",
+                    wraps=database_module.initialize_space_database,
+                ) as initialize:
+                    result = run_test_data_space(space.id)
+                    self.assertTrue(result["connected"])
+                    session = session_for_space(space.slug)
+                    session.close()
+                self.assertEqual(initialize.call_count, 1)
+            finally:
+                delete_data_space(space.id)
+
+    def test_concurrent_recovery_initializes_space_only_once(self) -> None:
+        suffix = uuid4().hex[:8]
+        with tempfile.TemporaryDirectory() as temporary:
+            database_path = Path(temporary) / "concurrent-reconnect.db"
+            space = create_data_space(
+                DataSpaceCreate(
+                    name=f"并发连接恢复 {suffix}",
+                    slug=f"concurrent-reconnect-{suffix}",
+                    database_url=(
+                        f"sqlite+pysqlite:///{database_path.as_posix()}"
+                    ),
+                )
+            )
+            original_initialize = database_module.initialize_space_database
+
+            def delayed_initialize(target_space):
+                time.sleep(0.05)
+                return original_initialize(target_space)
+
+            try:
+                invalidate_space_cache(space.id)
+                with mock.patch(
+                    "app.database.initialize_space_database",
+                    side_effect=delayed_initialize,
+                ) as initialize:
+                    with ThreadPoolExecutor(max_workers=4) as executor:
+                        sessions = list(
+                            executor.map(
+                                lambda _index: session_for_space(space.slug),
+                                range(4),
+                            )
+                        )
+                    for session in sessions:
+                        session.close()
+                self.assertEqual(initialize.call_count, 1)
+            finally:
+                delete_data_space(space.id)
+
+    def test_runtime_connection_failure_marks_space_error(self) -> None:
+        suffix = uuid4().hex[:8]
+        with tempfile.TemporaryDirectory() as temporary:
+            database_path = Path(temporary) / "runtime-error.db"
+            space = create_data_space(
+                DataSpaceCreate(
+                    name=f"运行时断开 {suffix}",
+                    slug=f"runtime-error-{suffix}",
+                    database_url=(
+                        f"sqlite+pysqlite:///{database_path.as_posix()}"
+                    ),
+                )
+            )
+            try:
+                invalidate_space_cache(space.id)
+                with mock.patch(
+                    "app.database.initialize_space_database",
+                    side_effect=RuntimeError("database unavailable"),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        session_for_space(space.slug)
+                control = SessionLocal()
+                try:
+                    stored = control.get(DataSpace, space.id)
+                    self.assertIsNotNone(stored)
+                    self.assertEqual(stored.status, "error")
+                    self.assertTrue(stored.last_error)
+                finally:
+                    control.close()
+            finally:
+                delete_data_space(space.id)
 
     def test_accepts_mysql_and_mariadb_external_urls(self) -> None:
         for database_url in (
