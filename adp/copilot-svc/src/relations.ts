@@ -72,16 +72,49 @@ export type DedupeRelationsResult = {
  */
 export function dedupeRelations(relations: IrRelation[]): DedupeRelationsResult {
   const seen = new Set<string>();
-  const kept: IrRelation[] = [];
+  const pairDirections = new Map<string, { source: string; target: string }>();
+  let kept: IrRelation[] = [];
   const mergedNames: string[] = [];
 
   for (const relation of relations) {
+    const pair = [relation.source, relation.target].sort().join("\u0000");
+    const existingDirection = pairDirections.get(pair);
+    if (
+      existingDirection &&
+      (existingDirection.source !== relation.source || existingDirection.target !== relation.target)
+    ) {
+      const existingRelations = kept.filter(
+        (item) => [item.source, item.target].sort().join("\u0000") === pair,
+      );
+      const existingMapped = existingRelations.some(
+        (item) => (item.mapping?.length ?? 0) > 0,
+      );
+      const incomingMapped = (relation.mapping?.length ?? 0) > 0;
+      if (!existingMapped && incomingMapped) {
+        mergedNames.push(...existingRelations.map((item) => item.name));
+        kept = kept.filter(
+          (item) => [item.source, item.target].sort().join("\u0000") !== pair,
+        );
+        pairDirections.set(pair, {
+          source: relation.source,
+          target: relation.target,
+        });
+        seen.add(relationKey(relation));
+        kept.push(relation);
+      } else {
+        mergedNames.push(relation.name);
+      }
+      continue;
+    }
     const key = relationKey(relation);
     if (seen.has(key)) {
       mergedNames.push(relation.name);
       continue;
     }
     seen.add(key);
+    if (!existingDirection) {
+      pairDirections.set(pair, { source: relation.source, target: relation.target });
+    }
     kept.push(relation);
   }
 

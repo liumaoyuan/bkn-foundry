@@ -130,14 +130,16 @@ func validateRuleActionConclusion(ctx context.Context, rule *interfaces.RuleDefi
 		if branch.Condition == nil {
 			return invalid("BranchConditionRequired", nil)
 		}
-		if branch.Action == nil {
+		if len(branch.ActionList()) == 0 {
 			return invalid("ActionRequired", nil)
 		}
 		if err := validateRuleConditionShape(ctx, branch.Condition); err != nil {
 			return err
 		}
-		if err := validateRuleAction(ctx, branch.Action); err != nil {
-			return err
+		for _, action := range branch.ActionList() {
+			if err := validateRuleAction(ctx, action); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

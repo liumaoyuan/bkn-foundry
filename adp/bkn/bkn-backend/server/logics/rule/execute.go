@@ -21,7 +21,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 )
 
-// Every matched instance invokes one fixed action after preflight.
+// One preflight plan per fixed action of a matched instance.
 type ruleExecutionPlan struct {
 	instance *ruleInstanceResult
 	action   *interfaces.RuleAction
@@ -29,7 +29,7 @@ type ruleExecutionPlan struct {
 	subject  string
 }
 
-// ExecuteRule performs a real execution: every matched instance runs its branch action and the
+// ExecuteRule performs a real execution: every matched instance runs its branch actions and the
 // outcome of each write is returned. Execution is not atomic; a failure is reported per instance and
 // per target, and earlier writes are kept. The trial run path (RunRule) stays read-only.
 func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID string,
@@ -122,13 +122,14 @@ func (rs *ruleService) buildRuleExecutionPlans(ctx context.Context, knID string,
 					instance.InstanceID, instance.BranchIndex))
 		}
 		branchDef := evaluation.rule.Branches[instance.BranchIndex]
-		if branchDef == nil || branchDef.Action == nil {
+		if len(branchDef.ActionList()) == 0 {
 			return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
 				berrors.BknBackend_Rule_InternalError_ExecuteFailed).
 				WithErrorDetails(fmt.Sprintf("branch %d has no action", instance.BranchIndex))
 		}
-		plan := &ruleExecutionPlan{instance: instance, action: branchDef.Action, subject: branchDef.ObjectTypeID}
-		plans = append(plans, plan)
+		for _, action := range branchDef.ActionList() {
+			plans = append(plans, &ruleExecutionPlan{instance: instance, action: action, subject: branchDef.ObjectTypeID})
+		}
 	}
 	return plans, nil
 }
@@ -206,9 +207,9 @@ func sortedRuleKeys[V any](values map[string]V) []string {
 func (rs *ruleService) applyRuleExecution(ctx context.Context, knID string, branch string,
 	evaluation *ruleEvaluationContext, plans []*ruleExecutionPlan,
 	singleMode bool) *interfaces.RuleExecuteResult {
-	planByInstance := make(map[string]*ruleExecutionPlan, len(plans))
+	byInstance := make(map[*ruleInstanceResult][]*ruleExecutionPlan, len(evaluation.instances))
 	for _, plan := range plans {
-		planByInstance[plan.instance.InstanceID] = plan
+		byInstance[plan.instance] = append(byInstance[plan.instance], plan)
 	}
 
 	rule := evaluation.rule
@@ -228,17 +229,14 @@ func (rs *ruleService) applyRuleExecution(ctx context.Context, knID string, bran
 			matched++
 			if instance.skipTransition {
 				skipped++
-				entry.Action = &interfaces.RuleActionExecution{
-					Status:   interfaces.RULE_EXECUTE_STATUS_SKIPPED,
-					Warnings: []string{"no_condition_transition"},
+				var outcomes []*interfaces.RuleActionExecution
+				for _, action := range rule.Branches[instance.BranchIndex].ActionList() {
+					outcomes = append(outcomes, skippedAction(action, "no_condition_transition"))
 				}
-				if action := rule.Branches[instance.BranchIndex].Action; action != nil {
-					entry.Action.Kind = action.Kind
-					entry.Action.ActionTypeID = action.ActionTypeID
-				}
-			} else if plan := planByInstance[instance.InstanceID]; plan != nil {
-				entry.Action = rs.applyCascadeAction(ctx, knID, branch, rule, plan, evaluation.mapping)
-				switch entry.Action.Status {
+				setActionResults(entry, outcomes)
+			} else if group := byInstance[instance]; len(group) > 0 {
+				outcomes := rs.applyCascadeActions(ctx, knID, branch, rule, group, evaluation.mapping)
+				switch setActionResults(entry, outcomes) {
 				case interfaces.RULE_EXECUTE_STATUS_SUCCEEDED:
 					succeeded++
 				case interfaces.RULE_EXECUTE_STATUS_PARTIAL:
@@ -277,9 +275,63 @@ func (rs *ruleService) applyRuleExecution(ctx context.Context, knID string, bran
 	}
 }
 
+// Counts remain per instance, while the log retains each step in execution order.
+func setActionResults(entry *interfaces.RuleExecuteInstanceResult, outcomes []*interfaces.RuleActionExecution) string {
+	if len(outcomes) == 1 {
+		entry.Action = outcomes[0]
+		return entry.Action.Status
+	}
+	entry.Actions = outcomes
+	status := interfaces.RULE_EXECUTE_STATUS_SKIPPED
+	for _, outcome := range outcomes {
+		switch outcome.Status {
+		case interfaces.RULE_EXECUTE_STATUS_FAILED:
+			if status == interfaces.RULE_EXECUTE_STATUS_SKIPPED {
+				return interfaces.RULE_EXECUTE_STATUS_FAILED
+			}
+			return interfaces.RULE_EXECUTE_STATUS_PARTIAL
+		case interfaces.RULE_EXECUTE_STATUS_PARTIAL:
+			return interfaces.RULE_EXECUTE_STATUS_PARTIAL
+		case interfaces.RULE_EXECUTE_STATUS_ACCEPTED:
+			status = outcome.Status
+		case interfaces.RULE_EXECUTE_STATUS_SUCCEEDED:
+			if status != interfaces.RULE_EXECUTE_STATUS_ACCEPTED {
+				status = outcome.Status
+			}
+		}
+	}
+	return status
+}
+
+func skippedAction(action *interfaces.RuleAction, reason string) *interfaces.RuleActionExecution {
+	return &interfaces.RuleActionExecution{
+		Kind: action.Kind, ActionTypeID: action.ActionTypeID,
+		Status: interfaces.RULE_EXECUTE_STATUS_SKIPPED, Warnings: []string{reason},
+	}
+}
+
+// Resolve all steps from the same match. Successful external writes cannot be rolled back.
+func (rs *ruleService) applyActions(ctx context.Context, kn, branch string, plans []*ruleExecutionPlan,
+	mapping map[string]string, skipReason string) []*interfaces.RuleActionExecution {
+	outcomes := make([]*interfaces.RuleActionExecution, 0, len(plans))
+	written := map[string]any{}
+	for _, plan := range plans {
+		if skipReason != "" {
+			outcomes = append(outcomes, skippedAction(plan.action, skipReason))
+			continue
+		}
+		out := rs.applyRuleAction(ctx, kn, branch, plan, mapping, written)
+		outcomes = append(outcomes, out)
+		if out.Status == interfaces.RULE_EXECUTE_STATUS_FAILED || out.Status == interfaces.RULE_EXECUTE_STATUS_PARTIAL {
+			skipReason = "previous_action_failed"
+		}
+	}
+	return outcomes
+}
+
 // applyRuleAction resolves all inputs before dispatch. Never submit a partial set of values.
 func (rs *ruleService) applyRuleAction(ctx context.Context, knID, branch string,
-	plan *ruleExecutionPlan, mapping map[string]string) *interfaces.RuleActionExecution {
+	plan *ruleExecutionPlan, mapping map[string]string, written map[string]any) *interfaces.RuleActionExecution {
 	action := plan.action
 	execution := &interfaces.RuleActionExecution{Kind: action.Kind, ActionTypeID: action.ActionTypeID}
 	parameters := make(map[string]any, len(action.Parameters))
@@ -309,9 +361,22 @@ func (rs *ruleService) applyRuleAction(ctx context.Context, knID, branch string,
 	}
 	execution.Status = interfaces.RULE_EXECUTE_STATUS_SUCCEEDED
 	expected := plan.expectedValues(parameters, mapping)
+	// Earlier writes only advance the subject's optimistic lock. Parameter sources
+	// still read the same snapshot as the trial run.
+	for field := range expected {
+		if value, ok := written[field]; ok {
+			expected[field] = value
+		}
+	}
 	if err := rs.executeFixed(ctx, knID, branch, plan.fixed, parameters, expected, execution); err != nil {
 		execution.Status = interfaces.RULE_EXECUTE_STATUS_FAILED
 		execution.Error = err.Error()
+	} else if expected != nil && written != nil {
+		for _, update := range execution.Updates {
+			for _, field := range update.Properties {
+				written[field.Property] = field.Value
+			}
+		}
 	}
 	return execution
 }

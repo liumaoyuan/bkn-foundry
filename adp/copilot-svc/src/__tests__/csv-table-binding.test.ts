@@ -334,4 +334,267 @@ describe("CSV table binding", () => {
       ],
     });
   });
+
+  it("maps order numbers to the order's unique order_no instead of an order-line key", async () => {
+    const tables = [
+      ...(await extractTables(
+        "order_line.csv",
+        Buffer.from(
+          "order_line_id,order_id,product_id\nOL001,ORD001,P001\nOL002,ORD001,P002\n",
+          "utf8",
+        ),
+      )),
+      ...(await extractTables(
+        "order.csv",
+        Buffer.from(
+          "order_id,order_no,customer_id\nORD001,SO20261216001,CUST001\nORD002,SO20261214001,CUST002\n",
+          "utf8",
+        ),
+      )),
+      ...(await extractTables(
+        "shipment.csv",
+        Buffer.from(
+          "shipment_no,order_no\nSHP001,SO20261216001\nSHP002,SO20261214001\n",
+          "utf8",
+        ),
+      )),
+    ];
+    const ir: OntologyIr = {
+      networkId: "fulfillment",
+      networkName: "订单履约",
+      objectTypes: [
+        {
+          id: "order",
+          name: "订单",
+          primaryKey: "order_id",
+          properties: [
+            { name: "order_id", displayName: "order_id", type: "string" },
+            { name: "order_no", displayName: "order_no", type: "string" },
+            { name: "customer_id", displayName: "customer_id", type: "string" },
+          ],
+        },
+        {
+          id: "order_line",
+          name: "订单行",
+          primaryKey: "order_line_id",
+          properties: [
+            { name: "order_line_id", displayName: "order_line_id", type: "string" },
+            { name: "order_id", displayName: "order_id", type: "string" },
+            { name: "product_id", displayName: "product_id", type: "string" },
+          ],
+        },
+        {
+          id: "shipment",
+          name: "物流运单",
+          primaryKey: "shipment_no",
+          properties: [
+            { name: "shipment_no", displayName: "shipment_no", type: "string" },
+            { name: "order_no", displayName: "order_no", type: "string" },
+          ],
+        },
+      ],
+      relations: [
+        {
+          id: "shipment_for_order",
+          name: "履约订单",
+          source: "shipment",
+          target: "order_line",
+        },
+      ],
+    };
+
+    const result = inferIrBindings(ir, tables);
+    const relation = result.ir.relations.find(
+      (item) => item.id === "shipment_for_order",
+    );
+
+    expect(relation).toMatchObject({
+      source: "shipment",
+      target: "order",
+      mapping: [
+        {
+          sourceProperty: "order_no",
+          targetProperty: "order_no",
+        },
+      ],
+    });
+  });
+
+  it("repairs an English object display name from its Chinese dataset table name", async () => {
+    const tables = await extractTables(
+      "电商订单最新_订单.csv",
+      Buffer.from(
+        "order_id,order_no\nORD001,SO20261216001\nORD002,SO20261214001\n",
+        "utf8",
+      ),
+    );
+    const ir: OntologyIr = {
+      networkId: "fulfillment",
+      networkName: "订单履约",
+      objectTypes: [
+        {
+          id: "order",
+          name: "order",
+          primaryKey: "order_id",
+          properties: [
+            { name: "order_id", displayName: "order_id", type: "string" },
+            { name: "order_no", displayName: "order_no", type: "string" },
+          ],
+        },
+      ],
+      relations: [],
+    };
+
+    const result = inferIrBindings(ir, tables);
+
+    expect(result.ir.objectTypes[0]?.name).toBe("订单");
+  });
+
+  it("turns a child-to-parent containment relation into order contains order-line", async () => {
+    const tables = [
+      ...(await extractTables(
+        "order.csv",
+        Buffer.from(
+          "order_id,order_no\nORD001,SO20261216001\nORD002,SO20261214001\n",
+          "utf8",
+        ),
+      )),
+      ...(await extractTables(
+        "order_line.csv",
+        Buffer.from(
+          "order_line_id,order_id,product_id\nOL001,ORD001,P001\nOL002,ORD001,P002\n",
+          "utf8",
+        ),
+      )),
+    ];
+    const ir: OntologyIr = {
+      networkId: "fulfillment",
+      networkName: "订单履约",
+      objectTypes: [
+        {
+          id: "order",
+          name: "订单",
+          primaryKey: "order_id",
+          properties: [
+            { name: "order_id", displayName: "order_id", type: "string" },
+            { name: "order_no", displayName: "order_no", type: "string" },
+          ],
+        },
+        {
+          id: "order_line",
+          name: "订单行",
+          primaryKey: "order_line_id",
+          properties: [
+            { name: "order_line_id", displayName: "order_line_id", type: "string" },
+            { name: "order_id", displayName: "order_id", type: "string" },
+            { name: "product_id", displayName: "product_id", type: "string" },
+          ],
+        },
+      ],
+      relations: [
+        {
+          id: "order_contains_line",
+          name: "包含",
+          source: "order_line",
+          target: "order",
+        },
+      ],
+    };
+
+    const result = inferIrBindings(ir, tables);
+    const relation = result.ir.relations.find((item) => item.id === "order_contains_line");
+
+    expect(relation).toMatchObject({
+      source: "order",
+      target: "order_line",
+      mapping: [
+        {
+          sourceProperty: "order_id",
+          targetProperty: "order_id",
+        },
+      ],
+    });
+  });
+
+  it("drops an unverifiable model relation between two bound tables", async () => {
+    const tables = [
+      ...(await extractTables(
+        "order_line.csv",
+        Buffer.from(
+          "order_line_id,order_id,product_id\nOL001,ORD001,P001\nOL002,ORD002,P002\n",
+          "utf8",
+        ),
+      )),
+      ...(await extractTables(
+        "order.csv",
+        Buffer.from(
+          "order_id,order_no\nORD001,SO20261216001\nORD002,SO20261214001\n",
+          "utf8",
+        ),
+      )),
+      ...(await extractTables(
+        "customer.csv",
+        Buffer.from("customer_id,customer_name\nCUST001,张三\nCUST002,李四\n", "utf8"),
+      )),
+    ];
+    const ir: OntologyIr = {
+      networkId: "fulfillment",
+      networkName: "订单履约",
+      objectTypes: [
+        {
+          id: "order",
+          name: "订单",
+          primaryKey: "order_id",
+          properties: [
+            { name: "order_id", displayName: "order_id", type: "string" },
+            { name: "order_no", displayName: "order_no", type: "string" },
+          ],
+        },
+        {
+          id: "order_line",
+          name: "订单行",
+          primaryKey: "order_line_id",
+          properties: [
+            { name: "order_line_id", displayName: "order_line_id", type: "string" },
+            { name: "order_id", displayName: "order_id", type: "string" },
+            { name: "product_id", displayName: "product_id", type: "string" },
+          ],
+        },
+        {
+          id: "customer",
+          name: "客户",
+          primaryKey: "customer_id",
+          properties: [
+            { name: "customer_id", displayName: "customer_id", type: "string" },
+            { name: "customer_name", displayName: "customer_name", type: "string" },
+          ],
+        },
+      ],
+      relations: [
+        {
+          id: "line_to_order",
+          name: "关联",
+          source: "order_line",
+          target: "order",
+        },
+        {
+          id: "customer_to_line_spurious",
+          name: "关联",
+          source: "customer",
+          target: "order_line",
+        },
+      ],
+    };
+
+    const result = inferIrBindings(ir, tables);
+
+    expect(
+      result.ir.relations.some((item) => item.id === "line_to_order"),
+    ).toBe(true);
+    expect(
+      result.ir.relations.some(
+        (item) => item.id === "customer_to_line_spurious",
+      ),
+    ).toBe(false);
+  });
 });

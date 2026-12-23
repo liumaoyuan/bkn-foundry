@@ -14,7 +14,7 @@ const (
 )
 
 // Rule conclusion types. Rules no longer bind an object type or return an enum value; every branch
-// selects its own object type and runs one action when it matches.
+// selects its own object type and runs its ordered actions when it matches.
 const (
 	RULE_CONCLUSION_TYPE_ACTION = "action"
 )
@@ -164,7 +164,7 @@ type RuleAction struct {
 	UpdateTargetRelationDirection string `json:"update_target_relation_direction,omitempty" mapstructure:"update_target_relation_direction"`
 }
 
-// RuleBranch pairs one subject object type and condition with the action run when it matches. The
+// RuleBranch pairs one subject object type and condition with the actions run when it matches. The
 // subject is derived from the first condition leaf and persisted as an anchor. The first matching
 // branch wins; branches are evaluated in order.
 type RuleBranch struct {
@@ -172,7 +172,8 @@ type RuleBranch struct {
 	TriggerEvent string         `json:"trigger_event,omitempty" mapstructure:"trigger_event"`
 	ObjectTypeID string         `json:"object_type_id" mapstructure:"object_type_id"`
 	Condition    *RuleCondition `json:"condition" mapstructure:"condition"`
-	Action       *RuleAction    `json:"action" mapstructure:"action"`
+	Action       *RuleAction    `json:"action,omitempty" mapstructure:"action"`
+	Actions      []*RuleAction  `json:"actions,omitempty" mapstructure:"actions"`
 }
 
 // RuleDefinition is a rule whose branches may address different subject object types.
@@ -289,7 +290,8 @@ type RuleRunTraceEntry struct {
 	Matched         bool               `json:"matched"`
 	ObjectTypeID    string             `json:"object_type_id"`
 	BranchIndex     int                `json:"branch_index"`
-	Action          *RuleActionPreview `json:"action"`
+	Action          *RuleActionPreview   `json:"action"`
+	Actions         []*RuleActionPreview `json:"actions,omitempty"`
 }
 
 // RuleRunInstance is the single instance inspected when the run requested exactly one identity.
@@ -300,7 +302,8 @@ type RuleRunInstance struct {
 	Matched          bool               `json:"matched"`
 	ObjectTypeID     string             `json:"object_type_id"`
 	BranchIndex      int                `json:"branch_index"`
-	Action           *RuleActionPreview `json:"action"`
+	Action           *RuleActionPreview   `json:"action"`
+	Actions          []*RuleActionPreview `json:"actions,omitempty"`
 	Source           map[string]any     `json:"source,omitempty"`
 }
 
@@ -390,7 +393,8 @@ type RuleExecuteInstanceResult struct {
 	Matched         bool                 `json:"matched"`
 	ObjectTypeID    string               `json:"object_type_id"`
 	BranchIndex     int                  `json:"branch_index"`
-	Action          *RuleActionExecution `json:"action,omitempty"`
+	Action          *RuleActionExecution   `json:"action,omitempty"`
+	Actions         []*RuleActionExecution `json:"actions,omitempty"`
 }
 
 // RuleExecuteResult is returned by a real rule execution. Execution is not atomic: every matched
@@ -411,4 +415,33 @@ type RuleExecuteResult struct {
 	Skipped      int                          `json:"skipped"`
 	Accepted     int                          `json:"accepted"`
 	Results      []*RuleExecuteInstanceResult `json:"results"`
+}
+
+// ActionList reads legacy branches without allowing ambiguous or incomplete sequences.
+func (b *RuleBranch) ActionList() []*RuleAction {
+	if b == nil {
+		return nil
+	}
+	if b.Action != nil {
+		if b.Actions != nil {
+			return nil
+		}
+		return []*RuleAction{b.Action}
+	}
+	for _, action := range b.Actions {
+		if action == nil {
+			return nil
+		}
+	}
+	return b.Actions
+}
+
+func (r *RuleExecuteInstanceResult) ActionList() []*RuleActionExecution {
+	if r == nil {
+		return nil
+	}
+	if r.Action != nil {
+		return []*RuleActionExecution{r.Action}
+	}
+	return r.Actions
 }

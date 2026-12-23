@@ -40,10 +40,12 @@ func selectNetworkFunctions(bindings []*interfaces.CapabilityBinding, rules []*i
 	}
 	for _, def := range rules {
 		for _, branch := range def.Branches {
-			if branch != nil && branch.Action != nil && branch.Action.Function != nil &&
-				branch.Action.TargetType == interfaces.RULE_ACTION_TARGET_FUNCTION {
-				ref := branch.Action.Function
-				add(ref.BoxID, ref.ToolID, false)
+			for _, action := range branch.ActionList() {
+				if action.Function != nil &&
+					action.TargetType == interfaces.RULE_ACTION_TARGET_FUNCTION {
+					ref := action.Function
+					add(ref.BoxID, ref.ToolID, false)
+				}
 			}
 		}
 	}

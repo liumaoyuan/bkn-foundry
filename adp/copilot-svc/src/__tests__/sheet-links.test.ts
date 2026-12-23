@@ -119,6 +119,37 @@ describe("detectSheetLinks", () => {
     expect(links).toEqual([]);
   });
 
+  it("does not use an ingestion batch_id as a business relation link", () => {
+    const links = detectSheetLinks([
+      {
+        datasetId: "orders",
+        label: "订单",
+        rows: [
+          { order_id: "ORD001", batch_id: "BATCH-20261218-01" },
+          { order_id: "ORD002", batch_id: "BATCH-20261218-01" },
+        ],
+      },
+      {
+        datasetId: "customers",
+        label: "客户",
+        rows: [
+          { customer_id: "CUST001", batch_id: "BATCH-20261218-01" },
+          { customer_id: "CUST002", batch_id: "BATCH-20261218-01" },
+        ],
+      },
+      {
+        datasetId: "inventory",
+        label: "库存",
+        rows: [
+          { inventory_id: "INV001", batch_id: "BATCH-20261218-01" },
+          { inventory_id: "INV002", batch_id: "BATCH-20261218-01" },
+        ],
+      },
+    ]);
+
+    expect(links).toEqual([]);
+  });
+
   it("recognizes business number columns such as order_no as identity links", () => {
     const links = detectSheetLinks([
       {

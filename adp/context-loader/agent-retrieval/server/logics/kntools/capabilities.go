@@ -7,6 +7,7 @@ package kntools
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 
 	infraErr "github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/infra/errors"
@@ -121,10 +122,8 @@ func (s *knToolsService) SearchCapabilities(ctx context.Context,
 	// identical — the truncation flag could never fire, and a caller would read one page as the
 	// whole answer.
 	query := strings.TrimSpace(req.Query)
-	// metadata_type lives only in the index document — a binding carries the capability type, not
-	// the tool box kind behind it. So this is the one filter that cannot be answered without the
-	// ranking, and a listing that quietly skipped it would return precisely what the caller
-	// excluded. Everything else (kinds, owner) was already applied to the whitelist above.
+	// Bindings do not carry the metadata type. A filtered listing must consult
+	// the index or resolve that type from the live toolbox before applying the limit.
 	metadataTypes := normalizeKinds(req.MetadataTypes)
 	listing := query == "" && len(metadataTypes) == 0
 
@@ -148,10 +147,15 @@ func (s *knToolsService) SearchCapabilities(ctx context.Context,
 		MetadataTypes: metadataTypes,
 	})
 	if err != nil {
-		// A ranking has nothing to degrade to, and neither has a filter only the index can
-		// evaluate. Both surface the error rather than answering a different question.
 		if !listing {
-			return nil, err
+			// Only degrade dependency failures. Never mask a rejection, malformed
+			// request, canceled call or a failure to authorize/read the bindings.
+			status, ok := infraErr.HTTPStatus(err)
+			if !ok || status < 500 || ctx.Err() != nil {
+				return nil, err
+			}
+			s.warnf(ctx, "[SearchCapabilities] index unavailable (%d), matching mounted capabilities", status)
+			return s.searchMounted(ctx, searchRefs, query, metadataTypes, limit)
 		}
 		s.warnf(ctx, "[SearchCapabilities] capability search failed, listing from the bindings: %v", err)
 		hits = nil
@@ -236,6 +240,66 @@ func (s *knToolsService) SearchCapabilities(ctx context.Context,
 	}
 	if len(resp.Capabilities) == 0 {
 		resp.Capabilities = []CapabilityEntry{}
+	}
+	return resp, nil
+}
+
+// searchMounted uses the same live publication and caller visibility checks as
+// listing. Bound the work independently of the output page: a matching function
+// may not be among the first limit bindings.
+func (s *knToolsService) searchMounted(ctx context.Context, refs []interfaces.SearchCapabilityRef,
+	query string, metadataTypes []string, limit int) (*SearchCapabilitiesResp, error) {
+	partial := len(refs) > maxSearchLimit
+	if partial {
+		refs = refs[:maxSearchLimit]
+	}
+	hits := s.listingHits(ctx, refs, nil, len(refs))
+	entries, _ := s.describeCapabilities(ctx, hits, len(hits))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	query = strings.ToLower(query)
+	terms := strings.Fields(query)
+	// Prefer an exact identifier even when the caller appended a description.
+	// Within each tier retain binding order. Do not return unrelated bindings.
+	var tiers [3][]CapabilityEntry
+	for _, entry := range entries {
+		name := strings.ToLower(strings.TrimSpace(entry.Name))
+		if name == "" || (len(metadataTypes) > 0 && !slices.Contains(metadataTypes, entry.MetadataType)) {
+			continue
+		}
+		if query == "" || name == query || slices.Contains(terms, name) {
+			tiers[0] = append(tiers[0], entry)
+			continue
+		}
+		description := strings.ToLower(entry.Description)
+		rank := len(tiers)
+		for _, term := range terms {
+			if strings.Contains(name, term) {
+				rank = 1
+				break
+			}
+			if strings.Contains(description, term) {
+				rank = 2
+			}
+		}
+		if rank < len(tiers) {
+			tiers[rank] = append(tiers[rank], entry)
+		}
+	}
+	matches := make([]CapabilityEntry, 0, len(entries))
+	for _, tier := range tiers {
+		matches = append(matches, tier...)
+	}
+	resp := &SearchCapabilitiesResp{
+		Capabilities: matches[:min(limit, len(matches))],
+		TotalMatched: len(matches),
+		Truncated:    partial || len(matches) > limit,
+		Message:      infraErr.LocalizedDetail(ctx, "CapabilityCatalogueFallback"),
+	}
+	if resp.Truncated {
+		resp.Message += " " + infraErr.LocalizedDetail(ctx, "ToolSearchTruncated")
 	}
 	return resp, nil
 }
@@ -374,6 +438,9 @@ func (s *knToolsService) describeCapabilities(ctx context.Context,
 		if described.Name != "" {
 			entry.Name = described.Name
 			entry.Description = described.Description
+		}
+		if entry.MetadataType == "" {
+			entry.MetadataType = described.MetadataType
 		}
 		entry.UseRule = described.UseRule
 		entry.InputSchema = described.InputSchema

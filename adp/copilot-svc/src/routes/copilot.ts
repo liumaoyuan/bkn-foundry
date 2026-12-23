@@ -26,6 +26,7 @@ import { checkAndRepairIr, summarizeIssues } from "../ir-check.js";
 import { findSynonymGroups, mergeSynonymGroups, type SynonymMerge } from "../synonyms.js";
 import { mergeIrMaterial } from "../merge-material.js";
 import { stripGeneratedActionTypes } from "../generation-policy.js";
+import { simplifyGeneratedRelationNames } from "../relation-name.js";
 import { auditIr } from "../audit.js";
 import { extractIrStagedWithPlatform } from "../llm-staged.js";
 import {
@@ -262,12 +263,10 @@ async function analyzeSchemaSource(
     );
   }
 
-  const deduped = dedupeRelations(normalized.ir.relations);
   // 数据库结构模式：没有业务描述时，从 status/level 这类结构语义补出风险。
   const derived = deriveActionsAndRisks(schema, normalized.ir.objectTypes);
-  const dedupedIr = {
+  const preparedIr = {
     ...normalized.ir,
-    relations: deduped.relations,
     // 行动类由规则/动作模块维护，智能构建不再自动创建。
     actionTypes: [],
     riskTypes:
@@ -275,11 +274,14 @@ async function analyzeSchemaSource(
         ? normalized.ir.riskTypes
         : derived.riskTypes,
   };
-  const binding = inferIrBindings(dedupedIr, [
+  const binding = inferIrBindings(preparedIr, [
     ...(options.extraTables ?? []),
     ...schemaToTables(schema),
   ]);
-  const grounded = attachEvidence(binding.ir, [
+  const namedIr = simplifyGeneratedRelationNames(binding.ir);
+  const deduped = dedupeRelations(namedIr.relations);
+  const constrainedIr = { ...namedIr, relations: deduped.relations };
+  const grounded = attachEvidence(constrainedIr, [
     { fileName: "数据库结构", text: brief },
     ...(options.extraEvidence ?? []),
   ]);
@@ -932,7 +934,9 @@ export async function copilotRoutes(app: FastifyInstance) {
       );
       return { ok: result.report.ok, joinKey: result.joinKey, sourceCount: result.sourceCount, recordCount: result.recordCount, links: result.links, report: result.report };
     } catch (error) {
-      return reply.code(502).send({ ok: false, error: dataImportError(error) });
+      const message = dataImportError(error);
+      const isInputError = /没有可用于合并的公共列|至少需要两个数据集/.test(message);
+      return reply.code(isInputError ? 400 : 502).send({ ok: false, error: message });
     }
   });
 
@@ -2198,12 +2202,7 @@ export async function copilotRoutes(app: FastifyInstance) {
           selfRelationsDropped: synonymMerge.droppedSelfRelations,
         };
       }
-      const deduped = dedupeRelations(synonymMerge.ir.relations);
-      const constrainedIr = stripGeneratedActionTypes({
-        ...synonymMerge.ir,
-        relations: deduped.relations,
-      });
-      const audit = auditIr(constrainedIr);
+      const preparedIr = stripGeneratedActionTypes(synonymMerge.ir);
       send({
         type: "step",
         id: "bind",
@@ -2212,10 +2211,14 @@ export async function copilotRoutes(app: FastifyInstance) {
         labelKey: "copilotStepBind",
       });
       const binding = inferIrBindings(
-        constrainedIr,
+        preparedIr,
         schemaMode ? [...tables, ...schemaToTables(mergedSchema)] : tables,
       );
-      const grounded = attachEvidence(binding.ir, evidenceSources);
+      const namedIr = simplifyGeneratedRelationNames(binding.ir);
+      const deduped = dedupeRelations(namedIr.relations);
+      const constrainedIr = { ...namedIr, relations: deduped.relations };
+      const audit = auditIr(constrainedIr);
+      const grounded = attachEvidence(constrainedIr, evidenceSources);
       send({
         type: "step",
         id: "bind",
@@ -2590,22 +2593,21 @@ export async function copilotRoutes(app: FastifyInstance) {
         selfRelationsDropped: synonymMerge.droppedSelfRelations,
       };
     }
-    const deduped = dedupeRelations(synonymMerge.ir.relations);
-    const constrainedIr = stripGeneratedActionTypes({
-      ...synonymMerge.ir,
-      relations: deduped.relations,
-    });
-    const audit = auditIr(constrainedIr);
+    const preparedIr = stripGeneratedActionTypes(synonymMerge.ir);
 
     if (pastedText.trim()) {
       evidenceSources.push({ fileName: "粘贴文本", text: pastedText });
     }
 
     const binding = inferIrBindings(
-      constrainedIr,
+      preparedIr,
       schemaMode ? [...tables, ...schemaToTables(mergedSchema)] : tables,
     );
-    const grounded = attachEvidence(binding.ir, evidenceSources);
+    const namedIr = simplifyGeneratedRelationNames(binding.ir);
+    const deduped = dedupeRelations(namedIr.relations);
+    const constrainedIr = { ...namedIr, relations: deduped.relations };
+    const audit = auditIr(constrainedIr);
+    const grounded = attachEvidence(constrainedIr, evidenceSources);
 
     const runId = recordRun({
       mode,

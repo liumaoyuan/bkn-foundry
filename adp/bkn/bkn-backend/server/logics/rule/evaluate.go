@@ -41,6 +41,7 @@ type ruleInstanceResult struct {
 	Matched          bool
 	BranchIndex      int
 	Action           *interfaces.RuleActionPreview
+	Actions          []*interfaces.RuleActionPreview
 	ConditionScopes  map[string]struct{}
 	Witnesses        map[string]map[string]*ruleRelatedInstance
 }
@@ -228,8 +229,10 @@ func ruleRunNeedsSetEvaluation(rule *interfaces.RuleDefinition, objectTypeID str
 		if ruleConditionHasAssociatedLeaf(branch.Condition) {
 			return true
 		}
-		if ruleActionUpdatesRelatedTarget(branch.Action) {
-			return true
+		for _, action := range branch.ActionList() {
+			if ruleActionUpdatesRelatedTarget(action) {
+				return true
+			}
 		}
 	}
 	return false
@@ -380,7 +383,7 @@ func (rs *ruleService) evaluateSubjectBranches(ctx context.Context, knID string,
 	for _, instance := range baseInstances {
 		instance.Matched = false
 		instance.BranchIndex = -1
-		instance.Action = nil
+		instance.Action, instance.Actions = nil, nil
 		byID[instance.InstanceID] = instance
 		ordered = append(ordered, instance)
 	}
@@ -410,14 +413,13 @@ func (rs *ruleService) evaluateSubjectBranches(ctx context.Context, knID string,
 			if instance == nil || instance.Matched {
 				continue
 			}
-			preview, previewErr := rs.buildRuleMatchedActionPreview(ctx, knID, branch, branchDef.Action,
+			previewErr := rs.previewBranchActions(ctx, knID, branch, branchDef.ActionList(),
 				instance, objectType, mapping, conditionScopes, nil, nil)
 			if previewErr != nil {
 				return nil, previewErr
 			}
 			instance.Matched = true
 			instance.BranchIndex = index
-			instance.Action = preview
 			instance.ConditionScopes = conditionScopes
 			matchedCount++
 		}
@@ -428,7 +430,7 @@ func (rs *ruleService) evaluateSubjectBranches(ctx context.Context, knID string,
 // ruleBranchMatch is one subject already assigned to a branch by set evaluation.
 type ruleBranchMatch struct {
 	branchIndex     int
-	action          *interfaces.RuleAction
+	actions         []*interfaces.RuleAction
 	conditionScopes map[string]struct{}
 	witnesses       map[string]map[string]*ruleRelatedInstance
 }
@@ -449,7 +451,7 @@ func (rs *ruleService) evaluateScopedBranches(ctx context.Context, knID string, 
 	for _, instance := range baseInstances {
 		instance.Matched = false
 		instance.BranchIndex = -1
-		instance.Action = nil
+		instance.Action, instance.Actions = nil, nil
 		byID[instance.InstanceID] = instance
 		ordered = append(ordered, instance)
 	}
@@ -473,7 +475,7 @@ func (rs *ruleService) evaluateScopedBranches(ctx context.Context, knID string, 
 			}
 			matches[subjectID] = &ruleBranchMatch{
 				branchIndex:     index,
-				action:          branchDef.Action,
+				actions:         branchDef.ActionList(),
 				conditionScopes: ruleConditionScopeKeys(branchDef.Condition),
 				witnesses:       result.witnesses[subjectID],
 			}
@@ -485,18 +487,38 @@ func (rs *ruleService) evaluateScopedBranches(ctx context.Context, knID string, 
 		if instance == nil {
 			continue
 		}
-		preview, err := rs.buildRuleMatchedActionPreview(ctx, knID, branch, match.action, instance,
+		err := rs.previewBranchActions(ctx, knID, branch, match.actions, instance,
 			objectType, mapping, match.conditionScopes, match.witnesses, resolver)
 		if err != nil {
 			return nil, err
 		}
 		instance.Matched = true
 		instance.BranchIndex = match.branchIndex
-		instance.Action = preview
 		instance.ConditionScopes = match.conditionScopes
 		instance.Witnesses = match.witnesses
 	}
 	return ordered, nil
+}
+
+func (rs *ruleService) previewBranchActions(ctx context.Context, knID string, branch string,
+	actions []*interfaces.RuleAction, instance *ruleInstanceResult,
+	objectType *interfaces.ObjectType, mapping map[string]string,
+	conditionScopes map[string]struct{},
+	witnesses map[string]map[string]*ruleRelatedInstance,
+	resolver *ruleRelationResolver) error {
+	for _, action := range actions {
+		preview, err := rs.buildRuleMatchedActionPreview(ctx, knID, branch, action, instance,
+			objectType, mapping, conditionScopes, witnesses, resolver)
+		if err != nil {
+			return err
+		}
+		if len(actions) == 1 {
+			instance.Action = preview
+		} else {
+			instance.Actions = append(instance.Actions, preview)
+		}
+	}
+	return nil
 }
 
 // buildRuleMatchedActionPreview renders one action for one matched instance. An update_property
@@ -1003,6 +1025,7 @@ func buildRuleRunResult(evaluation *ruleEvaluationContext, request interfaces.Ru
 			ObjectTypeID:    objectTypeID,
 			BranchIndex:     instance.BranchIndex,
 			Action:          instance.Action,
+			Actions:         instance.Actions,
 		})
 	}
 
@@ -1035,6 +1058,7 @@ func buildRuleRunResult(evaluation *ruleEvaluationContext, request interfaces.Ru
 			ObjectTypeID:     objectTypeID,
 			BranchIndex:      instance.BranchIndex,
 			Action:           instance.Action,
+			Actions:          instance.Actions,
 		}
 		if request.IncludeSource {
 			result.Instance.Source = instance.Source
