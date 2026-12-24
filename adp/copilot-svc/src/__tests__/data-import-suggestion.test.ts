@@ -144,6 +144,7 @@ describe("data import mapping suggestions", () => {
     expect(result.mapping.objects.map((item) => item.objectTypeId)).toEqual([
       "military_harbor",
     ]);
+    expect(result.mapping.routingMode).toBe("single");
   });
 
   it("maps every observation object mentioned by a combined weather, sea and tide sheet", async () => {
@@ -208,5 +209,51 @@ describe("data import mapping suggestions", () => {
     expect(result.mapping.objects.map((item) => item.objectTypeId)).toEqual(
       expect.arrayContaining(["weather_data", "sea_state_data", "tide_data"]),
     );
+    expect(result.mapping.routingMode).toBe("project");
+  });
+
+  it("leaves structurally identical candidates for manual selection when names do not disambiguate", async () => {
+    mockObjectTypes([
+      {
+        id: "fleet",
+        name: "舰队",
+        primary_keys: ["id"],
+        data_properties: [
+          { name: "id", display_name: "ID", type: "string" },
+          { name: "name", display_name: "名称", type: "string" },
+        ],
+      },
+      {
+        id: "military_harbor",
+        name: "军港",
+        primary_keys: ["id"],
+        data_properties: [
+          { name: "id", display_name: "ID", type: "string" },
+          { name: "name", display_name: "名称", type: "string" },
+        ],
+      },
+    ]);
+    const profile: DatasetProfile = {
+      dataset: {
+        id: "registry",
+        name: "基础名录",
+        dataType: "tabular",
+        description: "",
+        recordCount: 4,
+        targetTable: "基础名录",
+      },
+      total: 4,
+      sampled: 4,
+      fields: [
+        { name: "id", type: "string", distinctCount: 4, nullRate: 0, samples: [] },
+        { name: "name", type: "string", distinctCount: 4, nullRate: 0, samples: [] },
+      ],
+    };
+
+    const result = await suggestMappingByProfile("token", "kn-demo", profile);
+
+    expect(result.mapping.objects).toEqual([]);
+    expect(result.mapping.routingMode).toBe("single");
+    expect(result.warnings.join(" ")).toContain("字段结构完全相同");
   });
 });

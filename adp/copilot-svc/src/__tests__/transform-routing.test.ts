@@ -58,12 +58,16 @@ describe("transformRecords row routing", () => {
           __stable_record_id: "weather-row-1",
           date: "2025-08-31",
           temperature: 27.9,
+          pressure: 1008,
           wave_height: 0.6,
+          wave_period: 7.5,
           tide_range: 0.48,
+          tide_level: 1.04,
         },
       ],
       {
         identityMode: "system",
+        routingMode: "project",
         objects: [
           {
             objectTypeId: "weather",
@@ -71,6 +75,7 @@ describe("transformRecords row routing", () => {
             fields: [
               { sourceColumn: "date", propertyName: "date", type: "datetime" },
               { sourceColumn: "temperature", propertyName: "temperature", type: "number" },
+              { sourceColumn: "pressure", propertyName: "pressure", type: "number" },
             ],
           },
           {
@@ -79,6 +84,7 @@ describe("transformRecords row routing", () => {
             fields: [
               { sourceColumn: "date", propertyName: "date", type: "datetime" },
               { sourceColumn: "wave_height", propertyName: "wave_height", type: "number" },
+              { sourceColumn: "wave_period", propertyName: "wave_period", type: "number" },
             ],
           },
           {
@@ -87,6 +93,7 @@ describe("transformRecords row routing", () => {
             fields: [
               { sourceColumn: "date", propertyName: "date", type: "datetime" },
               { sourceColumn: "tide_range", propertyName: "tide_range", type: "number" },
+              { sourceColumn: "tide_level", propertyName: "tide_level", type: "number" },
             ],
           },
         ],
@@ -97,6 +104,45 @@ describe("transformRecords row routing", () => {
     expect(result.documents.weather[0]).toMatchObject({ temperature: 27.9 });
     expect(result.documents.sea[0]).toMatchObject({ wave_height: 0.6 });
     expect(result.documents.tide[0]).toMatchObject({ tide_range: 0.48 });
+  });
+
+  it("skips a projected object when only one incidental exclusive field is populated", () => {
+    const result = transformRecords(
+      [
+        {
+          date: "2025-08-31",
+          temperature: 27.9,
+          pressure: 1008,
+          wave_height: 0.6,
+        },
+      ],
+      {
+        identityMode: "system",
+        routingMode: "project",
+        objects: [
+          {
+            objectTypeId: "weather",
+            objectTypeName: "气象数据",
+            fields: [
+              { sourceColumn: "date", propertyName: "date", type: "datetime" },
+              { sourceColumn: "temperature", propertyName: "temperature", type: "number" },
+              { sourceColumn: "pressure", propertyName: "pressure", type: "number" },
+            ],
+          },
+          {
+            objectTypeId: "sea",
+            objectTypeName: "海况数据",
+            fields: [
+              { sourceColumn: "date", propertyName: "date", type: "datetime" },
+              { sourceColumn: "wave_height", propertyName: "wave_height", type: "number" },
+              { sourceColumn: "wave_period", propertyName: "wave_period", type: "number" },
+            ],
+          },
+        ],
+      },
+    );
+
+    expect(result.stats.byObjectType).toEqual({ weather: 1, sea: 0 });
   });
 
   it("does not copy an ambiguous shared-column row into two object types", () => {
@@ -409,5 +455,54 @@ describe("validateImportMapping", () => {
       [{ name: "一号设备" }],
     );
     expect(errors).toEqual([]);
+  });
+
+  it("rejects ambiguous or non-independent mappings in project mode", () => {
+    const errors = validateImportMapping(
+      {
+        identityMode: "system",
+        routingMode: "project",
+        objects: [
+          {
+            objectTypeId: "fleet",
+            objectTypeName: "舰队",
+            fields: [
+              { sourceColumn: "id", propertyName: "id", type: "string" },
+              { sourceColumn: "name", propertyName: "name", type: "string" },
+            ],
+          },
+          {
+            objectTypeId: "military_harbor",
+            objectTypeName: "军港",
+            fields: [
+              { sourceColumn: "id", propertyName: "id", type: "string" },
+              { sourceColumn: "name", propertyName: "name", type: "string" },
+            ],
+          },
+        ],
+      },
+      [
+        {
+          id: "fleet",
+          name: "舰队",
+          data_properties: [
+            { name: "id", type: "string" },
+            { name: "name", type: "string" },
+          ],
+        },
+        {
+          id: "military_harbor",
+          name: "军港",
+          data_properties: [
+            { name: "id", type: "string" },
+            { name: "name", type: "string" },
+          ],
+        },
+      ],
+      [{ id: "PORT-1", name: "左营军港" }],
+    );
+
+    expect(errors.join(" ")).toContain("完全相同的源字段");
+    expect(errors.join(" ")).toContain("缺少专属源字段");
   });
 });
