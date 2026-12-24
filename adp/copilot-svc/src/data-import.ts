@@ -915,6 +915,25 @@ type PlatformObjectType = {
   [key: string]: unknown;
 };
 
+export function boundResourceIdsByObjectType(
+  objectTypes: ReadonlyArray<
+    Pick<PlatformObjectType, "id" | "data_source">
+  >,
+): Map<string, string> {
+  const result = new Map<string, string>();
+  for (const objectType of objectTypes) {
+    const dataSource = objectType.data_source;
+    if (
+      dataSource?.type === "resource" &&
+      typeof dataSource.id === "string" &&
+      dataSource.id
+    ) {
+      result.set(objectType.id, dataSource.id);
+    }
+  }
+  return result;
+}
+
 export function validateImportMapping(
   mapping: ImportMapping,
   objectTypes: PlatformObjectType[],
@@ -1836,17 +1855,11 @@ async function runImport(
         message: "未提供水位：本次按主键 upsert（删除同主键旧文档后写入）",
       });
     }
-    const previousResources = new Map<string, string>();
-    for (const item of listImportHistory()) {
-      if (item.networkId !== networkId) continue;
-      for (const obj of item.objects ?? []) {
-        if (obj.resourceId)
-          previousResources.set(
-            `${item.networkId}:${obj.objectTypeId}`,
-            obj.resourceId,
-          );
-      }
-    }
+    // The object type's current data_source is authoritative. Import history is
+    // append-only and can contain stale or deleted resource ids; using it here
+    // made replace/upsert operate on an old resource while the real one stayed
+    // bound and accumulated or lost data unpredictably.
+    const boundResources = boundResourceIdsByObjectType(objectTypes);
     for (const objectMapping of mapping.objects) {
       const entry: ImportReport["objects"][number] = {
         objectTypeId: objectMapping.objectTypeId,
@@ -1865,8 +1878,7 @@ async function runImport(
         continue;
       }
       try {
-        const key = `${networkId}:${objectMapping.objectTypeId}`;
-        const previousId = previousResources.get(key);
+        const previousId = boundResources.get(objectMapping.objectTypeId);
         const previousExists =
           writeMode === "upsert" && previousId
             ? await fetch(
@@ -1879,7 +1891,7 @@ async function runImport(
                 .catch(() => false)
             : false;
         const reuseResource = writeMode === "upsert" && previousExists;
-        if (previousId && !reuseResource) {
+        if (writeMode === "replace" && previousId) {
           await fetch(
             `${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(previousId as string)}`,
             {

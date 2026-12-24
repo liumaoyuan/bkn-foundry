@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  boundResourceIdsByObjectType,
   transformRecords,
   validateImportMapping,
   type ImportMapping,
@@ -504,5 +505,32 @@ describe("validateImportMapping", () => {
 
     expect(errors.join(" ")).toContain("完全相同的源字段");
     expect(errors.join(" ")).toContain("缺少专属源字段");
+  });
+});
+
+describe("bound resource selection", () => {
+  it("uses the object type's current binding instead of stale import history", () => {
+    const bound = boundResourceIdsByObjectType([
+      {
+        id: "weather_data",
+        data_source: {
+          type: "resource",
+          id: "resource-current",
+          name: "current",
+        },
+      },
+      {
+        id: "sea_state_data",
+        data_source: { type: "database", id: "external", name: "external" },
+      },
+      {
+        id: "tide_data",
+        data_source: null,
+      },
+    ]);
+
+    expect(Object.fromEntries(bound)).toEqual({
+      weather_data: "resource-current",
+    });
   });
 });
