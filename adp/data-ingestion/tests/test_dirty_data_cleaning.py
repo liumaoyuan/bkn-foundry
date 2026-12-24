@@ -25,6 +25,7 @@ from app.dataset_table_service import infer_table_field_schema
 def _cleaned(
     rows: list[dict],
     *,
+    field_schema: list[dict] | None = None,
     reference_rows: list[dict] | None = None,
     reference_values: dict[str, set[str]] | None = None,
     primary_key_fields: list[str] | None = None,
@@ -36,7 +37,7 @@ def _cleaned(
     inferred = infer_cleaning_rules(
         rows,
         config=base,
-        field_schema=[],
+        field_schema=field_schema or [],
         primary_key_fields=primary_key_fields or [],
         reference_rows=reference_rows or [],
     )
@@ -69,6 +70,35 @@ class DirtyDataCleaningTest(unittest.TestCase):
             [row["length"] for row in result.rows],
             ["64.41公尺", "306呎", "153公尺、宽:23公尺"],
         )
+
+    def test_explicit_text_schema_overrides_numeric_name_hint(self) -> None:
+        result = _cleaned(
+            [{"id": "S18", "length": "64.41公尺"}],
+            field_schema=[{"name": "length", "data_type": "string"}],
+        )
+
+        self.assertEqual(result.stats["rejected_count"], 0)
+        self.assertNotIn(
+            result.config["field_types"].get("length"),
+            {"integer", "number"},
+        )
+        self.assertEqual(result.rows[0]["length"], "64.41公尺")
+
+    def test_date_and_boolean_hints_require_value_evidence(self) -> None:
+        rows = [
+            {"id": "A1", "created_at": "2026-12-18", "is_active": "yes"},
+            {"id": "A2", "created_at": "unknown", "is_active": "unknown"},
+            {"id": "A3", "created_at": "待补充", "is_active": "待定"},
+            {"id": "A4", "created_at": "-", "is_active": "maybe"},
+        ]
+
+        result = _cleaned(rows)
+
+        self.assertEqual(result.stats["rejected_count"], 0)
+        self.assertNotIn("created_at", result.config["field_types"])
+        self.assertNotIn("is_active", result.config["field_types"])
+        self.assertEqual(result.rows[1]["created_at"], "unknown")
+        self.assertEqual(result.rows[1]["is_active"], "unknown")
 
     def test_required_inference_allows_columns_with_observed_null_values(self) -> None:
         rows = [

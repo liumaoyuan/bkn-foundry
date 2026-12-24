@@ -752,20 +752,44 @@ def _infer_field_types(
         declared_date = schema_type in {"date", "datetime"}
         declared_integer = schema_type in {"integer", "int"}
         declared_number = schema_type in {"number", "float", "decimal"}
+        declared_text = schema_type in {
+            "string",
+            "text",
+            "varchar",
+            "char",
+            "keyword",
+        }
 
-        if boolean_hint or declared_boolean:
+        # An explicit textual schema is authoritative. Name hints must not
+        # override it and create conversion failures for unit-bearing values.
+        if declared_text:
+            continue
+
+        if declared_boolean or boolean_hint:
             parsed_bool = sum(
                 1
                 for item in values
                 if _parse_boolean(item, config) is not None
             )
-            if parsed_bool or declared_boolean or boolean_hint:
+            boolean_ratio = parsed_bool / numerator
+            if declared_boolean or boolean_ratio >= 0.6:
                 inferred[column] = "boolean"
                 continue
+            if boolean_hint:
+                continue
 
-        if date_hint or declared_date:
-            inferred[column] = "date" if schema_type == "date" else "datetime"
-            continue
+        if declared_date or date_hint:
+            parsed_date = sum(
+                1
+                for item in values
+                if _parse_date(item) is not None
+            )
+            date_ratio = parsed_date / numerator
+            if declared_date or date_ratio >= 0.6:
+                inferred[column] = "date" if schema_type == "date" else "datetime"
+                continue
+            if date_hint:
+                continue
 
         if numeric_hint or declared_integer or declared_number:
             integer_values = sum(
