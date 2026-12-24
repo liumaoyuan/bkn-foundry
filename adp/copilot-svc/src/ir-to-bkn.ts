@@ -1,4 +1,14 @@
-import type { IrActionType, IrConceptGroup, IrObjectType, IrRelation, IrRiskType, OntologyIr } from "./types/ir.js";
+import {
+  resolveDisplayKey,
+  resolvePrimaryKey,
+  type IrActionType,
+  type IrConceptGroup,
+  type IrObjectType,
+  type IrPropertyType,
+  type IrRelation,
+  type IrRiskType,
+  type OntologyIr,
+} from "./types/ir.js";
 
 export type CompiledFile = {
   path: string;
@@ -13,11 +23,30 @@ const frontmatter = (lines: [string, string][]): string =>
 const tagsValue = (tags: string[] | undefined): string =>
   `[${(tags ?? []).map((tag) => tableCell(tag)).join(", ")}]`;
 
+function propertyNames(object: IrObjectType | undefined): Set<string> {
+  return new Set((object?.properties ?? []).map((property) => property.name));
+}
+
+function primaryKeyFor(object: IrObjectType | undefined): string {
+  return resolvePrimaryKey(object);
+}
+
+function displayKeyFor(object: IrObjectType | undefined, primaryKey: string): string {
+  return resolveDisplayKey(object, primaryKey);
+}
+
+/** IR 使用语言无关的 number；平台属性类型只接受 float/decimal。 */
+function platformPropertyType(type: IrPropertyType): string {
+  return type === "number" ? "float" : type;
+}
+
 function objectTypeFile(object: IrObjectType): string {
+  const primaryKey = primaryKeyFor(object);
+  const displayKey = displayKeyFor(object, primaryKey);
   const properties = object.properties
     .map(
       (property) =>
-        `| ${property.name} | ${tableCell(property.displayName ?? property.name)} | ${property.type} | ${tableCell(
+        `| ${property.name} | ${tableCell(property.displayName ?? property.name)} | ${platformPropertyType(property.type)} | ${tableCell(
           property.description ?? "",
         )} | ${property.mappedField ?? property.name} |`,
     )
@@ -45,14 +74,47 @@ function objectTypeFile(object: IrObjectType): string {
     "",
     "### Keys",
     "",
-    `Primary Keys: ${object.primaryKey ?? "id"}`,
-    `Display Key: ${object.displayKey ?? object.primaryKey ?? "id"}`,
-    `Incremental Key: ${object.primaryKey ?? "id"}`,
+    `Primary Keys: ${primaryKey}`,
+    `Display Key: ${displayKey}`,
+    "Incremental Key: ",
     "",
   ].join("\n");
 }
 
-function relationTypeFile(relation: IrRelation): string {
+function relationMappings(
+  relation: IrRelation,
+  source: IrObjectType | undefined,
+  target: IrObjectType | undefined,
+): Array<{ sourceProperty: string; targetProperty: string }> {
+  const sourceProperties = propertyNames(source);
+  const targetProperties = propertyNames(target);
+  const configured = (relation.mapping ?? []).filter(
+    (item) =>
+      (!source || sourceProperties.has(item.sourceProperty)) &&
+      (!target || targetProperties.has(item.targetProperty)),
+  );
+  if (configured.length > 0) {
+    return configured;
+  }
+  return [
+    {
+      sourceProperty: primaryKeyFor(source),
+      targetProperty: primaryKeyFor(target),
+    },
+  ];
+}
+
+function relationTypeFile(
+  relation: IrRelation,
+  source: IrObjectType | undefined,
+  target: IrObjectType | undefined,
+): string {
+  const mappings = relationMappings(relation, source, target)
+    .map(
+      (item) =>
+        `| ${tableCell(item.sourceProperty)} | ${tableCell(item.targetProperty)} |`,
+    )
+    .join("\n");
   return [
     frontmatter([
       ["type", "relation_type"],
@@ -75,7 +137,7 @@ function relationTypeFile(relation: IrRelation): string {
     "",
     "| Source Property | Target Property |",
     "| --- | --- |",
-    `| id | id |`,
+    mappings,
     "",
   ].join("\n");
 }
@@ -246,8 +308,16 @@ export function compileIrToBkn(ir: OntologyIr): CompiledFile[] {
   for (const object of ir.objectTypes) {
     files.push({ path: `object_types/${object.id}.bkn`, content: objectTypeFile(object) });
   }
+  const objectById = new Map(ir.objectTypes.map((object) => [object.id, object]));
   for (const relation of ir.relations) {
-    files.push({ path: `relation_types/${relation.id}.bkn`, content: relationTypeFile(relation) });
+    files.push({
+      path: `relation_types/${relation.id}.bkn`,
+      content: relationTypeFile(
+        relation,
+        objectById.get(relation.source),
+        objectById.get(relation.target),
+      ),
+    });
   }
   for (const action of ir.actionTypes ?? []) {
     files.push({ path: `action_types/${action.id}.bkn`, content: actionTypeFile(action) });

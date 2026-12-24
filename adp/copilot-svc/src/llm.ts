@@ -5,7 +5,12 @@
  * 配置来源见 settings.ts（本地文件 > 环境变量）。
  */
 import { readEnvSettings, resolveSettings, type ModelSettings } from "./settings.js";
-import { parseChangesText, parseFirstJson, parseOpsPayload } from "./llm-parse.js";
+import {
+  parseChangesText,
+  parseFirstJson,
+  parseOpsPayload,
+  type CopilotClarification,
+} from "./llm-parse.js";
 import { chatViaPlatform } from "./platform-model.js";
 
 export type LlmConfig = {
@@ -118,8 +123,9 @@ const CHAT_SYSTEM_PROMPT = `你是「九格多源本体构建系统」里的本�
 称呼要求（必须遵守）：回答里一律称本系统为「九格多源本体构建系统」；不要出现 OpenBKN、BKN、bkn 字样；需要提到导出文件时说「本体定义包」，不要提命令行工具名。
 
 规则：
-1. 先用中文写 2–5 条要点回复用户：做了什么、影响了几条关系、还有什么需要确认；不要空泛地说「已完成」。
-2. 然后用单独一行输出标记 @@CHANGES@@，紧接着输出一个 JSON 对象 {"ops":[...]}。ops 是**要执行的原子操作列表**，系统会按顺序真实执行：
+1. 先用中文写 2–5 条要点回复用户：做了什么、影响了几条关系、还有几项需要确认；不要空泛地说「已完成」。
+2. 如果需要用户在多个业务方案中做决定，正文只概括「有几项需要确认」，不要把多个问题和备选答案堆成长段文字；把问题写入 clarifications，由界面用选择卡片展示。
+3. 然后用单独一行输出标记 @@CHANGES@@，紧接着输出一个 JSON 对象 {"ops":[...],"clarifications":[...]}。ops 是**要执行的原子操作列表**，系统会按顺序真实执行：
    - 新增对象：{"op":"add_object","name":"装备","description":"...","properties":[{"name":"id","displayName":"编号","type":"string"}]}
    - 删除对象：{"op":"remove_object","id":"equipment"} 或 {"op":"remove_object","name":"装备"}
    - 对象改名：{"op":"rename_object","id":"equipment","newName":"武器装备"}
@@ -131,15 +137,26 @@ const CHAT_SYSTEM_PROMPT = `你是「九格多源本体构建系统」里的本�
    - 新增风险：{"op":"add_risk","name":"工单超期未关闭","description":"工单超过 24 小时未闭环","policies":["超过24小时升级班组长","超过48小时通报设备主管"]}
    - 修改风险：{"op":"update_risk","name":"工单超期未关闭","policies":["超过12小时提醒","超过24小时升级"]}
    - 删除风险：{"op":"remove_risk","name":"工单超期未关闭"}
-3. 删除/改名/修改时，对象、关系、行动、风险的 id 或 name 必须与「当前草案」里完全一致（行动看 name 或 id，风险看 name 或 id）；没有修改时 ops 输出空数组 []。
-4. 不要声称执行了 ops 里没有的变更；只输出上述格式，不要 Markdown 代码块。
+   - clarifications 每项格式：{"question":"业务人员能直接回答的问题","description":"为什么需要确认、会影响什么","options":[{"label":"方案名称","description":"选择后的结果","recommended":true},{"label":"另一个方案","description":"选择后的结果"}]}。每项给 2–4 个互斥且可直接理解的答案；只有一个推荐项时才标 "recommended":true，不要把「暂不处理」写进选项，界面会单独提供。
+4. 删除/改名/修改时，对象、关系、行动、风险的 id 或 name 必须与「当前草案」里完全一致（行动看 name 或 id，风险看 name 或 id）；没有修改时 ops 输出空数组 []。
+5. 不需要确认时，clarifications 输出空数组 []。
+6. 用户回答确认卡片后，要按用户选择继续执行；已经确认过的内容不要重复追问。
+7. 不要声称执行了 ops 里没有的变更；只输出上述格式，不要 Markdown 代码块。
 
 示例：
-好的，我把「装备」对象删掉，并清理它关联的 3 条关系。
+好的，我建议新增「物流源」对象，并补充 2 条关系；有一项需要你确认，请在下方选择。
 @@CHANGES@@
-{"ops":[{"op":"remove_object","name":"装备"}]}`;
+{"ops":[],"clarifications":[{"question":"「物流源」按哪种粒度建模？","description":"这会决定一个物流源对应多个运单，还是只对应一条线路。","options":[{"label":"承运商主体","description":"一个物流源可关联多个运单","recommended":true},{"label":"具体发货渠道或线路","description":"按渠道、线路表达更细粒度"}]}]}`;
 
-type ChatParseResult = { reply?: unknown; ops?: unknown; ir?: unknown };
+type ChatWithDraftResult =
+  | {
+      ok: true;
+      reply: string;
+      ops?: unknown;
+      ir?: unknown;
+      clarifications?: CopilotClarification[];
+    }
+  | { ok: false; error: string };
 
 type ChatCompletionPayload = {
   choices?: { message?: { content?: string } }[];
@@ -150,10 +167,20 @@ function extractJsonObject(content: string): unknown | null {
 }
 
 /** 从模型文本里读出回复与操作（容忍分隔符缺失、围栏、全角标点）。 */
-function readOps(text: string): { reply: string; ops?: unknown[]; ir?: unknown } {
+function readOps(text: string): {
+  reply: string;
+  ops?: unknown[];
+  ir?: unknown;
+  clarifications?: CopilotClarification[];
+} {
   const parsed = parseChangesText(text);
   const payload = parseOpsPayload(parsed.payload);
-  return { reply: parsed.reply, ops: payload.ops, ir: payload.ir };
+  return {
+    reply: parsed.reply,
+    ops: payload.ops,
+    ir: payload.ir,
+    clarifications: payload.clarifications,
+  };
 }
 
 async function postChatCompletion(
@@ -281,6 +308,10 @@ function hasOps(parsed: { ops?: unknown; ir?: unknown }): boolean {
   return (Array.isArray(parsed.ops) && parsed.ops.length > 0) || parsed.ir !== undefined;
 }
 
+function hasClarifications(parsed: { clarifications?: CopilotClarification[] }): boolean {
+  return Array.isArray(parsed.clarifications) && parsed.clarifications.length > 0;
+}
+
 /** 重试一次：用纠错消息补问。 */
 async function retryOpsOnce(
   config: LlmConfig,
@@ -318,7 +349,7 @@ export async function chatWithDraftStream(
   messages: { role: string; content: string }[],
   draft: unknown,
   onDelta: (text: string) => void,
-): Promise<{ ok: true; reply: string; ops?: unknown; ir?: unknown } | { ok: false; error: string }> {
+): Promise<ChatWithDraftResult> {
   const config = readLlmConfig();
   if (!config) {
     return { ok: false, error: "未配置 LLM" };
@@ -383,8 +414,14 @@ export async function chatWithDraftStream(
     emit(pending);
     // 模型没按格式输出：尝试从整段文本里兜底解析操作。
     const fallback = readOps(replyText);
-    if (hasOps(fallback)) {
-      return { ok: true, reply: fallback.reply, ops: fallback.ops, ir: fallback.ir };
+    if (hasOps(fallback) || hasClarifications(fallback)) {
+      return {
+        ok: true,
+        reply: fallback.reply || replyText.trim(),
+        ops: fallback.ops,
+        ir: fallback.ir,
+        clarifications: fallback.clarifications,
+      };
     }
     const retried = await retryOpsOnce(
       config,
@@ -399,7 +436,7 @@ export async function chatWithDraftStream(
   }
 
   const parsed = readOps(opsBuffer);
-  if (!hasOps(parsed)) {
+  if (!hasOps(parsed) && !hasClarifications(parsed)) {
     const retried = await retryOpsOnce(
       config,
       `${CHAT_SYSTEM_PROMPT}${compatNote()}\n\n当前草案：\n${draftText}`,
@@ -415,6 +452,7 @@ export async function chatWithDraftStream(
     reply: replyText.trim(),
     ops: parsed.ops,
     ir: parsed.ir,
+    clarifications: parsed.clarifications,
   };
 }
 
@@ -527,7 +565,7 @@ export async function extractIrWithLlm(
 export async function chatWithDraft(
   messages: { role: string; content: string }[],
   draft: unknown,
-): Promise<{ ok: true; reply: string; ops?: unknown; ir?: unknown } | { ok: false; error: string }> {
+): Promise<ChatWithDraftResult> {
   const config = readLlmConfig();
   if (!config) {
     return { ok: false, error: "未配置 LLM" };
@@ -558,15 +596,25 @@ export async function chatWithDraft(
   }
 
   const parsed = readOps(result.content);
-  if (!hasOps(parsed)) {
+  if (!hasOps(parsed) && !hasClarifications(parsed)) {
     const retried = await retryOpsOnce(config, `${CHAT_SYSTEM_PROMPT}${compatNote()}\n\n当前草案：\n${draftText}`, history, result.content);
     if (retried) {
       return { ok: true, reply: parsed.reply.trim() || "已按要求更新草案。", ops: retried.ops, ir: retried.ir };
     }
   }
-  const fallbackReply = hasOps(parsed) ? "已按要求更新草案。" : "没有识别到需要修改的内容。";
+  const fallbackReply = hasOps(parsed)
+    ? "已按要求更新草案。"
+    : hasClarifications(parsed)
+      ? "有几项需要你确认。"
+      : "没有识别到需要修改的内容。";
   const reply = parsed.reply.trim() ? parsed.reply.trim() : fallbackReply;
-  return { ok: true, reply, ops: parsed.ops, ir: parsed.ir };
+  return {
+    ok: true,
+    reply,
+    ops: parsed.ops,
+    ir: parsed.ir,
+    clarifications: parsed.clarifications,
+  };
 }
 
 /** 测试连接：发一条最小请求，返回耗时。 */
@@ -635,7 +683,7 @@ export async function chatWithDraftPlatformStream(
   messages: { role: string; content: string }[],
   draft: unknown,
   onDelta: (text: string) => void,
-): Promise<{ ok: true; reply: string; ops?: unknown; ir?: unknown } | { ok: false; error: string }> {
+): Promise<ChatWithDraftResult> {
   const history = messages
     .slice(-8)
     .map((item) => ({
@@ -694,14 +742,26 @@ export async function chatWithDraftPlatformStream(
   if (!markerSeen) {
     emit(pending);
     const fallback = readOps(replyText);
-    if (fallback.ops && fallback.ops.length > 0) {
-      return { ok: true, reply: fallback.reply, ops: fallback.ops, ir: fallback.ir };
+    if (hasOps(fallback) || hasClarifications(fallback)) {
+      return {
+        ok: true,
+        reply: fallback.reply || replyText.trim(),
+        ops: fallback.ops,
+        ir: fallback.ir,
+        clarifications: fallback.clarifications,
+      };
     }
     return { ok: true, reply: replyText.trim() };
   }
 
   const parsed = readOps(opsBuffer);
-  return { ok: true, reply: replyText.trim(), ops: parsed.ops, ir: parsed.ir };
+  return {
+    ok: true,
+    reply: replyText.trim(),
+    ops: parsed.ops,
+    ir: parsed.ir,
+    clarifications: parsed.clarifications,
+  };
 }
 
 /** 平台模式：测试连通性（发一条最小请求）。 */

@@ -1752,6 +1752,7 @@ export async function copilotRoutes(app: FastifyInstance) {
     let applied: string[] = [];
     let warnings: string[] = [];
     let nextIr: OntologyIr | undefined;
+    const clarifications = llmResult.clarifications ?? [];
     const hasOps = Array.isArray(llmResult.ops) && llmResult.ops.length > 0;
 
     if (hasOps) {
@@ -1793,7 +1794,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       }
     }
 
-    writeEvent({ type: "done", ir: nextIr, applied, warnings });
+    writeEvent({ type: "done", ir: nextIr, applied, warnings, clarifications });
     reply.raw.end();
   });
 
