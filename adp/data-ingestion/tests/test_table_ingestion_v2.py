@@ -140,6 +140,63 @@ class TableIngestionV2Test(unittest.TestCase):
         db.expire_all()
         return db.get(DatasetTable, table.id), db.get(IngestionRun, run.id)
 
+    def test_retry_reuses_empty_table_for_same_source(self) -> None:
+        db, dataset = self._dataset(name="Failed retry table")
+        filename = "warships.csv"
+        first_inspection = inspect_file(
+            filename,
+            b"id,length\nS18,64.41\xe5\x85\xac\xe5\xb0\xba\n",
+        )
+        first_table, first_action, _ = match_or_create_dataset_table(
+            db,
+            dataset=dataset,
+            inspection=first_inspection,
+            filename=filename,
+            template_code="tabular_standard",
+            source_object=filename,
+        )
+        db.commit()
+
+        self.assertIn(first_action, {"create", "reuse"})
+        self.assertEqual(first_table.record_count, 0)
+
+        retry_inspection = inspect_file(
+            filename,
+            b"id,length,length_text\nS18,64.41,64.41\xe5\x85\xac\xe5\xb0\xba\n",
+        )
+        retry_table, retry_action, reason = match_or_create_dataset_table(
+            db,
+            dataset=dataset,
+            inspection=retry_inspection,
+            filename=filename,
+            template_code="tabular_standard",
+            source_object=filename,
+        )
+        db.commit()
+
+        self.assertEqual(retry_action, "reuse")
+        self.assertEqual(retry_table.id, first_table.id)
+        self.assertIn("空表", reason)
+        tables = db.scalars(
+            select(DatasetTable).where(DatasetTable.dataset_id == dataset.id)
+        ).all()
+        self.assertEqual(len(tables), 1)
+
+        retry_table.record_count = 1
+        db.commit()
+        new_table, new_action, _ = match_or_create_dataset_table(
+            db,
+            dataset=dataset,
+            inspection=retry_inspection,
+            filename=filename,
+            template_code="tabular_standard",
+            source_object=filename,
+        )
+        self.assertEqual(new_action, "create")
+        self.assertNotEqual(new_table.id, retry_table.id)
+        db.commit()
+        db.close()
+
     def test_multi_sheet_creates_tables_in_one_dataset_and_isolates_versions(
         self,
     ) -> None:
