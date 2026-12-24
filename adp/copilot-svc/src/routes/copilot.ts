@@ -720,8 +720,14 @@ export async function copilotRoutes(app: FastifyInstance) {
           ).slice(0, 50)
         : (await fetchDatasetRecords(token, spaceId, dataset.id, 1, 50)).items;
       const effectiveDataset = table
-        ? { ...dataset, recordCount: table.recordCount }
-        : dataset;
+        ? {
+            ...dataset,
+            recordCount: table.recordCount,
+            targetTable: table.displayName,
+          }
+        : sheetName
+          ? { ...dataset, targetTable: sheetName }
+          : dataset;
       const profile = {
         dataset: effectiveDataset,
         total: table
@@ -1752,6 +1758,7 @@ export async function copilotRoutes(app: FastifyInstance) {
     let applied: string[] = [];
     let warnings: string[] = [];
     let nextIr: OntologyIr | undefined;
+    const clarifications = llmResult.clarifications ?? [];
     const hasOps = Array.isArray(llmResult.ops) && llmResult.ops.length > 0;
 
     if (hasOps) {
@@ -1793,7 +1800,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       }
     }
 
-    writeEvent({ type: "done", ir: nextIr, applied, warnings });
+    writeEvent({ type: "done", ir: nextIr, applied, warnings, clarifications });
     reply.raw.end();
   });
 

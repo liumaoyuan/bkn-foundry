@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -171,6 +172,67 @@ describe("copilot routes", () => {
     expect(lines.some((line) => line.includes('"type":"delta"'))).toBe(true);
     expect(lines.at(-1)).toContain('"type":"done"');
     expect(res.body).toContain("模型连接");
+  });
+
+  it("chat forwards structured confirmation choices in the done event", async () => {
+    const modelServer = createServer((_request, response) => {
+      const content =
+        '好的，有一项需要确认，请在下方选择。\n@@CHANGES@@\n' +
+        JSON.stringify({
+          ops: [],
+          clarifications: [
+            {
+              question: "物流源按哪种粒度建模？",
+              options: [
+                { label: "承运商主体", recommended: true },
+                { label: "具体发货渠道或线路" },
+              ],
+            },
+          ],
+        });
+      response.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+      response.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`,
+      );
+      response.write("data: [DONE]\n\n");
+      response.end();
+    });
+    await new Promise<void>((resolve) => modelServer.listen(0, "127.0.0.1", () => resolve()));
+    const address = modelServer.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    process.env.COPILOT_LLM_BASE_URL = `http://127.0.0.1:${port}/v1`;
+    process.env.COPILOT_LLM_API_KEY = "sk-test-key";
+    process.env.COPILOT_LLM_MODEL = "test-model";
+
+    try {
+      const app = buildApp();
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/copilot/chat",
+        payload: { sessionId: "test", messages: [{ role: "user", content: "新增物流源" }] },
+      });
+      const doneLine = res.body
+        .split("\n\n")
+        .find((line) => line.includes('"type":"done"'));
+      expect(doneLine).toBeTruthy();
+      const done = JSON.parse((doneLine ?? "").replace(/^data:\s*/, "")) as {
+        clarifications?: Array<{ question: string; options: Array<{ label: string }> }>;
+      };
+      expect(done.clarifications).toEqual([
+        {
+          question: "物流源按哪种粒度建模？",
+          options: [
+            { label: "承运商主体", recommended: true },
+            { label: "具体发货渠道或线路" },
+          ],
+        },
+      ]);
+    } finally {
+      delete process.env.COPILOT_LLM_BASE_URL;
+      delete process.env.COPILOT_LLM_API_KEY;
+      delete process.env.COPILOT_LLM_MODEL;
+      await new Promise<void>((resolve) => modelServer.close(() => resolve()));
+    }
   });
 
   it("analyze/stream tries the env configured model before falling back to rules", async () => {    // Regression: the streaming endpoint used to ignore env-configured models and jump

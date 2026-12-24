@@ -37,4 +37,34 @@ describe("compileIrToKnPayload colors", () => {
       "#abcdef",
     ]);
   });
+
+  it("repairs platform-invalid primary keys and numeric property types", () => {
+    const payload = compileIrToKnPayload({
+      networkId: "weather",
+      networkName: "海况",
+      objectTypes: [
+        {
+          id: "weather_record",
+          name: "气象海况记录",
+          primaryKey: "column_1",
+          displayKey: "id",
+          properties: [
+            { name: "id", displayName: "编号", type: "string" },
+            { name: "column_1", displayName: "日期", type: "datetime" },
+            { name: "temperature", displayName: "温度", type: "number" },
+          ],
+        },
+      ],
+      relations: [],
+    });
+
+    expect(payload.object_types[0]?.primary_keys).toEqual(["id"]);
+    expect(payload.object_types[0]?.display_key).toBe("id");
+    expect(payload.object_types[0]?.incremental_key).toBe("");
+    expect(
+      payload.object_types[0]?.data_properties.find(
+        (property) => property.name === "temperature",
+      )?.type,
+    ).toBe("float");
+  });
 });

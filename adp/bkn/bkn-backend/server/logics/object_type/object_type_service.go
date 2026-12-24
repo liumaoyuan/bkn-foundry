@@ -64,6 +64,12 @@ type objectTypeService struct {
 	// cache. See instance_capability.go.
 	instanceCapMu    sync.RWMutex
 	instanceCapCache map[string]instanceCapabilityEntry
+	// manualInstanceMu serializes the one-time creation and binding of an
+	// internal dataset for object types that have no data source yet.
+	manualInstanceMu sync.Mutex
+	// knp is test-injectable; production resolves the registered knowledge
+	// network publisher in manual_instance_storage.go.
+	knp interfaces.KNProxyMutationPublisher
 }
 
 // registeredKNProxyResolver holds the knowledge-network service, which owns the proxy mapping.

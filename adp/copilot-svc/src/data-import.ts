@@ -86,6 +86,7 @@ export type FieldMapping = {
   sourceColumn: string;
   propertyName: string;
   type: "string" | "number" | "boolean" | "datetime";
+  fixedValue?: string;
 };
 
 export type ObjectMapping = {
@@ -95,8 +96,16 @@ export type ObjectMapping = {
   fields: FieldMapping[];
 };
 
+export type ImportRoutingMode = "single" | "project";
+
 export type ImportMapping = {
   identityMode?: "system" | "business";
+  /**
+   * single: one source row writes to at most one object type.
+   * project: a wide row can write one instance to each independently matched
+   * object type. The mode is explicit so imports never guess from overlap.
+   */
+  routingMode?: ImportRoutingMode;
   objects: ObjectMapping[];
 };
 
@@ -181,6 +190,7 @@ export type ImportReport = {
   sourceLabel?: string;
   sourceKind?: "file" | "dataset" | "table";
   sourceName?: string;
+  routingMode?: ImportRoutingMode;
   routing?: {
     total: number;
     assigned: number;
@@ -652,17 +662,59 @@ function coerceValue(value: unknown, type: FieldMapping["type"]): unknown {
   }
 }
 
+function routingFieldsOf(objectMapping: ObjectMapping): FieldMapping[] {
+  return objectMapping.fields.filter(
+    (field) =>
+      field.fixedValue === undefined && !/^ref$/i.test(field.propertyName),
+  );
+}
+
+function routingSignatureOf(objectMapping: ObjectMapping): string {
+  return Array.from(
+    new Set(routingFieldsOf(objectMapping).map((field) => field.sourceColumn)),
+  )
+    .sort()
+    .join("\u0000");
+}
+
+function valuePresent(value: unknown): boolean {
+  return (
+    value !== undefined && value !== null && String(value).trim().length > 0
+  );
+}
+
+function generatedDocumentId(row: Record<string, unknown>): string {
+  const stableRecordId =
+    typeof row.__stable_record_id === "string"
+      ? row.__stable_record_id.trim()
+      : "";
+  if (stableRecordId) return `auto_${stableRecordId}`;
+  const digest = createHash("sha256")
+    .update(
+      JSON.stringify(
+        Object.fromEntries(
+          Object.entries(row)
+            .filter(([name]) => !name.startsWith("__"))
+            .sort(([left], [right]) => left.localeCompare(right)),
+        ),
+      ),
+    )
+    .digest("hex")
+    .slice(0, 24);
+  return `auto_${digest}`;
+}
+
 export function transformRecords(
   items: Array<Record<string, unknown>>,
   mapping: ImportMapping,
 ): TransformResult {
   const identityMode = mapping.identityMode ?? "business";
+  const routingMode = mapping.routingMode ?? "single";
   const documents: Record<string, Array<Record<string, unknown>>> = {};
   const issues: TransformIssue[] = [];
   const byObjectType: Record<string, number> = {};
   const skippedReasons: Record<string, number> = {};
   let skipped = 0;
-  let counts = 0;
 
   const noteSkip = (reason: string) => {
     skippedReasons[reason] = (skippedReasons[reason] ?? 0) + 1;
@@ -675,89 +727,145 @@ export function transformRecords(
   }
 
   const multiMapping = mapping.objects.length > 1;
-  items.forEach((row, index) => {
-    const ranked = mapping.objects.map((objectMapping) => {
+  const sourceOwners = new Map<string, Set<string>>();
+  for (const objectMapping of mapping.objects) {
+    for (const field of routingFieldsOf(objectMapping)) {
+      const owners = sourceOwners.get(field.sourceColumn) ?? new Set<string>();
+      owners.add(objectMapping.objectTypeId);
+      sourceOwners.set(field.sourceColumn, owners);
+    }
+  }
+  const signatureCounts = new Map<string, number>();
+  for (const objectMapping of mapping.objects) {
+    const signature = routingSignatureOf(objectMapping);
+    signatureCounts.set(signature, (signatureCounts.get(signature) ?? 0) + 1);
+  }
+
+  type RankedObjectMapping = {
+    objectMapping: ObjectMapping;
+    score: number;
+    exclusiveScore: number;
+    hasPrimaryKey: boolean;
+    meetsEvidence: boolean;
+  };
+  const rankObjects = (row: Record<string, unknown>): RankedObjectMapping[] =>
+    mapping.objects.map((objectMapping) => {
+      const routingFields = routingFieldsOf(objectMapping);
       let score = 0;
-      for (const field of objectMapping.fields) {
-        if (/^ref$/i.test(field.propertyName)) continue;
-        const value = row[field.sourceColumn];
-        if (
-          value !== undefined &&
-          value !== null &&
-          String(value).trim() !== ""
-        )
-          score += 1;
+      let exclusiveScore = 0;
+      for (const field of routingFields) {
+        if (!valuePresent(row[field.sourceColumn])) continue;
+        score += 1;
+        if ((sourceOwners.get(field.sourceColumn)?.size ?? 0) === 1) {
+          exclusiveScore += 1;
+        }
       }
-      const pkValue = objectMapping.primaryKeyColumn
+      const primaryKeyValue = objectMapping.primaryKeyColumn
         ? row[objectMapping.primaryKeyColumn]
         : undefined;
-      const hasPrimaryKey =
-        pkValue !== undefined &&
-        pkValue !== null &&
-        String(pkValue).trim() !== "";
-      return { objectMapping, score, hasPrimaryKey };
+      const hasPrimaryKey = valuePresent(primaryKeyValue);
+      // Two independent fields (or all fields when the object has only one)
+      // are required before a mapping can claim a row in multi-object mode.
+      const minimumEvidence = Math.max(
+        1,
+        Math.min(2, routingFields.length || 1),
+      );
+      const meetsEvidence =
+        score >= minimumEvidence &&
+        (!multiMapping ||
+          routingMode !== "project" ||
+          exclusiveScore >= 2 ||
+          (hasPrimaryKey && exclusiveScore >= 1));
+      return {
+        objectMapping,
+        score,
+        exclusiveScore,
+        hasPrimaryKey,
+        meetsEvidence,
+      };
     });
+  const sortRanked = (
+    left: RankedObjectMapping,
+    right: RankedObjectMapping,
+  ) =>
+    Number(right.meetsEvidence) - Number(left.meetsEvidence) ||
+    Number(right.hasPrimaryKey) - Number(left.hasPrimaryKey) ||
+    right.score - left.score ||
+    right.exclusiveScore - left.exclusiveScore;
+  const selectForRow = (row: Record<string, unknown>): RankedObjectMapping[] => {
+    const ranked = rankObjects(row);
+    if (!multiMapping) {
+      const only = ranked[0];
+      return only && only.score > 0 ? [only] : [];
+    }
+    if (routingMode === "project") {
+      // Preview can run before validateImportMapping, so also guard duplicate
+      // field signatures here: an ambiguous mapping must never fan out.
+      return ranked
+        .filter(
+          (item) =>
+            item.meetsEvidence &&
+            signatureCounts.get(
+              routingSignatureOf(item.objectMapping),
+            ) === 1,
+        )
+        .sort(sortRanked);
+    }
+    const candidates = ranked
+      .filter((item) => item.meetsEvidence)
+      .sort(sortRanked);
+    return candidates[0] ? [candidates[0]] : [];
+  };
 
-    // 多对象类映射时按行分派：优先有主键、其次字段命中数最多的对象类，
-    // 一行只写入一个对象类，避免同一份数据串写到多个对象类。
-    const selected = multiMapping
-      ? ranked
-          .filter((item) => item.score > 0)
-          .sort((left, right) => {
-            if (left.hasPrimaryKey !== right.hasPrimaryKey)
-              return left.hasPrimaryKey ? -1 : 1;
-            return right.score - left.score;
-          })[0]
-      : ranked[0];
-
-    if (!selected || selected.score === 0) {
+  items.forEach((row, index) => {
+    const selectedMappings = selectForRow(row);
+    if (selectedMappings.length === 0) {
       skipped += 1;
       noteSkip(multiMapping ? "no_object_match" : "no_field_value");
       return;
     }
 
-    const objectMapping = selected.objectMapping;
-    const doc: Record<string, unknown> = {};
-    for (const field of objectMapping.fields) {
-      doc[field.propertyName] = coerceValue(
-        row[field.sourceColumn],
-        field.type,
+    let emitted = 0;
+    for (const item of selectedMappings) {
+      const objectMapping = item.objectMapping;
+      const doc: Record<string, unknown> = {};
+      for (const field of objectMapping.fields) {
+        doc[field.propertyName] = coerceValue(
+          field.fixedValue ?? row[field.sourceColumn],
+          field.type,
+        );
+      }
+      const primaryKeyValue = objectMapping.primaryKeyColumn
+        ? row[objectMapping.primaryKeyColumn]
+        : undefined;
+      if (identityMode === "business" && objectMapping.primaryKeyColumn) {
+        if (!valuePresent(primaryKeyValue)) {
+          issues.push({
+            row: index + 1,
+            field: objectMapping.primaryKeyColumn,
+            message: multiMapping
+              ? `对象类 ${objectMapping.objectTypeName || objectMapping.objectTypeId} 缺少主键值，已跳过该对象写入`
+              : "缺少主键值，已跳过该行",
+          });
+          continue;
+        }
+        doc.id = String(primaryKeyValue);
+      } else {
+        doc.id = generatedDocumentId(row);
+      }
+      const bucket = documents[objectMapping.objectTypeId] ?? [];
+      bucket.push(doc);
+      documents[objectMapping.objectTypeId] = bucket;
+      emitted += 1;
+    }
+    if (emitted === 0) {
+      skipped += 1;
+      noteSkip(
+        identityMode === "business"
+          ? "missing_primary_key"
+          : "no_object_match",
       );
     }
-    const pk = objectMapping.primaryKeyColumn
-      ? row[objectMapping.primaryKeyColumn]
-      : undefined;
-    if (identityMode === "business" && objectMapping.primaryKeyColumn) {
-      if (pk === undefined || pk === null || String(pk).trim() === "") {
-        issues.push({ row: index + 1, message: "缺少主键值，已跳过该行" });
-        skipped += 1;
-        noteSkip("missing_primary_key");
-        return;
-      }
-      doc.id = String(pk);
-    } else {
-      const stableRecordId =
-        typeof row.__stable_record_id === "string"
-          ? row.__stable_record_id.trim()
-          : "";
-      doc.id = stableRecordId
-        ? `auto_${stableRecordId}`
-        : `auto_${createHash("sha256")
-            .update(
-              JSON.stringify(
-                Object.fromEntries(
-                  Object.entries(row)
-                    .filter(([name]) => !name.startsWith("__"))
-                    .sort(([left], [right]) => left.localeCompare(right)),
-                ),
-              ),
-            )
-            .digest("hex")
-            .slice(0, 24)}`;
-    }
-    const bucket = documents[objectMapping.objectTypeId] ?? [];
-    bucket.push(doc);
-    documents[objectMapping.objectTypeId] = bucket;
   });
 
   let deduped = 0;
@@ -771,14 +879,17 @@ export function transformRecords(
     documents[objectTypeId] = Array.from(seen.values());
     byObjectType[objectTypeId] = documents[objectTypeId].length;
   }
-  counts = Object.values(documents).reduce((sum, docs) => sum + docs.length, 0);
+  const documentCount = Object.values(documents).reduce(
+    (sum, docs) => sum + docs.length,
+    0,
+  );
 
   return {
     documents,
     issues,
     stats: {
       rows: items.length,
-      documents: counts,
+      documents: documentCount,
       skipped,
       issueCount: issues.length,
       deduped,
@@ -804,15 +915,71 @@ type PlatformObjectType = {
   [key: string]: unknown;
 };
 
+export function boundResourceIdsByObjectType(
+  objectTypes: ReadonlyArray<
+    Pick<PlatformObjectType, "id" | "data_source">
+  >,
+): Map<string, string> {
+  const result = new Map<string, string>();
+  for (const objectType of objectTypes) {
+    const dataSource = objectType.data_source;
+    if (
+      dataSource?.type === "resource" &&
+      typeof dataSource.id === "string" &&
+      dataSource.id
+    ) {
+      result.set(objectType.id, dataSource.id);
+    }
+  }
+  return result;
+}
+
 export function validateImportMapping(
   mapping: ImportMapping,
   objectTypes: PlatformObjectType[],
   items: Array<Record<string, unknown>>,
 ): string[] {
   const identityMode = mapping.identityMode ?? "business";
+  const routingMode = mapping.routingMode ?? "single";
   const objectTypeMap = new Map(objectTypes.map((item) => [item.id, item]));
   const sourceColumns = new Set(items.flatMap((item) => Object.keys(item)));
   const errors: string[] = [];
+  if (routingMode !== "single" && routingMode !== "project") {
+    errors.push(`不支持的导入路由模式：${String(routingMode)}`);
+  }
+  if (routingMode === "project" && mapping.objects.length > 1) {
+    const signatureOwners = new Map<string, string[]>();
+    const sourceOwners = new Map<string, Set<string>>();
+    for (const objectMapping of mapping.objects) {
+      const signature = routingSignatureOf(objectMapping);
+      signatureOwners.set(signature, [
+        ...(signatureOwners.get(signature) ?? []),
+        objectMapping.objectTypeName || objectMapping.objectTypeId,
+      ]);
+      for (const field of routingFieldsOf(objectMapping)) {
+        const owners = sourceOwners.get(field.sourceColumn) ?? new Set<string>();
+        owners.add(objectMapping.objectTypeId);
+        sourceOwners.set(field.sourceColumn, owners);
+      }
+    }
+    for (const owners of signatureOwners.values()) {
+      if (owners.length > 1) {
+        errors.push(
+          `宽表投影模式下对象类型 ${owners.join("、")} 使用完全相同的源字段，无法确定字段归属，请手动拆分映射`,
+        );
+      }
+    }
+    for (const objectMapping of mapping.objects) {
+      const hasExclusiveField = routingFieldsOf(objectMapping).some(
+        (field) => (sourceOwners.get(field.sourceColumn)?.size ?? 0) === 1,
+      );
+      if (!hasExclusiveField) {
+        errors.push(
+          `宽表投影模式下对象类型 ${objectMapping.objectTypeName || objectMapping.objectTypeId} 缺少专属源字段，无法独立识别实例`,
+        );
+      }
+    }
+  }
   const seenObjectTypes = new Set<string>();
   for (const objectMapping of mapping.objects) {
     if (seenObjectTypes.has(objectMapping.objectTypeId)) {
@@ -840,7 +1007,7 @@ export function validateImportMapping(
     );
     const targetProperties = new Set<string>();
     for (const field of objectMapping.fields) {
-      if (!sourceColumns.has(field.sourceColumn)) {
+      if (field.fixedValue === undefined && !sourceColumns.has(field.sourceColumn)) {
         errors.push(`源字段不存在：${field.sourceColumn}`);
       }
       if (!properties.has(field.propertyName) && field.propertyName !== "ref") {
@@ -1195,7 +1362,11 @@ export async function suggestMapping(
 }
 
 export function selectSuggestedMappingCandidates<
-  T extends { score: number; matchesPrimaryKey: boolean },
+  T extends {
+    score: number;
+    matchesPrimaryKey: boolean;
+    independentFields?: number;
+  },
 >(candidates: readonly T[], limit = 3): T[] {
   const ranked = [...candidates].sort((left, right) => {
     const leftScore = left.score + (left.matchesPrimaryKey ? 1 : 0);
@@ -1205,8 +1376,15 @@ export function selectSuggestedMappingCandidates<
   const top = ranked[0];
   if (!top) return [];
   const threshold = Math.max(3, Math.ceil(top.score * 0.75));
+  const extendedThreshold = Math.max(3, Math.ceil(top.score * 0.4));
   return ranked
-    .filter((candidate, index) => index === 0 || candidate.score >= threshold)
+    .filter(
+      (candidate, index) =>
+        index === 0 ||
+        candidate.score >= threshold ||
+        ((candidate.independentFields ?? 0) >= 3 &&
+          candidate.score >= extendedThreshold),
+    )
     .slice(0, limit);
 }
 
@@ -1246,19 +1424,37 @@ export async function suggestMappingByProfile(
   }
   const warnings: string[] = [];
   const normalized = (value: string) =>
-    value.toLowerCase().replace(/[\s_\-()（）:：]/g, "");
+    value
+      .toLowerCase()
+      .replace(/[()（）]/g, " ")
+      .replace(
+        /\s+(?:℃|°c|°|%|mm|cm|km\/h|hpa|knots?|m\/s|m|s|节)\s*$/i,
+        "",
+      )
+      .replace(/[\s_\-:：]/g, "");
   const looseKey = (value: string) =>
     normalized(value).replace(
       /提取|原文|文本|吨|数量|条|代码|说明|路径|时间|日期|名称|号/g,
       "",
     );
   const columns = profile.fields;
+  const semanticHint = normalized(
+    `${profile.dataset.name} ${profile.dataset.targetTable}`,
+  );
+  const candidateAliases = (id: string, name: string): string[] =>
+    [name, id]
+      .map((value) =>
+        normalized(value).replace(/(数据|记录|信息|清单|详情|表)$/g, ""),
+      )
+      .filter((value) => value.length >= 2);
 
   type Candidate = {
     objectType: (typeof detailed)[number];
     fields: FieldMapping[];
     score: number;
     matchesPrimaryKey: boolean;
+    independentFields: number;
+    semanticScore: number;
   };
   const candidates: Candidate[] = [];
   for (const candidate of detailed) {
@@ -1301,16 +1497,84 @@ export async function suggestMappingByProfile(
     const matchesPrimaryKey =
       Boolean(candidate.primaryKey) &&
       fields.some((field) => field.propertyName === candidate.primaryKey);
-    if (fields.length >= 3 || (fields.length >= 2 && matchesPrimaryKey)) {
+    if (fields.length >= 2) {
+      const semanticScore = Math.max(
+        0,
+        ...candidateAliases(candidate.id, candidate.name)
+          .filter((alias) => semanticHint.includes(alias))
+          .map((alias) => alias.length),
+      );
       candidates.push({
         objectType: candidate,
         fields,
         score: fields.length,
         matchesPrimaryKey,
+        independentFields: 0,
+        semanticScore,
       });
     }
   }
-  const picked = selectSuggestedMappingCandidates(candidates);
+  const signatureOfCandidate = (candidate: Candidate): string =>
+    candidate.fields
+      .map((field) => field.sourceColumn)
+      .sort()
+      .join("\u0000");
+  const groups = new Map<string, Candidate[]>();
+  for (const candidate of candidates) {
+    const signature = signatureOfCandidate(candidate);
+    groups.set(signature, [...(groups.get(signature) ?? []), candidate]);
+  }
+  const distinctCandidates: Candidate[] = [];
+  for (const group of groups.values()) {
+    if (group.length === 1) {
+      distinctCandidates.push(group[0]);
+      continue;
+    }
+    const rankedGroup = [...group].sort((left, right) => {
+      const leftScore =
+        left.semanticScore * 100 +
+        left.score +
+        (left.matchesPrimaryKey ? 1 : 0);
+      const rightScore =
+        right.semanticScore * 100 +
+        right.score +
+        (right.matchesPrimaryKey ? 1 : 0);
+      return rightScore - leftScore;
+    });
+    const top = rankedGroup[0];
+    const semanticWinner =
+      top &&
+      top.semanticScore > 0 &&
+      rankedGroup.filter(
+        (candidate) => candidate.semanticScore === top.semanticScore,
+      ).length === 1;
+    if (semanticWinner) {
+      distinctCandidates.push(top);
+    } else {
+      warnings.push(
+        `对象类型 ${group
+          .map((candidate) => candidate.objectType.name)
+          .join("、")} 的字段结构完全相同，无法自动判断数据归属，请手动选择目标对象类`,
+      );
+    }
+  }
+  const sourceCandidateCounts = new Map<string, number>();
+  for (const candidate of distinctCandidates) {
+    for (const column of new Set(
+      candidate.fields.map((field) => field.sourceColumn),
+    )) {
+      sourceCandidateCounts.set(
+        column,
+        (sourceCandidateCounts.get(column) ?? 0) + 1,
+      );
+    }
+  }
+  for (const candidate of distinctCandidates) {
+    candidate.independentFields = candidate.fields.filter(
+      (field) => sourceCandidateCounts.get(field.sourceColumn) === 1,
+    ).length;
+  }
+  const picked = selectSuggestedMappingCandidates(distinctCandidates, 8);
 
   if (picked.length === 0) {
     if (!options.allowFallback) {
@@ -1320,7 +1584,7 @@ export async function suggestMappingByProfile(
       return {
         profile,
         objectTypes: detailed,
-        mapping: { objects: [] },
+        mapping: { routingMode: "single" as const, objects: [] },
         warnings,
       };
     }
@@ -1329,7 +1593,7 @@ export async function suggestMappingByProfile(
       return {
         profile,
         objectTypes: detailed,
-        mapping: { objects: [] },
+        mapping: { routingMode: "single" as const, objects: [] },
         warnings: ["目标知识网络没有对象类型"],
       };
     }
@@ -1368,6 +1632,7 @@ export async function suggestMappingByProfile(
       profile,
       objectTypes: detailed,
       mapping: {
+        routingMode: "single" as const,
         objects: [
           {
             objectTypeId: fallback.id,
@@ -1415,10 +1680,20 @@ export async function suggestMappingByProfile(
     warnings.push(
       "数据中匹配到 " +
         String(picked.length) +
-        " 个对象类型，已分别映射，请确认是否都需要导入",
+        " 个字段结构独立的对象类型，已启用宽表投影模式，请确认是否都需要导入",
     );
   }
-  return { profile, objectTypes: detailed, mapping: { objects }, warnings };
+  return {
+    profile,
+    objectTypes: detailed,
+    mapping: {
+      routingMode: (picked.length > 1
+        ? "project"
+        : "single") as ImportRoutingMode,
+      objects,
+    },
+    warnings,
+  };
 }
 
 type ImportSource = {
@@ -1540,6 +1815,7 @@ async function runImport(
     sourceLabel: source.sourceLabel,
     sourceKind: source.sourceKind,
     sourceName: source.sourceName,
+    routingMode: mapping.routingMode ?? "single",
     mappingSummary: mapping.objects.map((objectMapping) => ({
       objectTypeId: objectMapping.objectTypeId,
       objectTypeName: objectMapping.objectTypeName,
@@ -1579,17 +1855,11 @@ async function runImport(
         message: "未提供水位：本次按主键 upsert（删除同主键旧文档后写入）",
       });
     }
-    const previousResources = new Map<string, string>();
-    for (const item of listImportHistory()) {
-      if (item.networkId !== networkId) continue;
-      for (const obj of item.objects ?? []) {
-        if (obj.resourceId)
-          previousResources.set(
-            `${item.networkId}:${obj.objectTypeId}`,
-            obj.resourceId,
-          );
-      }
-    }
+    // The object type's current data_source is authoritative. Import history is
+    // append-only and can contain stale or deleted resource ids; using it here
+    // made replace/upsert operate on an old resource while the real one stayed
+    // bound and accumulated or lost data unpredictably.
+    const boundResources = boundResourceIdsByObjectType(objectTypes);
     for (const objectMapping of mapping.objects) {
       const entry: ImportReport["objects"][number] = {
         objectTypeId: objectMapping.objectTypeId,
@@ -1601,13 +1871,27 @@ async function runImport(
       report.objects.push(entry);
       const docs = transformed.documents[objectMapping.objectTypeId] ?? [];
       if (docs.length === 0) {
+        entry.error =
+          mapping.objects.length > 1
+            ? "未匹配到可写入该对象类的数据行"
+            : "没有可导入的数据行";
         continue;
       }
       try {
-        const key = `${networkId}:${objectMapping.objectTypeId}`;
-        const previousId = previousResources.get(key);
-        const reuseResource = writeMode === "upsert" && Boolean(previousId);
-        if (previousId && !reuseResource) {
+        const previousId = boundResources.get(objectMapping.objectTypeId);
+        const previousExists =
+          writeMode === "upsert" && previousId
+            ? await fetch(
+                `${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(previousId)}`,
+                {
+                  headers: { authorization: `Bearer ${token}` },
+                },
+              )
+                .then((response) => response.ok)
+                .catch(() => false)
+            : false;
+        const reuseResource = writeMode === "upsert" && previousExists;
+        if (writeMode === "replace" && previousId) {
           await fetch(
             `${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(previousId as string)}`,
             {
@@ -2968,18 +3252,13 @@ export async function buildNetworkProvenance(
       const resourceId =
         dataSource?.type === "resource" && dataSource.id
           ? dataSource.id
-          : objectReport?.resourceId;
-      const historicalName =
-        objectReport?.resourceName && objectReport.resourceName !== resourceId
-          ? objectReport.resourceName
-          : "";
+          : undefined;
       const resourceName =
         dataSource?.type === "resource" && dataSource.name
           ? dataSource.name
-          : historicalName ||
-            (resourceId
-              ? (await resolveResourceName(token, resourceId)) || resourceId
-              : "");
+          : resourceId
+            ? (await resolveResourceName(token, resourceId)) || resourceId
+            : "";
       const fields: ProvenanceField[] =
         summary?.fields.map((field) => ({
           propertyName: field.propertyName,

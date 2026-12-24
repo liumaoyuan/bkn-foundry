@@ -36,6 +36,41 @@ describe("llm-parse", () => {
     expect(parseOpsPayload('{"ops":["{\\"kind\\":\\"relation.remove\\"}"]}').ops?.length).toBe(1);
   });
 
+  it("normalizes structured clarification questions and options", () => {
+    const parsed = parseOpsPayload({
+      ops: [],
+      clarifications: [
+        {
+          question: "「物流源」按哪种粒度建模？",
+          description: "这会决定后续关系的表达方式。",
+          options: [
+            {
+              label: "承运商主体",
+              description: "一个物流源可以关联多个运单",
+              recommended: true,
+            },
+            "具体发货渠道或线路",
+          ],
+        },
+      ],
+    });
+
+    expect(parsed.clarifications).toEqual([
+      {
+        question: "「物流源」按哪种粒度建模？",
+        description: "这会决定后续关系的表达方式。",
+        options: [
+          {
+            label: "承运商主体",
+            description: "一个物流源可以关联多个运单",
+            recommended: true,
+          },
+          { label: "具体发货渠道或线路" },
+        ],
+      },
+    ]);
+  });
+
   it("returns empty ops for plain text", () => {
     const parsed = parseChangesText("没有需要修改的内容。");
     expect(parsed.reply).toContain("没有需要修改");

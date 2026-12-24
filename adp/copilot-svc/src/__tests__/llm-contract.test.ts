@@ -126,6 +126,51 @@ describe("llm contract tolerance", () => {
     }
   });
 
+  it("returns structured decisions without retrying when the reply needs confirmation", async () => {
+    replyFor = () => ({
+      content:
+        '好的，有两项需要你确认，请在下方选择。\n@@CHANGES@@\n' +
+        JSON.stringify({
+          ops: [],
+          clarifications: [
+            {
+              question: "「物流源」按哪种粒度建模？",
+              options: [
+                { label: "承运商主体", description: "一个物流源可关联多个运单", recommended: true },
+                { label: "具体发货渠道或线路", description: "按线路表达更细粒度" },
+              ],
+            },
+          ],
+        }),
+    });
+
+    const deltas: string[] = [];
+    const result = await chatWithDraftStream(
+      [{ role: "user", content: "新增物流源对象并补充关系" }],
+      { networkId: "kn_demo", objectTypes: [], relations: [] },
+      (text) => deltas.push(text),
+    );
+
+    expect(result.ok).toBe(true);
+    expect(requests).toHaveLength(1);
+    expect(deltas.join("")).not.toContain("@@CHANGES@@");
+    if (result.ok) {
+      expect(result.clarifications).toEqual([
+        {
+          question: "「物流源」按哪种粒度建模？",
+          options: [
+            {
+              label: "承运商主体",
+              description: "一个物流源可关联多个运单",
+              recommended: true,
+            },
+            { label: "具体发货渠道或线路", description: "按线路表达更细粒度" },
+          ],
+        },
+      ]);
+    }
+  });
+
   it("degrades to a plain reply when retry still has no ops", async () => {
     replyFor = () => ({ content: "我需要先确认你的问题：是要新增还是删除？" });
 

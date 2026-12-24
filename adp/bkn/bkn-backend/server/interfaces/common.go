@@ -251,10 +251,12 @@ type ID struct {
 }
 
 const (
-	BKN_CATALOG_ID   = "adp_bkn_catalog"
-	BKN_CATALOG_NAME = "adp_bkn_catalog"
-	BKN_DATASET_ID   = "adp_bkn_concept_dataset"
-	BKN_DATASET_NAME = "adp_bkn_concept_dataset"
+	BKN_CATALOG_ID            = "adp_bkn_catalog"
+	BKN_CATALOG_NAME          = "adp_bkn_catalog"
+	BKN_INSTANCE_CATALOG_ID   = "adp_bkn_instance_catalog"
+	BKN_INSTANCE_CATALOG_NAME = "adp_bkn_instance_catalog"
+	BKN_DATASET_ID            = "adp_bkn_concept_dataset"
+	BKN_DATASET_NAME          = "adp_bkn_concept_dataset"
 
 	FIELD_KEYWORD_PROPERTY_IGNORE_ABOVE           = "ignore_above"
 	FIELD_KEYWORD_PROPERTY_IGNORE_ABOVE_VALUE     = 1024

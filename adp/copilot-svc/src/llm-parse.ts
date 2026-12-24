@@ -5,6 +5,115 @@
 
 const OPS_MARKERS = ["@@CHANGES@@", "@@CHANGES", "@@变更@@", "@@OPS@@"];
 
+export type CopilotClarificationOption = {
+  label: string;
+  description?: string;
+  recommended?: boolean;
+};
+
+export type CopilotClarification = {
+  id?: string;
+  question: string;
+  description?: string;
+  options: CopilotClarificationOption[];
+};
+
+export type ParsedOpsPayload = {
+  ops?: unknown[];
+  ir?: unknown;
+  clarifications?: CopilotClarification[];
+};
+
+function clipText(value: unknown, maxLength: number): string {
+  return typeof value === "string" ? value.trim().slice(0, maxLength) : "";
+}
+
+function normalizeClarificationOption(value: unknown): CopilotClarificationOption | null {
+  if (typeof value === "string") {
+    const label = clipText(value, 120);
+    return label ? { label } : null;
+  }
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  const label = clipText(record.label ?? record.title ?? record.text ?? record.name, 120);
+  if (!label) {
+    return null;
+  }
+  const description = clipText(record.description ?? record.detail ?? record.hint, 300);
+  const recommended =
+    record.recommended === true || record.isRecommended === true || record.default === true;
+  return {
+    label,
+    ...(description ? { description } : {}),
+    ...(recommended ? { recommended: true } : {}),
+  };
+}
+
+/** 把模型返回的待确认问题整理为稳定的结构化选项。 */
+export function normalizeClarifications(raw: unknown): CopilotClarification[] {
+  const parsed = typeof raw === "string" ? parseFirstJson(raw) : raw;
+  const source = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === "object"
+      ? ((parsed as Record<string, unknown>).questions ??
+        (parsed as Record<string, unknown>).items)
+      : null;
+  if (!Array.isArray(source)) {
+    return [];
+  }
+  const clarifications: CopilotClarification[] = [];
+  for (const item of source) {
+    if (typeof item === "string") {
+      const question = clipText(item, 300);
+      if (question) {
+        clarifications.push({ question, options: [] });
+      }
+      continue;
+    }
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const record = item as Record<string, unknown>;
+    const question = clipText(
+      record.question ?? record.prompt ?? record.title ?? record.text,
+      300,
+    );
+    if (!question) {
+      continue;
+    }
+    const id = clipText(record.id ?? record.key, 80);
+    const description = clipText(record.description ?? record.reason ?? record.why, 500);
+    const rawOptions = record.options ?? record.choices;
+    const seenLabels = new Set<string>();
+    const options: CopilotClarificationOption[] = [];
+    if (Array.isArray(rawOptions)) {
+      for (const rawOption of rawOptions) {
+        const option = normalizeClarificationOption(rawOption);
+        if (!option || seenLabels.has(option.label)) {
+          continue;
+        }
+        seenLabels.add(option.label);
+        options.push(option);
+        if (options.length >= 6) {
+          break;
+        }
+      }
+    }
+    clarifications.push({
+      ...(id ? { id } : {}),
+      question,
+      ...(description ? { description } : {}),
+      options,
+    });
+    if (clarifications.length >= 5) {
+      break;
+    }
+  }
+  return clarifications;
+}
+
 /** 去掉 Markdown 代码围栏（```json / ```）。 */
 export function stripCodeFences(text: string): string {
   return (text ?? "")
@@ -165,7 +274,14 @@ export function parseChangesText(text: string): ChangesPayload {
   }
   // 没有分隔符：尝试把整段里的 JSON 当作操作载荷（多数模型会把 JSON 放最后）。
   const payload = parseFirstJson(raw);
-  if (payload && typeof payload === "object" && "ops" in (payload as Record<string, unknown>)) {
+  if (
+    payload &&
+    typeof payload === "object" &&
+    !Array.isArray(payload) &&
+    ["ops", "operations", "changes", "ir", "clarifications", "questions"].some(
+      (key) => key in (payload as Record<string, unknown>),
+    )
+  ) {
     const asRecord = payload as Record<string, unknown>;
     const firstBrace = raw.indexOf("{");
     const reply = firstBrace > 0 ? raw.slice(0, firstBrace).trim() : "";
@@ -174,8 +290,8 @@ export function parseChangesText(text: string): ChangesPayload {
   return { reply: raw.trim(), payload: null };
 }
 
-/** 从操作载荷里取出 ops / ir，兼容数组与对象两种形态。 */
-export function parseOpsPayload(payload: unknown): { ops?: unknown[]; ir?: unknown } {
+/** 从操作载荷里取出 ops / ir / clarifications，兼容数组与对象两种形态。 */
+export function parseOpsPayload(payload: unknown): ParsedOpsPayload {
   if (typeof payload === "string") {
     return parseOpsPayload(parseFirstJson(payload));
   }
@@ -200,5 +316,10 @@ export function parseOpsPayload(payload: unknown): { ops?: unknown[]; ir?: unkno
         })
         .filter((item): item is unknown => item !== null && item !== undefined)
     : undefined;
-  return { ops, ir: record.ir };
+  const clarifications = normalizeClarifications(record.clarifications ?? record.questions);
+  return {
+    ops,
+    ir: record.ir,
+    ...(clarifications.length > 0 ? { clarifications } : {}),
+  };
 }

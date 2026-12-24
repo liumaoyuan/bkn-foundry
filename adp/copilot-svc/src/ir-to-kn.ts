@@ -1,4 +1,11 @@
-import type { IrObjectType, IrPropertyType, IrRelation, OntologyIr } from "./types/ir.js";
+import {
+  resolveDisplayKey,
+  resolvePrimaryKey,
+  type IrObjectType,
+  type IrPropertyType,
+  type IrRelation,
+  type OntologyIr,
+} from "./types/ir.js";
 
 /** 把 IR 转成平台「导入知识网络」接口的 JSON 结构（POST /bkn-backend/v1/knowledge-networks）。 */
 
@@ -156,7 +163,8 @@ function toObjectType(
   index = 0,
 ): KnPayloadObjectType {
   const properties = objectType.properties ?? [];
-  const primaryKey = objectType.primaryKey ?? "id";
+  const primaryKey = resolvePrimaryKey(objectType);
+  const displayKey = resolveDisplayKey(objectType, primaryKey);
   return {
     id: objectType.id,
     name: objectType.name,
@@ -174,7 +182,7 @@ function toObjectType(
     })),
     logic_properties: [],
     primary_keys: [primaryKey],
-    display_key: objectType.displayKey ?? "name",
+    display_key: displayKey,
     incremental_key: "",
   };
 }
@@ -183,8 +191,12 @@ function toRelationType(
   relation: IrRelation,
   objectTypes: IrObjectType[],
 ): KnPayloadRelationType {
-  const sourcePrimary = objectTypes.find((item) => item.id === relation.source)?.primaryKey ?? "id";
-  const targetPrimary = objectTypes.find((item) => item.id === relation.target)?.primaryKey ?? "id";
+  const sourcePrimary = resolvePrimaryKey(
+    objectTypes.find((item) => item.id === relation.source),
+  );
+  const targetPrimary = resolvePrimaryKey(
+    objectTypes.find((item) => item.id === relation.target),
+  );
   // 数据绑定推断出的外键映射优先；没有推断结果时退回「两侧主键」映射，
   // 因为 0.1.5 平台要求 direct 关系必须有非空 mapping_rules。
   const inferred = relation.mapping ?? [];

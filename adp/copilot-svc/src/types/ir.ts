@@ -143,6 +143,46 @@ const toPropertyType = (value: unknown): IrPropertyType => {
   return (PROPERTY_TYPES as string[]).includes(raw) ? (raw as IrPropertyType) : "string";
 };
 
+/** 平台主键只接受字符串或整数属性；datetime/boolean/number 不能作为主键。 */
+export function isPlatformPrimaryKeyProperty(property: IrProperty): boolean {
+  return property.type === "string" || property.type === "integer";
+}
+
+/**
+ * 选择平台可导入的主键。
+ * 优先保留模型配置；若配置指向 datetime 等非法类型，则回退到有效的 id，
+ * 再回退到首个字符串/整数属性。
+ */
+export function resolvePrimaryKey(
+  object: Pick<IrObjectType, "properties" | "primaryKey"> | undefined,
+): string {
+  const properties = object?.properties ?? [];
+  const configured = object?.primaryKey?.trim();
+  if (configured) {
+    const property = properties.find((item) => item.name === configured);
+    if (property && isPlatformPrimaryKeyProperty(property)) {
+      return property.name;
+    }
+  }
+  const id = properties.find((item) => item.name === "id" && isPlatformPrimaryKeyProperty(item));
+  if (id) {
+    return id.name;
+  }
+  return properties.find(isPlatformPrimaryKeyProperty)?.name ?? configured ?? "id";
+}
+
+/** 展示键必须指向真实属性；缺失时与可导入主键保持一致。 */
+export function resolveDisplayKey(
+  object: Pick<IrObjectType, "properties" | "displayKey"> | undefined,
+  primaryKey: string,
+): string {
+  const configured = object?.displayKey?.trim();
+  if (configured && (object?.properties ?? []).some((item) => item.name === configured)) {
+    return configured;
+  }
+  return primaryKey;
+}
+
 /** 读取证据列表：宽松解析，缺 source/quote 的条目丢弃。 */
 const readEvidence = (value: unknown): IrEvidence[] | undefined => {
   const items = asArray(value)
@@ -223,8 +263,19 @@ export function normalizeIr(input: unknown, options: NormalizeOptions = {}): Nor
       propertyIds.add("id");
     }
 
-    const primaryKey = slugify(asString(raw.primaryKey) || "id", "id");
-    const displayKey = slugify(asString(raw.displayKey) || primaryKey, primaryKey);
+    const configuredPrimaryKey = slugify(asString(raw.primaryKey) || "id", "id");
+    const primaryKey = resolvePrimaryKey({
+      properties,
+      primaryKey: configuredPrimaryKey,
+    });
+    const configuredDisplayKey = slugify(
+      asString(raw.displayKey) || primaryKey,
+      primaryKey,
+    );
+    const displayKey = resolveDisplayKey(
+      { properties, displayKey: configuredDisplayKey },
+      primaryKey,
+    );
 
     objectTypes.push({
       id,
@@ -233,8 +284,8 @@ export function normalizeIr(input: unknown, options: NormalizeOptions = {}): Nor
       color: asString(raw.color).trim() || undefined,
       tags: asArray(raw.tags).map((tag) => asString(tag)).filter(Boolean),
       properties,
-      primaryKey: propertyIds.has(primaryKey) ? primaryKey : "id",
-      displayKey: propertyIds.has(displayKey) ? displayKey : "id",
+      primaryKey,
+      displayKey,
       sourceTable: asString(raw.sourceTable) || undefined,
       evidence: readEvidence(raw.evidence),
     });
