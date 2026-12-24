@@ -70,6 +70,9 @@ func instanceCapabilityKey(knID, branch, otID string) string {
 func (ots *objectTypeService) instanceCapability(ctx context.Context, knID, branch string,
 	objectType *interfaces.ObjectType) (*InstanceCapability, error) {
 
+	if err := ots.ensureManualInstanceDataSource(ctx, knID, branch, objectType); err != nil {
+		return nil, err
+	}
 	key := instanceCapabilityKey(knID, branch, objectType.OTID)
 	if capability, ok := ots.cachedInstanceCapability(key); ok && capability.matchesModel(objectType) {
 		return capability, nil
@@ -338,7 +341,7 @@ func (ots *objectTypeService) GetInstanceEditorSchema(ctx context.Context, knID,
 	if err != nil {
 		return nil, err
 	}
-	cap, err := ots.buildInstanceCapability(ctx, ot)
+	cap, err := ots.instanceCapability(ctx, knID, branch, ot)
 	if err != nil {
 		return nil, err
 	}

@@ -115,6 +115,10 @@ func NewKNService(appSetting *common.AppSetting) interfaces.KNServiceWithProxyMu
 		// mapping and depends on the object type package, so it registers itself
 		// instead of being passed to that constructor.
 		object_type.RegisterKNProxyBindingResolver(knService.(*knowledgeNetworkService))
+		// Manual instance storage binds a new dataset on first write. Publish it
+		// through the same child-mutation lifecycle as ordinary object types so
+		// ontology-query immediately receives the required proxy grants.
+		object_type.RegisterKNProxyMutationPublisher(knService.(*knowledgeNetworkService))
 	})
 	return knService
 }
