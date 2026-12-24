@@ -86,6 +86,7 @@ export type FieldMapping = {
   sourceColumn: string;
   propertyName: string;
   type: "string" | "number" | "boolean" | "datetime";
+  fixedValue?: string;
 };
 
 export type ObjectMapping = {
@@ -680,7 +681,7 @@ export function transformRecords(
       let score = 0;
       for (const field of objectMapping.fields) {
         if (/^ref$/i.test(field.propertyName)) continue;
-        const value = row[field.sourceColumn];
+        const value = field.fixedValue ?? row[field.sourceColumn];
         if (
           value !== undefined &&
           value !== null &&
@@ -720,7 +721,7 @@ export function transformRecords(
     const doc: Record<string, unknown> = {};
     for (const field of objectMapping.fields) {
       doc[field.propertyName] = coerceValue(
-        row[field.sourceColumn],
+        field.fixedValue ?? row[field.sourceColumn],
         field.type,
       );
     }
@@ -840,7 +841,7 @@ export function validateImportMapping(
     );
     const targetProperties = new Set<string>();
     for (const field of objectMapping.fields) {
-      if (!sourceColumns.has(field.sourceColumn)) {
+      if (field.fixedValue === undefined && !sourceColumns.has(field.sourceColumn)) {
         errors.push(`源字段不存在：${field.sourceColumn}`);
       }
       if (!properties.has(field.propertyName) && field.propertyName !== "ref") {

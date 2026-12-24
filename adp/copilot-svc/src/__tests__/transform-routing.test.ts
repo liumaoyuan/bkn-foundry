@@ -134,6 +134,39 @@ describe("transformRecords row routing", () => {
     expect(String(first.documents.ship[0]?.id)).toMatch(/^auto_[0-9a-f]{24}$/);
   });
 
+  it("writes fixed context values without requiring a source column", () => {
+    const result = transformRecords(
+      [{ ship_class: "驱逐舰" }],
+      {
+        identityMode: "system",
+        objects: [
+          {
+            objectTypeId: "ship",
+            objectTypeName: "舰艇",
+            fields: [
+              {
+                sourceColumn: "ship_class",
+                propertyName: "ship_class",
+                type: "string",
+              },
+              {
+                sourceColumn: "__context_fleet",
+                propertyName: "fleet_ref",
+                type: "string",
+                fixedValue: "FLEET_1",
+              },
+            ],
+          },
+        ],
+      },
+    );
+
+    expect(result.documents.ship[0]).toMatchObject({
+      ship_class: "驱逐舰",
+      fleet_ref: "FLEET_1",
+    });
+  });
+
   it("skips rows with a missing declared primary key", () => {
     const result = transformRecords([{ ship_id: "", ship_class: "驱逐舰" }], {
       objects: [mapping.objects[0]],
@@ -258,6 +291,36 @@ describe("validateImportMapping", () => {
                 sourceColumn: "name",
                 propertyName: "device_name",
                 type: "string",
+              },
+            ],
+          },
+        ],
+      },
+      objectTypes,
+      [{ name: "一号设备" }],
+    );
+    expect(errors).toEqual([]);
+  });
+
+  it("accepts fixed context mappings that have no source column", () => {
+    const errors = validateImportMapping(
+      {
+        identityMode: "system",
+        objects: [
+          {
+            objectTypeId: "device",
+            objectTypeName: "设备",
+            fields: [
+              {
+                sourceColumn: "name",
+                propertyName: "device_name",
+                type: "string",
+              },
+              {
+                sourceColumn: "__context_owner",
+                propertyName: "device_code",
+                type: "string",
+                fixedValue: "OWNER_1",
               },
             ],
           },
