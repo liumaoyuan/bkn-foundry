@@ -1427,6 +1427,34 @@ def match_or_create_dataset_table(
         )
         return table, "create", "按文件新建表"
 
+    # A failed pipeline may have created its target table before row cleaning
+    # rejected the file. Re-uploading or retrying the same source must adopt
+    # that empty table (and refresh its inferred schema) instead of creating
+    # endless "name (2)", "name (3)" duplicates.
+    empty_exact_source = next(
+        (
+            table
+            for table in tables
+            if _table_matches_identity(table, source_identity)
+            and int(table.record_count or 0) == 0
+        ),
+        None,
+    )
+    if empty_exact_source is not None:
+        empty_exact_source.table_type = table_type
+        empty_exact_source.field_schema = field_schema
+        empty_exact_source.schema_signature = signature
+        empty_exact_source.upsert_keys = table_upsert_keys
+        empty_exact_source.source_metadata = {
+            **dict(empty_exact_source.source_metadata or {}),
+            **pipeline_metadata,
+        }
+        return (
+            empty_exact_source,
+            "reuse",
+            "复用同一来源的空表并刷新字段结构",
+        )
+
     database_source = source_kind in {"database", "database_table", "api"}
     if database_source or reuse_existing_source:
         exact_identity = next(
@@ -1598,6 +1626,22 @@ def preview_dataset_table_match(
         )
     )
     database_source = source_kind in {"database", "database_table", "api"}
+    empty_exact_source = next(
+        (
+            table
+            for table in tables
+            if _table_matches_identity(table, source_identity)
+            and int(table.record_count or 0) == 0
+        ),
+        None,
+    )
+    if empty_exact_source is not None:
+        return {
+            "table_id": empty_exact_source.id,
+            "display_name": empty_exact_source.display_name,
+            "table_action": "reuse",
+            "reason": "复用同一来源的空表并刷新字段结构",
+        }
     if database_source or reuse_existing_source:
         exact = next(
             (
