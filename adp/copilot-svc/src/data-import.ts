@@ -676,18 +676,42 @@ export function transformRecords(
   }
 
   const multiMapping = mapping.objects.length > 1;
-  items.forEach((row, index) => {
-    const ranked = mapping.objects.map((objectMapping) => {
+  const sourceOwners = new Map<string, Set<string>>();
+  for (const objectMapping of mapping.objects) {
+    for (const field of objectMapping.fields) {
+      if (field.fixedValue !== undefined) continue;
+      const owners = sourceOwners.get(field.sourceColumn) ?? new Set<string>();
+      owners.add(objectMapping.objectTypeId);
+      sourceOwners.set(field.sourceColumn, owners);
+    }
+  }
+
+  type RankedObjectMapping = {
+    objectMapping: ObjectMapping;
+    score: number;
+    exclusiveScore: number;
+    hasPrimaryKey: boolean;
+  };
+  const rankObjects = (row: Record<string, unknown>): RankedObjectMapping[] =>
+    mapping.objects.map((objectMapping) => {
       let score = 0;
+      let exclusiveScore = 0;
       for (const field of objectMapping.fields) {
+        // 固定上下文值用于补充关联键，不能作为“这一行属于该对象类”的依据。
+        if (field.fixedValue !== undefined) continue;
         if (/^ref$/i.test(field.propertyName)) continue;
-        const value = field.fixedValue ?? row[field.sourceColumn];
+        const value = row[field.sourceColumn];
         if (
-          value !== undefined &&
-          value !== null &&
-          String(value).trim() !== ""
-        )
-          score += 1;
+          value === undefined ||
+          value === null ||
+          String(value).trim() === ""
+        ) {
+          continue;
+        }
+        score += 1;
+        if ((sourceOwners.get(field.sourceColumn)?.size ?? 0) === 1) {
+          exclusiveScore += 1;
+        }
       }
       const pkValue = objectMapping.primaryKeyColumn
         ? row[objectMapping.primaryKeyColumn]
@@ -696,69 +720,100 @@ export function transformRecords(
         pkValue !== undefined &&
         pkValue !== null &&
         String(pkValue).trim() !== "";
-      return { objectMapping, score, hasPrimaryKey };
+      return { objectMapping, score, exclusiveScore, hasPrimaryKey };
     });
+  const selectForRow = (row: Record<string, unknown>): RankedObjectMapping[] => {
+    const ranked = rankObjects(row).filter((item) => item.score > 0);
+    if (ranked.length === 0) {
+      return [];
+    }
+    if (ranked.length === 1 || !multiMapping) {
+      return ranked;
+    }
+    // 宽表的一行可以同时描述多个对象（如气象、海况、潮汐）。
+    // 只把拥有该对象类专属非空字段的映射都投影出来；若所有映射只共享
+    // 同一组字段（如军港表的 id/name 同时匹配舰队与军港），则只选最优的
+    // 一个，避免把同一业务对象写入两个含义不同的对象类。
+    const specialized = ranked.filter((item) => item.exclusiveScore > 0);
+    if (specialized.length > 0) {
+      return specialized.sort((left, right) => {
+        if (left.hasPrimaryKey !== right.hasPrimaryKey) {
+          return left.hasPrimaryKey ? -1 : 1;
+        }
+        return right.score - left.score;
+      });
+    }
+    const best = ranked.sort((left, right) => {
+      if (left.hasPrimaryKey !== right.hasPrimaryKey) {
+        return left.hasPrimaryKey ? -1 : 1;
+      }
+      return right.score - left.score;
+    })[0];
+    return best ? [best] : [];
+  };
 
-    // 多对象类映射时按行分派：优先有主键、其次字段命中数最多的对象类，
-    // 一行只写入一个对象类，避免同一份数据串写到多个对象类。
-    const selected = multiMapping
-      ? ranked
-          .filter((item) => item.score > 0)
-          .sort((left, right) => {
-            if (left.hasPrimaryKey !== right.hasPrimaryKey)
-              return left.hasPrimaryKey ? -1 : 1;
-            return right.score - left.score;
-          })[0]
-      : ranked[0];
-
-    if (!selected || selected.score === 0) {
+  items.forEach((row, index) => {
+    const selectedMappings = selectForRow(row);
+    if (selectedMappings.length === 0) {
       skipped += 1;
       noteSkip(multiMapping ? "no_object_match" : "no_field_value");
       return;
     }
 
-    const objectMapping = selected.objectMapping;
-    const doc: Record<string, unknown> = {};
-    for (const field of objectMapping.fields) {
-      doc[field.propertyName] = coerceValue(
-        field.fixedValue ?? row[field.sourceColumn],
-        field.type,
-      );
-    }
-    const pk = objectMapping.primaryKeyColumn
-      ? row[objectMapping.primaryKeyColumn]
-      : undefined;
-    if (identityMode === "business" && objectMapping.primaryKeyColumn) {
-      if (pk === undefined || pk === null || String(pk).trim() === "") {
-        issues.push({ row: index + 1, message: "缺少主键值，已跳过该行" });
-        skipped += 1;
-        noteSkip("missing_primary_key");
-        return;
+    let emitted = 0;
+    for (const item of selectedMappings) {
+      const objectMapping = item.objectMapping;
+      const doc: Record<string, unknown> = {};
+      for (const field of objectMapping.fields) {
+        doc[field.propertyName] = coerceValue(
+          field.fixedValue ?? row[field.sourceColumn],
+          field.type,
+        );
       }
-      doc.id = String(pk);
-    } else {
-      const stableRecordId =
-        typeof row.__stable_record_id === "string"
-          ? row.__stable_record_id.trim()
-          : "";
-      doc.id = stableRecordId
-        ? `auto_${stableRecordId}`
-        : `auto_${createHash("sha256")
-            .update(
-              JSON.stringify(
-                Object.fromEntries(
-                  Object.entries(row)
-                    .filter(([name]) => !name.startsWith("__"))
-                    .sort(([left], [right]) => left.localeCompare(right)),
+      const pk = objectMapping.primaryKeyColumn
+        ? row[objectMapping.primaryKeyColumn]
+        : undefined;
+      if (identityMode === "business" && objectMapping.primaryKeyColumn) {
+        if (pk === undefined || pk === null || String(pk).trim() === "") {
+          issues.push({
+            row: index + 1,
+            field: objectMapping.primaryKeyColumn,
+            message: multiMapping
+              ? `对象类 ${objectMapping.objectTypeName || objectMapping.objectTypeId} 缺少主键值，已跳过该对象写入`
+              : "缺少主键值，已跳过该行",
+          });
+          continue;
+        }
+        doc.id = String(pk);
+      } else {
+        const stableRecordId =
+          typeof row.__stable_record_id === "string"
+            ? row.__stable_record_id.trim()
+            : "";
+        doc.id = stableRecordId
+          ? `auto_${stableRecordId}`
+          : `auto_${createHash("sha256")
+              .update(
+                JSON.stringify(
+                  Object.fromEntries(
+                    Object.entries(row)
+                      .filter(([name]) => !name.startsWith("__"))
+                      .sort(([left], [right]) => left.localeCompare(right)),
+                  ),
                 ),
-              ),
-            )
-            .digest("hex")
-            .slice(0, 24)}`;
+              )
+              .digest("hex")
+              .slice(0, 24)}`;
+      }
+      const bucket = documents[objectMapping.objectTypeId] ?? [];
+      bucket.push(doc);
+      documents[objectMapping.objectTypeId] = bucket;
+      emitted += 1;
     }
-    const bucket = documents[objectMapping.objectTypeId] ?? [];
-    bucket.push(doc);
-    documents[objectMapping.objectTypeId] = bucket;
+    if (emitted === 0 && identityMode === "business") {
+      skipped += 1;
+      noteSkip("missing_primary_key");
+    }
   });
 
   let deduped = 0;
@@ -1247,7 +1302,14 @@ export async function suggestMappingByProfile(
   }
   const warnings: string[] = [];
   const normalized = (value: string) =>
-    value.toLowerCase().replace(/[\s_\-()（）:：]/g, "");
+    value
+      .toLowerCase()
+      .replace(/[()（）]/g, " ")
+      .replace(
+        /\s+(?:℃|°c|°|%|mm|cm|km\/h|hpa|knots?|m\/s|m|s|节)\s*$/i,
+        "",
+      )
+      .replace(/[\s_\-:：]/g, "");
   const looseKey = (value: string) =>
     normalized(value).replace(
       /提取|原文|文本|吨|数量|条|代码|说明|路径|时间|日期|名称|号/g,
@@ -1311,7 +1373,55 @@ export async function suggestMappingByProfile(
       });
     }
   }
-  const picked = selectSuggestedMappingCandidates(candidates);
+  const semanticHint = normalized(
+    `${profile.dataset.name} ${profile.dataset.targetTable}`,
+  );
+  const candidateAliases = (candidate: Candidate): string[] =>
+    [candidate.objectType.name, candidate.objectType.id]
+      .map((value) =>
+        normalized(value).replace(/(数据|记录|信息|清单|详情|表)$/g, ""),
+      )
+      .filter((value) => value.length >= 2);
+  const semanticCandidates = candidates.filter((candidate) =>
+    candidateAliases(candidate).some((alias) => semanticHint.includes(alias)),
+  );
+  const rankedCandidates = [...candidates].sort((left, right) => {
+    const leftScore = left.score + (left.matchesPrimaryKey ? 1 : 0);
+    const rightScore = right.score + (right.matchesPrimaryKey ? 1 : 0);
+    return rightScore - leftScore;
+  });
+  const candidatePool =
+    semanticCandidates.length > 0 ? semanticCandidates : rankedCandidates;
+  const seenFieldSets = new Set<string>();
+  const distinctCandidates = candidatePool.filter((candidate) => {
+    const signature = candidate.fields
+      .map((field) => field.sourceColumn)
+      .sort()
+      .join("\u0000");
+    if (seenFieldSets.has(signature)) return false;
+    seenFieldSets.add(signature);
+    return true;
+  });
+  const picked =
+    semanticCandidates.length > 0
+      ? distinctCandidates.slice(0, 8)
+      : (() => {
+          const top = distinctCandidates[0];
+          if (!top) return [];
+          const topColumns = new Set(
+            top.fields.map((field) => field.sourceColumn),
+          );
+          const threshold = Math.max(3, Math.ceil(top.score * 0.75));
+          return distinctCandidates
+            .filter((candidate, index) => {
+              if (index === 0 || candidate.score >= threshold) return true;
+              const distinctColumns = candidate.fields.filter(
+                (field) => !topColumns.has(field.sourceColumn),
+              ).length;
+              return distinctColumns >= 3;
+            })
+            .slice(0, 3);
+        })();
 
   if (picked.length === 0) {
     if (!options.allowFallback) {
@@ -1602,12 +1712,27 @@ async function runImport(
       report.objects.push(entry);
       const docs = transformed.documents[objectMapping.objectTypeId] ?? [];
       if (docs.length === 0) {
+        entry.error =
+          mapping.objects.length > 1
+            ? "未匹配到可写入该对象类的数据行"
+            : "没有可导入的数据行";
         continue;
       }
       try {
         const key = `${networkId}:${objectMapping.objectTypeId}`;
         const previousId = previousResources.get(key);
-        const reuseResource = writeMode === "upsert" && Boolean(previousId);
+        const previousExists =
+          writeMode === "upsert" && previousId
+            ? await fetch(
+                `${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(previousId)}`,
+                {
+                  headers: { authorization: `Bearer ${token}` },
+                },
+              )
+                .then((response) => response.ok)
+                .catch(() => false)
+            : false;
+        const reuseResource = writeMode === "upsert" && previousExists;
         if (previousId && !reuseResource) {
           await fetch(
             `${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(previousId as string)}`,
@@ -2969,18 +3094,13 @@ export async function buildNetworkProvenance(
       const resourceId =
         dataSource?.type === "resource" && dataSource.id
           ? dataSource.id
-          : objectReport?.resourceId;
-      const historicalName =
-        objectReport?.resourceName && objectReport.resourceName !== resourceId
-          ? objectReport.resourceName
-          : "";
+          : undefined;
       const resourceName =
         dataSource?.type === "resource" && dataSource.name
           ? dataSource.name
-          : historicalName ||
-            (resourceId
-              ? (await resolveResourceName(token, resourceId)) || resourceId
-              : "");
+          : resourceId
+            ? (await resolveResourceName(token, resourceId)) || resourceId
+            : "";
       const fields: ProvenanceField[] =
         summary?.fields.map((field) => ({
           propertyName: field.propertyName,

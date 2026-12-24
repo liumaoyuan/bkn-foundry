@@ -720,8 +720,14 @@ export async function copilotRoutes(app: FastifyInstance) {
           ).slice(0, 50)
         : (await fetchDatasetRecords(token, spaceId, dataset.id, 1, 50)).items;
       const effectiveDataset = table
-        ? { ...dataset, recordCount: table.recordCount }
-        : dataset;
+        ? {
+            ...dataset,
+            recordCount: table.recordCount,
+            targetTable: table.displayName,
+          }
+        : sheetName
+          ? { ...dataset, targetTable: sheetName }
+          : dataset;
       const profile = {
         dataset: effectiveDataset,
         total: table

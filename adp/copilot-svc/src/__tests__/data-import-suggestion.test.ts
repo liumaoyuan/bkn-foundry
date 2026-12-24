@@ -11,6 +11,32 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
+function mockObjectTypes(
+  objectTypes: Array<{
+    id: string;
+    name: string;
+    primary_keys: string[];
+    data_properties: Array<{ name: string; display_name: string; type: string }>;
+  }>,
+) {
+  globalThis.fetch = vi.fn(async (input) => {
+    const url = String(input);
+    if (url.endsWith("/object-types")) {
+      return new Response(
+        JSON.stringify({
+          entries: objectTypes.map(({ id, name }) => ({ id, name })),
+        }),
+        { status: 200 },
+      );
+    }
+    const id = decodeURIComponent(url.split("/").pop() ?? "");
+    const item = objectTypes.find((entry) => entry.id === id);
+    return new Response(JSON.stringify({ entries: item ? [item] : [] }), {
+      status: item ? 200 : 404,
+    });
+  }) as typeof fetch;
+}
+
 describe("data import mapping suggestions", () => {
   it("does not force unrelated fields into the first object type for batch previews", async () => {
     globalThis.fetch = vi.fn(async (input) => {
@@ -73,5 +99,114 @@ describe("data import mapping suggestions", () => {
 
     expect(result.mapping.objects).toEqual([]);
     expect(result.warnings.join(" ")).toContain("未匹配到对象类型");
+  });
+
+  it("uses the worksheet name to disambiguate identical object shapes", async () => {
+    mockObjectTypes([
+      {
+        id: "fleet",
+        name: "舰队",
+        primary_keys: ["id"],
+        data_properties: [
+          { name: "id", display_name: "ID", type: "string" },
+          { name: "name", display_name: "舰队名称", type: "string" },
+        ],
+      },
+      {
+        id: "military_harbor",
+        name: "军港",
+        primary_keys: ["id"],
+        data_properties: [
+          { name: "id", display_name: "ID", type: "string" },
+          { name: "name", display_name: "名称", type: "string" },
+        ],
+      },
+    ]);
+    const profile: DatasetProfile = {
+      dataset: {
+        id: "navy",
+        name: "台湾海军数据",
+        dataType: "tabular",
+        description: "",
+        recordCount: 4,
+        targetTable: "台湾海军军港基础数据_军港",
+      },
+      total: 4,
+      sampled: 4,
+      fields: [
+        { name: "id", type: "string", distinctCount: 4, nullRate: 0, samples: [] },
+        { name: "name", type: "string", distinctCount: 4, nullRate: 0, samples: [] },
+      ],
+    };
+
+    const result = await suggestMappingByProfile("token", "kn-demo", profile);
+
+    expect(result.mapping.objects.map((item) => item.objectTypeId)).toEqual([
+      "military_harbor",
+    ]);
+  });
+
+  it("maps every observation object mentioned by a combined weather, sea and tide sheet", async () => {
+    mockObjectTypes([
+      {
+        id: "weather_data",
+        name: "气象数据",
+        primary_keys: ["id"],
+        data_properties: [
+          { name: "date", display_name: "日期", type: "datetime" },
+          { name: "temperature", display_name: "平均气温", type: "number" },
+          { name: "precipitation", display_name: "降水量", type: "number" },
+          { name: "wind_speed", display_name: "平均风速", type: "number" },
+        ],
+      },
+      {
+        id: "sea_state_data",
+        name: "海况数据",
+        primary_keys: ["id"],
+        data_properties: [
+          { name: "date", display_name: "日期", type: "datetime" },
+          { name: "wave_height", display_name: "最大浪高", type: "number" },
+          { name: "wave_period", display_name: "最大浪周期", type: "number" },
+        ],
+      },
+      {
+        id: "tide_data",
+        name: "潮汐数据",
+        primary_keys: ["id"],
+        data_properties: [
+          { name: "date", display_name: "日期", type: "datetime" },
+          { name: "tide_range", display_name: "潮差", type: "number" },
+          { name: "tide_level", display_name: "潮位最高", type: "number" },
+        ],
+      },
+    ]);
+    const profile: DatasetProfile = {
+      dataset: {
+        id: "navy",
+        name: "台湾海军数据",
+        dataType: "tabular",
+        description: "",
+        recordCount: 274,
+        targetTable: "OpenMeteo_四港(气象+海况+潮汐潮流)_左营军港",
+      },
+      total: 274,
+      sampled: 50,
+      fields: [
+        { name: "日期", type: "datetime", distinctCount: 50, nullRate: 0, samples: [] },
+        { name: "平均气温 ℃", type: "number", distinctCount: 50, nullRate: 0, samples: [] },
+        { name: "降水量 mm", type: "number", distinctCount: 50, nullRate: 0, samples: [] },
+        { name: "平均风速 km/h", type: "number", distinctCount: 50, nullRate: 0, samples: [] },
+        { name: "最大浪高 m", type: "number", distinctCount: 50, nullRate: 0, samples: [] },
+        { name: "最大浪周期 s", type: "number", distinctCount: 50, nullRate: 0, samples: [] },
+        { name: "潮差 m", type: "number", distinctCount: 50, nullRate: 0, samples: [] },
+        { name: "潮位最高 m", type: "number", distinctCount: 50, nullRate: 0, samples: [] },
+      ],
+    };
+
+    const result = await suggestMappingByProfile("token", "kn-demo", profile);
+
+    expect(result.mapping.objects.map((item) => item.objectTypeId)).toEqual(
+      expect.arrayContaining(["weather_data", "sea_state_data", "tide_data"]),
+    );
   });
 });
