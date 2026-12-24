@@ -26,6 +26,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/drivenadapters/object_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/drivenadapters/relation_type"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/drivenadapters/rule"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 )
 
@@ -650,6 +651,20 @@ func (kna *knowledgeNetworkAccess) DeleteKN(ctx context.Context,
 	if RowsAffected != 1 {
 		otellog.LogWarn(ctx, fmt.Sprintf("Delete knowledge network %s RowsAffected not equal 1, RowsAffected is %d",
 			knID, RowsAffected))
+	}
+
+	// Remove rule definitions in the same transaction so a reimport cannot collide with them.
+	if RowsAffected > 0 {
+		deleteRulesSQL, args, err := sq.Delete(rule.RULE_DEFINITION_TABLE_NAME).
+			Where(sq.Eq{"f_kn_id": knID}).
+			Where(sq.Eq{"f_branch": branch}).
+			ToSql()
+		if err != nil {
+			return 0, fmt.Errorf("build rule definition cleanup query: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, deleteRulesSQL, args...); err != nil {
+			return 0, fmt.Errorf("delete rule definitions for knowledge network: %w", err)
+		}
 	}
 
 	logger.Infof("RowsAffected: %d", RowsAffected)

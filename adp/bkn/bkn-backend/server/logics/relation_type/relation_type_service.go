@@ -31,6 +31,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/batchindex"
+	ms "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/managed_storage"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/model_factory"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/object_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/permission"
@@ -224,6 +225,12 @@ func (rts *relationTypeService) CreateRelationTypes(ctx context.Context, tx *sql
 	permission.TrackResourceParents(ctx, interfaces.RESOURCE_TYPE_RELATION_TYPE,
 		interfaces.RESOURCE_TYPE_KN, parentItems)
 
+	// Batch overwrite never bypasses managed resource ownership checks.
+	for _, item := range updateRelationTypes {
+		if err = ms.GuardOverwrite(ctx, tx, item.KNID, item.Branch, "relation", item.RTID); err != nil {
+			return nil, err
+		}
+	}
 	// Update.
 	if len(updateRelationTypes) == 1 {
 		err = rts.UpdateRelationType(ctx, tx, updateRelationTypes[0], strictMode)
@@ -252,6 +259,11 @@ func (rts *relationTypeService) CreateRelationTypes(ctx context.Context, tx *sql
 			WithErrorDetails(err.Error())
 	}
 
+	if ms.Request(ctx) != "" {
+		if err = ms.QueueModels(ctx, tx, nil, relationTypes); err != nil {
+			return nil, err
+		}
+	}
 	span.SetStatus(codes.Ok, "")
 	return rtIDs, nil
 }
@@ -608,6 +620,9 @@ func (rts *relationTypeService) UpdateRelationType(ctx context.Context, tx *sql.
 		accountInfo = ctx.Value(interfaces.ACCOUNT_INFO_KEY).(interfaces.AccountInfo)
 	}
 	relationType.Updater = accountInfo
+	if err := ms.GuardRelation(ctx, tx, relationType); err != nil {
+		return err
+	}
 
 	currentTime := time.Now().UnixMilli() // Relation type update_time uses an integer type.
 	relationType.UpdateTime = currentTime
@@ -720,6 +735,28 @@ func (rts *relationTypeService) DeleteRelationTypesByIDs(ctx context.Context, tx
 			return err
 		}
 	}
+	// Managed relation tables are retained for recovery. Do not remove the
+	// relation model while its table still contains instance rows.
+	if target, targetErr := ms.Network(ctx, knID, branch); targetErr != nil {
+		return targetErr
+	} else if target.Generation != "" {
+		relationTypes, loadErr := rts.rta.GetRelationTypesByIDs(ctx, knID, branch, rtIDs)
+		if loadErr != nil {
+			return rest.NewHTTPError(ctx, http.StatusInternalServerError,
+				berrors.BknBackend_RelationType_InternalError_GetRelationTypesByIDsFailed).WithErrorDetails(loadErr.Error())
+		}
+		for _, relation := range relationTypes {
+			relation.KNID = knID
+			relation.Branch = branch
+			used, checkErr := ms.RelationDataPresent(ctx, relation, rts.vbs)
+			if checkErr != nil {
+				return checkErr
+			}
+			if used {
+				return ms.Problem(ctx, "relation_in_use")
+			}
+		}
+	}
 	if tx == nil {
 		// 0. Begin the transaction.
 		tx, err = rts.db.Begin()
@@ -751,6 +788,9 @@ func (rts *relationTypeService) DeleteRelationTypesByIDs(ctx context.Context, tx
 	}
 
 	// Delete metric models.
+	if err = ms.Retain(ctx, tx, knID, branch, "relation", rtIDs); err != nil {
+		return err
+	}
 	rowsAffect, err := rts.rta.DeleteRelationTypesByIDs(ctx, tx, knID, branch, rtIDs)
 	if err != nil {
 		logger.Errorf("DeleteRelationTypes error: %s", err.Error())

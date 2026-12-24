@@ -134,6 +134,17 @@ func (r *restHandler) UploadBKN(c *gin.Context) {
 		rest.ReplyError(c, httpErr)
 		return
 	}
+	if managedRoute(c) {
+		ctx = managedContext(ctx, c)
+		mode, strictMode, bindingPolicy = interfaces.ImportMode_Normal, false, bknBindingPolicyDetach
+		branch = interfaces.MAIN_BRANCH
+		if id := c.Query("target_id"); id != "" {
+			bknNetwork.ID = id
+		}
+		if name := c.Query("target_name"); name != "" {
+			bknNetwork.Name = name
+		}
+	}
 	bknNetwork.Branch = branch
 
 	// Import the network.

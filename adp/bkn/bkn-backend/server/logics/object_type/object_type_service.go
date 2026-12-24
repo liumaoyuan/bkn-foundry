@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	ms "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/managed_storage"
 	"net/http"
 	"strings"
 	"sync"
@@ -394,6 +395,12 @@ func (ots *objectTypeService) CreateObjectTypes(ctx context.Context, tx *sql.Tx,
 	permission.TrackResourceParents(ctx, interfaces.RESOURCE_TYPE_OBJECT_TYPE,
 		interfaces.RESOURCE_TYPE_KN, parentItems)
 
+	// Batch overwrite never bypasses managed resource ownership checks.
+	for _, item := range updateObjectTypes {
+		if err = ms.GuardOverwrite(ctx, tx, item.KNID, item.Branch, "object", item.OTID); err != nil {
+			return nil, err
+		}
+	}
 	// Update.
 	if len(updateObjectTypes) == 1 {
 		err = ots.updateObjectType(ctx, tx, updateObjectTypes[0], strictMode,
@@ -434,6 +441,11 @@ func (ots *objectTypeService) CreateObjectTypes(ctx context.Context, tx *sql.Tx,
 			WithErrorDetails(err.Error())
 	}
 
+	if ms.Request(ctx) != "" {
+		if err = ms.QueueModels(ctx, tx, objectTypes, nil); err != nil {
+			return nil, err
+		}
+	}
 	span.SetStatus(codes.Ok, "")
 	return otIDs, nil
 }
@@ -1178,6 +1190,9 @@ func (ots *objectTypeService) updateObjectType(ctx context.Context, tx *sql.Tx,
 				WithErrorDetails(err.Error())
 		}
 		before = stored
+		if err := ms.GuardObject(ctx, tx, objectType, stored, confirmation); err != nil {
+			return err
+		}
 		keepUndeclared(objectType, stored)
 	}
 
@@ -1245,6 +1260,11 @@ func (ots *objectTypeService) updateObjectType(ctx context.Context, tx *sql.Tx,
 	}
 
 	// Update model information.
+	if confirmation != nil && len(confirmation.AddFields) > 0 && objectType.DataSource != nil && logics.DB != nil {
+		if err = ms.Rebuild(ctx, tx, objectType.DataSource.ID); err != nil {
+			return err
+		}
+	}
 	err = ots.ota.UpdateObjectType(ctx, tx, objectType)
 	if err != nil {
 		logger.Errorf("UpdateObjectType error: %s", err.Error())
@@ -1458,6 +1478,9 @@ func (ots *objectTypeService) DeleteObjectTypesByIDs(ctx context.Context, tx *sq
 	}
 
 	// Delete object types.
+	if err = ms.Retain(ctx, tx, knID, branch, "object", otIDs); err != nil {
+		return err
+	}
 	rowsAffect, err := ots.ota.DeleteObjectTypesByIDs(ctx, tx, knID, branch, otIDs)
 	if err != nil {
 		logger.Errorf("DeleteObjectTypes error: %s", err.Error())

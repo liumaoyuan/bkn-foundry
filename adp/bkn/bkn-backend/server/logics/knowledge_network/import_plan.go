@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	ms "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/managed_storage"
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/oteltrace"
 	attr "go.opentelemetry.io/otel/attribute"
@@ -127,6 +128,9 @@ func normalizeImportPlan(ctx context.Context, kn *interfaces.KN) (*NormalizedImp
 			return nil
 		}
 		var err error
+		if objectType.OTID == "" {
+			objectType.OTID = ms.ModelID(ctx, "ot", objectType.OTName)
+		}
 		objectType.OTID, err = permission.PrepareKNChildResourceID(ctx, objectType.OTID)
 		if err != nil {
 			return err
@@ -159,6 +163,9 @@ func normalizeImportPlan(ctx context.Context, kn *interfaces.KN) (*NormalizedImp
 			return nil
 		}
 		var err error
+		if relationType.RTID == "" {
+			relationType.RTID = ms.ModelID(ctx, "rt", relationType.RTName)
+		}
 		relationType.RTID, err = permission.PrepareKNChildResourceID(ctx, relationType.RTID)
 		if err != nil {
 			return err

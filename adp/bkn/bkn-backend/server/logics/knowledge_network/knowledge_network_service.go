@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	ms "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/managed_storage"
 	"net/http"
 	"strings"
 	"sync"
@@ -198,6 +199,9 @@ func (kns *knowledgeNetworkService) CreateKN(ctx context.Context, kn *interfaces
 	currentTime := time.Now().UnixMilli()
 	// Generate a distributed ID when the submitted model ID is empty.
 	if kn.KNID == "" {
+		kn.KNID = ms.Request(ctx)
+	}
+	if kn.KNID == "" {
 		generatedID, generateErr := uuid.NewV7()
 		if generateErr != nil {
 			return "", fmt.Errorf("generate knowledge network UUIDv7: %w", generateErr)
@@ -215,6 +219,15 @@ func (kns *knowledgeNetworkService) CreateKN(ctx context.Context, kn *interfaces
 	if !isCreate && !isUpdate {
 		kn.ImportSkipped = true
 		return kn.KNID, nil
+	}
+	if isUpdate {
+		current, e := ms.Network(ctx, kn.KNID, kn.Branch)
+		if e != nil {
+			return "", e
+		}
+		if current.Generation != "" || ms.Request(ctx) != "" {
+			return "", ms.Problem(ctx, "protected_network")
+		}
 	}
 	if isUpdate && (len(kn.Functions) > 0 || len(kn.Rules) > 0) {
 		if err = kns.ps.CheckPermission(ctx, interfaces.PermissionResource{
@@ -282,7 +295,22 @@ func (kns *knowledgeNetworkService) CreateKN(ctx context.Context, kn *interfaces
 	kn.CreateTime = currentTime
 	kn.UpdateTime = currentTime
 
-	bknNetwork := logics.ToBKNNetWork(kn)
+	var storage ms.Target
+	if request := ms.Request(ctx); request != "" {
+		storage, err = ms.Default(ctx)
+		if err != nil {
+			return "", err
+		}
+		storage.Generation = request
+		if err = ms.Provision(ctx, kn.KNID, kn.Branch, storage, importPlan.ObjectTypes, nil, importPlan.RelationTypes); err != nil {
+			return "", err
+		}
+	}
+	snapshot := kn
+	if ms.Request(ctx) != "" {
+		snapshot = importPlan.knowledgeNetworkView(kn)
+	}
+	bknNetwork := logics.ToBKNNetWork(snapshot)
 	kn.BKNRawContent = bknsdk.SerializeBknNetwork(bknNetwork)
 
 	if isCreate {
@@ -355,6 +383,11 @@ func (kns *knowledgeNetworkService) CreateKN(ctx context.Context, kn *interfaces
 				WithErrorDetails(err.Error())
 		}
 
+		if ms.Request(ctx) != "" {
+			if err = ms.Activate(ctx, tx, kn, storage); err != nil {
+				return "", err
+			}
+		}
 		if err = kns.persistNormalizedImportPlan(ctx, tx, importPlan, mode, strictMode); err != nil {
 			return "", err
 		}
@@ -1484,6 +1517,9 @@ func (kns *knowledgeNetworkService) DeleteKN(ctx context.Context, kn *interfaces
 	defer func() { _ = tx.Rollback() }()
 
 	// Delete business knowledge networks.
+	if err = ms.Retain(ctx, tx, kn.KNID, kn.Branch, "", nil); err != nil {
+		return err
+	}
 	rowsAffect, err := kns.kna.DeleteKN(ctx, tx, kn.KNID, kn.Branch)
 	if err != nil {
 		logger.Errorf("DeleteKN error: %s", err.Error())

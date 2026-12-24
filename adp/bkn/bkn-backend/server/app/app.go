@@ -13,6 +13,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	ms "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/managed_storage"
 	"net/http"
 	"os"
 	"sort"
@@ -178,6 +179,7 @@ func (server *Application) Run() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	// Receiving a signal triggers ctx.Done. stop stops receiving registered signals and releases those resources.
 	defer stop()
+	go ms.Run(ctx)
 	var runtimeDone <-chan error
 	var flusher evidenceFlusher
 	if server.evidenceRuntime != nil {

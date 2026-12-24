@@ -348,6 +348,11 @@ func (r *restHandler) CreateKN(c *gin.Context, visitor hydra.Visitor) {
 		return
 	}
 
+	if managedRoute(c) {
+		ctx = managedContext(ctx, c)
+		mode, strictMode, bindingPolicy = interfaces.ImportMode_Normal, false, bknBindingPolicyDetach
+		kn.Branch = interfaces.MAIN_BRANCH
+	}
 	// Record bounded metadata only. The full model can be very large and may
 	// contain business definitions that must not be copied into logs.
 	requestBytes := c.Request.ContentLength

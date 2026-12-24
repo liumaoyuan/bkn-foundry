@@ -10,6 +10,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/google/uuid"
+	ms "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/managed_storage"
 	"net/http"
 	"strings"
 
@@ -90,6 +92,9 @@ func (ots *objectTypeService) CreateObjectInstance(ctx context.Context, knID str
 	primaryKeyParts := make([]string, 0, len(objectType.PrimaryKeys))
 	for _, primaryKey := range objectType.PrimaryKeys {
 		value, present := request.Properties[primaryKey]
+		if (!present || isBlankInstanceValue(value)) && ms.AutoKey(ctx, objectType, primaryKey) {
+			value, present = uuid.NewString(), true
+		}
 		if !present || isBlankInstanceValue(value) {
 			return nil, invalid("InstancePrimaryKeyRequired",
 				map[string]any{"objectType": objectTypeName, "key": primaryKey})
@@ -184,7 +189,7 @@ func (ots *objectTypeService) CreateObjectInstance(ctx context.Context, knID str
 	}
 
 	return &interfaces.ObjectInstanceCreateResult{
-		EventWarning:     ots.publishInstance(ctx, interfaces.RuleTriggerEvent{
+		EventWarning: ots.publishInstance(ctx, interfaces.RuleTriggerEvent{
 			KNID: knID, Branch: branch, ObjectTypeID: otID, Event: interfaces.RULE_TRIGGER_EVENT_CREATE,
 			InstanceIdentity: primaryKeyValues,
 		}),

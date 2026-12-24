@@ -638,18 +638,41 @@ func Test_knowledgeNetworkAccess_DeleteKN(t *testing.T) {
 		kna, smock := MockNewKNAccess(appSetting)
 
 		sqlStr := fmt.Sprintf("DELETE FROM %s WHERE f_id = ? AND f_branch = ?", KN_TABLE_NAME)
+		deleteRulesSQL := "DELETE FROM t_rule_definition WHERE f_kn_id = ? AND f_branch = ?"
 
 		knID := "kn1"
 		branch := "main"
 
-		Convey("DeleteKN Success \n", func() {
+		Convey("DeleteKN removes rules so the same network can be imported again", func() {
 			smock.ExpectBegin()
 			smock.ExpectExec(sqlStr).WithArgs(knID, branch).WillReturnResult(sqlmock.NewResult(1, 1))
+			smock.ExpectExec(deleteRulesSQL).WithArgs(knID, branch).WillReturnResult(sqlmock.NewResult(0, 3))
+			smock.ExpectCommit()
 
 			tx, _ := kna.db.Begin()
+			defer tx.Rollback()
 			rowsAffected, err := kna.DeleteKN(testCtx, tx, knID, branch)
 			So(err, ShouldBeNil)
 			So(rowsAffected, ShouldEqual, 1)
+			So(tx.Commit(), ShouldBeNil)
+
+			if err := smock.ExpectationsWereMet(); err != nil {
+				t.Errorf("there were unfulfilled expectations: %s", err)
+			}
+		})
+
+		Convey("DeleteKN returns a rule cleanup error so the transaction can roll back", func() {
+			expectedErr := errors.New("delete rules error")
+			smock.ExpectBegin()
+			smock.ExpectExec(sqlStr).WithArgs(knID, branch).WillReturnResult(sqlmock.NewResult(1, 1))
+			smock.ExpectExec(deleteRulesSQL).WithArgs(knID, branch).WillReturnError(expectedErr)
+			smock.ExpectRollback()
+
+			tx, _ := kna.db.Begin()
+			defer tx.Rollback()
+			_, err := kna.DeleteKN(testCtx, tx, knID, branch)
+			So(errors.Is(err, expectedErr), ShouldBeTrue)
+			So(tx.Rollback(), ShouldBeNil)
 
 			if err := smock.ExpectationsWereMet(); err != nil {
 				t.Errorf("there were unfulfilled expectations: %s", err)
