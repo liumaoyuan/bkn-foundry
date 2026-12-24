@@ -50,6 +50,40 @@ def _cleaned(
 
 
 class DirtyDataCleaningTest(unittest.TestCase):
+    def test_numeric_name_hint_does_not_coerce_unit_text_columns(self) -> None:
+        rows = [
+            {"id": "S18", "length": "64.41公尺", "displacement": 738},
+            {"id": "S17", "length": "306呎", "displacement": 1800},
+            {"id": "S16", "length": "153公尺、宽:23公尺", "displacement": 10600},
+        ]
+
+        result = _cleaned(rows)
+
+        self.assertEqual(result.stats["output_rows"], 3)
+        self.assertEqual(result.stats["rejected_count"], 0)
+        self.assertNotIn(
+            result.config["field_types"].get("length"),
+            {"integer", "number"},
+        )
+        self.assertEqual(
+            [row["length"] for row in result.rows],
+            ["64.41公尺", "306呎", "153公尺、宽:23公尺"],
+        )
+
+    def test_required_inference_allows_columns_with_observed_null_values(self) -> None:
+        rows = [
+            {"id": "S18", "home_port_name": "基隆港"},
+            {"id": "S17", "home_port_name": "左营军港"},
+            {"id": "S16", "home_port_name": "左营军港"},
+            {"id": "S03", "home_port_name": None},
+        ]
+
+        result = _cleaned(rows)
+
+        self.assertEqual(result.stats["output_rows"], 4)
+        self.assertEqual(result.stats["rejected_count"], 0)
+        self.assertNotIn("home_port_name", result.config["required_fields"])
+
     def test_enum_level_column_with_stock_prefix_keeps_text_values(self) -> None:
         rows = [
             {"inventory_id": "INV001", "stock_level": "normal"},

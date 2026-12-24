@@ -788,14 +788,21 @@ def _infer_field_types(
                 )
                 is not None
             )
+            numeric_ratio = number_values / numerator
             if declared_integer:
                 inferred[column] = "integer"
             elif declared_number:
                 inferred[column] = "number"
-            elif enum_hint and number_values / numerator < 0.6:
+            elif enum_hint and numeric_ratio < 0.6:
                 # A name such as stock_level contains the numeric token stock,
                 # but level is an enum cue. Keep predominantly textual values
                 # as text instead of rejecting every row during conversion.
+                continue
+            elif numeric_ratio < 0.6:
+                # Column names such as length/speed may contain units or mixed
+                # human-readable text ("64.41公尺", "28节"). Name hints can
+                # only choose a numeric subtype; they must not turn mostly
+                # non-numeric data into a type-conversion failure.
                 continue
             elif integer_hint and integer_values / numerator >= 0.6:
                 inferred[column] = "integer"
@@ -1199,7 +1206,10 @@ def infer_cleaning_rules(
         if _is_identifier_field(column):
             inferred_required.append(column)
         elif _is_required_core_field(column) and non_empty >= minimum_rows:
-            if ratio >= 0.5:
+            # Inferred required means "observed complete in this sample".
+            # A field with any null cannot safely be made mandatory by name
+            # heuristics; explicit required rules remain supported.
+            if ratio >= 1.0:
                 inferred_required.append(column)
     for fields in effective["unique_keys"]:
         inferred_required.extend(
