@@ -1089,10 +1089,18 @@ async function getObjectType(
 type VegaResource = {
   id?: string;
   name?: string;
+  tags?: string[];
+  description?: string;
+  enabled?: boolean;
+  status?: string;
   category?: string;
   catalog_id?: string;
   schema?: string;
   source_identifier?: string;
+  source_metadata?: Record<string, unknown>;
+  schema_definition?: Array<Record<string, unknown>>;
+  index_config?: Record<string, unknown>;
+  update_time?: number;
   auto_create_table?: boolean;
   [key: string]: unknown;
 };
@@ -1392,6 +1400,104 @@ function importSchemaDefinition(
     );
   }
   return list;
+}
+
+function schemaFieldNames(resource: VegaResource): Set<string> {
+  const schema = Array.isArray(resource.schema_definition)
+    ? resource.schema_definition
+    : [];
+  return new Set(
+    schema
+      .map((field) => String(field?.name ?? "").trim())
+      .filter((name) => name.length > 0),
+  );
+}
+
+function resourcePrimaryKeys(resource: VegaResource): string[] {
+  const configured = resource.index_config?.primary_key_fields;
+  if (Array.isArray(configured)) {
+    const keys = configured
+      .map((key) => String(key).trim())
+      .filter((key) => key.length > 0);
+    if (keys.length > 0) return keys;
+  }
+  const source = resource.source_metadata?.primary_keys;
+  if (Array.isArray(source)) {
+    return source
+      .map((key) => String(key).trim())
+      .filter((key) => key.length > 0);
+  }
+  return [];
+}
+
+export function importResourceNeedsSchemaRepair(
+  resource: VegaResource,
+  objectType: PlatformObjectType,
+  primaryKeyProperty: string,
+): boolean {
+  const fields = schemaFieldNames(resource);
+  const properties = (objectType.data_properties ?? [])
+    .map((property) => String(property?.name ?? "").trim())
+    .filter((name) => name.length > 0);
+  if (properties.some((name) => !fields.has(name))) return true;
+  const primaryKeys = resourcePrimaryKeys(resource);
+  return primaryKeys.length === 0 || !primaryKeys.includes(primaryKeyProperty);
+}
+
+async function repairImportedTableResource(
+  token: string,
+  networkId: string,
+  resource: VegaResource,
+  objectType: PlatformObjectType,
+  fields: FieldMapping[],
+  primaryKeyProperty: string,
+): Promise<VegaResource> {
+  if (!resource.id || !resource.name || !importResourceNeedsSchemaRepair(resource, objectType, primaryKeyProperty)) {
+    return resource;
+  }
+  const importPrefix = `${networkId}_${objectType.id}_import_`.toLowerCase();
+  if (!resource.name.toLowerCase().startsWith(importPrefix)) return resource;
+  const updateTime = Number(resource.update_time ?? 0);
+  if (!Number.isFinite(updateTime) || updateTime <= 0) {
+    throw new Error("导入资源元数据缺少更新时间，无法自动修复，请重新选择数据源后导入");
+  }
+  const primaryKeys = [primaryKeyProperty];
+  const sourceMetadata = {
+    ...(resource.source_metadata ?? {}),
+    primary_keys: primaryKeys,
+  };
+  const indexConfig = {
+    ...(resource.index_config ?? {}),
+    primary_key_fields: primaryKeys,
+    incremental_fields: Array.isArray(resource.index_config?.incremental_fields)
+      ? resource.index_config.incremental_fields
+      : ["bkn_updated_at"],
+  };
+  await sendJson(
+    "PUT",
+    `${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(resource.id)}`,
+    token,
+    {
+      id: resource.id,
+      catalog_id: resource.catalog_id,
+      name: resource.name,
+      tags: resource.tags ?? [],
+      description: resource.description ?? "",
+      category: "table",
+      enabled: resource.enabled !== false,
+      status: resource.status ?? "active",
+      schema: resource.schema ?? "",
+      source_identifier: resource.source_identifier ?? resource.name,
+      source_metadata: sourceMetadata,
+      schema_definition: importSchemaDefinition(fields, objectType, primaryKeyProperty),
+      index_config: indexConfig,
+      expected_update_time: updateTime,
+    },
+    60000,
+  );
+  const repaired = await readVegaResource(token, resource.id);
+  if (!repaired) throw new Error("导入资源修复后无法重新读取资源");
+  return repaired;
 }
 
 async function createTableResource(
@@ -2160,7 +2266,14 @@ async function runImport(
         if (previousResource?.id && previousKind === "table") {
           // A bound physical table is authoritative. Import only its rows and
           // never delete or replace the resource metadata.
-          resource = previousResource;
+          resource = await repairImportedTableResource(
+            token,
+            networkId,
+            previousResource,
+            fullObjectType,
+            objectMapping.fields,
+            primaryKeyPropertyOf(objectMapping),
+          );
           resourceKind = "table";
         } else {
           const resourceName =
