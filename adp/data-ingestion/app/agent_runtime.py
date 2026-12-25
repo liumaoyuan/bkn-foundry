@@ -78,6 +78,11 @@ WRITE_TOOLS = {
     "update_source",
     "create_source_routes",
     "ingest_report_file",
+    "submit_report_extraction_batch",
+    "pause_bulk_batch",
+    "resume_bulk_batch",
+    "cancel_bulk_batch",
+    "retry_bulk_batch",
     "retry_report_graph_run",
     "review_report_graph",
     "upload_report_rule_file",
@@ -125,6 +130,11 @@ TOOL_PERMISSIONS = {
     "create_skill": "task_manage",
     "update_skill": "task_manage",
     "ingest_report_file": "create",
+    "submit_report_extraction_batch": "create",
+    "pause_bulk_batch": "task_manage",
+    "resume_bulk_batch": "task_manage",
+    "cancel_bulk_batch": "task_manage",
+    "retry_bulk_batch": "task_manage",
     "retry_report_graph_run": "task_manage",
     "review_report_graph": "modify",
     "upload_report_rule_file": "modify",
@@ -331,15 +341,17 @@ def _bounded_tool_result(name: str, value: Any) -> Any:
                 "truncated": len(items) > 20,
             }
         return value
-    if name in {"plan_source_routes", "list_source_tables"}:
-        key = "routes" if "routes" in value else "tables"
-        items = value.get(key) if isinstance(value.get(key), list) else []
-        if len(items) > 50:
+    if name == "list_source_tables":
+        return value
+    if name == "plan_source_routes":
+        items = value.get("routes") if isinstance(value.get("routes"), list) else []
+        if len(items) > 100:
             return {
                 **value,
-                key: items[:50],
+                "routes": items[:100],
                 "truncated": True,
-                "omitted_count": len(items) - 50,
+                "omitted_count": len(items) - 100,
+                "summary": value.get("summary") or {},
             }
         return value
     text = json.dumps(value, ensure_ascii=False, default=str)
@@ -633,7 +645,7 @@ def _system_prompt(db: Session, session_id: str) -> str:
 
 工程约束：
 1. 只能使用当前 profile 暴露的报文图谱工具，不得调用多源表格入库、数据集创建、扫描任务或数据源配置工具。
-2. 用户上传附件后，先确认文件名和意图，再直接调用 ingest_report_file。不得猜测文件路径。
+2. 用户上传附件后，先确认文件名和意图；单份报文调用 ingest_report_file，多份报文调用 submit_report_extraction_batch 一次提交结构化清单。不得猜测文件路径，也不得为大批量文件逐份循环调用工具。
    存储位置已由用户在页面选择并确认；不要要求用户回复“确认”，不要展示或索要内部 graph_id。
    提交后说明任务已进入后台队列并结束本轮；页面会自动刷新抽取状态。不要在同一轮反复查询
    queued/running 的报文，也不要因为状态暂时未完成而继续调用工具。

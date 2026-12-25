@@ -582,6 +582,9 @@ def init_database() -> None:
             from .agent_batch_service import (
                 recover_interrupted_batch_plans,
             )
+            from .bulk_batch_service import (
+                recover_interrupted_bulk_batches,
+            )
             from .report_graph.service import (
                 recover_interrupted_extraction_runs,
                 repair_informational_report_statuses,
@@ -602,6 +605,10 @@ def init_database() -> None:
                 migrate_plaintext_source_headers(space_db)
                 migrate_rule_profile_modes(space_db, space_id=space.id)
                 recover_interrupted_batch_plans(space_db)
+                recover_interrupted_bulk_batches(
+                    space_db,
+                    space_id=space.id,
+                )
                 recover_interrupted_extraction_runs(space_db)
                 repair_informational_report_statuses(space_db)
                 repair_legacy_iso_range_assertion_times(space_db)
@@ -2254,6 +2261,8 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
             "deleted_at": "DATETIME NULL",
         },
         "ingestion_runs": {
+            "bulk_batch_id": "VARCHAR(32) NULL",
+            "bulk_item_id": "VARCHAR(32) NULL",
             "table_id": "VARCHAR(32) NULL",
             "batch_id": "VARCHAR(32) NULL",
             "updated_count": "INTEGER NOT NULL DEFAULT 0",
@@ -2317,6 +2326,7 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
             "table_intent": f"{json_type} NULL",
         },
         "agent_batch_items": {
+            "bulk_item_id": "VARCHAR(32) NULL",
             "target_table_id": "VARCHAR(32) NULL",
             "target_table_name": "VARCHAR(160) NOT NULL DEFAULT ''",
             "table_intent": f"{json_type} NULL",
@@ -2324,6 +2334,20 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
         "agent_batch_runs": {
             "table_id": "VARCHAR(32) NULL",
             "table_name": "VARCHAR(160) NOT NULL DEFAULT ''",
+        },
+        "agent_batch_plans": {
+            "bulk_batch_id": "VARCHAR(32) NULL",
+        },
+        "report_graph_extraction_run": {
+            "bulk_batch_id": "VARCHAR(32) NULL",
+            "bulk_item_id": "VARCHAR(32) NULL",
+        },
+        "dataset_export_tasks": {
+            "profile": "VARCHAR(32) NOT NULL DEFAULT 'legacy'",
+            "business_field_count": "INTEGER NOT NULL DEFAULT 0",
+            "includes_metadata": "BOOLEAN NOT NULL DEFAULT TRUE",
+            "provenance_fields": f"{json_type} NULL",
+            "exported_files": f"{json_type} NULL",
         },
         "data_assets": {
             "thumbnail_path": "TEXT NULL",
@@ -2391,6 +2415,43 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
                     text(
                         "CREATE INDEX ix_datasets_current_run_id "
                         "ON datasets (current_run_id)"
+                    )
+                )
+        bulk_indexes = {
+            "ingestion_runs": {
+                "ix_ingestion_runs_bulk_batch_id": ["bulk_batch_id"],
+                "ix_ingestion_runs_bulk_item_id": ["bulk_item_id"],
+            },
+            "agent_batch_plans": {
+                "ix_agent_batch_plans_bulk_batch_id": ["bulk_batch_id"],
+            },
+            "agent_batch_items": {
+                "ix_agent_batch_items_bulk_item_id": ["bulk_item_id"],
+            },
+            "report_graph_extraction_run": {
+                "ix_report_graph_extraction_run_bulk_batch_id": [
+                    "bulk_batch_id"
+                ],
+                "ix_report_graph_extraction_run_bulk_item_id": [
+                    "bulk_item_id"
+                ],
+            },
+        }
+        connection_inspector = inspect(connection)
+        for table_name, indexes in bulk_indexes.items():
+            if not connection_inspector.has_table(table_name):
+                continue
+            existing_indexes = {
+                item["name"]
+                for item in connection_inspector.get_indexes(table_name)
+            }
+            for index_name, columns in indexes.items():
+                if index_name in existing_indexes:
+                    continue
+                connection.execute(
+                    text(
+                        f"CREATE INDEX {index_name} "
+                        f"ON {table_name} ({', '.join(columns)})"
                     )
                 )
 

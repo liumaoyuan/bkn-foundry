@@ -2358,26 +2358,28 @@ def run_pipeline(
     space_id: str,
     *,
     publish_context: PublicationContext | None = None,
+    auto_publish: bool = True,
 ) -> set[str] | None:
     from .task_executors import db_work_slot, ingestion_total_slot
 
     with ingestion_total_slot(), db_work_slot():
         result = _run_pipeline(run_id, space_id)
-    try:
-        from .auto_publish import auto_publish_completed_run
+    if auto_publish:
+        try:
+            from .auto_publish import auto_publish_completed_run
 
-        auto_publish_completed_run(
-            run_id,
-            space_id,
-            publish_context=publish_context,
-        )
-    except Exception:
-        # Ingestion has already committed successfully. Publication failures
-        # must not turn the ingestion run into a failed task.
-        logger.exception(
-            "Automatic publication dispatch failed for run %s",
-            run_id,
-        )
+            auto_publish_completed_run(
+                run_id,
+                space_id,
+                publish_context=publish_context,
+            )
+        except Exception:
+            # Ingestion has already committed successfully. Publication failures
+            # must not turn the ingestion run into a failed task.
+            logger.exception(
+                "Automatic publication dispatch failed for run %s",
+                run_id,
+            )
     return result
 
 
@@ -3170,7 +3172,7 @@ def _run_pipeline(
             or bool(source_context.get("replace_table_current"))
         )
         ordinary_only_new = (
-            source_kind in {"file", "agent_batch"}
+            source_kind in {"file", "agent_batch", "bulk_upload"}
             and not snapshot_sync
         )
         if ordinary_only_new:

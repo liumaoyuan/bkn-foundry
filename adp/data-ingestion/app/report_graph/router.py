@@ -871,6 +871,16 @@ def _run_background(
             run_id=run_id,
         )
     finally:
+        try:
+            status_run = db.get(ExtractionRun, run_id)
+            if status_run is not None:
+                from ..bulk_batch_service import sync_extraction_run_bulk_item
+
+                synced = sync_extraction_run_bulk_item(db, status_run)
+                if synced is not None:
+                    db.commit()
+        except Exception:
+            db.rollback()
         db.close()
 
 
@@ -2008,6 +2018,7 @@ async def ingest_report(
     lexicon_version: Annotated[str, Form()] = "report-graph-lexicon-v1",
     ontology_version: Annotated[str, Form()] = "report-graph-ontology-v1",
     wait: Annotated[bool, Form()] = False,
+    bulk_batch_id: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     require_internal_business_actor(request)
@@ -2041,6 +2052,7 @@ async def ingest_report(
         )
     except Exception as error:
         raise _lookup_error(error) from error
+    managed_by_bulk = bool(bulk_batch_id.strip())
     archive_group = ""
     member_suffixes: list[str] = []
     if suffix == ".zip":
@@ -2240,6 +2252,67 @@ async def ingest_report(
         if resolved_model is not None
         else None
     )
+    if managed_by_bulk:
+        from ..bulk_batch_service import enqueue_existing_extraction_run
+        from ..models import BulkBatch, BulkBatchItem
+
+        batch = db.get(BulkBatch, bulk_batch_id.strip())
+        if (
+            batch is None
+            or batch.space_id != current_space_id(request)
+            or batch.batch_type != "report_extraction"
+        ):
+            raise HTTPException(status_code=404, detail="报文抽取批次不存在")
+        if batch.status in {"completed", "completed_with_errors", "cancelled"}:
+            raise HTTPException(status_code=409, detail="已经结束的批次不能继续追加")
+        viewer_metadata = {
+            "subject": viewer.subject,
+            "is_admin": viewer.is_admin,
+            "trace_id": viewer.trace_id,
+            "roles": sorted(viewer.roles),
+            "permissions": sorted(viewer.permissions),
+        }
+        enqueue_existing_extraction_run(
+            db,
+            batch=batch,
+            run=created.run,
+            filename=filename,
+            viewer_metadata=viewer_metadata,
+            rule_snapshot={
+                "source": rule_selection.source,
+                "profile_id": rule_selection.rule_profile_id,
+                "version": rule_selection.version,
+                "checksum": rule_selection.checksum,
+                "name": rule_selection.name,
+                "content": rule_selection.content,
+                "priority": rule_selection.priority,
+                "rule_format": rule_selection.rule_format,
+                "metadata": dict(rule_selection.metadata or {}),
+                "rule_mode": rule_selection.rule_mode,
+            },
+            target_graph_id=target_graph_id,
+            table_type=resolved_table_type,
+            item_kind="report_agent_extraction",
+            item_metadata={
+                "extraction_mode": options.extraction_mode,
+                "model_id": options.model_id,
+                "model_name": options.model_name,
+            },
+        )
+        encoded_sha256 = hashlib.sha256(content).hexdigest()
+        attached_item = db.scalar(
+            select(BulkBatchItem)
+            .where(
+                BulkBatchItem.batch_id == batch.id,
+                BulkBatchItem.extraction_run_id == created.run.id,
+            )
+            .order_by(BulkBatchItem.created_at.desc())
+            .limit(1)
+        )
+        if attached_item is not None:
+            attached_item.file_size = len(content)
+            attached_item.file_sha256 = encoded_sha256
+        db.commit()
     if created.reused:
         sync_result = _sync_projection_now(
             db,
@@ -2264,7 +2337,7 @@ async def ingest_report(
                 "version": rule_selection.version,
             },
         }
-    if wait:
+    if wait and not managed_by_bulk:
 
         def execute_wait():
             wait_result = process_extraction_run(
@@ -2296,6 +2369,10 @@ async def ingest_report(
             created.report.parse_status = "failed"
             created.report.parse_error = str(error)
             db.commit()
+            from ..bulk_batch_service import sync_extraction_run_bulk_item
+
+            if sync_extraction_run_bulk_item(db, created.run) is not None:
+                db.commit()
             raise HTTPException(status_code=429, detail=str(error)) from error
         return {
             "report_id": result.report.id,
@@ -2306,6 +2383,22 @@ async def ingest_report(
             "error": result.run.error_message,
             "model": model_info,
             "sync": sync_result.__dict__,
+            "rules": {
+                "source": rule_selection.source,
+                "profile_id": rule_selection.rule_profile_id,
+                "rule_mode": rule_selection.rule_mode,
+                "table_type": resolved_table_type,
+                "version": rule_selection.version,
+            },
+        }
+    if managed_by_bulk:
+        return {
+            "report_id": created.report.id,
+            "run_id": created.run.id,
+            "status": "queued",
+            "reused": False,
+            "counts": {},
+            "model": model_info,
             "rules": {
                 "source": rule_selection.source,
                 "profile_id": rule_selection.rule_profile_id,
@@ -2334,6 +2427,10 @@ async def ingest_report(
         created.report.parse_status = "failed"
         created.report.parse_error = str(error)
         db.commit()
+        from ..bulk_batch_service import sync_extraction_run_bulk_item
+
+        if sync_extraction_run_bulk_item(db, created.run) is not None:
+            db.commit()
         raise HTTPException(status_code=429, detail=str(error)) from error
     return {
         "report_id": created.report.id,

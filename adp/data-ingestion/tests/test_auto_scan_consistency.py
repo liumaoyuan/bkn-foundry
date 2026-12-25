@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import unittest
 import asyncio
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -324,6 +325,169 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
         self.assertEqual(result["status"], "queued")
         self.assertEqual(job.status, "queued")
         self.assertEqual(len(background_tasks.tasks), 1)
+
+    def test_api_pages_keep_all_seen_digests_across_cursor_progress(self) -> None:
+        source = DataSource(
+            name=f"API cursor source {self.suffix}",
+            source_type="api",
+            config={
+                "url": "http://api.test/items",
+                "pagination_type": "page",
+                "page_size": 1,
+            },
+        )
+        self.db.add(source)
+        self.db.flush()
+        job = AutoScanJob(
+            name=f"API cursor job {self.suffix}",
+            source_id=source.id,
+            dataset_id=self.dataset.id,
+            template_code="tabular_standard",
+            scan_type="api",
+            enabled=True,
+        )
+        self.db.add(job)
+        self.db.commit()
+        first_content = b"id,value\n1,first\n"
+        second_content = b"id,value\n2,second\n"
+        pages = [
+            {
+                "filename": "api_page_1.csv",
+                "content": first_content,
+                "row_count": 1,
+                "page_number": 1,
+                "continuation_page": 2,
+                "continuation_url": "http://api.test/items",
+                "metadata": {
+                    "schema_digest": "schema-v1",
+                    "page_digest": "page-1",
+                },
+                "has_more": False,
+                "completed": False,
+            },
+            {
+                "filename": "api_page_2.csv",
+                "content": second_content,
+                "row_count": 1,
+                "page_number": 2,
+                "continuation_page": 3,
+                "continuation_url": "http://api.test/items",
+                "metadata": {
+                    "schema_digest": "schema-v1",
+                    "page_digest": "page-2",
+                },
+                "has_more": False,
+                "completed": True,
+            },
+        ]
+        ingest_counter = 0
+
+        def fake_ingest(*args, **kwargs):
+            nonlocal ingest_counter
+            ingest_counter += 1
+            job.last_run_id = f"run-{ingest_counter}"
+            return True
+
+        scheduler = AutoScanScheduler()
+        with (
+            patch(
+                "app.auto_scan.iter_api_source_pages",
+                return_value=iter(pages),
+            ),
+            patch.object(
+                scheduler,
+                "_ingest_file",
+                side_effect=fake_ingest,
+            ),
+        ):
+            scheduler._scan_api(
+                self.db,
+                job,
+                source,
+                "default",
+            )
+
+        seen = dict((job.scan_state or {}).get("seen") or {})
+        first_key = (
+            f"api:{source.id}:http://api.test/items:page:1"
+        )
+        second_key = (
+            f"api:{source.id}:http://api.test/items:page:2"
+        )
+        self.assertEqual(
+            seen.get(first_key),
+            hashlib.sha256(first_content).hexdigest(),
+        )
+        self.assertEqual(
+            seen.get(second_key),
+            hashlib.sha256(second_content).hexdigest(),
+        )
+
+    def test_api_drain_stops_when_persisted_cursor_is_complete(self) -> None:
+        source = DataSource(
+            name=f"API drain source {self.suffix}",
+            source_type="api",
+            config={
+                "url": "http://api.test/items",
+                "pagination_type": "page",
+            },
+        )
+        self.db.add(source)
+        self.db.flush()
+        job = AutoScanJob(
+            name=f"API drain job {self.suffix}",
+            source_id=source.id,
+            dataset_id=self.dataset.id,
+            template_code="tabular_standard",
+            scan_type="api",
+            enabled=True,
+        )
+        self.db.add(job)
+        self.db.commit()
+        calls = 0
+
+        async def fake_run(job_id: str, space_id: str) -> None:
+            nonlocal calls
+            calls += 1
+            db = SessionLocal()
+            try:
+                current = db.get(AutoScanJob, job_id)
+                assert current is not None
+                current.status = "ready"
+                current.last_run_id = f"run-{calls}"
+                current.scan_state = {
+                    **(current.scan_state or {}),
+                    "api": {
+                        "generation": 1,
+                        "completed": calls >= 3,
+                        "has_more": calls < 3,
+                        "continuation_page": calls + 1 if calls < 3 else None,
+                    },
+                }
+                db.commit()
+            finally:
+                db.close()
+
+        scheduler = AutoScanScheduler()
+        with patch.object(
+            scheduler,
+            "_run_job_limited",
+            new=fake_run,
+        ):
+            asyncio.run(
+                scheduler.run_job_now(
+                    job.id,
+                    "default",
+                    drain=True,
+                )
+            )
+
+        self.assertEqual(calls, 3)
+        self.db.expire_all()
+        finished = self.db.get(AutoScanJob, job.id)
+        assert finished is not None
+        self.assertTrue((finished.scan_state or {})["api"]["completed"])
+        self.assertFalse((finished.scan_state or {})["api"]["has_more"])
 
     def test_unreliable_header_pauses_then_single_item_retry_resumes(self) -> None:
         root = Path(self.temporary.name)

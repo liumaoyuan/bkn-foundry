@@ -352,6 +352,13 @@ def plan_source_routes(
         "source_id": source.id,
         "routes": planned,
         "warnings": warnings,
+        "summary": {
+            "total": len(planned),
+            "covered": sum(bool(item["enabled"]) for item in planned),
+            "uncovered": sum(not bool(item["enabled"]) for item in planned),
+            "skipped": sum(not bool(item["enabled"]) for item in planned),
+            "failed": 0,
+        },
     }
 
 
@@ -570,7 +577,63 @@ def route_scan_file(
     return target["dataset_id"], target["template_code"]
 
 
-def inspect_source_catalog(source: DataSource) -> dict[str, Any]:
+def _catalog_page(
+    entries: list[dict[str, Any]],
+    *,
+    key: str,
+    page: int,
+    page_size: int,
+    query: str,
+    kind: str,
+) -> dict[str, Any]:
+    normalized_query = query.strip().casefold()
+    normalized_kind = kind.strip().casefold()
+    filtered = []
+    for entry in entries:
+        if normalized_kind:
+            entry_kind = str(
+                entry.get("kind")
+                or (
+                    "directory"
+                    if entry.get("is_directory")
+                    else "file"
+                )
+            ).casefold()
+            if entry_kind != normalized_kind:
+                continue
+        if normalized_query:
+            haystack = " ".join(
+                str(entry.get(field) or "")
+                for field in ("name", "path", "kind", "type")
+            ).casefold()
+            if normalized_query not in haystack:
+                continue
+        filtered.append(entry)
+    total = len(filtered)
+    start = max(0, (page - 1) * page_size)
+    selected = filtered[start : start + page_size]
+    has_more = start + len(selected) < total
+    return {
+        key: selected,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "has_more": has_more,
+        "next_page": page + 1 if has_more else None,
+        "truncated": has_more,
+    }
+
+
+def inspect_source_catalog(
+    source: DataSource,
+    *,
+    page: int = 1,
+    page_size: int = 100,
+    q: str = "",
+    kind: str = "",
+) -> dict[str, Any]:
+    page = max(1, int(page or 1))
+    page_size = max(1, min(500, int(page_size or 100)))
     config = resolved_source_config(source)
     if source.source_type in {"mysql", "postgres", "postgresql"}:
         catalog = inspect_database_catalog(
@@ -581,9 +644,15 @@ def inspect_source_catalog(source: DataSource) -> dict[str, Any]:
         return {
             "source_id": source.id,
             "source_type": source.source_type,
-            "tables": tables[:200],
             "schema_name": catalog.get("schema_name") or "",
-            "truncated": len(tables) > 200,
+            **_catalog_page(
+                tables,
+                key="tables",
+                page=page,
+                page_size=page_size,
+                query=q,
+                kind=kind,
+            ),
         }
     if source.source_type == "local_dir":
         raw_path = str(config.get("path") or "").strip()
@@ -612,8 +681,14 @@ def inspect_source_catalog(source: DataSource) -> dict[str, Any]:
         return {
             "source_id": source.id,
             "source_type": source.source_type,
-            "files": files[:500],
-            "truncated": len(files) > 500,
+            **_catalog_page(
+                files,
+                key="files",
+                page=page,
+                page_size=page_size,
+                query=q,
+                kind=kind,
+            ),
         }
     if source.source_type in {"ftp", "sftp"}:
         config = resolved_source_config(source)
@@ -646,7 +721,7 @@ def inspect_source_catalog(source: DataSource) -> dict[str, Any]:
                 )
                 client = paramiko.SFTPClient.from_transport(transport)
                 try:
-                    for attr in client.listdir_attr(remote_path)[:200]:
+                    for attr in client.listdir_attr(remote_path):
                         entries.append(
                             {
                                 "name": attr.filename,
@@ -676,7 +751,7 @@ def inspect_source_catalog(source: DataSource) -> dict[str, Any]:
             if isinstance(client, FTP_TLS):
                 client.prot_p()
             try:
-                for name in client.nlst(remote_path)[:200]:
+                for name in client.nlst(remote_path):
                     basename = posixpath.basename(name)
                     if basename in {".", ".."}:
                         continue
@@ -694,8 +769,14 @@ def inspect_source_catalog(source: DataSource) -> dict[str, Any]:
             "source_id": source.id,
             "source_type": source.source_type,
             "path": remote_path,
-            "entries": entries,
-            "truncated": len(entries) >= 200,
+            **_catalog_page(
+                entries,
+                key="entries",
+                page=page,
+                page_size=page_size,
+                query=q,
+                kind=kind,
+            ),
         }
     if source.source_type == "api":
         config = resolved_source_config(source)
@@ -710,12 +791,23 @@ def inspect_source_catalog(source: DataSource) -> dict[str, Any]:
             "page_size": int(config.get("page_size") or 100),
             "max_pages": int(config.get("max_pages") or 1),
             "configured": bool(config.get("url")),
+            "total": 0,
+            "page": 1,
+            "page_size": page_size,
+            "has_more": False,
+            "next_page": None,
+            "truncated": False,
         }
     if source.source_type == "upload":
         return {
             "source_id": source.id,
             "source_type": "upload",
             "entries": [],
+            "total": 0,
+            "page": 1,
+            "page_size": page_size,
+            "has_more": False,
+            "next_page": None,
             "truncated": False,
         }
     raise ValueError(f"{source.source_type} 数据源暂不支持目录或表枚举")

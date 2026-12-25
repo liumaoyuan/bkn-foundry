@@ -5,6 +5,7 @@ import csv
 import fnmatch
 import hashlib
 import io
+import json
 import logging
 import posixpath
 import stat
@@ -76,6 +77,8 @@ from .models import (
     AutoScanJob,
     AutoScanEvent,
     AutoScanRun,
+    BulkBatch,
+    BulkBatchItem,
     DataSource,
     Dataset,
     DatasetPublication,
@@ -85,6 +88,11 @@ from .models import (
     IngestionBatch,
     IngestionRun,
     utc_now,
+)
+from .bulk_batch_service import (
+    append_bulk_items,
+    create_bulk_batch,
+    refresh_batch_state,
 )
 from .pipeline import run_pipeline
 from .query_safety import ordered_models
@@ -101,6 +109,7 @@ from .source_connectors import (
     database_incremental_query,
     database_source_query,
     database_url,
+    iter_api_source_pages,
     load_sftp_private_key,
     request_api_source,
 )
@@ -186,6 +195,121 @@ def _json_value(value: Any) -> Any:
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     return str(value)
+
+
+def _materialize_database_table(
+    engine,
+    *,
+    query: str,
+    column_names: list[str],
+    watermark_column: str,
+    cursor: str,
+    incremental: bool,
+    cancel_check,
+) -> dict[str, Any]:
+    """Stream one source table to a bounded file, then close the connection."""
+
+    staged_file = tempfile.NamedTemporaryFile(
+        mode="w+b",
+        prefix="auto-scan-db-",
+        suffix=".csv",
+        delete=False,
+    )
+    staged_path = staged_file.name
+    text_writer = io.TextIOWrapper(
+        staged_file,
+        encoding="utf-8-sig",
+        newline="",
+    )
+    try:
+        with engine.connect() as connection:
+            result = connection.execution_options(
+                stream_results=True,
+                max_row_buffer=DATABASE_SOURCE_BATCH_SIZE,
+            ).execute(text(query))
+            mappings = result.mappings()
+            writer = csv.DictWriter(text_writer, fieldnames=column_names)
+            writer.writeheader()
+            row_count = 0
+            preview_rows: list[dict[str, Any]] = []
+            first_row: dict[str, Any] = {}
+            cursor_after: Any = cursor if incremental else ""
+            while True:
+                if cancel_check():
+                    raise InterruptedError("数据库扫描已取消")
+                batch = mappings.fetchmany(DATABASE_SOURCE_BATCH_SIZE)
+                if not batch:
+                    break
+                for mapping in batch:
+                    row = dict(mapping)
+                    row_count += 1
+                    if row_count > DATABASE_SOURCE_MAX_ROWS:
+                        raise ValueError(
+                            "数据库源单表读取行数超过上限 "
+                            f"{DATABASE_SOURCE_MAX_ROWS}"
+                        )
+                    if not first_row:
+                        first_row = dict(row)
+                    if len(preview_rows) < 20:
+                        preview_rows.append(
+                            {
+                                key: _json_value(row.get(key))
+                                for key in column_names
+                            }
+                        )
+                    if watermark_column and row.get(watermark_column) not in (
+                        None,
+                        "",
+                    ):
+                        value = row.get(watermark_column)
+                        if cursor_after in (None, ""):
+                            cursor_after = value
+                        else:
+                            try:
+                                if value > cursor_after:
+                                    cursor_after = value
+                            except TypeError:
+                                if str(value) > str(cursor_after):
+                                    cursor_after = value
+                    writer.writerow(
+                        {
+                            key: _json_value(row.get(key))
+                            for key in column_names
+                        }
+                    )
+                text_writer.flush()
+                if staged_file.tell() > MAX_UPLOAD_BYTES:
+                    raise ValueError(
+                        "数据库源单次查询暂存结果超过内存保护上限 "
+                        f"{MAX_UPLOAD_BYTES} 字节，请缩小查询范围"
+                    )
+        text_writer.flush()
+        staged_file = text_writer.detach()
+        staged_file.seek(0)
+        digest = hashlib.sha256()
+        while chunk := staged_file.read(1024 * 1024):
+            digest.update(chunk)
+        staged_file.close()
+        return {
+            "content_path": staged_path,
+            "row_count": row_count,
+            "preview_rows": preview_rows,
+            "first_row": first_row,
+            "digest": digest.hexdigest(),
+            "cursor_after": (
+                _json_value(cursor_after) if watermark_column else ""
+            ),
+        }
+    except Exception:
+        try:
+            text_writer.detach().close()
+        except Exception:
+            try:
+                staged_file.close()
+            except Exception:
+                pass
+        Path(staged_path).unlink(missing_ok=True)
+        raise
 
 
 def next_scan_at(job: AutoScanJob, base: datetime | None = None) -> datetime:
@@ -403,10 +527,12 @@ class AutoScanScheduler:
     ) -> None:
         previous_processed = -1
         previous_run_id: str | None = None
-        # Manual "ingest this source" drains one 20-file batch at a time.
-        # The limit prevents a source that changes on every read from looping forever.
-        max_passes = 100 if drain else 1
-        for _ in range(max_passes):
+        # Manual drain follows the persisted discovery batch until it makes no
+        # further progress. The item count is not a business limit.
+        max_passes = 0 if drain else 1
+        pass_index = 0
+        while drain or pass_index < max_passes:
+            pass_index += 1
             db = session_for_space(space_id)
             try:
                 job = db.get(AutoScanJob, job_id)
@@ -431,6 +557,15 @@ class AutoScanScheduler:
                 if job is None:
                     raise LookupError("扫描任务不存在")
                 if job.last_error:
+                    break
+                api_state = dict(
+                    (job.scan_state or {}).get("api") or {}
+                )
+                if (
+                    job.scan_type == "api"
+                    and api_state.get("completed") is True
+                    and not api_state.get("has_more")
+                ):
                     break
                 if (
                     job.processed_count == previous_processed
@@ -794,6 +929,62 @@ class AutoScanScheduler:
                 self._cancel_requested.discard(job_id)
             done_event.set()
 
+    @staticmethod
+    def _active_source_batch(
+        db,
+        *,
+        space_id: str,
+        job_id: str,
+        batch_type: str,
+    ) -> BulkBatch | None:
+        return db.scalar(
+            select(BulkBatch)
+            .where(
+                BulkBatch.space_id == space_id,
+                BulkBatch.source_id == job_id,
+                BulkBatch.batch_type == batch_type,
+                BulkBatch.status.in_(
+                    ("queued", "running", "waiting_capacity", "paused")
+                ),
+            )
+            .order_by(BulkBatch.created_at.desc())
+            .limit(1)
+        )
+
+    @staticmethod
+    def _source_batch_items(db, batch_id: str) -> list[BulkBatchItem]:
+        return list(
+            db.scalars(
+                select(BulkBatchItem)
+                .where(BulkBatchItem.batch_id == batch_id)
+                .order_by(
+                    BulkBatchItem.position.asc(),
+                    BulkBatchItem.created_at.asc(),
+                )
+            ).all()
+        )
+
+    @staticmethod
+    def _finish_source_item(
+        db,
+        item: BulkBatchItem,
+        *,
+        status: str,
+        error: str = "",
+        error_type: str = "",
+        digest: str = "",
+    ) -> None:
+        item.status = status
+        item.error = error[:4000]
+        item.error_type = error_type
+        item.finished_at = utc_now()
+        item.claim_token = ""
+        item.worker_id = ""
+        item.lease_expires_at = None
+        if digest:
+            item.file_sha256 = digest[:64]
+        db.flush()
+
     def _scan_local(
         self,
         db,
@@ -817,26 +1008,116 @@ class AutoScanScheduler:
             raise PermissionError(f"扫描目录不在允许范围内：{root}")
         if not root.is_dir():
             raise FileNotFoundError(f"扫描目录不存在：{root}")
-        iterator = (
-            root.rglob(job.file_pattern)
-            if job.recursive
-            else root.glob(job.file_pattern)
+        batch_type = "source_local_scan"
+        batch = self._active_source_batch(
+            db,
+            space_id=space_id,
+            job_id=job.id,
+            batch_type=batch_type,
         )
+        if batch is None:
+            iterator = (
+                root.rglob(job.file_pattern)
+                if job.recursive
+                else root.glob(job.file_pattern)
+            )
+            discovered_paths = sorted(
+                (
+                    resolved_path
+                    for path in iterator
+                    if path.is_file()
+                    and path.suffix.lower() in SUPPORTED_SUFFIXES
+                    and not self._is_temporary_file(path.name)
+                    and (
+                        resolved_path := path.resolve()
+                    ).is_relative_to(root)
+                    and any(
+                        resolved_path.is_relative_to(item)
+                        for item in allowed_roots
+                    )
+                ),
+                key=lambda value: str(value),
+            )
+            batch = create_bulk_batch(
+                db,
+                batch_type=batch_type,
+                space_id=space_id,
+                created_by="system:auto-scan",
+                source_type="local",
+                source_id=job.id,
+                target_type="dataset" if job.dataset_id else "routes",
+                target_id=job.dataset_id or job.source_id,
+                config={
+                    "item_kind": "source_file",
+                    "source_id": source.id,
+                    "discovery_generation": int(
+                        (job.scan_state or {}).get(
+                            "discovery_generation",
+                            0,
+                        )
+                    )
+                    + 1,
+                },
+            )
+            append_bulk_items(
+                db,
+                batch,
+                [
+                    {
+                        "kind": "source_file",
+                        "idempotency_key": (
+                            "local:"
+                            + hashlib.sha256(
+                                str(path).encode("utf-8")
+                            ).hexdigest()
+                        ),
+                        "position": index,
+                        "source_kind": "local",
+                        "source_id": source.id,
+                        "source_object": str(path),
+                        "filename": path.name,
+                        "file_path": str(path),
+                        "status": "queued",
+                        "upload_complete": True,
+                        "approval_state": "not_required",
+                        "item_metadata": {
+                            "discovery_generation": int(
+                                (job.scan_state or {}).get(
+                                    "discovery_generation",
+                                    0,
+                                )
+                            )
+                            + 1,
+                        },
+                    }
+                    for index, path in enumerate(discovered_paths, start=1)
+                ],
+            )
+            state = dict(job.scan_state or {})
+            state.update(
+                {
+                    "discovery_batch_id": batch.id,
+                    "discovery_generation": int(
+                        state.get("discovery_generation", 0)
+                    )
+                    + 1,
+                    "discovery_complete": True,
+                }
+            )
+            job.scan_state = state
+            db.commit()
+        all_items = self._source_batch_items(db, batch.id)
         candidates = [
-            resolved_path
-            for path in iterator
-            if path.is_file()
-            and path.suffix.lower() in SUPPORTED_SUFFIXES
-            and not self._is_temporary_file(path.name)
-            and (resolved_path := path.resolve()).is_relative_to(root)
-            and any(resolved_path.is_relative_to(item) for item in allowed_roots)
+            (Path(item.source_object), item)
+            for item in all_items
+            if item.status in {"queued", "waiting_capacity"}
         ]
         if scan_run is not None:
-            scan_run.discovered_count = len(candidates)
+            scan_run.discovered_count = len(all_items)
         processed = 0
         attempted = 0
         visited = 0
-        active_source_objects: set[str] = set()
+        active_source_objects = {item.source_object for item in all_items}
         complete_snapshot = True
         previous_seen = dict((job.scan_state or {}).get("seen", {}))
         existing_run_ids_before_scan = set(
@@ -847,7 +1128,7 @@ class AutoScanScheduler:
             ).all()
         )
         processed_run_ids: set[str] = set()
-        for resolved_path in sorted(candidates, key=lambda item: str(item)):
+        for resolved_path, bulk_item in candidates:
             if self._is_cancelled(job.id):
                 return
             if attempted >= AUTO_SCAN_MAX_FILES_PER_RUN:
@@ -863,6 +1144,13 @@ class AutoScanScheduler:
                 attempted += 1
                 job.last_error = (
                     f"{resolved_path.name}: {type(error).__name__}: {error}"
+                )
+                self._finish_source_item(
+                    db,
+                    bulk_item,
+                    status="failed",
+                    error=job.last_error,
+                    error_type="transient",
                 )
                 self._record_event(
                     db,
@@ -887,6 +1175,12 @@ class AutoScanScheduler:
                 item_key,
                 previous_seen.get(item_key, ""),
             ):
+                self._finish_source_item(
+                    db,
+                    bulk_item,
+                    status="skipped",
+                    error="文件元数据未变化",
+                )
                 self._record_event(
                     db,
                     scan_run,
@@ -900,6 +1194,7 @@ class AutoScanScheduler:
                         "modified_ns": stat_before.st_mtime_ns,
                     },
                 )
+                db.commit()
                 continue
             try:
                 stable = self._file_is_stable(resolved_path)
@@ -907,6 +1202,13 @@ class AutoScanScheduler:
                 attempted += 1
                 job.last_error = (
                     f"{resolved_path.name}: {type(error).__name__}: {error}"
+                )
+                self._finish_source_item(
+                    db,
+                    bulk_item,
+                    status="failed",
+                    error=job.last_error,
+                    error_type="transient",
                 )
                 self._record_event(
                     db,
@@ -938,6 +1240,13 @@ class AutoScanScheduler:
                     resolved_path.name,
                     stat_before.st_size,
                 )
+                self._finish_source_item(
+                    db,
+                    bulk_item,
+                    status="failed",
+                    error=job.last_error,
+                    error_type="validation",
+                )
                 self._record_event(
                     db,
                     scan_run,
@@ -964,6 +1273,13 @@ class AutoScanScheduler:
                         SourceSizeLimitExceeded,
                     )
                     else f"{resolved_path.name}: {type(error).__name__}: {error}"
+                )
+                self._finish_source_item(
+                    db,
+                    bulk_item,
+                    status="failed",
+                    error=job.last_error,
+                    error_type="transient",
                 )
                 self._record_event(
                     db,
@@ -994,6 +1310,13 @@ class AutoScanScheduler:
                     source_identity=source_object,
                     change_type="unchanged",
                     status="skipped",
+                )
+                self._finish_source_item(
+                    db,
+                    bulk_item,
+                    status="skipped",
+                    error="文件摘要未变化",
+                    digest=digest,
                 )
                 continue
             previous_identity = self._renamed_from(
@@ -1179,8 +1502,39 @@ class AutoScanScheduler:
                     modified_ns=stat_before.st_mtime_ns,
                     digest=digest,
                 )
+                self._finish_source_item(
+                    db,
+                    bulk_item,
+                    status="skipped" if duplicate_existing_run else "succeeded",
+                    error="",
+                    digest=digest,
+                )
                 processed += 1
                 db.commit()
+            elif confirmation_pending:
+                self._finish_source_item(
+                    db,
+                    bulk_item,
+                    status="skipped",
+                    error=job.last_error,
+                    error_type="validation",
+                )
+                db.commit()
+            else:
+                self._finish_source_item(
+                    db,
+                    bulk_item,
+                    status="failed",
+                    error=job.last_error or "文件入库失败",
+                    error_type="transient",
+                )
+                db.commit()
+        db.flush()
+        pending_count = sum(
+            item.status in {"queued", "waiting_capacity"}
+            for item in all_items
+        )
+        complete_snapshot = pending_count == 0
         if complete_snapshot and not self._is_cancelled(job.id):
             self._reconcile_missing_objects(
                 db,
@@ -1190,19 +1544,30 @@ class AutoScanScheduler:
                 scan_run=scan_run,
                 space_id=space_id,
             )
-        remaining = max(0, len(candidates) - visited)
+            refresh_batch_state(db, batch)
+        elif not self._is_cancelled(job.id):
+            refresh_batch_state(
+                db,
+                batch,
+                status_reason="等待本批文件安全处理完成",
+            )
+        remaining = pending_count
         if scan_run is not None:
             scan_run.remaining_count = remaining
         state = dict(job.scan_state or {})
         state["queue"] = {
-            "discovered": len(candidates),
+            "discovered": len(all_items),
             "processed": visited,
             "failed": max(0, attempted - processed),
             "remaining": remaining,
         }
+        if complete_snapshot:
+            state["discovery_batch_id"] = ""
+            state["discovery_complete"] = True
         job.scan_state = state
         if remaining:
             job.next_scan_at = utc_now() + timedelta(seconds=1)
+        db.commit()
 
     def _scan_remote(
         self,
@@ -1222,6 +1587,23 @@ class AutoScanScheduler:
         remote_path = job.path or str(config.get("path", "."))
         if not host:
             raise ValueError("数据源缺少 FTP/SFTP 主机")
+        batch_type = f"source_{job.scan_type}_scan"
+        supports_bulk_manifest = hasattr(db, "scalar") and hasattr(db, "add")
+        batch = (
+            self._active_source_batch(
+                db,
+                space_id=space_id,
+                job_id=job.id,
+                batch_type=batch_type,
+            )
+            if supports_bulk_manifest
+            else None
+        )
+        existing_items = (
+            self._source_batch_items(db, batch.id)
+            if batch is not None and supports_bulk_manifest
+            else []
+        )
         if job.scan_type == "sftp":
             try:
                 import paramiko
@@ -1235,7 +1617,9 @@ class AutoScanScheduler:
             )
             client = paramiko.SFTPClient.from_transport(transport)
             try:
-                candidates: list[tuple[str, str, int | None, float | None]] = []
+                candidates: list[
+                    tuple[str, str, int | None, float | None]
+                ] = []
 
                 def walk_sftp(path: str) -> None:
                     if self._is_cancelled(job.id):
@@ -1257,14 +1641,99 @@ class AutoScanScheduler:
                                 )
                             )
 
-                walk_sftp(remote_path)
+                all_items = list(existing_items)
+                if not all_items:
+                    walk_sftp(remote_path)
+                if supports_bulk_manifest and not existing_items:
+                    batch = create_bulk_batch(
+                        db,
+                        batch_type=batch_type,
+                        space_id=space_id,
+                        created_by="system:auto-scan",
+                        source_type=job.scan_type,
+                        source_id=job.id,
+                        target_type=(
+                            "dataset" if job.dataset_id else "routes"
+                        ),
+                        target_id=job.dataset_id or job.source_id,
+                        config={"item_kind": "source_file"},
+                    )
+                    append_bulk_items(
+                        db,
+                        batch,
+                        [
+                            {
+                                "kind": "source_file",
+                                "idempotency_key": (
+                                    f"{job.scan_type}:"
+                                    + hashlib.sha256(
+                                        full_path.encode("utf-8")
+                                    ).hexdigest()
+                                ),
+                                "position": index,
+                                "source_kind": job.scan_type,
+                                "source_id": source.id,
+                                "source_object": full_path,
+                                "filename": filename,
+                                "file_path": full_path,
+                                "file_size": int(size or 0),
+                                "status": "queued",
+                                "upload_complete": True,
+                                "approval_state": "not_required",
+                                "item_metadata": {
+                                    "size_known": size is not None,
+                                    "modified": modified,
+                                },
+                            }
+                            for index, (
+                                filename,
+                                full_path,
+                                size,
+                                modified,
+                            ) in enumerate(candidates, start=1)
+                        ],
+                    )
+                    db.commit()
+                    all_items = self._source_batch_items(db, batch.id)
+                if supports_bulk_manifest:
+                    candidates = [
+                        (
+                            item.filename,
+                            item.source_object,
+                            (
+                                int(item.file_size)
+                                if (item.item_metadata or {}).get(
+                                    "size_known",
+                                    True,
+                                )
+                                else None
+                            ),
+                            (
+                                float(item.item_metadata["modified"])
+                                if (item.item_metadata or {}).get(
+                                    "modified"
+                                )
+                                not in (None, "")
+                                else None
+                            ),
+                            item,
+                        )
+                        for item in all_items
+                        if item.status in {"queued", "waiting_capacity"}
+                    ]
+                else:
+                    candidates = [
+                        (*entry, None) for entry in candidates
+                    ]
                 processed = 0
                 attempted = 0
                 visited = 0
-                active_source_objects: set[str] = set()
+                active_source_objects = {
+                    item.source_object for item in all_items
+                }
                 complete_snapshot = True
                 previous_seen = dict((job.scan_state or {}).get("seen", {}))
-                for filename, full_path, size, modified in candidates:
+                for filename, full_path, size, modified, bulk_item in candidates:
                     if self._is_cancelled(job.id):
                         return
                     item_key = f"sftp:{host}:{full_path}"
@@ -1273,6 +1742,14 @@ class AutoScanScheduler:
                     if size is not None and size > MAX_UPLOAD_BYTES:
                         attempted += 1
                         job.last_error = self._oversized_file_error(filename, size)
+                        if bulk_item is not None:
+                            self._finish_source_item(
+                                db,
+                                bulk_item,
+                                status="failed",
+                                error=job.last_error,
+                                error_type="validation",
+                            )
                         self._record_event(
                             db,
                             scan_run,
@@ -1300,6 +1777,13 @@ class AutoScanScheduler:
                             previous_seen.get(item_key, ""),
                         )
                     ):
+                        if bulk_item is not None:
+                            self._finish_source_item(
+                                db,
+                                bulk_item,
+                                status="skipped",
+                                error="远端文件元数据未变化",
+                            )
                         self._record_event(
                             db,
                             scan_run,
@@ -1309,6 +1793,7 @@ class AutoScanScheduler:
                             change_type="unchanged",
                             status="skipped",
                         )
+                        db.commit()
                         continue
                     try:
                         with client.open(full_path, "rb") as handle:
@@ -1326,6 +1811,14 @@ class AutoScanScheduler:
                             )
                             else f"{filename}: {type(error).__name__}: {error}"
                         )
+                        if bulk_item is not None:
+                            self._finish_source_item(
+                                db,
+                                bulk_item,
+                                status="failed",
+                                error=job.last_error,
+                                error_type="transient",
+                            )
                         self._record_event(
                             db,
                             scan_run,
@@ -1347,6 +1840,14 @@ class AutoScanScheduler:
                             modified_ns=int((modified or 0) * 1_000_000_000),
                             digest=digest,
                         )
+                        if bulk_item is not None:
+                            self._finish_source_item(
+                                db,
+                                bulk_item,
+                                status="skipped",
+                                error="远端文件摘要未变化",
+                                digest=digest,
+                            )
                         continue
                     previous_identity = self._renamed_from(
                         previous_seen,
@@ -1422,9 +1923,105 @@ class AutoScanScheduler:
                         )
                         db.commit()
                         processed += 1
+                        if bulk_item is not None:
+                            self._finish_source_item(
+                                db,
+                                bulk_item,
+                                status="succeeded",
+                                digest=digest,
+                            )
+                    elif confirmation_pending:
+                        if bulk_item is not None:
+                            self._finish_source_item(
+                                db,
+                                bulk_item,
+                                status="skipped",
+                                error=job.last_error,
+                                error_type="validation",
+                                digest=digest,
+                            )
+                    elif bulk_item is not None:
+                        self._finish_source_item(
+                            db,
+                            bulk_item,
+                            status="failed",
+                            error=job.last_error or "远端文件入库失败",
+                            error_type="transient",
+                            digest=digest,
+                        )
                     if attempted >= AUTO_SCAN_MAX_FILES_PER_RUN:
                         complete_snapshot = False
                         break
+                if supports_bulk_manifest:
+                    db.flush()
+                    remaining = sum(
+                        item.status in {"queued", "waiting_capacity"}
+                        for item in all_items
+                    )
+                    complete_snapshot = remaining == 0
+                    if complete_snapshot and not self._is_cancelled(job.id):
+                        self._reconcile_missing_objects(
+                            db,
+                            job,
+                            active_source_objects=active_source_objects,
+                            item_type="file",
+                            scan_run=scan_run,
+                            space_id=space_id,
+                        )
+                        refresh_batch_state(db, batch)
+                    else:
+                        refresh_batch_state(
+                            db,
+                            batch,
+                            status_reason="等待远端文件批次完成",
+                        )
+                    if remaining:
+                        job.next_scan_at = utc_now() + timedelta(seconds=1)
+                    state = dict(job.scan_state or {})
+                    state["queue"] = {
+                        "discovered": len(all_items),
+                        "processed": visited,
+                        "failed": max(0, attempted - processed),
+                        "remaining": remaining,
+                    }
+                    job.scan_state = state
+                    db.commit()
+                    return
+                if supports_bulk_manifest:
+                    db.flush()
+                    remaining = sum(
+                        item.status in {"queued", "waiting_capacity"}
+                        for item in all_items
+                    )
+                    complete_snapshot = remaining == 0
+                    if complete_snapshot and not self._is_cancelled(job.id):
+                        self._reconcile_missing_objects(
+                            db,
+                            job,
+                            active_source_objects=active_source_objects,
+                            item_type="file",
+                            scan_run=scan_run,
+                            space_id=space_id,
+                        )
+                        refresh_batch_state(db, batch)
+                    else:
+                        refresh_batch_state(
+                            db,
+                            batch,
+                            status_reason="等待远端文件批次完成",
+                        )
+                    if remaining:
+                        job.next_scan_at = utc_now() + timedelta(seconds=1)
+                    state = dict(job.scan_state or {})
+                    state["queue"] = {
+                        "discovered": len(all_items),
+                        "processed": visited,
+                        "failed": max(0, attempted - processed),
+                        "remaining": remaining,
+                    }
+                    job.scan_state = state
+                    db.commit()
+                    return
                 if complete_snapshot and not self._is_cancelled(job.id):
                     self._reconcile_missing_objects(
                         db,
@@ -1484,14 +2081,97 @@ class AutoScanScheduler:
                                 )
                             )
 
-                walk_ftp(remote_path)
+                all_items = list(existing_items)
+                if not all_items:
+                    walk_ftp(remote_path)
+                if supports_bulk_manifest and not existing_items:
+                    batch = create_bulk_batch(
+                        db,
+                        batch_type=batch_type,
+                        space_id=space_id,
+                        created_by="system:auto-scan",
+                        source_type=job.scan_type,
+                        source_id=job.id,
+                        target_type=(
+                            "dataset" if job.dataset_id else "routes"
+                        ),
+                        target_id=job.dataset_id or job.source_id,
+                        config={"item_kind": "source_file"},
+                    )
+                    append_bulk_items(
+                        db,
+                        batch,
+                        [
+                            {
+                                "kind": "source_file",
+                                "idempotency_key": (
+                                    f"{job.scan_type}:"
+                                    + hashlib.sha256(
+                                        full_path.encode("utf-8")
+                                    ).hexdigest()
+                                ),
+                                "position": index,
+                                "source_kind": job.scan_type,
+                                "source_id": source.id,
+                                "source_object": full_path,
+                                "filename": filename,
+                                "file_path": full_path,
+                                "file_size": int(size or 0),
+                                "status": "queued",
+                                "upload_complete": True,
+                                "approval_state": "not_required",
+                                "item_metadata": {
+                                    "size_known": size is not None,
+                                    "modified": modified,
+                                },
+                            }
+                            for index, (
+                                filename,
+                                full_path,
+                                size,
+                                modified,
+                            ) in enumerate(candidates, start=1)
+                        ],
+                    )
+                    db.commit()
+                    all_items = self._source_batch_items(db, batch.id)
+                if supports_bulk_manifest:
+                    candidates = [
+                        (
+                            item.filename,
+                            item.source_object,
+                            (
+                                int(item.file_size)
+                                if (item.item_metadata or {}).get(
+                                    "size_known",
+                                    True,
+                                )
+                                else None
+                            ),
+                            (
+                                float(item.item_metadata["modified"])
+                                if (item.item_metadata or {}).get(
+                                    "modified"
+                                )
+                                not in (None, "")
+                                else None
+                            ),
+                            item,
+                        )
+                        for item in all_items
+                        if item.status in {"queued", "waiting_capacity"}
+                    ]
+                else:
+                    candidates = [(*entry, None) for entry in candidates]
                 processed = 0
                 attempted = 0
                 visited = 0
-                active_source_objects: set[str] = set()
+                active_source_objects = {
+                    item.source_object for item in all_items
+                }
                 complete_snapshot = True
                 previous_seen = dict((job.scan_state or {}).get("seen", {}))
-                for filename, full_path, size, modified in candidates:
+                for filename, full_path, size, modified, bulk_item in candidates:
                     if self._is_cancelled(job.id):
                         return
                     item_key = f"ftp:{host}:{full_path}"
@@ -1500,6 +2180,14 @@ class AutoScanScheduler:
                     if size is not None and size > MAX_UPLOAD_BYTES:
                         attempted += 1
                         job.last_error = self._oversized_file_error(filename, size)
+                        if bulk_item is not None:
+                            self._finish_source_item(
+                                db,
+                                bulk_item,
+                                status="failed",
+                                error=job.last_error,
+                                error_type="validation",
+                            )
                         self._record_event(
                             db,
                             scan_run,
@@ -1527,6 +2215,13 @@ class AutoScanScheduler:
                             previous_seen.get(item_key, ""),
                         )
                     ):
+                        if bulk_item is not None:
+                            self._finish_source_item(
+                                db,
+                                bulk_item,
+                                status="skipped",
+                                error="远端文件元数据未变化",
+                            )
                         self._record_event(
                             db,
                             scan_run,
@@ -1536,6 +2231,7 @@ class AutoScanScheduler:
                             change_type="unchanged",
                             status="skipped",
                         )
+                        db.commit()
                         continue
                     try:
                         content = self._read_limited_ftp(
@@ -1553,6 +2249,14 @@ class AutoScanScheduler:
                             )
                             else f"{filename}: {type(error).__name__}: {error}"
                         )
+                        if bulk_item is not None:
+                            self._finish_source_item(
+                                db,
+                                bulk_item,
+                                status="failed",
+                                error=job.last_error,
+                                error_type="transient",
+                            )
                         self._record_event(
                             db,
                             scan_run,
@@ -1574,6 +2278,14 @@ class AutoScanScheduler:
                             modified_ns=int((modified or 0) * 1_000_000_000),
                             digest=digest,
                         )
+                        if bulk_item is not None:
+                            self._finish_source_item(
+                                db,
+                                bulk_item,
+                                status="skipped",
+                                error="远端文件摘要未变化",
+                                digest=digest,
+                            )
                         continue
                     previous_identity = self._renamed_from(
                         previous_seen,
@@ -1649,6 +2361,32 @@ class AutoScanScheduler:
                         )
                         db.commit()
                         processed += 1
+                        if bulk_item is not None:
+                            self._finish_source_item(
+                                db,
+                                bulk_item,
+                                status="succeeded",
+                                digest=digest,
+                            )
+                    elif confirmation_pending:
+                        if bulk_item is not None:
+                            self._finish_source_item(
+                                db,
+                                bulk_item,
+                                status="skipped",
+                                error=job.last_error,
+                                error_type="validation",
+                                digest=digest,
+                            )
+                    elif bulk_item is not None:
+                        self._finish_source_item(
+                            db,
+                            bulk_item,
+                            status="failed",
+                            error=job.last_error or "远端文件入库失败",
+                            error_type="transient",
+                            digest=digest,
+                        )
                     if attempted >= AUTO_SCAN_MAX_FILES_PER_RUN:
                         complete_snapshot = False
                         break
@@ -1684,7 +2422,7 @@ class AutoScanScheduler:
         if source_type not in {"mysql", "postgres", "postgresql"}:
             raise ValueError("数据库扫描需要 MySQL 或 PostgreSQL 数据源")
         table_names = configured_table_names(config)
-        if not table_names:
+        if not table_names and job.routing_mode != "routes":
             raise ValueError("请选择要同步的数据库表")
         job.scan_state = {
             **(job.scan_state or {}),
@@ -1733,6 +2471,9 @@ class AutoScanScheduler:
         snapshots: list[dict[str, Any]] = []
         schema_name = str(config.get("schema_name") or "").strip()
         available_tables: set[str] = set()
+        bulk_batch: BulkBatch | None = None
+        bulk_items: dict[str, BulkBatchItem] = {}
+        outcomes: dict[str, tuple[str, str, dict[str, Any]]] = {}
         try:
             with engine.connect() as connection:
                 inspector = sqlalchemy_inspect(engine)
@@ -1740,13 +2481,115 @@ class AutoScanScheduler:
                     *inspector.get_table_names(schema=schema_name or None),
                     *inspector.get_view_names(schema=schema_name or None),
                 }
+                if not table_names and job.routing_mode == "routes":
+                    table_names = sorted(
+                        available_tables,
+                        key=lambda value: str(value).casefold(),
+                    )
+                if not table_names:
+                    raise ValueError("数据库中未发现可同步的表或视图")
+                previous_batch = self._active_source_batch(
+                    db,
+                    space_id=space_id,
+                    job_id=job.id,
+                    batch_type="source_database_scan",
+                )
+                if previous_batch is not None:
+                    previous_batch.cancel_requested = True
+                    previous_batch.summary = {
+                        **(previous_batch.summary or {}),
+                        "status_reason": "扫描代次已开始新的发现",
+                    }
+                    refresh_batch_state(
+                        db,
+                        previous_batch,
+                        status_reason="已被新的完整发现代次取代",
+                    )
+                bulk_batch = create_bulk_batch(
+                    db,
+                    batch_type="source_database_scan",
+                    space_id=space_id,
+                    created_by="system:auto-scan",
+                    source_type=source_type,
+                    source_id=job.id,
+                    target_type="dataset" if job.dataset_id else "routes",
+                    target_id=job.dataset_id or job.source_id,
+                    config={
+                        "item_kind": "source_database_table",
+                        "schema_name": schema_name,
+                    },
+                )
+                append_bulk_items(
+                    db,
+                    bulk_batch,
+                    [
+                        {
+                            "kind": "source_database_table",
+                            "idempotency_key": (
+                                "database:"
+                                + hashlib.sha256(
+                                    f"{schema_name}.{table_name}".encode(
+                                        "utf-8"
+                                    )
+                                ).hexdigest()
+                            ),
+                            "position": index,
+                            "source_kind": "database",
+                            "source_id": source.id,
+                            "source_object": (
+                                f"{schema_name}.{table_name}"
+                                if schema_name
+                                else table_name
+                            ),
+                            "filename": table_name,
+                            "status": "queued",
+                            "upload_complete": True,
+                            "approval_state": "not_required",
+                            "item_metadata": {
+                                "schema_name": schema_name,
+                                "table_name": table_name,
+                            },
+                        }
+                        for index, table_name in enumerate(table_names, start=1)
+                    ],
+                )
+                db.commit()
+                bulk_items = {
+                    item.source_object: item
+                    for item in self._source_batch_items(db, bulk_batch.id)
+                }
+                terminal_item_statuses = {
+                    "succeeded",
+                    "failed",
+                    "cancelled",
+                    "skipped",
+                }
+                finished_source_objects = {
+                    source_object
+                    for source_object, item in bulk_items.items()
+                    if item.status in terminal_item_statuses
+                }
                 for table_name in table_names:
                     if self._is_cancelled(job.id):
                         return
                     source_object = (
                         f"{schema_name}.{table_name}" if schema_name else table_name
                     )
+                    if source_object in finished_source_objects:
+                        continue
                     if table_name not in available_tables:
+                        snapshots.append(
+                            {
+                                "table_name": table_name,
+                                "source_object": (
+                                    f"{schema_name}.{table_name}"
+                                    if schema_name
+                                    else table_name
+                                ),
+                                "missing": True,
+                                "error": "源端表或视图已不存在",
+                            }
+                        )
                         continue
                     try:
                         primary_keys = [
@@ -1771,6 +2614,29 @@ class AutoScanScheduler:
                                 schema=schema_name or None,
                             )
                         ]
+                        schema_fingerprint = hashlib.sha256(
+                            json.dumps(
+                                {
+                                    "columns": columns,
+                                    "primary_keys": primary_keys,
+                                },
+                                ensure_ascii=False,
+                                sort_keys=True,
+                                default=str,
+                            ).encode("utf-8")
+                        ).hexdigest()[:24]
+                        if source_object in bulk_items:
+                            bulk_items[source_object].item_metadata = {
+                                **dict(
+                                    bulk_items[source_object].item_metadata
+                                    or {}
+                                ),
+                                "schema_fingerprint": schema_fingerprint,
+                                "columns": [
+                                    str(item["name"]) for item in columns
+                                ],
+                                "primary_keys": primary_keys,
+                            }
                         configured_sync_mode = (
                             str(config.get("sync_mode") or "full").strip().lower()
                         )
@@ -1880,93 +2746,9 @@ class AutoScanScheduler:
                             )
                         if not query.lower().startswith("select"):
                             raise ValueError("数据库扫描只允许配置 SELECT 查询")
-                        result = connection.execution_options(
-                            stream_results=True,
-                            max_row_buffer=DATABASE_SOURCE_BATCH_SIZE,
-                        ).execute(text(query))
-                        mappings = result.mappings()
                         column_names = sorted(
                             str(column["name"]) for column in columns
                         )
-                        staged_file = tempfile.SpooledTemporaryFile(
-                            max_size=8 * 1024 * 1024,
-                            mode="w+b",
-                        )
-                        text_writer = io.TextIOWrapper(
-                            staged_file,
-                            encoding="utf-8-sig",
-                            newline="",
-                        )
-                        writer = csv.DictWriter(
-                            text_writer,
-                            fieldnames=column_names,
-                        )
-                        writer.writeheader()
-                        row_count = 0
-                        preview_rows: list[dict[str, Any]] = []
-                        first_row: dict[str, Any] = {}
-                        cursor_after: Any = cursor if incremental else ""
-                        while True:
-                            if self._is_cancelled(job.id):
-                                text_writer.detach()
-                                staged_file.close()
-                                return
-                            batch = mappings.fetchmany(DATABASE_SOURCE_BATCH_SIZE)
-                            if not batch:
-                                break
-                            for mapping in batch:
-                                row = dict(mapping)
-                                row_count += 1
-                                if row_count > DATABASE_SOURCE_MAX_ROWS:
-                                    text_writer.detach()
-                                    staged_file.close()
-                                    raise ValueError(
-                                        "数据库源单表读取行数超过上限 "
-                                        f"{DATABASE_SOURCE_MAX_ROWS}"
-                                    )
-                                if not first_row:
-                                    first_row = dict(row)
-                                if len(preview_rows) < 20:
-                                    preview_rows.append(
-                                        {
-                                            key: _json_value(row.get(key))
-                                            for key in column_names
-                                        }
-                                    )
-                                if watermark_column and row.get(
-                                    watermark_column
-                                ) not in (None, ""):
-                                    value = row.get(watermark_column)
-                                    if cursor_after in (None, ""):
-                                        cursor_after = value
-                                    else:
-                                        try:
-                                            if value > cursor_after:
-                                                cursor_after = value
-                                        except TypeError:
-                                            if str(value) > str(cursor_after):
-                                                cursor_after = value
-                                writer.writerow(
-                                    {
-                                        key: _json_value(row.get(key))
-                                        for key in column_names
-                                    }
-                                )
-                            text_writer.flush()
-                            if staged_file.tell() > MAX_UPLOAD_BYTES:
-                                text_writer.detach()
-                                staged_file.close()
-                                raise ValueError(
-                                    "数据库源单次查询暂存结果超过内存保护上限 "
-                                    f"{MAX_UPLOAD_BYTES} 字节，请缩小查询范围"
-                                )
-                        text_writer.flush()
-                        text_writer.detach()
-                        staged_file.seek(0)
-                        digest_builder = hashlib.sha256()
-                        while chunk := staged_file.read(1024 * 1024):
-                            digest_builder.update(chunk)
-                        staged_file.seek(0)
                         snapshots.append(
                             {
                                 "table_name": table_name,
@@ -1989,17 +2771,12 @@ class AutoScanScheduler:
                                 "cursor_key": cursor_key,
                                 "columns": columns,
                                 "primary_keys": primary_keys,
-                                "row_count": row_count,
-                                "preview_rows": preview_rows,
-                                "first_row": first_row,
-                                "content_file": staged_file,
-                                "digest": digest_builder.hexdigest(),
+                                "column_names": column_names,
+                                "query": query,
+                                "needs_read": True,
                                 "incremental": incremental,
                                 "watermark_column": watermark_column,
                                 "cursor_before": cursor,
-                                "cursor_after": _json_value(cursor_after)
-                                if watermark_column
-                                else "",
                             }
                         )
                     except Exception as error:
@@ -2011,7 +2788,7 @@ class AutoScanScheduler:
                             }
                         )
         finally:
-            engine.dispose()
+            pass
 
         base_dataset = db.get(Dataset, job.dataset_id) if job.dataset_id else None
         if job.routing_mode != "routes" and base_dataset is None:
@@ -2019,26 +2796,111 @@ class AutoScanScheduler:
 
         def cleanup_staged_files() -> None:
             for item in snapshots:
-                staged = item.pop("content_file", None)
-                if staged is not None:
-                    try:
-                        staged.close()
-                    except Exception:
-                        pass
+                staged = item.pop("content_path", None)
+                if staged:
+                    Path(str(staged)).unlink(missing_ok=True)
 
-        active_source_objects: set[str] = set()
+        def cancel_database_batch() -> None:
+            cleanup_staged_files()
+            for bulk_item in bulk_items.values():
+                if bulk_item.status in {
+                    "queued",
+                    "waiting_capacity",
+                    "running",
+                }:
+                    self._finish_source_item(
+                        db,
+                        bulk_item,
+                        status="cancelled",
+                        error="扫描任务已取消",
+                        error_type="cancelled",
+                    )
+            if bulk_batch is not None:
+                bulk_batch.cancel_requested = True
+                refresh_batch_state(
+                    db,
+                    bulk_batch,
+                    status_reason="扫描任务已取消",
+                )
+                db.commit()
+            engine.dispose()
+
+        active_source_objects: set[str] = set(finished_source_objects)
+        terminal_item_statuses = {
+            "succeeded",
+            "failed",
+            "cancelled",
+            "skipped",
+        }
+
+        def finish_database_item(
+            source_object: str,
+            *,
+            status: str,
+            error: str = "",
+            error_type: str = "",
+            checkpoint: dict[str, Any] | None = None,
+        ) -> None:
+            outcomes[source_object] = (
+                status,
+                error,
+                dict(checkpoint or {}),
+            )
+            item = bulk_items.get(source_object)
+            if item is not None and item.status not in terminal_item_statuses:
+                self._finish_source_item(
+                    db,
+                    item,
+                    status=status,
+                    error=error,
+                    error_type=error_type,
+                    digest=str((checkpoint or {}).get("digest") or ""),
+                )
+                if checkpoint:
+                    item.checkpoint = {
+                        **(item.checkpoint or {}),
+                        **checkpoint,
+                    }
+            db.commit()
+
         state = dict(job.scan_state or {})
         table_schemas = dict(state.get("table_schemas") or {})
         routed_dataset_ids = set(state.get("route_dataset_ids") or [])
+        reconcile_allowed = True
         if scan_run is not None:
             scan_run.discovered_count = len(table_names)
         for snapshot in snapshots:
             if self._is_cancelled(job.id):
-                cleanup_staged_files()
+                cancel_database_batch()
                 return
             source_object = str(snapshot["source_object"])
-            active_source_objects.add(source_object)
+            is_missing = bool(snapshot.get("missing"))
+            bulk_item = bulk_items.get(source_object)
+            if (
+                bulk_item is not None
+                and bulk_item.status in terminal_item_statuses
+            ):
+                active_source_objects.add(source_object)
+                continue
+            if bulk_item is not None:
+                bulk_item.status = "running"
+                bulk_item.started_at = bulk_item.started_at or utc_now()
+                bulk_item.heartbeat_at = utc_now()
+                if bulk_batch is not None and bulk_batch.status == "queued":
+                    bulk_batch.status = "running"
+                    bulk_batch.started_at = bulk_batch.started_at or utc_now()
+                db.commit()
+            if not is_missing:
+                active_source_objects.add(source_object)
             if snapshot.get("error"):
+                if not is_missing:
+                    reconcile_allowed = False
+                finish_database_item(
+                    source_object,
+                    status="failed",
+                    error=str(snapshot["error"]),
+                    error_type="validation" if is_missing else "transient",
+                )
                 self._record_event(
                     db,
                     scan_run,
@@ -2050,13 +2912,52 @@ class AutoScanScheduler:
                     message=str(snapshot["error"]),
                 )
                 continue
-            staged_file = snapshot.pop("content_file", None)
-            if staged_file is not None:
-                staged_file.seek(0)
-                content = staged_file.read()
-                staged_file.close()
-            else:
-                content = bytes(snapshot.get("content") or b"")
+            if snapshot.get("needs_read"):
+                try:
+                    materialized = _materialize_database_table(
+                        engine,
+                        query=str(snapshot["query"]),
+                        column_names=list(snapshot["column_names"]),
+                        watermark_column=str(
+                            snapshot.get("watermark_column") or ""
+                        ),
+                        cursor=str(snapshot.get("cursor_before") or ""),
+                        incremental=bool(snapshot.get("incremental")),
+                        cancel_check=lambda: self._is_cancelled(job.id),
+                    )
+                except InterruptedError:
+                    cancel_database_batch()
+                    return
+                except Exception as error:
+                    reconcile_allowed = False
+                    message = f"{type(error).__name__}: {error}"
+                    finish_database_item(
+                        source_object,
+                        status="failed",
+                        error=message,
+                        error_type="transient",
+                    )
+                    self._record_event(
+                        db,
+                        scan_run,
+                        item_type="table",
+                        item_name=str(snapshot["table_name"]),
+                        source_identity=source_object,
+                        change_type="failed",
+                        status="failed",
+                        message=message,
+                    )
+                    continue
+                snapshot.update(materialized)
+                snapshot["needs_read"] = False
+            staged_path = snapshot.pop("content_path", None)
+            content = (
+                Path(str(staged_path)).read_bytes()
+                if staged_path
+                else bytes(snapshot.get("content") or b"")
+            )
+            if staged_path:
+                Path(str(staged_path)).unlink(missing_ok=True)
             preview_rows = list(snapshot.get("preview_rows") or [])
             row_count = int(snapshot.get("row_count") or 0)
             first_row = dict(
@@ -2070,6 +2971,8 @@ class AutoScanScheduler:
             columns = list(snapshot["columns"])
             primary_keys = list(snapshot["primary_keys"])
             incremental = bool(snapshot.get("incremental"))
+            if incremental:
+                reconcile_allowed = False
             watermark_column = str(snapshot.get("watermark_column") or "")
             cursor_before = str(snapshot.get("cursor_before") or "")
             cursor_after = str(snapshot.get("cursor_after") or "")
@@ -2245,6 +3148,15 @@ class AutoScanScheduler:
                         status="skipped",
                     )
                     db.commit()
+                    finish_database_item(
+                        source_object,
+                        status="skipped",
+                        error="增量同步无新增数据",
+                        checkpoint={
+                            "incremental": True,
+                            "cursor_after": cursor_after,
+                        },
+                    )
                     continue
                 empty_digest = hashlib.sha256(
                     f"[]:{source_object}".encode("utf-8")
@@ -2258,6 +3170,12 @@ class AutoScanScheduler:
                         source_identity=source_object,
                         change_type="unchanged",
                         status="skipped",
+                    )
+                    finish_database_item(
+                        source_object,
+                        status="skipped",
+                        error="表快照未变化",
+                        checkpoint={"digest": empty_digest},
                     )
                     continue
                 self._clear_source_object_snapshot(
@@ -2284,6 +3202,11 @@ class AutoScanScheduler:
                     status="succeeded",
                 )
                 db.commit()
+                finish_database_item(
+                    source_object,
+                    status="succeeded",
+                    checkpoint={"row_count": 0, "digest": empty_digest},
+                )
                 continue
             if not incremental and (
                 self._already_seen(job, item_key, digest)
@@ -2312,6 +3235,12 @@ class AutoScanScheduler:
                     ingestion_run_id=job.last_run_id,
                 )
                 db.commit()
+                finish_database_item(
+                    source_object,
+                    status="skipped",
+                    error="表快照未变化",
+                    checkpoint={"digest": digest},
+                )
                 continue
             filename = f"{job.id}_{int(time.time())}.csv"
             seen_before = dict((job.scan_state or {}).get("seen", {}))
@@ -2408,18 +3337,79 @@ class AutoScanScheduler:
                 current_state["source_tables"] = source_tables
                 job.scan_state = current_state
                 db.commit()
+                finish_database_item(
+                    source_object,
+                    status="succeeded",
+                    checkpoint={
+                        "digest": digest,
+                        "row_count": row_count,
+                        "incremental": incremental,
+                        "cursor_before": cursor_before,
+                        "cursor_after": cursor_after,
+                        "table_id": table.id,
+                    },
+                )
+            else:
+                finish_database_item(
+                    source_object,
+                    status="failed",
+                    error=run.error_message or f"入库状态：{run.status}",
+                    error_type="transient",
+                    checkpoint={
+                        "digest": digest,
+                        "row_count": row_count,
+                    },
+                )
         job.scan_state = {
             **(job.scan_state or {}),
             "route_dataset_ids": sorted(routed_dataset_ids),
         }
-        self._reconcile_missing_objects(
-            db,
-            job,
-            active_source_objects=active_source_objects,
-            item_type="table",
-            scan_run=scan_run,
-            space_id=space_id,
-        )
+        if reconcile_allowed and not self._is_cancelled(job.id):
+            self._reconcile_missing_objects(
+                db,
+                job,
+                active_source_objects=active_source_objects,
+                item_type="table",
+                scan_run=scan_run,
+                space_id=space_id,
+            )
+        if bulk_batch is not None:
+            for source_object, bulk_item in bulk_items.items():
+                status, error, checkpoint = outcomes.get(
+                    source_object,
+                    ("failed", "表读取未产生可提交结果", {}),
+                )
+                if bulk_item.status in {"queued", "waiting_capacity"}:
+                    self._finish_source_item(
+                        db,
+                        bulk_item,
+                        status=status,
+                        error=error,
+                        error_type=(
+                            "transient"
+                            if status == "failed"
+                            else ""
+                        ),
+                    )
+                    if checkpoint:
+                        bulk_item.checkpoint = {
+                            **(bulk_item.checkpoint or {}),
+                            **checkpoint,
+                        }
+            refresh_batch_state(
+                db,
+                bulk_batch,
+                status_reason=(
+                    "存在失败表项"
+                    if any(
+                        outcome[0] == "failed"
+                        for outcome in outcomes.values()
+                    )
+                    else ""
+                ),
+            )
+            db.commit()
+        engine.dispose()
         cleanup_staged_files()
 
     def _scan_api(
@@ -2436,160 +3426,271 @@ class AutoScanScheduler:
             return
         state = dict(job.scan_state or {})
         api_state = dict(state.get("api") or {})
-        request_config = dict(config)
+        previous_etag = str(api_state.get("etag") or "")
+        previous_last_modified = str(api_state.get("last_modified") or "")
+        continuation_page = int(api_state.get("continuation_page") or 0)
+        continuation_url = str(api_state.get("continuation_url") or "")
+        starting_new_generation = continuation_page <= 0
+        generation = int(api_state.get("generation") or 0) + (
+            1 if starting_new_generation else 0
+        )
+        active_page_objects = {
+            str(value)
+            for value in (
+                api_state.get("active_page_objects") or []
+                if not starting_new_generation
+                else []
+            )
+            if str(value).strip()
+        }
+        if starting_new_generation:
+            api_state = {
+                "generation": generation,
+                "active_page_objects": [],
+                "schema_digest": str(api_state.get("schema_digest") or ""),
+            }
+        request_config = {
+            **config,
+            "continuation_page": continuation_page
+            or int(config.get("start_page") or 1),
+        }
+        if continuation_url:
+            request_config["continuation_url"] = continuation_url
         conditional_headers = dict(config.get("headers") or {})
-        if api_state.get("etag"):
-            conditional_headers["If-None-Match"] = str(api_state["etag"])
-        if api_state.get("last_modified"):
-            conditional_headers["If-Modified-Since"] = str(api_state["last_modified"])
+        if starting_new_generation and previous_etag:
+            conditional_headers["If-None-Match"] = previous_etag
+            request_config["if_none_match"] = previous_etag
+        if starting_new_generation and previous_last_modified:
+            conditional_headers["If-Modified-Since"] = previous_last_modified
+            request_config["if_modified_since"] = previous_last_modified
         request_config["headers"] = conditional_headers
-        response_metadata: dict[str, Any] = {}
-        filename, content, row_count = request_api_source(
+        api_url = str(config.get("url") or source.name)
+        completed = False
+        for page in iter_api_source_pages(
             request_config,
             source_name=source.name,
-            response_metadata=response_metadata,
-        )
-        digest = hashlib.sha256(content).hexdigest()
-        item_key = f"api:{source.id}:{config.get('url', '')}"
-        source_object = str(config.get("url") or source.name)
-        if response_metadata.get("not_modified"):
-            self._record_event(
-                db,
-                scan_run,
-                item_type="api",
-                item_name=source.name,
-                source_identity=source_object,
-                change_type="unchanged",
-                status="skipped",
-                message="ETag 或 Last-Modified 未变化。",
+        ):
+            if self._is_cancelled(job.id):
+                return
+            filename = str(page.get("filename") or f"{source.name}.csv")
+            content = bytes(page.get("content") or b"")
+            page_number = int(page.get("page_number") or 1)
+            response_metadata = dict(page.get("metadata") or {})
+            for metadata_key in ("etag", "last_modified", "final_url"):
+                if (
+                    response_metadata.get(metadata_key)
+                    and not api_state.get(metadata_key)
+                ):
+                    api_state[metadata_key] = response_metadata[metadata_key]
+            item_key = f"api:{source.id}:{api_url}:page:{page_number}"
+            source_object = f"{api_url}#page={page_number:06d}"
+            digest = hashlib.sha256(content).hexdigest()
+            if response_metadata.get("not_modified"):
+                api_state.update(
+                    {
+                        "etag": response_metadata.get("etag", ""),
+                        "last_modified": response_metadata.get(
+                            "last_modified",
+                            "",
+                        ),
+                        "has_more": False,
+                        "completed": True,
+                        "completed_at": utc_now().isoformat(),
+                    }
+                )
+                state = dict(job.scan_state or {})
+                state["api"] = api_state
+                job.scan_state = state
+                self._record_event(
+                    db,
+                    scan_run,
+                    item_type="api",
+                    item_name=source.name,
+                    source_identity=api_url,
+                    change_type="unchanged",
+                    status="skipped",
+                    message="ETag 或 Last-Modified 未变化。",
+                )
+                db.commit()
+                return
+            previous_schema = str(api_state.get("schema_digest") or "")
+            current_schema = str(
+                response_metadata.get("schema_digest") or ""
             )
-            return
-        if self._already_seen(job, item_key, digest):
-            self._record_event(
-                db,
-                scan_run,
-                item_type="api",
-                item_name=source.name,
-                source_identity=source_object,
-                change_type="unchanged",
-                status="skipped",
-            )
-            return
-        previous_schema = str(api_state.get("schema_digest") or "")
-        current_schema = str(response_metadata.get("schema_digest") or "")
-        if previous_schema and current_schema and previous_schema != current_schema:
-            self._record_event(
-                db,
-                scan_run,
-                item_type="api",
-                item_name=source.name,
-                source_identity=source_object,
-                change_type="schema_changed",
-                status="warning",
-                message="API 返回字段结构发生变化，需要复核数据集契约。",
-                details={
-                    "schema_digest_before": previous_schema,
-                    "schema_digest_after": current_schema,
-                },
-            )
-        if row_count == 0:
-            dataset_id, _template_code = route_scan_file(
-                db,
-                job=job,
-                file_type="csv",
-                filename=filename,
-            )
-            self._clear_source_object_snapshot(
-                db,
-                job,
-                source_id=source.id,
-                source_object=source_object,
-                dataset_id=dataset_id,
-                space_id=space_id,
-                scan_run=scan_run,
-            )
-            self._mark_seen(job, item_key, digest)
+            if (
+                previous_schema
+                and current_schema
+                and previous_schema != current_schema
+            ):
+                self._record_event(
+                    db,
+                    scan_run,
+                    item_type="api",
+                    item_name=source.name,
+                    source_identity=source_object,
+                    change_type="schema_changed",
+                    status="warning",
+                    message="API 返回字段结构发生变化，需要复核数据集契约。",
+                    details={
+                        "schema_digest_before": previous_schema,
+                        "schema_digest_after": current_schema,
+                    },
+                )
+            row_count = int(page.get("row_count") or 0)
+            succeeded = True
+            if row_count > 0:
+                if self._already_seen(job, item_key, digest):
+                    active_page_objects.add(source_object)
+                    self._record_event(
+                        db,
+                        scan_run,
+                        item_type="api",
+                        item_name=source.name,
+                        source_identity=source_object,
+                        change_type="unchanged",
+                        status="skipped",
+                    )
+                else:
+                    job.last_run_id = None
+                    succeeded = self._ingest_file(
+                        db,
+                        job,
+                        filename=filename,
+                        content=content,
+                        space_id=space_id,
+                        source_object=source_object,
+                        source_context={
+                            "kind": "api",
+                            "url": api_url,
+                            "page_number": page_number,
+                            "page_digest": response_metadata.get(
+                                "page_digest",
+                                "",
+                            ),
+                            "scan_run_id": (
+                                scan_run.id if scan_run is not None else ""
+                            ),
+                        },
+                    )
+                    succeeded = self._succeeded_from_persisted_run(
+                        db,
+                        job,
+                        succeeded,
+                    )
+                    confirmation_pending = self._header_confirmation_pending(
+                        job,
+                        source_object,
+                    )
+                    self._record_event(
+                        db,
+                        scan_run,
+                        item_type="api",
+                        item_name=source.name,
+                        source_identity=source_object,
+                        change_type=(
+                            "modified"
+                            if succeeded or confirmation_pending
+                            else "failed"
+                        ),
+                        status=(
+                            "succeeded"
+                            if succeeded
+                            else "requires_confirmation"
+                            if confirmation_pending
+                            else "failed"
+                        ),
+                        ingestion_run_id=job.last_run_id,
+                        message=job.last_error if not succeeded else "",
+                        details=response_metadata,
+                    )
+                    if succeeded:
+                        self._mark_seen(job, item_key, digest)
+                        active_page_objects.add(source_object)
+            elif page_number == 1:
+                self._record_event(
+                    db,
+                    scan_run,
+                    item_type="api",
+                    item_name=source.name,
+                    source_identity=source_object,
+                    change_type="modified",
+                    status="succeeded",
+                    message="接口正常返回空数据。",
+                )
+            if not succeeded:
+                api_state.update(
+                    {
+                        "generation": generation,
+                        "continuation_page": page_number,
+                        "continuation_url": continuation_url or api_url,
+                        "active_page_objects": sorted(active_page_objects),
+                        "has_more": True,
+                        "completed": False,
+                    }
+                )
+                state = dict(job.scan_state or {})
+                state["api"] = api_state
+                job.scan_state = state
+                db.commit()
+                return
+            completed = bool(page.get("completed"))
             api_state.update(
                 {
-                    key: response_metadata[key]
-                    for key in (
-                        "etag",
-                        "last_modified",
-                        "final_url",
-                        "schema_digest",
-                    )
-                    if response_metadata.get(key)
+                    "generation": generation,
+                    "active_page_objects": sorted(active_page_objects),
+                    "schema_digest": current_schema
+                    or api_state.get("schema_digest", ""),
+                    "last_page_number": page_number,
+                    "has_more": not completed,
+                    "completed": completed,
                 }
             )
+            if not completed:
+                api_state["continuation_page"] = int(
+                    page.get("continuation_page") or page_number + 1
+                )
+                api_state["continuation_url"] = str(
+                    page.get("continuation_url") or continuation_url or api_url
+                )
+            else:
+                api_state.pop("continuation_page", None)
+                api_state.pop("continuation_url", None)
+                api_state["completed_at"] = utc_now().isoformat()
+            state = dict(job.scan_state or {})
             state["api"] = api_state
             job.scan_state = state
-            self._record_event(
-                db,
-                scan_run,
-                item_type="api",
-                item_name=source.name,
-                source_identity=source_object,
-                change_type="modified",
-                status="succeeded",
-                message="接口正常返回空数据。",
-            )
+            if not completed and bool(page.get("has_more")):
+                job.next_scan_at = utc_now() + timedelta(seconds=1)
             db.commit()
-            return
-        job.last_run_id = None
-        succeeded = self._ingest_file(
-            db,
-            job,
-            filename=filename,
-            content=content,
-            space_id=space_id,
-            source_object=source_object,
-            source_context={
-                "kind": "api",
-                "url": str(config.get("url") or ""),
-                "scan_run_id": scan_run.id if scan_run is not None else "",
-            },
-        )
-        succeeded = self._succeeded_from_persisted_run(
-            db,
-            job,
-            succeeded,
-        )
-        confirmation_pending = self._header_confirmation_pending(
-            job,
-            source_object,
-        )
-        self._record_event(
-            db,
-            scan_run,
-            item_type="api",
-            item_name=source.name,
-            source_identity=source_object,
-            change_type=("modified" if succeeded or confirmation_pending else "failed"),
-            status=(
-                "succeeded"
-                if succeeded
-                else "requires_confirmation"
-                if confirmation_pending
-                else "failed"
-            ),
-            ingestion_run_id=job.last_run_id,
-            message=job.last_error if not succeeded else "",
-            details=response_metadata,
-        )
-        if succeeded:
-            self._mark_seen(job, item_key, digest)
-            api_state.update(
-                {
-                    key: response_metadata[key]
-                    for key in (
-                        "etag",
-                        "last_modified",
-                        "final_url",
-                        "schema_digest",
-                    )
-                    if response_metadata.get(key)
-                }
+            if not completed and bool(page.get("has_more")):
+                return
+        if completed:
+            self._reconcile_missing_objects(
+                db,
+                job,
+                active_source_objects=active_page_objects,
+                item_type="api",
+                scan_run=scan_run,
+                space_id=space_id,
             )
+            api_state = {
+                **dict((job.scan_state or {}).get("api") or {}),
+                "etag": str(
+                    (job.scan_state or {})
+                    .get("api", {})
+                    .get("etag", "")
+        ),
+                "last_modified": str(
+                    (job.scan_state or {})
+                    .get("api", {})
+                    .get("last_modified", "")
+        ),
+                "has_more": False,
+                "completed": True,
+                "completed_at": utc_now().isoformat(),
+            }
+            api_state.pop("continuation_page", None)
+            api_state.pop("continuation_url", None)
             state = dict(job.scan_state or {})
             state["api"] = api_state
             job.scan_state = state

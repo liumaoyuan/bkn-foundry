@@ -158,6 +158,8 @@ CREATE TABLE IF NOT EXISTS report_graph_report_version (
 
 CREATE TABLE IF NOT EXISTS report_graph_extraction_run (
   id VARCHAR(32) NOT NULL,
+  bulk_batch_id VARCHAR(32) NULL,
+  bulk_item_id VARCHAR(32) NULL,
   space_id VARCHAR(64) NOT NULL,
   report_id VARCHAR(32) NOT NULL,
   report_version_id VARCHAR(32) NOT NULL,

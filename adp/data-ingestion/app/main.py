@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import shutil
 import threading
 import time
 import weakref
@@ -40,6 +42,7 @@ from sqlalchemy.exc import (
 from sqlalchemy.orm import Session, selectinload
 
 from .config import (
+    APP_ENV,
     APP_NAME,
     DB_PRESSURE_MONITOR_SECONDS,
     MAX_UPLOAD_BYTES,
@@ -96,6 +99,8 @@ from .models import (
     AutoScanEvent,
     AutoScanJob,
     AutoScanRun,
+    BulkBatch,
+    BulkBatchItem,
     DataAsset,
     DataQualityCheck,
     DataSource,
@@ -158,7 +163,7 @@ from .schemas import (
 )
 from .seed import TEMPLATES, seed_database
 from .storage import storage
-from .runtime_metrics import metrics_snapshot
+from .runtime_metrics import increment, metrics_snapshot, observe_ms
 from .task_executors import (
     QueueCapacityError,
     run_upload_parse,
@@ -168,6 +173,8 @@ from .task_executors import (
 from .agent_catalog import AGENT_PROFILES, get_agent_manifest, get_skill_content
 from .agent_api import router as agent_router
 from .agent_batch_api import router as agent_batch_router
+from .bulk_batch_api import router as bulk_batch_router
+from .bulk_batch_service import enqueue_existing_ingestion_run
 from .auto_scan import auto_scan_scheduler
 from .auto_scan_api import router as auto_scan_router
 from .bootstrap_api import router as bootstrap_router
@@ -825,12 +832,15 @@ async def lifespan(_app: FastAPI):
         )
     if initialized:
         from .database import SessionLocal
+        from .bulk_worker import bulk_batch_worker
 
         db = SessionLocal()
         try:
             seed_database(db, include_examples=False)
         finally:
             db.close()
+        if APP_ENV != "test":
+            bulk_batch_worker.start()
         await auto_scan_scheduler.start()
         pressure_task = asyncio.create_task(
             _database_pressure_monitor(),
@@ -846,6 +856,10 @@ async def lifespan(_app: FastAPI):
             except asyncio.CancelledError:
                 pass
         await auto_scan_scheduler.stop()
+        if initialized and APP_ENV != "test":
+            from .bulk_worker import bulk_batch_worker
+
+            bulk_batch_worker.stop()
 
 
 app = FastAPI(
@@ -854,6 +868,25 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def _api_runtime_metrics(request: Request, call_next):
+    started = time.perf_counter()
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = int(response.status_code)
+        return response
+    finally:
+        observe_ms(
+            "api_request_ms",
+            (time.perf_counter() - started) * 1000,
+        )
+        increment(
+            "api_request_errors" if status_code >= 500 else "api_requests",
+            1,
+        )
 
 
 async def _database_unavailable_response(
@@ -910,6 +943,7 @@ app.include_router(capability_router)
 app.include_router(instance_mount_router)
 app.include_router(agent_router)
 app.include_router(agent_batch_router)
+app.include_router(bulk_batch_router)
 app.include_router(auto_scan_router)
 app.include_router(data_asset_router)
 app.include_router(dataset_table_router)
@@ -1024,6 +1058,116 @@ def runtime_metrics(db: Session = Depends(get_db)) -> dict[str, Any]:
     database = sample_database_pressure(db)
     snapshot["backpressure"] = metrics_snapshot()["backpressure"]
     snapshot["database"] = database
+    waiting_statuses = (
+        "pending_upload",
+        "awaiting_approval",
+        "queued",
+        "waiting_capacity",
+    )
+    waiting_count = int(
+        db.scalar(
+            select(func.count(BulkBatchItem.id)).where(
+                BulkBatchItem.status.in_(waiting_statuses)
+            )
+        )
+        or 0
+    )
+    running_count = int(
+        db.scalar(
+            select(func.count(BulkBatchItem.id)).where(
+                BulkBatchItem.status == "running"
+            )
+        )
+        or 0
+    )
+    oldest_waiting = db.scalar(
+        select(func.min(BulkBatchItem.created_at)).where(
+            BulkBatchItem.status.in_(waiting_statuses)
+        )
+    )
+    oldest_wait_seconds = 0.0
+    if oldest_waiting is not None:
+        oldest_wait_seconds = max(
+            0.0,
+            (
+                utc_now()
+                - (
+                    oldest_waiting
+                    if oldest_waiting.tzinfo is not None
+                    else oldest_waiting.replace(tzinfo=UTC)
+                )
+            ).total_seconds(),
+        )
+    snapshot["bulk_batches"] = {
+        "waiting": waiting_count,
+        "running": running_count,
+        "oldest_wait_seconds": round(oldest_wait_seconds, 3),
+    }
+    try:
+        from .bulk_upload_service import staging_usage_bytes
+
+        snapshot["staging"] = {
+            "bytes": staging_usage_bytes(),
+        }
+    except Exception:
+        snapshot["staging"] = {"bytes": 0, "error": "unavailable"}
+    disk = shutil.disk_usage(Path.cwd())
+    memory = {}
+    try:
+        import psutil
+
+        process = psutil.Process()
+        vm = psutil.virtual_memory()
+        memory = {
+            "process_rss_bytes": int(process.memory_info().rss),
+            "system_available_bytes": int(vm.available),
+            "system_percent": float(vm.percent),
+        }
+    except Exception:
+        try:
+            status_values = {}
+            with Path("/proc/self/status").open(
+                "r",
+                encoding="utf-8",
+            ) as handle:
+                for line in handle:
+                    key, _, value = line.partition(":")
+                    status_values[key] = value.strip()
+            memory_values = {}
+            with Path("/proc/meminfo").open(
+                "r",
+                encoding="utf-8",
+            ) as handle:
+                for line in handle:
+                    key, _, value = line.partition(":")
+                    memory_values[key] = value.strip()
+            rss_kib = int(status_values.get("VmRSS", "0 kB").split()[0])
+            total_kib = int(memory_values.get("MemTotal", "0 kB").split()[0])
+            available_kib = int(
+                memory_values.get("MemAvailable", "0 kB").split()[0]
+            )
+            memory = {
+                "process_rss_bytes": rss_kib * 1024,
+                "system_available_bytes": available_kib * 1024,
+                "system_percent": (
+                    round(
+                        max(0, total_kib - available_kib)
+                        / max(1, total_kib)
+                        * 100,
+                        2,
+                    )
+                ),
+            }
+        except Exception:
+            memory = {}
+    snapshot["system"] = {
+        "cpu_count": os.cpu_count() or 1,
+        "load_average": list(os.getloadavg()) if hasattr(os, "getloadavg") else [],
+        "disk_total_bytes": int(disk.total),
+        "disk_used_bytes": int(disk.used),
+        "disk_free_bytes": int(disk.free),
+        "memory": memory,
+    }
     return snapshot
 
 
@@ -3038,6 +3182,7 @@ async def create_run(
     db: Session = Depends(get_db),
     table_id: Annotated[str | None, Form()] = None,
     batch_id: Annotated[str, Form()] = "",
+    bulk_batch_id: Annotated[str, Form()] = "",
 ) -> dict[str, Any]:
     viewer = viewer_from_request(request)
     filename = safe_upload_filename(file.filename or "", "unnamed")
@@ -3297,7 +3442,20 @@ async def create_run(
             status_code=error.status_code,
             detail=str(error),
         ) from error
-    try:
+    batch, _bulk_item = enqueue_existing_ingestion_run(
+        db,
+        run,
+        space_id=current_space_id(request),
+        created_by=viewer.subject,
+        operation_batch_id=batch_id,
+        bulk_batch_id=bulk_batch_id,
+        owner_metadata={
+            "owner_subject": viewer.subject,
+            "owner_is_admin": viewer.is_admin,
+        },
+    )
+    db.commit()
+    if APP_ENV == "test":
         publication_context = publication_context_from_request(request)
         publication_kwargs = (
             {"publish_context": publication_context}
@@ -3312,14 +3470,9 @@ async def create_run(
             priority=0,
             **publication_kwargs,
         )
-    except QueueCapacityError as error:
-        run.status = "failed"
-        run.error_message = str(error)
-        run.finished_at = utc_now()
-        db.commit()
-        raise HTTPException(status_code=429, detail=str(error)) from error
     return {
         **serialize_run(run),
+        "bulk_batch_id": batch.id,
         "table": (
             table_serializable(target_table)
             if target_table is not None
@@ -3344,6 +3497,7 @@ async def create_excel_sheet_runs(
     member_key: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
     batch_id: Annotated[str, Form()] = "",
+    bulk_batch_id: Annotated[str, Form()] = "",
 ) -> dict[str, Any]:
     filename = safe_upload_filename(file.filename or "", "unnamed")
     content = await read_upload_bytes(file)
@@ -3438,33 +3592,57 @@ async def create_excel_sheet_runs(
             detail=f"Excel 工作表拆分失败：{type(error).__name__}: {error}",
         ) from error
 
+    requested_bulk_batch_id = bulk_batch_id.strip()
+    resolved_bulk_batch_id = requested_bulk_batch_id
+    test_submission_run_ids: list[str] = []
+    operation_batch_id = (
+        requested_bulk_batch_id
+        or batch_id
+        or (
+            plans[0].run.batch_id
+            if plans and plans[0].run.batch_id
+            else ""
+        )
+    )
     for plan in plans:
         if not plan.duplicate:
-            try:
-                publication_context = publication_context_from_request(request)
-                publication_kwargs = (
-                    {"publish_context": publication_context}
-                    if publication_context is not None
-                    else {}
-                )
-                submit_pipeline_task(
-                    run_pipeline,
-                    plan.run.id,
-                    current_space_id(request),
-                    task_key=f"dataset:{plan.dataset.id}",
-                    priority=0,
-                    **publication_kwargs,
-                )
-            except QueueCapacityError as error:
-                plan.run.status = "failed"
-                plan.run.error_message = str(error)
-                plan.run.finished_at = utc_now()
-                db.commit()
+            bulk_batch, _item = enqueue_existing_ingestion_run(
+                db,
+                plan.run,
+                space_id=current_space_id(request),
+                created_by=viewer_from_request(request).subject,
+                operation_batch_id=operation_batch_id,
+                bulk_batch_id=requested_bulk_batch_id,
+                owner_metadata={
+                    "owner_subject": viewer_from_request(request).subject,
+                    "owner_is_admin": viewer_from_request(request).is_admin,
+                },
+            )
+            resolved_bulk_batch_id = bulk_batch.id
+            test_submission_run_ids.append(plan.run.id)
+    db.commit()
+    if APP_ENV == "test":
+        publication_context = publication_context_from_request(request)
+        publication_kwargs = (
+            {"publish_context": publication_context}
+            if publication_context is not None
+            else {}
+        )
+        for run_id in test_submission_run_ids:
+            submit_pipeline_task(
+                run_pipeline,
+                run_id,
+                current_space_id(request),
+                task_key=f"dataset:{dataset_id}",
+                priority=0,
+                **publication_kwargs,
+            )
     plan_current_flags = resolve_version_group_current_flags(
         db,
         [plan.run for plan in plans],
     )
     return {
+        "bulk_batch_id": resolved_bulk_batch_id or operation_batch_id,
         "items": [
             {
                 "dataset": DatasetOut.model_validate(plan.dataset),
@@ -3556,7 +3734,20 @@ def retry_run(
     )
     add_stages(db, new_run, template.steps)
     db.commit()
-    try:
+    viewer = viewer_from_request(request)
+    batch, _item = enqueue_existing_ingestion_run(
+        db,
+        new_run,
+        space_id=current_space_id(request),
+        created_by=viewer.subject,
+        operation_batch_id="",
+        owner_metadata={
+            "owner_subject": viewer.subject,
+            "owner_is_admin": viewer.is_admin,
+        },
+    )
+    db.commit()
+    if APP_ENV == "test":
         publication_context = publication_context_from_request(request)
         publication_kwargs = (
             {"publish_context": publication_context}
@@ -3571,14 +3762,8 @@ def retry_run(
             priority=20,
             **publication_kwargs,
         )
-    except QueueCapacityError as error:
-        new_run.status = "failed"
-        new_run.error_message = str(error)
-        new_run.finished_at = utc_now()
-        db.commit()
-        raise HTTPException(status_code=429, detail=str(error)) from error
     db.refresh(new_run)
-    return serialize_run(new_run)
+    return {**serialize_run(new_run), "bulk_batch_id": batch.id}
 
 
 @app.post("/api/runs/{run_id}/cancel")
@@ -3595,6 +3780,14 @@ def cancel_run(
             detail="只有排队中或运行中的入库任务可以取消",
         )
     run.cancel_requested = True
+    bulk_item = None
+    bulk_batch = None
+    if run.bulk_item_id:
+        from .models import BulkBatchItem
+        from .bulk_batch_service import refresh_batch_state
+
+        bulk_item = db.get(BulkBatchItem, run.bulk_item_id)
+        bulk_batch = db.get(BulkBatch, run.bulk_batch_id) if run.bulk_batch_id else None
     if run.status == "queued":
         run.status = "cancelled"
         run.finished_at = utc_now()
@@ -3604,6 +3797,21 @@ def cancel_run(
                 stage.status = "cancelled"
                 stage.finished_at = utc_now()
                 stage.summary = {"error": "入库任务在开始执行前已取消"}
+        if bulk_item is not None and bulk_item.status in {
+            "queued",
+            "waiting_capacity",
+        }:
+            bulk_item.status = "cancelled"
+            bulk_item.error_type = "cancelled"
+            bulk_item.error = "入库任务已取消"
+            bulk_item.finished_at = utc_now()
+    elif bulk_item is not None:
+        bulk_item.checkpoint = {
+            **(bulk_item.checkpoint or {}),
+            "cancel_requested": True,
+        }
+    if bulk_batch is not None:
+        refresh_batch_state(db, bulk_batch, status_reason="用户取消单个入库任务")
     refresh_ingestion_batch_status(db, run.batch_id)
     db.commit()
     db.refresh(run)

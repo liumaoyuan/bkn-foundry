@@ -198,6 +198,11 @@ class DatasetExportCreate(BaseModel):
     )
     include_history: bool = False
     include_raw: bool = False
+    profile: str = Field(
+        default="legacy",
+        pattern=r"^(legacy|clean|clean_with_provenance|archive)$",
+    )
+    provenance_fields: list[str] = Field(default_factory=list, max_length=100)
     filters: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -360,7 +365,7 @@ class SourceRouteSpec(BaseModel):
 
 class SourceRoutePlanRequest(BaseModel):
     source_id: str
-    routes: list[SourceRouteSpec] = Field(min_length=1, max_length=100)
+    routes: list[SourceRouteSpec] = Field(min_length=1)
 
 
 class SourceRoutePlanOut(BaseModel):
@@ -428,6 +433,56 @@ class AgentBatchPlanUpdate(BaseModel):
 
 class AgentBatchRetryRequest(BaseModel):
     item_ids: list[str] = Field(default_factory=list, max_length=500)
+
+
+class BulkBatchCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: str = Field(min_length=1, max_length=48)
+    source_type: str = Field(default="", max_length=32)
+    source_id: str = Field(default="", max_length=64)
+    target_type: str = Field(default="", max_length=32)
+    target_id: str = Field(default="", max_length=64)
+    config: dict[str, Any] = Field(default_factory=dict)
+    summary: dict[str, Any] = Field(default_factory=dict)
+
+
+class BulkBatchManifestItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str = Field(min_length=1, max_length=48)
+    idempotency_key: str = Field(min_length=1, max_length=128)
+    parent_item_id: str | None = Field(default=None, max_length=32)
+    position: int = 0
+    source_kind: str = Field(default="", max_length=32)
+    source_id: str = Field(default="", max_length=64)
+    source_object: str = Field(default="", max_length=512)
+    filename: str = Field(default="", max_length=255)
+    file_path: str = ""
+    staging_path: str = ""
+    file_size: int = Field(default=0, ge=0)
+    file_sha256: str = Field(default="", max_length=64)
+    target_dataset_id: str | None = Field(default=None, max_length=32)
+    target_table_id: str | None = Field(default=None, max_length=32)
+    target_graph_id: str | None = Field(default=None, max_length=32)
+    template_code: str = Field(default="", max_length=64)
+    rule_profile_id: str = Field(default="", max_length=64)
+    table_type: str = Field(default="", max_length=32)
+    target_report_id: str = Field(default="", max_length=32)
+    status: str = Field(default="queued", max_length=24)
+    upload_complete: bool = True
+    approval_state: str = Field(default="not_required", max_length=24)
+    max_retries: int = Field(default=3, ge=0, le=100)
+    checkpoint: dict[str, Any] = Field(default_factory=dict)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class BulkBatchManifestAppend(BaseModel):
+    items: list[BulkBatchManifestItem] = Field(min_length=1, max_length=10000)
+
+
+class BulkBatchRetryRequest(BaseModel):
+    item_ids: list[str] = Field(default_factory=list, max_length=10000)
 
 
 class TemplateOut(ORMModel):

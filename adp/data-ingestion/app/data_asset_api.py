@@ -17,7 +17,12 @@ from fastapi import (
 )
 from sqlalchemy.orm import Session
 
-from .config import MAX_UPLOAD_BYTES, REPORT_EXTRACTION_TASK_WORKERS
+from .config import APP_ENV, MAX_UPLOAD_BYTES, REPORT_EXTRACTION_TASK_WORKERS
+from .bulk_batch_service import (
+    create_bulk_batch,
+    enqueue_existing_extraction_run,
+    refresh_batch_state,
+)
 from .data_asset_service import (
     MAX_REPORT_BATCH_FILES,
     DataAssetPageOut,
@@ -48,6 +53,7 @@ from .report_graph.rules import (
 )
 from .task_executors import QueueCapacityError
 from .homogeneous_zip import expand_homogeneous_zip
+from .models import BulkBatch
 from .upload_names import safe_upload_filename
 
 
@@ -245,6 +251,8 @@ async def create_report_extraction_batch(
     table_type: Annotated[str, Form()] = "",
     item_assignments: Annotated[str, Form()] = "",
     target_report_id: Annotated[str, Form()] = "",
+    bulk_batch_id: Annotated[str, Form()] = "",
+    bulk_batch_open: Annotated[bool, Form()] = False,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     require_internal_business_actor(request)
@@ -305,8 +313,47 @@ async def create_report_extraction_batch(
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
-    batch_id = uuid4().hex
+    if bulk_batch_id.strip():
+        bulk_batch = db.get(BulkBatch, bulk_batch_id.strip())
+        if (
+            bulk_batch is None
+            or bulk_batch.space_id != space_id
+            or bulk_batch.batch_type != "report_extraction"
+        ):
+            raise HTTPException(status_code=404, detail="报文抽取批次不存在")
+        if bulk_batch.status in {"completed", "completed_with_errors", "cancelled"}:
+            raise HTTPException(status_code=409, detail="已经结束的批次不能继续追加")
+        bulk_batch.config = {
+            **(bulk_batch.config or {}),
+            "append_open": True,
+        }
+        db.commit()
+    else:
+        bulk_batch = create_bulk_batch(
+            db,
+            batch_type="report_extraction",
+            space_id=space_id,
+            created_by=viewer_from_request(request).subject,
+            source_type="upload_operation",
+            target_type="report_graph",
+            target_id=graph_id,
+            config={
+                "item_kind": "report_extraction",
+                "request_file_limit": MAX_REPORT_BATCH_FILES,
+                "append_open": True,
+            },
+        )
+        db.commit()
+        db.refresh(bulk_batch)
+    batch_id = bulk_batch.id
     viewer = viewer_from_request(request)
+    viewer_metadata = {
+        "subject": viewer.subject,
+        "is_admin": viewer.is_admin,
+        "trace_id": viewer.trace_id,
+        "roles": sorted(viewer.roles),
+        "permissions": sorted(viewer.permissions),
+    }
     items: list[dict[str, Any]] = []
     for index, upload in enumerate(files, start=1):
         filename = safe_upload_filename(
@@ -405,7 +452,32 @@ async def create_report_extraction_batch(
                 table_type=item_table_type,
                 target_report_id=target_report_id,
             )
-            if not created.reused:
+            rule_snapshot = {
+                "source": rule_selection.source,
+                "profile_id": rule_selection.rule_profile_id,
+                "version": rule_selection.version,
+                "checksum": rule_selection.checksum,
+                "name": rule_selection.name,
+                "content": rule_selection.content,
+                "priority": rule_selection.priority,
+                "rule_format": rule_selection.rule_format,
+                "metadata": dict(rule_selection.metadata or {}),
+                "rule_mode": rule_selection.rule_mode,
+            }
+            enqueue_existing_extraction_run(
+                db,
+                batch=bulk_batch,
+                run=created.run,
+                filename=filename,
+                viewer_metadata=viewer_metadata,
+                rule_snapshot=rule_snapshot,
+                target_graph_id=graph_id,
+                table_type=item_table_type,
+                file_size=int(getattr(upload, "size", 0) or len(content)),
+                file_sha256=str(getattr(created.run, "dedupe_key", "") or ""),
+            )
+            db.commit()
+            if APP_ENV == "test":
                 from .report_graph.router import _run_background
 
                 try:
@@ -417,7 +489,9 @@ async def create_report_extraction_batch(
                         space_id=space_id,
                         run_id=created.run.id,
                         graph_id=graph_id,
-                        timezone=created.run.timezone,
+                        timezone=str(
+                            getattr(created.run, "timezone", "Asia/Shanghai")
+                        ),
                         access_token=str(
                             getattr(
                                 getattr(request.state, "caller", None),
@@ -430,8 +504,6 @@ async def create_report_extraction_batch(
                 except QueueCapacityError as queue_error:
                     created.run.status = "failed"
                     created.run.error_message = str(queue_error)
-                    created.report.parse_status = "failed"
-                    created.report.parse_error = str(queue_error)
                     db.commit()
                     items.append(
                         {
@@ -479,8 +551,15 @@ async def create_report_extraction_batch(
                 }
             )
     accepted = sum(item["status"] == "accepted" for item in items)
+    bulk_batch.config = {
+        **(bulk_batch.config or {}),
+        "append_open": bool(bulk_batch_open),
+    }
+    refresh_batch_state(db, bulk_batch)
+    db.commit()
     response: dict[str, Any] = {
         "batch_id": batch_id,
+        "bulk_batch_id": bulk_batch.id,
         "status": "accepted" if accepted == len(files) else "partial",
         "max_files": MAX_REPORT_BATCH_FILES,
         "concurrency": REPORT_EXTRACTION_TASK_WORKERS,

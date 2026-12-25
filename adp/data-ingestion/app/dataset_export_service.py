@@ -8,6 +8,7 @@ import csv
 import io
 import json
 import re
+import time
 import zipfile
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -42,6 +43,28 @@ from .storage import storage
 
 EXPORT_RETENTION_DAYS = 7
 _SAFE_NAME = re.compile(r"[^a-zA-Z0-9._-]+")
+EXPORT_OUTER_FIELDS = frozenset(
+    {
+        "dataset_id",
+        "table_id",
+        "table_name",
+        "table_slug",
+        "record_id",
+        "stable_record_id",
+        "fingerprint",
+        "record_key",
+        "run_id",
+        "version_number",
+        "is_current",
+        "data_type",
+        "source_id",
+        "source_object",
+        "source_locator",
+        "raw_locator",
+        "created_at",
+        "updated_at",
+    }
+)
 
 
 def _safe_name(value: str, fallback: str = "export") -> str:
@@ -108,6 +131,58 @@ def _record_dict(
         "created_at": _json_value(item.get("created_at")),
         "updated_at": _json_value(item.get("updated_at") or item.get("created_at")),
         "payload": _payload_dict(payload),
+    }
+
+
+def _profile_is_clean(profile: str) -> bool:
+    return str(profile or "legacy") in {"clean", "clean_with_provenance"}
+
+
+def _profile_row(
+    row: dict[str, Any],
+    *,
+    profile: str,
+    provenance_fields: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    normalized = str(profile or "legacy").strip().lower()
+    payload = _payload_dict(row.get("payload"))
+    if normalized == "clean":
+        return dict(payload)
+    if normalized == "clean_with_provenance":
+        metadata = {
+            field: _json_value(row.get(field))
+            for field in provenance_fields
+            if field in EXPORT_OUTER_FIELDS
+        }
+        result = dict(payload)
+        if metadata:
+            namespace = "__openbkn_metadata__"
+            while namespace in result:
+                namespace += "_"
+            result[namespace] = metadata
+        return result
+    return dict(row)
+
+
+def _profile_flat_row(
+    row: dict[str, Any],
+    *,
+    profile: str,
+    provenance_fields: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    normalized = str(profile or "legacy").strip().lower()
+    if normalized == "legacy":
+        return _row_to_flat(row)
+    if normalized == "archive":
+        return _row_to_flat(row)
+    profiled = _profile_row(
+        row,
+        profile=normalized,
+        provenance_fields=provenance_fields,
+    )
+    return {
+        str(key): _flat_cell(value)
+        for key, value in profiled.items()
     }
 
 
@@ -336,11 +411,20 @@ def _iter_spool_rows(path: Path) -> Iterator[dict[str, Any]]:
                 yield json.loads(line)
 
 
-def _spool_fieldnames(spool: _TableExportSpool) -> list[str]:
+def _spool_fieldnames(
+    spool: _TableExportSpool,
+    *,
+    profile: str = "legacy",
+    provenance_fields: list[str] | tuple[str, ...] = (),
+) -> list[str]:
     fieldnames: list[str] = []
     seen: set[str] = set()
     for row in _iter_spool_rows(spool.path):
-        for key in _row_to_flat(row):
+        for key in _profile_flat_row(
+            row,
+            profile=profile,
+            provenance_fields=provenance_fields,
+        ):
             if key not in seen:
                 seen.add(key)
                 fieldnames.append(key)
@@ -360,9 +444,19 @@ def _sheet_title(value: str, used: set[str]) -> str:
     return candidate
 
 
-def _write_csv_spool(path: Path, spool: _TableExportSpool) -> None:
+def _write_csv_spool(
+    path: Path,
+    spool: _TableExportSpool,
+    *,
+    profile: str = "legacy",
+    provenance_fields: list[str] | tuple[str, ...] = (),
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = _spool_fieldnames(spool)
+    fieldnames = _spool_fieldnames(
+        spool,
+        profile=profile,
+        provenance_fields=provenance_fields,
+    )
     with path.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(
             handle,
@@ -372,44 +466,101 @@ def _write_csv_spool(path: Path, spool: _TableExportSpool) -> None:
         if fieldnames:
             writer.writeheader()
             for row in _iter_spool_rows(spool.path):
-                writer.writerow(_row_to_flat(row))
+                writer.writerow(
+                    _profile_flat_row(
+                        row,
+                        profile=profile,
+                        provenance_fields=provenance_fields,
+                    )
+                )
 
 
-def _copy_spool_jsonl(spool: _TableExportSpool, handle) -> None:
-    with spool.path.open("rb") as source:
-        while chunk := source.read(1024 * 1024):
-            handle.write(chunk)
+def _write_jsonl_value(handle, value: dict[str, Any]) -> None:
+    handle.write(
+        json.dumps(
+            _json_value(value),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        + "\n"
+    )
 
 
-def _write_json_array(path: Path, spools: list[_TableExportSpool]) -> None:
+def _copy_spool_jsonl(
+    spool: _TableExportSpool,
+    handle,
+    *,
+    profile: str = "legacy",
+    provenance_fields: list[str] | tuple[str, ...] = (),
+) -> None:
+    for row in _iter_spool_rows(spool.path):
+        _write_jsonl_value(
+            handle,
+            _profile_row(
+                row,
+                profile=profile,
+                provenance_fields=provenance_fields,
+            ),
+        )
+
+
+def _write_json_array(
+    path: Path,
+    spools: list[_TableExportSpool],
+    *,
+    profile: str = "legacy",
+    provenance_fields: list[str] | tuple[str, ...] = (),
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as handle:
         handle.write("[")
         first = True
         for spool in spools:
-            with spool.path.open("r", encoding="utf-8") as source:
-                for line in source:
-                    value = line.strip()
-                    if not value:
-                        continue
-                    if not first:
-                        handle.write(",")
-                    handle.write("\n")
-                    handle.write(value)
-                    first = False
+            for row in _iter_spool_rows(spool.path):
+                if not first:
+                    handle.write(",")
+                handle.write("\n")
+                handle.write(
+                    json.dumps(
+                        _json_value(
+                            _profile_row(
+                                row,
+                                profile=profile,
+                                provenance_fields=provenance_fields,
+                            )
+                        ),
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                )
+                first = False
         handle.write("\n]\n")
 
 
-def _write_jsonl_spools(path: Path, spools: list[_TableExportSpool]) -> None:
+def _write_jsonl_spools(
+    path: Path,
+    spools: list[_TableExportSpool],
+    *,
+    profile: str = "legacy",
+    provenance_fields: list[str] | tuple[str, ...] = (),
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("wb") as handle:
+    with path.open("w", encoding="utf-8") as handle:
         for spool in spools:
-            _copy_spool_jsonl(spool, handle)
+            _copy_spool_jsonl(
+                spool,
+                handle,
+                profile=profile,
+                provenance_fields=provenance_fields,
+            )
 
 
 def _write_xlsx_spools(
     path: Path,
     spools: list[_TableExportSpool],
+    *,
+    profile: str = "legacy",
+    provenance_fields: list[str] | tuple[str, ...] = (),
 ) -> None:
     from openpyxl import Workbook
 
@@ -418,10 +569,18 @@ def _write_xlsx_spools(
     used: set[str] = set()
     for spool in spools:
         sheet = workbook.create_sheet(_sheet_title(spool.table.display_name, used))
-        fieldnames = _spool_fieldnames(spool)
+        fieldnames = _spool_fieldnames(
+            spool,
+            profile=profile,
+            provenance_fields=provenance_fields,
+        )
         sheet.append(fieldnames)
         for row in _iter_spool_rows(spool.path):
-            flattened = _row_to_flat(row)
+            flattened = _profile_flat_row(
+                row,
+                profile=profile,
+                provenance_fields=provenance_fields,
+            )
             sheet.append([flattened.get(field, "") for field in fieldnames])
     workbook.save(path)
     workbook.close()
@@ -452,6 +611,13 @@ def _write_zip_spools(
     path: Path,
 ) -> dict[str, Any]:
     path.parent.mkdir(parents=True, exist_ok=True)
+    profile = str(task.profile or "legacy").strip().lower()
+    provenance_fields = list(task.provenance_fields or [])
+    business_profile = (
+        "clean"
+        if profile in {"clean", "clean_with_provenance"}
+        else profile
+    )
     used_arcnames: set[str] = set()
     manifest_files: list[dict[str, Any]] = []
     missing_files: list[dict[str, Any]] = []
@@ -462,16 +628,32 @@ def _write_zip_spools(
         compresslevel=6,
         allowZip64=True,
     ) as archive:
-        with archive.open("records.jsonl", "w") as records_handle:
+        with archive.open("records.jsonl", "w") as records_raw:
+            records_handle = io.TextIOWrapper(
+                records_raw,
+                encoding="utf-8",
+                newline="",
+            )
             for spool in spools:
-                _copy_spool_jsonl(spool, records_handle)
+                _copy_spool_jsonl(
+                    spool,
+                    records_handle,
+                    profile=business_profile,
+                    provenance_fields=provenance_fields,
+                )
+            records_handle.flush()
+            records_handle.detach()
         manifest_tables = []
         for index, spool in enumerate(spools, start=1):
             table = spool.table
             directory = f"tables/{index:02d}-{_safe_name(table.slug, 'table')}"
             csv_name = f"{directory}/records.csv"
             jsonl_name = f"{directory}/records.jsonl"
-            fieldnames = _spool_fieldnames(spool)
+            fieldnames = _spool_fieldnames(
+                spool,
+                profile=business_profile,
+                provenance_fields=provenance_fields,
+            )
             with archive.open(csv_name, "w") as raw_handle:
                 text_handle = io.TextIOWrapper(
                     raw_handle,
@@ -486,11 +668,80 @@ def _write_zip_spools(
                 if fieldnames:
                     writer.writeheader()
                     for row in _iter_spool_rows(spool.path):
-                        writer.writerow(_row_to_flat(row))
+                        writer.writerow(
+                            _profile_flat_row(
+                                row,
+                                profile=business_profile,
+                                provenance_fields=provenance_fields,
+                            )
+                        )
                 text_handle.flush()
                 text_handle.detach()
-            with archive.open(jsonl_name, "w") as jsonl_handle:
-                _copy_spool_jsonl(spool, jsonl_handle)
+            with archive.open(jsonl_name, "w") as jsonl_raw:
+                jsonl_handle = io.TextIOWrapper(
+                    jsonl_raw,
+                    encoding="utf-8",
+                    newline="",
+                )
+                _copy_spool_jsonl(
+                    spool,
+                    jsonl_handle,
+                    profile=business_profile,
+                    provenance_fields=provenance_fields,
+                )
+                jsonl_handle.flush()
+                jsonl_handle.detach()
+            table_files = [csv_name, jsonl_name]
+            if profile == "clean_with_provenance" and provenance_fields:
+                provenance_directory = (
+                    f"provenance/{index:02d}-{_safe_name(table.slug, 'table')}"
+                )
+                provenance_csv = f"{provenance_directory}/records.csv"
+                provenance_jsonl = f"{provenance_directory}/records.jsonl"
+                provenance_fieldnames = [
+                    field
+                    for field in provenance_fields
+                    if field in EXPORT_OUTER_FIELDS
+                ]
+                with archive.open(provenance_csv, "w") as raw_handle:
+                    text_handle = io.TextIOWrapper(
+                        raw_handle,
+                        encoding="utf-8-sig",
+                        newline="",
+                    )
+                    writer = csv.DictWriter(
+                        text_handle,
+                        fieldnames=provenance_fieldnames,
+                        extrasaction="ignore",
+                    )
+                    if provenance_fieldnames:
+                        writer.writeheader()
+                        for row in _iter_spool_rows(spool.path):
+                            writer.writerow(
+                                {
+                                    field: _flat_cell(row.get(field))
+                                    for field in provenance_fieldnames
+                                }
+                            )
+                    text_handle.flush()
+                    text_handle.detach()
+                with archive.open(provenance_jsonl, "w") as provenance_raw:
+                    provenance_handle = io.TextIOWrapper(
+                        provenance_raw,
+                        encoding="utf-8",
+                        newline="",
+                    )
+                    for row in _iter_spool_rows(spool.path):
+                        _write_jsonl_value(
+                            provenance_handle,
+                            {
+                                field: _json_value(row.get(field))
+                                for field in provenance_fieldnames
+                            },
+                        )
+                    provenance_handle.flush()
+                    provenance_handle.detach()
+                table_files.extend([provenance_csv, provenance_jsonl])
             manifest_tables.append(
                 {
                     "dataset_id": dataset.id,
@@ -500,11 +751,12 @@ def _write_zip_spools(
                     "table_type": table.table_type,
                     "row_count": spool.row_count,
                     "current_version_number": table.current_version_number,
-                    "files": [csv_name, jsonl_name],
+                    "files": table_files,
                 }
             )
         seen_runs: set[str] = set()
-        for spool in spools:
+        include_source = profile in {"legacy", "archive"}
+        for spool in spools if include_source else []:
             table = spool.table
             for run_id in sorted(spool.run_ids):
                 if run_id in seen_runs:
@@ -550,7 +802,10 @@ def _write_zip_spools(
                             "reason": "原文件不存在或不可读取",
                         }
                     )
-                if task.include_raw and run.raw_snapshot_path:
+                if (
+                    (profile == "archive" or task.include_raw)
+                    and run.raw_snapshot_path
+                ):
                     raw_name = _safe_name(
                         Path(run.raw_snapshot_path).name,
                         f"{run.id}.jsonl",
@@ -577,6 +832,7 @@ def _write_zip_spools(
             "dataset_id": dataset.id,
             "dataset_name": dataset.name,
             "format": "zip",
+            "profile": profile,
             "include_history": task.include_history,
             "include_raw": task.include_raw,
             "created_at": utc_now().isoformat(),
@@ -595,6 +851,7 @@ def _write_zip_spools(
 
 def run_dataset_export_task(export_id: str, space_id: str) -> None:
     from .database import session_for_space
+    from .runtime_metrics import pressure_active
 
     db = session_for_space(space_id)
     try:
@@ -606,8 +863,12 @@ def run_dataset_export_task(export_id: str, space_id: str) -> None:
         task.error_message = ""
         task.progress = 0
         task.exported_records = 0
+        task.business_field_count = 0
+        task.includes_metadata = False
+        task.exported_files = []
         db.commit()
         spools: list[_TableExportSpool] = []
+        file_path: Path | None = None
         try:
             dataset = db.get(Dataset, task.dataset_id)
             if dataset is None:
@@ -637,6 +898,10 @@ def run_dataset_export_task(export_id: str, space_id: str) -> None:
                 raise ValueError("非法导出路径")
             export_root.mkdir(parents=True, exist_ok=True)
             export_format = str(task.export_format or "zip").lower()
+            profile = str(task.profile or "legacy").strip().lower()
+            effective_history = bool(
+                task.include_history or profile == "archive"
+            )
             extension = (
                 "zip"
                 if export_format == "csv" and len(tables) > 1
@@ -666,10 +931,15 @@ def run_dataset_export_task(export_id: str, space_id: str) -> None:
                         db,
                         dataset=dataset,
                         table=table,
-                        include_history=bool(task.include_history),
+                        include_history=effective_history,
                         filters=dict(task.filters or {}),
                     ):
                         if spool.row_count and spool.row_count % 1000 == 0:
+                            while pressure_active():
+                                db.refresh(task)
+                                if task.cancel_requested:
+                                    raise InterruptedError("导出已取消")
+                                time.sleep(1)
                             db.refresh(task)
                             if task.cancel_requested:
                                 raise InterruptedError("导出已取消")
@@ -711,14 +981,35 @@ def run_dataset_export_task(export_id: str, space_id: str) -> None:
             db.refresh(task)
             if task.cancel_requested:
                 raise InterruptedError("导出已取消")
+            provenance_fields = list(task.provenance_fields or [])
             if extension == "csv":
-                _write_csv_spool(file_path, spools[0])
+                _write_csv_spool(
+                    file_path,
+                    spools[0],
+                    profile=profile,
+                    provenance_fields=provenance_fields,
+                )
             elif extension == "xlsx":
-                _write_xlsx_spools(file_path, spools)
+                _write_xlsx_spools(
+                    file_path,
+                    spools,
+                    profile=profile,
+                    provenance_fields=provenance_fields,
+                )
             elif extension == "json":
-                _write_json_array(file_path, spools)
+                _write_json_array(
+                    file_path,
+                    spools,
+                    profile=profile,
+                    provenance_fields=provenance_fields,
+                )
             elif extension == "jsonl":
-                _write_jsonl_spools(file_path, spools)
+                _write_jsonl_spools(
+                    file_path,
+                    spools,
+                    profile=profile,
+                    provenance_fields=provenance_fields,
+                )
             else:
                 _write_zip_spools(
                     db,
@@ -733,6 +1024,29 @@ def run_dataset_export_task(export_id: str, space_id: str) -> None:
             task.file_name = file_name
             task.file_path = str(file_path)
             task.file_size = file_path.stat().st_size
+            business_fields: set[str] = set()
+            for spool in spools:
+                for row in _iter_spool_rows(spool.path):
+                    business_fields.update(
+                        str(key)
+                        for key in _profile_row(
+                            row,
+                            profile="clean",
+                        )
+                    )
+            task.business_field_count = len(business_fields)
+            task.includes_metadata = (
+                profile in {"legacy", "archive"}
+                or (
+                    profile == "clean_with_provenance"
+                    and bool(provenance_fields)
+                )
+            )
+            if extension == "zip":
+                with zipfile.ZipFile(file_path, "r") as archive:
+                    task.exported_files = archive.namelist()
+            else:
+                task.exported_files = [file_name]
             task.exported_records = total_count
             task.progress = 100
             task.status = "completed"
@@ -749,6 +1063,8 @@ def run_dataset_export_task(export_id: str, space_id: str) -> None:
                 task.finished_at = utc_now()
                 task.error_message = "导出已取消"
                 db.commit()
+            if file_path is not None:
+                file_path.unlink(missing_ok=True)
         except Exception as error:
             db.rollback()
             task = db.get(DatasetExportTask, export_id)
@@ -757,6 +1073,8 @@ def run_dataset_export_task(export_id: str, space_id: str) -> None:
                 task.finished_at = utc_now()
                 task.error_message = f"{type(error).__name__}: {error}"
                 db.commit()
+            if file_path is not None:
+                file_path.unlink(missing_ok=True)
         finally:
             for spool in spools:
                 spool.path.unlink(missing_ok=True)
@@ -770,6 +1088,11 @@ def serialize_dataset_export(task: DatasetExportTask) -> dict[str, Any]:
         "dataset_id": task.dataset_id,
         "table_ids": list(task.table_ids or []),
         "format": task.export_format,
+        "profile": task.profile,
+        "business_field_count": task.business_field_count,
+        "includes_metadata": task.includes_metadata,
+        "provenance_fields": list(task.provenance_fields or []),
+        "files": list(task.exported_files or []),
         "status": task.status,
         "progress": task.progress,
         "total_records": task.total_records,

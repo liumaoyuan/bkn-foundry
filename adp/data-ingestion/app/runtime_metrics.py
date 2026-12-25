@@ -80,6 +80,13 @@ class RuntimeMetrics:
         with self._lock:
             return time.monotonic() < self._pressure_until
 
+    def clear_pressure(self, reason_prefix: str = "") -> None:
+        with self._lock:
+            if reason_prefix and not self._pressure_reason.startswith(reason_prefix):
+                return
+            self._pressure_until = 0.0
+            self._pressure_reason = ""
+
     def pressure_snapshot(self) -> dict[str, Any]:
         with self._lock:
             remaining = max(0.0, self._pressure_until - time.monotonic())
@@ -173,6 +180,10 @@ def mark_pressure(reason: str, seconds: float | None = None) -> None:
 
 def pressure_active() -> bool:
     return METRICS.pressure_active()
+
+
+def clear_pressure(reason_prefix: str = "") -> None:
+    METRICS.clear_pressure(reason_prefix)
 
 
 def metrics_snapshot() -> dict[str, Any]:

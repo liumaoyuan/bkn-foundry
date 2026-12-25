@@ -45,6 +45,12 @@ REPORT_GRAPH_PROFILE_TOOLS = frozenset(
         "list_report_graph_reports",
         "get_report_graph_report",
         "ingest_report_file",
+        "submit_report_extraction_batch",
+        "get_bulk_batch_status",
+        "pause_bulk_batch",
+        "resume_bulk_batch",
+        "cancel_bulk_batch",
+        "retry_bulk_batch",
         "retry_report_graph_run",
         "list_report_graph_entities",
         "list_report_graph_assertions",
@@ -425,6 +431,48 @@ REPORT_GRAPH_MCP_TOOLS = [
         "requires_approval": True,
     },
     {
+        "name": "submit_report_extraction_batch",
+        "display_name": "批量提交报文抽取",
+        "description": "按结构化清单一次提交多份报文及各文件规则、表格类型，返回统一父批次。",
+        "read_only": False,
+        "requires_approval": True,
+    },
+    {
+        "name": "get_bulk_batch_status",
+        "display_name": "批量任务进度",
+        "description": "读取持久化批次摘要并分页查看子项，不一次加载全部任务。",
+        "read_only": True,
+        "requires_approval": False,
+    },
+    {
+        "name": "pause_bulk_batch",
+        "display_name": "暂停批量任务",
+        "description": "在安全边界暂停批次继续领取新任务。",
+        "read_only": False,
+        "requires_approval": True,
+    },
+    {
+        "name": "resume_bulk_batch",
+        "display_name": "继续批量任务",
+        "description": "恢复已暂停的批次。",
+        "read_only": False,
+        "requires_approval": True,
+    },
+    {
+        "name": "cancel_bulk_batch",
+        "display_name": "取消批量任务",
+        "description": "取消等待项并在安全边界停止运行项。",
+        "read_only": False,
+        "requires_approval": True,
+    },
+    {
+        "name": "retry_bulk_batch",
+        "display_name": "重试批量失败项",
+        "description": "重试整个批次或指定的失败子项。",
+        "read_only": False,
+        "requires_approval": True,
+    },
+    {
         "name": "retry_report_graph_run",
         "display_name": "重试报文抽取",
         "description": "重试失败或需要重新执行的报文抽取运行。",
@@ -536,6 +584,47 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
             {"name": "wait", "type": "boolean", "required": False},
         ],
         "returns": "报文任务 ID、运行 ID 和本次生效规则版本；默认提交后立即返回",
+    },
+    "submit_report_extraction_batch": {
+        "arguments": [
+            {"name": "items", "type": "array", "required": True},
+        ],
+        "returns": "统一批次 ID、批次摘要和前 20 条提交结果",
+    },
+    "get_bulk_batch_status": {
+        "arguments": [
+            {"name": "batch_id", "type": "string", "required": True},
+            {"name": "page", "type": "integer", "required": False},
+            {"name": "page_size", "type": "integer", "required": False},
+            {"name": "status", "type": "string", "required": False},
+        ],
+        "returns": "批次汇总、等待原因和分页子项",
+    },
+    "pause_bulk_batch": {
+        "arguments": [
+            {"name": "batch_id", "type": "string", "required": True},
+        ],
+        "returns": "暂停后的批次摘要",
+    },
+    "resume_bulk_batch": {
+        "arguments": [
+            {"name": "batch_id", "type": "string", "required": True},
+        ],
+        "returns": "恢复后的批次摘要",
+    },
+    "cancel_bulk_batch": {
+        "arguments": [
+            {"name": "batch_id", "type": "string", "required": True},
+            {"name": "reason", "type": "string", "required": False},
+        ],
+        "returns": "取消后的批次摘要",
+    },
+    "retry_bulk_batch": {
+        "arguments": [
+            {"name": "batch_id", "type": "string", "required": True},
+            {"name": "item_ids", "type": "array", "required": False},
+        ],
+        "returns": "重试后的批次摘要",
     },
     "retry_report_graph_run": {
         "arguments": [
@@ -698,8 +787,12 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
         "returns": "已启动批次的状态与计划 ID",
     },
     "get_batch_status": {
-        "arguments": [{"name": "plan_id", "type": "string", "required": True}],
-        "returns": "总进度、逐文件、逐 Sheet 状态、run ID 和错误",
+        "arguments": [
+            {"name": "plan_id", "type": "string", "required": True},
+            {"name": "page", "type": "integer", "required": False},
+            {"name": "page_size", "type": "integer", "required": False},
+        ],
+        "returns": "总进度、分页逐文件、逐 Sheet 状态、run ID 和错误",
     },
     "retry_batch_items": {
         "arguments": [
@@ -781,8 +874,12 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
     "list_source_tables": {
         "arguments": [
             {"name": "source_id", "type": "string", "required": True},
+            {"name": "page", "type": "integer", "required": False},
+            {"name": "page_size", "type": "integer", "required": False},
+            {"name": "q", "type": "string", "required": False},
+            {"name": "kind", "type": "string", "required": False},
         ],
-        "returns": "数据库表或本地目录文件",
+        "returns": "分页数据库表或目录文件、搜索筛选结果和总数",
     },
     "plan_source_ingestion": {
         "arguments": [
@@ -794,21 +891,25 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
         "arguments": [
             {"name": "source_id", "type": "string", "required": True},
             {"name": "routes", "type": "array", "required": True},
+            {"name": "page", "type": "integer", "required": False},
+            {"name": "page_size", "type": "integer", "required": False},
         ],
-        "returns": "规范化路由、目标数据集和兼容性警告",
+        "returns": "分页返回路由计划、目标数据集、覆盖统计和兼容性警告",
     },
     "create_source_routes": {
         "arguments": [
             {"name": "source_id", "type": "string", "required": True},
             {"name": "routes", "type": "array", "required": True},
         ],
-        "returns": "已保存路由和稳定 ID",
+        "returns": "已保存路由总数、稳定 ID 和前 100 条分块摘要",
     },
     "get_source_routes": {
         "arguments": [
             {"name": "source_id", "type": "string", "required": True},
+            {"name": "page", "type": "integer", "required": False},
+            {"name": "page_size", "type": "integer", "required": False},
         ],
-        "returns": "数据源路由列表",
+        "returns": "分页返回数据源路由列表、总数和下一页",
     },
     "list_scan_jobs": {"arguments": [], "returns": "自动扫描计划和状态"},
     "create_scan_job": {

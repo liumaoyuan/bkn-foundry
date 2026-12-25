@@ -333,6 +333,74 @@ INGESTION_TASK_MAX_PENDING_PER_DATASET = max(
     1,
     min(500, int(os.getenv("INGESTION_TASK_MAX_PENDING_PER_DATASET", "50"))),
 )
+BULK_BATCH_WORKERS = max(
+    1,
+    min(32, int(os.getenv("BULK_BATCH_WORKERS", "8"))),
+)
+BULK_BATCH_REQUEST_FILES = max(
+    1,
+    min(1000, int(os.getenv("BULK_BATCH_REQUEST_FILES", "20"))),
+)
+BULK_BATCH_MAX_RUNNING_GLOBAL = max(
+    BULK_BATCH_WORKERS,
+    min(64, int(os.getenv("BULK_BATCH_MAX_RUNNING_GLOBAL", str(BULK_BATCH_WORKERS)))),
+)
+BULK_BATCH_MAX_RUNNING_PER_SPACE = max(
+    1,
+    min(32, int(os.getenv("BULK_BATCH_MAX_RUNNING_PER_SPACE", "6"))),
+)
+BULK_BATCH_MAX_RUNNING_PER_BATCH = max(
+    1,
+    min(32, int(os.getenv("BULK_BATCH_MAX_RUNNING_PER_BATCH", "4"))),
+)
+BULK_BATCH_MAX_RUNNING_PER_DATASET = max(
+    1,
+    min(32, int(os.getenv("BULK_BATCH_MAX_RUNNING_PER_DATASET", "4"))),
+)
+BULK_BATCH_MAX_RUNNING_PER_SOURCE = max(
+    1,
+    min(32, int(os.getenv("BULK_BATCH_MAX_RUNNING_PER_SOURCE", "3"))),
+)
+BULK_BATCH_LEASE_SECONDS = max(
+    10,
+    min(3600, int(os.getenv("BULK_BATCH_LEASE_SECONDS", "180"))),
+)
+BULK_BATCH_HEARTBEAT_SECONDS = max(
+    3,
+    min(300, int(os.getenv("BULK_BATCH_HEARTBEAT_SECONDS", "30"))),
+)
+BULK_BATCH_POLL_SECONDS = max(
+    0.25,
+    min(30.0, float(os.getenv("BULK_BATCH_POLL_SECONDS", "1"))),
+)
+BULK_BATCH_RETRY_BASE_SECONDS = max(
+    1,
+    min(600, int(os.getenv("BULK_BATCH_RETRY_BASE_SECONDS", "5"))),
+)
+BULK_BATCH_RETRY_MAX_SECONDS = max(
+    BULK_BATCH_RETRY_BASE_SECONDS,
+    min(3600, int(os.getenv("BULK_BATCH_RETRY_MAX_SECONDS", "300"))),
+)
+BULK_BATCH_STAGING_GLOBAL_BYTES = max(
+    64 * 1024 * 1024,
+    int(os.getenv("BULK_BATCH_STAGING_GLOBAL_BYTES", str(20 * 1024 * 1024 * 1024))),
+)
+BULK_BATCH_STAGING_MAX_BYTES = max(
+    64 * 1024 * 1024,
+    int(os.getenv("BULK_BATCH_STAGING_MAX_BYTES", str(50 * 1024 * 1024 * 1024))),
+)
+BULK_BATCH_STAGING_RETENTION_HOURS = max(
+    1,
+    min(24 * 30, int(os.getenv("BULK_BATCH_STAGING_RETENTION_HOURS", "72"))),
+)
+BULK_LARGE_FILE_THRESHOLD_BYTES = max(
+    1024 * 1024,
+    int(os.getenv("BULK_LARGE_FILE_THRESHOLD_BYTES", str(64 * 1024 * 1024))),
+)
+BULK_LARGE_FILE_CONCURRENCY = max(
+    1,
+    min(8, int(os.getenv("BULK_LARGE_FILE_CONCURRENCY", "2"))),
+)
 DB_PRESSURE_THREADS_RUNNING = max(
     1,
     int(os.getenv("DB_PRESSURE_THREADS_RUNNING", "35")),
@@ -340,6 +408,34 @@ DB_PRESSURE_THREADS_RUNNING = max(
 DB_PRESSURE_CONNECTIONS = max(
     1,
     int(os.getenv("DB_PRESSURE_CONNECTIONS", "140")),
+)
+DB_PRESSURE_RESUME_THREADS_RUNNING = max(
+    1,
+    min(
+        DB_PRESSURE_THREADS_RUNNING,
+        int(
+            os.getenv(
+                "DB_PRESSURE_RESUME_THREADS_RUNNING",
+                str(max(1, DB_PRESSURE_THREADS_RUNNING * 7 // 10)),
+            )
+        ),
+    ),
+)
+DB_PRESSURE_RESUME_CONNECTIONS = max(
+    1,
+    min(
+        DB_PRESSURE_CONNECTIONS,
+        int(
+            os.getenv(
+                "DB_PRESSURE_RESUME_CONNECTIONS",
+                str(max(1, DB_PRESSURE_CONNECTIONS * 7 // 10)),
+            )
+        ),
+    ),
+)
+DB_PRESSURE_RECOVERY_COOLDOWN_SECONDS = max(
+    1,
+    min(600, int(os.getenv("DB_PRESSURE_RECOVERY_COOLDOWN_SECONDS", "30"))),
 )
 BACKPRESSURE_SECONDS = max(
     1,

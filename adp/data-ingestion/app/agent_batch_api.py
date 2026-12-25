@@ -236,9 +236,15 @@ def execute_plan(
 def get_plan_status(
     plan_id: str,
     request: Request,
+    page: int = 1,
+    page_size: int = 50,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    return batch_status(_owned_plan(request, db, plan_id))
+    return batch_status(
+        _owned_plan(request, db, plan_id),
+        page=page,
+        page_size=page_size,
+    )
 
 
 @router.post("/{plan_id}/retry")

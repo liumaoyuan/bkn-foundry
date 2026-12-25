@@ -285,6 +285,16 @@ class ExtractionRun(Base):
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    bulk_batch_id: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+        index=True,
+    )
+    bulk_item_id: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+        index=True,
+    )
     space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     report_id: Mapped[str] = mapped_column(
         ForeignKey("report_graph_report.id"),

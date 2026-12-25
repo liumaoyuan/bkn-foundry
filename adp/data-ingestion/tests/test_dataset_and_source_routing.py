@@ -416,11 +416,25 @@ class SourceRoutingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "sample.csv").write_text("id,name\n1,alpha\n", encoding="utf-8")
+            (root / "other.csv").write_text("id,name\n2,beta\n", encoding="utf-8")
             self.source.config = prepare_source_config({"path": str(root)})
             self.db.commit()
             with patch("app.source_routing.MCP_ALLOWED_ROOTS", [temporary]):
                 catalog = inspect_source_catalog(self.source)
-            self.assertEqual(catalog["files"][0]["name"], "sample.csv")
+                filtered = inspect_source_catalog(
+                    self.source,
+                    page=1,
+                    page_size=1,
+                    q="sample",
+                    kind="file",
+                )
+            self.assertEqual(
+                {item["name"] for item in catalog["files"]},
+                {"sample.csv", "other.csv"},
+            )
+            self.assertEqual(filtered["total"], 1)
+            self.assertEqual(filtered["files"][0]["name"], "sample.csv")
+            self.assertFalse(filtered["has_more"])
 
     def test_route_mode_selects_dataset_per_filename(self) -> None:
         routes = [

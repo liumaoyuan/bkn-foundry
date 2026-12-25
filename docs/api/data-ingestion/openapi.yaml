@@ -5422,8 +5422,248 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/bulk-batches/config:
+    get:
+      tags: [bulk-batches]
+      operationId: readBulkBatchConfig
+      summary: Read Bulk Batch Runtime Configuration
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+  /api/data-ingestion/bulk-batches:
+    get:
+      tags: [bulk-batches]
+      operationId: listBulkBatches
+      summary: List Bulk Batches
+      parameters:
+        - $ref: '#/components/parameters/DataIngestionSpace'
+        - {name: type, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {type: string}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: page_size, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 20}}
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+    post:
+      tags: [bulk-batches]
+      operationId: createBulkBatch
+      summary: Create Bulk Batch
+      parameters:
+        - $ref: '#/components/parameters/DataIngestionSpace'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BulkBatchCreate'}
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+  /api/data-ingestion/bulk-batches/{batch_id}:
+    get:
+      tags: [bulk-batches]
+      operationId: readBulkBatch
+      summary: Read Bulk Batch
+      parameters:
+        - $ref: '#/components/parameters/DataIngestionSpace'
+        - $ref: '#/components/parameters/BulkBatchId'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+  /api/data-ingestion/bulk-batches/{batch_id}/items:
+    get:
+      tags: [bulk-batches]
+      operationId: pageBulkBatchItems
+      summary: Page Bulk Batch Items
+      parameters:
+        - $ref: '#/components/parameters/DataIngestionSpace'
+        - $ref: '#/components/parameters/BulkBatchId'
+        - {name: status, in: query, schema: {type: string}}
+        - {name: parent_item_id, in: query, schema: {type: string}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: page_size, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 50}}
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+    post:
+      tags: [bulk-batches]
+      operationId: appendBulkBatchFiles
+      summary: Append Uploaded Files To Bulk Batch
+      parameters:
+        - $ref: '#/components/parameters/DataIngestionSpace'
+        - $ref: '#/components/parameters/BulkBatchId'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                files:
+                  type: array
+                  items: {type: string, format: binary}
+                item_assignments: {type: string}
+      responses:
+        '202':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+  /api/data-ingestion/bulk-batches/{batch_id}/items/manifest:
+    post:
+      tags: [bulk-batches]
+      operationId: appendBulkBatchManifest
+      summary: Append Manifest Items To Bulk Batch
+      parameters:
+        - $ref: '#/components/parameters/DataIngestionSpace'
+        - $ref: '#/components/parameters/BulkBatchId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BulkBatchManifestAppend'}
+      responses:
+        '202':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+  /api/data-ingestion/bulk-batches/{batch_id}/events:
+    get:
+      tags: [bulk-batches]
+      operationId: pageBulkBatchEvents
+      summary: Page Bulk Batch Events
+      parameters:
+        - $ref: '#/components/parameters/DataIngestionSpace'
+        - $ref: '#/components/parameters/BulkBatchId'
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: page_size, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+  /api/data-ingestion/bulk-batches/{batch_id}/pause:
+    post:
+      tags: [bulk-batches]
+      operationId: pauseBulkBatch
+      summary: Pause Bulk Batch
+      parameters:
+        - $ref: '#/components/parameters/DataIngestionSpace'
+        - $ref: '#/components/parameters/BulkBatchId'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+  /api/data-ingestion/bulk-batches/{batch_id}/resume:
+    post:
+      tags: [bulk-batches]
+      operationId: resumeBulkBatch
+      summary: Resume Bulk Batch
+      parameters:
+        - $ref: '#/components/parameters/DataIngestionSpace'
+        - $ref: '#/components/parameters/BulkBatchId'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+  /api/data-ingestion/bulk-batches/{batch_id}/seal:
+    post:
+      tags: [bulk-batches]
+      operationId: sealBulkBatch
+      summary: Seal Bulk Batch Append Session
+      parameters:
+        - $ref: '#/components/parameters/DataIngestionSpace'
+        - $ref: '#/components/parameters/BulkBatchId'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+  /api/data-ingestion/bulk-batches/{batch_id}/cancel:
+    post:
+      tags: [bulk-batches]
+      operationId: cancelBulkBatch
+      summary: Cancel Bulk Batch
+      parameters:
+        - $ref: '#/components/parameters/DataIngestionSpace'
+        - $ref: '#/components/parameters/BulkBatchId'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+  /api/data-ingestion/bulk-batches/{batch_id}/retry:
+    post:
+      tags: [bulk-batches]
+      operationId: retryBulkBatch
+      summary: Retry Failed Bulk Batch Items
+      parameters:
+        - $ref: '#/components/parameters/DataIngestionSpace'
+        - $ref: '#/components/parameters/BulkBatchId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BulkBatchRetryRequest'}
+      responses:
+        '202':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
 components:
   schemas:
+    BulkBatchCreate:
+      type: object
+      required: [type]
+      properties:
+        type: {type: string, maxLength: 48}
+        source_type: {type: string, default: ''}
+        source_id: {type: string, default: ''}
+        target_type: {type: string, default: ''}
+        target_id: {type: string, default: ''}
+        config: {type: object, additionalProperties: true}
+        summary: {type: object, additionalProperties: true}
+    BulkBatchManifestAppend:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          maxItems: 10000
+          items: {type: object, additionalProperties: true}
+    BulkBatchRetryRequest:
+      type: object
+      properties:
+        item_ids:
+          type: array
+          maxItems: 10000
+          items: {type: string}
     AgentApprovalRequest:
       properties:
         reason:
@@ -8251,6 +8491,12 @@ components:
       scheme: bearer
       bearerFormat: OAuth 2.0 access token or AppKey
   parameters:
+    BulkBatchId:
+      name: batch_id
+      in: path
+      required: true
+      schema:
+        type: string
     DataIngestionSpace:
       name: X-Data-Ingestion-Space
       in: header

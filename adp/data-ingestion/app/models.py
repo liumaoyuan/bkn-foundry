@@ -11,6 +11,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -529,6 +530,16 @@ class IngestionRun(Base):
     __tablename__ = "ingestion_runs"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    bulk_batch_id: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+        index=True,
+    )
+    bulk_item_id: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+        index=True,
+    )
     dataset_id: Mapped[str] = mapped_column(
         ForeignKey("datasets.id"),
         nullable=False,
@@ -1231,6 +1242,11 @@ class AgentBatchPlan(Base):
     __tablename__ = "agent_batch_plans"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    bulk_batch_id: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+        index=True,
+    )
     session_id: Mapped[str] = mapped_column(
         ForeignKey("agent_sessions.id"),
         nullable=False,
@@ -1300,6 +1316,11 @@ class AgentBatchItem(Base):
     __tablename__ = "agent_batch_items"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    bulk_item_id: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+        index=True,
+    )
     plan_id: Mapped[str] = mapped_column(
         ForeignKey("agent_batch_plans.id"),
         nullable=False,
@@ -1385,6 +1406,179 @@ class AgentBatchRun(Base):
     item: Mapped[AgentBatchItem] = relationship(back_populates="runs")
 
 
+class BulkBatch(Base):
+    """Durable parent batch shared by every large asynchronous workflow."""
+
+    __tablename__ = "bulk_batches"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    batch_type: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    source_type: Mapped[str] = mapped_column(String(32), default="", index=True)
+    source_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    target_type: Mapped[str] = mapped_column(String(32), default="", index=True)
+    target_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    status: Mapped[str] = mapped_column(String(24), default="queued", index=True)
+    total_items: Mapped[int] = mapped_column(Integer, default=0)
+    pending_count: Mapped[int] = mapped_column(Integer, default=0)
+    waiting_count: Mapped[int] = mapped_column(Integer, default=0)
+    running_count: Mapped[int] = mapped_column(Integer, default=0)
+    succeeded_count: Mapped[int] = mapped_column(Integer, default=0)
+    failed_count: Mapped[int] = mapped_column(Integer, default=0)
+    skipped_count: Mapped[int] = mapped_column(Integer, default=0)
+    cancelled_count: Mapped[int] = mapped_column(Integer, default=0)
+    config: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    summary: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_by: Mapped[str] = mapped_column(String(128), default="")
+    pause_requested: Mapped[bool] = mapped_column(default=False, index=True)
+    cancel_requested: Mapped[bool] = mapped_column(default=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        index=True,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        onupdate=utc_now,
+        index=True,
+    )
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+    items: Mapped[list["BulkBatchItem"]] = relationship(
+        back_populates="batch",
+        cascade="all, delete-orphan",
+    )
+    events: Mapped[list["BulkBatchEvent"]] = relationship(
+        back_populates="batch",
+        cascade="all, delete-orphan",
+    )
+
+
+class BulkBatchItem(Base):
+    """One durable unit of work; waiting rows never occupy an executor thread."""
+
+    __tablename__ = "bulk_batch_items"
+    __table_args__ = (
+        UniqueConstraint(
+            "batch_id",
+            "idempotency_key",
+            name="uq_bulk_batch_item_idempotency",
+        ),
+        Index(
+            "ix_bulk_batch_items_claim",
+            "space_id",
+            "status",
+            "next_attempt_at",
+            "lease_expires_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    batch_id: Mapped[str] = mapped_column(
+        ForeignKey("bulk_batches.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    space_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    parent_item_id: Mapped[str | None] = mapped_column(
+        ForeignKey("bulk_batch_items.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    position: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    item_kind: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    source_kind: Mapped[str] = mapped_column(String(32), default="")
+    source_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    source_object: Mapped[str] = mapped_column(String(512), default="")
+    filename: Mapped[str] = mapped_column(String(255), default="")
+    file_path: Mapped[str] = mapped_column(Text, default="")
+    staging_path: Mapped[str] = mapped_column(Text, default="")
+    file_size: Mapped[int] = mapped_column(BigInteger, default=0)
+    file_sha256: Mapped[str] = mapped_column(String(64), default="")
+    target_dataset_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    target_table_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    target_graph_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    template_code: Mapped[str] = mapped_column(String(64), default="")
+    rule_profile_id: Mapped[str] = mapped_column(String(64), default="")
+    table_type: Mapped[str] = mapped_column(String(32), default="")
+    target_report_id: Mapped[str] = mapped_column(String(32), default="")
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="pending_upload", index=True)
+    upload_complete: Mapped[bool] = mapped_column(default=False, index=True)
+    approval_state: Mapped[str] = mapped_column(String(24), default="not_required", index=True)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    max_retries: Mapped[int] = mapped_column(Integer, default=3)
+    checkpoint: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    item_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    error_type: Mapped[str] = mapped_column(String(24), default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    claim_token: Mapped[str] = mapped_column(String(64), default="", index=True)
+    worker_id: Mapped[str] = mapped_column(String(128), default="")
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        index=True,
+    )
+    heartbeat_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        index=True,
+    )
+    ingestion_run_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    extraction_run_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    export_task_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        index=True,
+    )
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        onupdate=utc_now,
+        index=True,
+    )
+
+    batch: Mapped[BulkBatch] = relationship(back_populates="items")
+    events: Mapped[list["BulkBatchEvent"]] = relationship(
+        back_populates="item",
+        cascade="all, delete-orphan",
+    )
+
+
+class BulkBatchEvent(Base):
+    __tablename__ = "bulk_batch_events"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    batch_id: Mapped[str] = mapped_column(
+        ForeignKey("bulk_batches.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    item_id: Mapped[str | None] = mapped_column(
+        ForeignKey("bulk_batch_items.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    event_type: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    from_status: Mapped[str] = mapped_column(String(24), default="")
+    to_status: Mapped[str] = mapped_column(String(24), default="")
+    worker_id: Mapped[str] = mapped_column(String(128), default="")
+    message: Mapped[str] = mapped_column(Text, default="")
+    details: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        index=True,
+    )
+
+    batch: Mapped[BulkBatch] = relationship(back_populates="events")
+    item: Mapped[BulkBatchItem | None] = relationship(back_populates="events")
+
+
 class DatasetExportTask(Base):
     __tablename__ = "dataset_export_tasks"
 
@@ -1392,6 +1586,11 @@ class DatasetExportTask(Base):
     dataset_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     table_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
     export_format: Mapped[str] = mapped_column(String(24), default="zip")
+    profile: Mapped[str] = mapped_column(String(32), default="legacy")
+    business_field_count: Mapped[int] = mapped_column(Integer, default=0)
+    includes_metadata: Mapped[bool] = mapped_column(default=True)
+    provenance_fields: Mapped[list[str]] = mapped_column(JSON, default=list)
+    exported_files: Mapped[list[str]] = mapped_column(JSON, default=list)
     status: Mapped[str] = mapped_column(String(24), default="queued", index=True)
     progress: Mapped[int] = mapped_column(Integer, default=0)
     total_records: Mapped[int] = mapped_column(Integer, default=0)

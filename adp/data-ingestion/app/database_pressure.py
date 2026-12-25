@@ -14,6 +14,9 @@ from sqlalchemy.orm import Session
 from .config import (
     BACKPRESSURE_SECONDS,
     DB_PRESSURE_CONNECTIONS,
+    DB_PRESSURE_RECOVERY_COOLDOWN_SECONDS,
+    DB_PRESSURE_RESUME_CONNECTIONS,
+    DB_PRESSURE_RESUME_THREADS_RUNNING,
     DB_PRESSURE_THREADS_RUNNING,
 )
 from .database import database_pool_snapshot
@@ -21,6 +24,8 @@ from .runtime_metrics import mark_pressure, set_gauge
 
 
 _pressure_since = 0.0
+_recovery_since = 0.0
+_pressure_latched = False
 _pressure_lock = threading.Lock()
 
 
@@ -71,21 +76,43 @@ def sample_database_pressure(db: Session) -> dict[str, Any]:
         threads_running >= DB_PRESSURE_THREADS_RUNNING
         or connections >= DB_PRESSURE_CONNECTIONS
     )
+    below_resume = (
+        threads_running <= DB_PRESSURE_RESUME_THREADS_RUNNING
+        and connections <= DB_PRESSURE_RESUME_CONNECTIONS
+    )
     now = time.monotonic()
     sustained = False
     with _pressure_lock:
-        global _pressure_since
+        global _pressure_since, _recovery_since, _pressure_latched
         if pressure:
             if _pressure_since <= 0:
                 _pressure_since = now
+            _recovery_since = 0.0
             sustained = now - _pressure_since >= BACKPRESSURE_SECONDS
+            if sustained:
+                _pressure_latched = True
         else:
             _pressure_since = 0.0
-    if sustained:
+            if _pressure_latched and below_resume:
+                if _recovery_since <= 0:
+                    _recovery_since = now
+                if (
+                    now - _recovery_since
+                    >= DB_PRESSURE_RECOVERY_COOLDOWN_SECONDS
+                ):
+                    _pressure_latched = False
+                    _recovery_since = 0.0
+            else:
+                _recovery_since = 0.0
+    if _pressure_latched:
         mark_pressure(
             "database_load:"
             f"threads_running={threads_running},connections={connections}"
         )
+    else:
+        from .runtime_metrics import clear_pressure
+
+        clear_pressure("database_load:")
     return {
         **status,
         "threads_running": threads_running,
@@ -96,6 +123,12 @@ def sample_database_pressure(db: Session) -> dict[str, Any]:
         "pool": pool,
         "pressure": pressure,
         "pressure_sustained": sustained,
+        "scheduler_paused": _pressure_latched,
+        "resume_thresholds": {
+            "threads_running": DB_PRESSURE_RESUME_THREADS_RUNNING,
+            "connections": DB_PRESSURE_RESUME_CONNECTIONS,
+            "cooldown_seconds": DB_PRESSURE_RECOVERY_COOLDOWN_SECONDS,
+        },
         "thresholds": {
             "threads_running": DB_PRESSURE_THREADS_RUNNING,
             "connections": DB_PRESSURE_CONNECTIONS,

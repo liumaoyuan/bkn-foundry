@@ -36,13 +36,23 @@ def get_source(
 @router.get("/sources/{source_id}/catalog")
 def source_catalog(
     source_id: str,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=100, ge=1, le=500),
+    q: str = Query(default="", max_length=500),
+    kind: str = Query(default="", max_length=64),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     source = db.get(DataSource, source_id)
     if source is None:
         raise HTTPException(status_code=404, detail="数据源不存在")
     try:
-        return inspect_source_catalog(source)
+        return inspect_source_catalog(
+            source,
+            page=page,
+            page_size=page_size,
+            q=q,
+            kind=kind,
+        )
     except PermissionError as error:
         raise HTTPException(status_code=403, detail=str(error)) from error
     except (ValueError, FileNotFoundError) as error:
@@ -57,9 +67,20 @@ def source_catalog(
 @router.get("/sources/{source_id}/tables")
 def source_tables(
     source_id: str,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=100, ge=1, le=500),
+    q: str = Query(default="", max_length=500),
+    kind: str = Query(default="", max_length=64),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    return source_catalog(source_id, db)
+    return source_catalog(
+        source_id,
+        page=page,
+        page_size=page_size,
+        q=q,
+        kind=kind,
+        db=db,
+    )
 
 
 @router.get("/source-routes")

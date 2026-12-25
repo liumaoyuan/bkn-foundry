@@ -106,6 +106,12 @@ def required_operation(request: Request) -> str:
         ):
             return "task_manage"
         return "agent_use"
+    if path.startswith("/api/bulk-batches"):
+        if method == "GET":
+            return "view"
+        if path.endswith(("/pause", "/resume", "/cancel", "/retry", "/seal")):
+            return "task_manage"
+        return "create"
     if path.startswith("/api/agent"):
         return "agent_use"
     if path.startswith("/api/data-assets"):

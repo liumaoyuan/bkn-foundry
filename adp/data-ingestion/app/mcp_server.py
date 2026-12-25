@@ -376,11 +376,19 @@ def ingest_batch(plan_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def get_batch_status(plan_id: str) -> dict[str, Any]:
-    """读取批次总体进度、逐文件状态、逐 Sheet 状态和关联 run ID。"""
+def get_batch_status(
+    plan_id: str,
+    page: int = 1,
+    page_size: int = 50,
+) -> dict[str, Any]:
+    """分页读取批次总体进度、逐文件状态、逐 Sheet 状态和关联 run ID。"""
     return _request(
         "GET",
         f"/api/agent/batches/{plan_id}/status",
+        params={
+            "page": max(1, int(page)),
+            "page_size": max(1, min(500, int(page_size))),
+        },
         timeout=30,
     )
 
@@ -644,11 +652,23 @@ def update_source(
 
 
 @mcp.tool()
-def list_source_tables(source_id: str) -> dict[str, Any]:
-    """读取数据库表或本地目录文件；不会访问允许根目录之外的路径。"""
+def list_source_tables(
+    source_id: str,
+    page: int = 1,
+    page_size: int = 100,
+    q: str = "",
+    kind: str = "",
+) -> dict[str, Any]:
+    """分页读取数据库表或目录文件，支持搜索、类型筛选和总数。"""
     return _request(
         "GET",
         f"/api/sources/{source_id}/catalog",
+        params={
+            "page": max(1, int(page)),
+            "page_size": max(1, min(500, int(page_size))),
+            "q": q,
+            "kind": kind,
+        },
         timeout=120,
     )
 
@@ -668,9 +688,11 @@ def plan_source_ingestion(source_id: str) -> dict[str, Any]:
 def plan_source_routes(
     source_id: str,
     routes: list[SourceRouteSpec],
+    page: int = 1,
+    page_size: int = 100,
 ) -> dict[str, Any]:
     """校验并生成数据源到数据集的路由计划，不写入路由。"""
-    return _request(
+    response = _request(
         "POST",
         "/api/source-routes/plan",
         json={
@@ -679,15 +701,37 @@ def plan_source_routes(
         },
         timeout=60,
     )
+    all_routes = list(response.get("routes") or [])
+    normalized_page = max(1, int(page or 1))
+    normalized_size = max(1, min(500, int(page_size or 100)))
+    start = (normalized_page - 1) * normalized_size
+    selected = all_routes[start : start + normalized_size]
+    has_more = start + len(selected) < len(all_routes)
+    return {
+        **response,
+        "routes": selected,
+        "summary": {
+            **dict(response.get("summary") or {}),
+            "returned": len(selected),
+            "chunked": len(all_routes) > normalized_size,
+        },
+        "chunk": {
+            "page": normalized_page,
+            "page_size": normalized_size,
+            "total": len(all_routes),
+            "has_more": has_more,
+            "next_page": normalized_page + 1 if has_more else None,
+        },
+    }
 
 
 @mcp.tool()
 def create_source_routes(
     source_id: str,
     routes: list[SourceRouteSpec],
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
     """在用户确认后保存数据源文件类型或数据库表路由。"""
-    return _request(
+    created = _request(
         "POST",
         "/api/source-routes",
         json={
@@ -696,17 +740,44 @@ def create_source_routes(
         },
         timeout=60,
     )
+    items = list(created or [])
+    return {
+        "created": len(items),
+        "items": items[:100],
+        "truncated": len(items) > 100,
+        "omitted_count": max(0, len(items) - 100),
+    }
 
 
 @mcp.tool()
-def get_source_routes(source_id: str) -> list[dict[str, Any]]:
-    """读取数据源已经配置的路由。"""
-    return _request(
-        "GET",
-        "/api/source-routes",
-        params={"source_id": source_id},
-        timeout=30,
+def get_source_routes(
+    source_id: str,
+    page: int = 1,
+    page_size: int = 100,
+) -> dict[str, Any]:
+    """分页读取数据源已经配置的路由。"""
+    routes = list(
+        _request(
+            "GET",
+            "/api/source-routes",
+            params={"source_id": source_id},
+            timeout=30,
+        )
+        or []
     )
+    normalized_page = max(1, int(page or 1))
+    normalized_size = max(1, min(500, int(page_size or 100)))
+    start = (normalized_page - 1) * normalized_size
+    selected = routes[start : start + normalized_size]
+    has_more = start + len(selected) < len(routes)
+    return {
+        "items": selected,
+        "total": len(routes),
+        "page": normalized_page,
+        "page_size": normalized_size,
+        "has_more": has_more,
+        "next_page": normalized_page + 1 if has_more else None,
+    }
 
 
 @mcp.tool()
@@ -1082,6 +1153,182 @@ def ingest_report_file(
             "wait": str(wait).lower(),
         },
         timeout=900 if wait else 120,
+    )
+
+
+@mcp.tool()
+def submit_report_extraction_batch(
+    items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    按结构化清单一次提交多份报文。每个 item 至少包含 file_path，可分别指定
+    rule_profile_id、table_type、title、target_report_id 和文档时间等字段。
+    返回值只含批次摘要和前 20 条提交结果，详情通过 get_bulk_batch_status 分页读取。
+    """
+    if not items:
+        raise ValueError("items 不能为空")
+    batch = _request(
+        "POST",
+        "/api/bulk-batches",
+        json={
+            "type": "report_extraction",
+            "source_type": "agent_manifest",
+            "target_type": "report_graph",
+            "config": {
+                "item_kind": "report_agent_extraction",
+                "approval_required": True,
+                "total_item_limit": None,
+                "append_open": True,
+            },
+        },
+        timeout=30,
+    )
+    results: list[dict[str, Any]] = []
+    accepted = 0
+    failed = 0
+    for index, item in enumerate(items, start=1):
+        try:
+            path = _allowed_path(str(item.get("file_path") or ""))
+            content = path.read_bytes()
+            response = _request(
+                "POST",
+                "/api/report-graph/reports",
+                files={
+                    "file": (
+                        path.name,
+                        content,
+                        mimetypes.guess_type(path.name)[0]
+                        or "application/octet-stream",
+                    )
+                },
+                data={
+                    "title": str(item.get("title") or ""),
+                    "target_report_id": str(item.get("target_report_id") or ""),
+                    "report_type": str(item.get("report_type") or "report"),
+                    "issuer": str(item.get("issuer") or ""),
+                    "receiver": str(item.get("receiver") or ""),
+                    "issued_at": str(item.get("issued_at") or ""),
+                    "received_at": str(item.get("received_at") or ""),
+                    "classification": str(
+                        item.get("classification") or "internal"
+                    ),
+                    "security_scope": str(
+                        item.get("security_scope") or "default"
+                    ),
+                    "timezone": str(item.get("timezone") or "Asia/Shanghai"),
+                    "model_id": str(item.get("model_id") or ""),
+                    "model_name": str(item.get("model_name") or ""),
+                    "rule_profile_id": str(item.get("rule_profile_id") or ""),
+                    "table_type": str(item.get("table_type") or ""),
+                    "bulk_batch_id": str(batch["id"]),
+                    "bulk_batch_open": str(index < len(items)),
+                },
+                timeout=120,
+            )
+            accepted += 1
+            results.append(
+                {
+                    "index": index,
+                    "filename": path.name,
+                    "status": response.get("status") or "accepted",
+                    "report_id": response.get("report_id") or "",
+                    "run_id": response.get("run_id") or "",
+                }
+            )
+        except Exception as error:
+            failed += 1
+            results.append(
+                {
+                    "index": index,
+                    "filename": str(item.get("filename") or ""),
+                    "status": "failed",
+                    "error": f"{type(error).__name__}: {error}",
+                }
+            )
+    _request(
+        "POST",
+        f"/api/bulk-batches/{batch['id']}/seal",
+        timeout=30,
+    )
+    summary = _request(
+        "GET",
+        f"/api/bulk-batches/{batch['id']}",
+        timeout=30,
+    )
+    return {
+        "batch_id": batch["id"],
+        "total": len(items),
+        "accepted": accepted,
+        "failed": failed,
+        "batch": summary,
+        "sample_items": results[:20],
+    }
+
+
+@mcp.tool()
+def get_bulk_batch_status(
+    batch_id: str,
+    page: int = 1,
+    page_size: int = 50,
+    status: str = "",
+) -> dict[str, Any]:
+    """读取批次摘要及分页子项，不把全部任务放入模型上下文。"""
+    batch = _request("GET", f"/api/bulk-batches/{batch_id}", timeout=30)
+    items = _request(
+        "GET",
+        f"/api/bulk-batches/{batch_id}/items",
+        params={
+            "page": max(1, int(page)),
+            "page_size": max(1, min(500, int(page_size))),
+            "status": status,
+        },
+        timeout=30,
+    )
+    return {"batch": batch, **items}
+
+
+@mcp.tool()
+def pause_bulk_batch(batch_id: str) -> dict[str, Any]:
+    """请求在安全边界暂停批次。"""
+    return _request(
+        "POST",
+        f"/api/bulk-batches/{batch_id}/pause",
+        timeout=30,
+    )
+
+
+@mcp.tool()
+def resume_bulk_batch(batch_id: str) -> dict[str, Any]:
+    """继续已暂停的批次。"""
+    return _request(
+        "POST",
+        f"/api/bulk-batches/{batch_id}/resume",
+        timeout=30,
+    )
+
+
+@mcp.tool()
+def cancel_bulk_batch(batch_id: str, reason: str = "") -> dict[str, Any]:
+    """取消等待项，并在安全边界停止运行项。"""
+    return _request(
+        "POST",
+        f"/api/bulk-batches/{batch_id}/cancel",
+        params={"reason": reason},
+        timeout=30,
+    )
+
+
+@mcp.tool()
+def retry_bulk_batch(
+    batch_id: str,
+    item_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """重试批次失败项或指定失败子项。"""
+    return _request(
+        "POST",
+        f"/api/bulk-batches/{batch_id}/retry",
+        json={"item_ids": item_ids or []},
+        timeout=120,
     )
 
 

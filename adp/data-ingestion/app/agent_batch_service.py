@@ -47,6 +47,8 @@ from .models import (
     AgentBatchRun,
     AgentMessage,
     AgentSession,
+    BulkBatch,
+    BulkBatchItem,
     DataSource,
     Dataset,
     DatasetTable,
@@ -752,6 +754,93 @@ def create_batch_plan(
             db.add(plan_item)
             plan.items.append(plan_item)
             group.items.append(plan_item)
+    from .bulk_batch_service import (
+        append_bulk_items,
+        create_bulk_batch,
+        refresh_batch_state,
+    )
+
+    bulk_batch = db.scalar(
+        select(BulkBatch)
+        .where(
+            BulkBatch.space_id == space_id,
+            BulkBatch.batch_type == "agent_file_ingestion",
+            BulkBatch.source_type == "agent_session",
+            BulkBatch.source_id == session.id,
+            BulkBatch.status.in_(
+                ("queued", "running", "waiting_capacity", "waiting_approval", "paused")
+            ),
+        )
+        .order_by(BulkBatch.created_at.desc())
+        .limit(1)
+    )
+    if bulk_batch is None:
+        bulk_batch = create_bulk_batch(
+            db,
+            batch_type="agent_file_ingestion",
+            space_id=space_id,
+            created_by=session.owner_id,
+            source_type="agent_session",
+            source_id=session.id,
+            target_type="agent_batch",
+            target_id=plan.id,
+            config={
+                "item_kind": "agent_file_ingestion",
+                "request_file_limit": 20,
+                "approval_required": True,
+                "plan_limit": 500,
+            },
+        )
+    plan.bulk_batch_id = bulk_batch.id
+    for plan_item in plan.items:
+        attachment = catalog.get(plan_item.attachment_id) or {}
+        path = Path(plan_item.file_path)
+        bulk_item = append_bulk_items(
+            db,
+            bulk_batch,
+            [
+                {
+                    "kind": "agent_file_ingestion",
+                    "idempotency_key": f"agent-item:{plan_item.id}"[:128],
+                    "position": int(bulk_batch.total_items or 0) + 1,
+                    "source_kind": "agent_session",
+                    "source_id": session.id,
+                    "source_object": plan_item.filename,
+                    "filename": plan_item.filename,
+                    "file_path": plan_item.file_path,
+                    "staging_path": plan_item.file_path,
+                    "file_size": path.stat().st_size if path.is_file() else 0,
+                    "file_sha256": str(attachment.get("sha256") or ""),
+                    "target_dataset_id": plan_item.target_dataset_id,
+                    "target_table_id": plan_item.target_table_id,
+                    "template_code": plan_item.template_code,
+                    "status": (
+                        "skipped"
+                        if plan_item.status == "skipped"
+                        else "awaiting_approval"
+                    ),
+                    "upload_complete": path.is_file(),
+                    "approval_state": (
+                        "not_required"
+                        if plan_item.status == "skipped"
+                        else "pending"
+                    ),
+                    "checkpoint": {
+                        "plan_id": plan.id,
+                        "plan_item_id": plan_item.id,
+                        "attachment_id": plan_item.attachment_id,
+                    },
+                    "item_metadata": {
+                        "plan_id": plan.id,
+                        "plan_item_id": plan_item.id,
+                        "attachment_id": plan_item.attachment_id,
+                        "sheet_names": list(plan_item.sheet_names or []),
+                    },
+                }
+            ],
+        )[0]
+        plan_item.bulk_item_id = bulk_item.id
+    refresh_batch_state(db, bulk_batch)
     _refresh_plan_summary(plan)
     db.commit()
     return load_batch_plan(db, plan.id)
@@ -808,6 +897,8 @@ def recover_interrupted_batch_plans(db: Session) -> int:
     for plan_id in plan_ids:
         plan = load_batch_plan(db, plan_id)
         _refresh_plan_summary(plan)
+        for item in plan.items:
+            _sync_agent_bulk_item(db, item)
         db.commit()
     return len(plan_ids)
 
@@ -909,6 +1000,22 @@ def approve_batch_plan(db: Session, plan: AgentBatchPlan) -> AgentBatchPlan:
     plan.approved_at = utc_now()
     for group in plan.groups:
         group.status = "approved"
+    for item in plan.items:
+        if not item.bulk_item_id:
+            continue
+        bulk_item = db.get(BulkBatchItem, item.bulk_item_id)
+        if bulk_item is None:
+            continue
+        if bulk_item.status == "awaiting_approval":
+            bulk_item.status = "queued"
+            bulk_item.approval_state = "approved"
+            bulk_item.next_attempt_at = utc_now()
+        if plan.bulk_batch_id:
+            bulk_batch = db.get(BulkBatch, plan.bulk_batch_id)
+            if bulk_batch is not None:
+                from .bulk_batch_service import refresh_batch_state
+
+                refresh_batch_state(db, bulk_batch)
     db.commit()
     return load_batch_plan(db, plan.id)
 
@@ -1096,6 +1203,48 @@ def _run_pipeline_with_publication_context(
     return run_pipeline(run_id, space_id)
 
 
+def _sync_agent_bulk_item(
+    db: Session,
+    item: AgentBatchItem,
+    *,
+    message: str = "",
+) -> None:
+    if not item.bulk_item_id:
+        return
+    from .bulk_batch_service import refresh_batch_state
+
+    bulk_item = db.get(BulkBatchItem, item.bulk_item_id)
+    if bulk_item is None:
+        return
+    status_map = {
+        "running": "running",
+        "completed": "succeeded",
+        "duplicate": "succeeded",
+        "failed": "failed",
+        "cancelled": "cancelled",
+        "skipped": "skipped",
+        "queued": "queued",
+    }
+    bulk_item.status = status_map.get(item.status, bulk_item.status)
+    if bulk_item.status == "running":
+        bulk_item.started_at = bulk_item.started_at or utc_now()
+        bulk_item.heartbeat_at = utc_now()
+    if bulk_item.status in {"succeeded", "failed", "cancelled", "skipped"}:
+        bulk_item.finished_at = utc_now()
+    if item.error:
+        bulk_item.error = item.error[:4000]
+        bulk_item.error_type = "transient"
+    elif message:
+        bulk_item.error = ""
+        bulk_item.item_metadata = {
+            **(bulk_item.item_metadata or {}),
+            "message": message,
+        }
+    bulk_batch = db.get(BulkBatch, bulk_item.batch_id)
+    if bulk_batch is not None:
+        refresh_batch_state(db, bulk_batch)
+
+
 def _execute_item(
     item_id: str,
     space_id: str,
@@ -1111,15 +1260,37 @@ def _execute_item(
             return "failed"
         plan = db.get(AgentBatchPlan, item.plan_id)
         if plan is None:
+            item.status = "failed"
+            item.error = "批次计划不存在"
+            _sync_agent_bulk_item(db, item)
+            db.commit()
             return "failed"
         if plan.status == "cancelled" or item.status == "cancelled":
             item.status = "cancelled"
+            _sync_agent_bulk_item(db, item, message="批次计划已取消")
             db.commit()
             return item.status
         if item.status not in {"queued", "failed"}:
             return item.status
+        if plan.bulk_batch_id:
+            bulk_batch = db.get(BulkBatch, plan.bulk_batch_id)
+            if bulk_batch is not None:
+                if bulk_batch.cancel_requested:
+                    item.status = "cancelled"
+                    item.error = "统一批次已取消"
+                    _sync_agent_bulk_item(
+                        db,
+                        item,
+                        message=item.error,
+                    )
+                    db.commit()
+                    return item.status
+                if bulk_batch.pause_requested:
+                    # Leave the item queued so a resume can claim it again.
+                    return item.status
         item.status = "running"
         item.error = ""
+        _sync_agent_bulk_item(db, item)
         db.commit()
         path = Path(item.file_path)
         if not path.is_file():
@@ -1177,6 +1348,7 @@ def _execute_item(
                     item.target_table_name = duplicate_table.display_name
                 _upsert_batch_run(db, item, duplicate)
                 item.status = "duplicate"
+                _sync_agent_bulk_item(db, item, message="重复文件已跳过")
                 db.commit()
                 return item.status
             target_table, table_action, table_reason = (
@@ -1234,6 +1406,7 @@ def _execute_item(
             _upsert_batch_run(db, item, run)
             item.status = "completed" if run.status == "success" else "failed"
             item.error = run.error_message if run.status != "success" else ""
+            _sync_agent_bulk_item(db, item)
             db.commit()
             return item.status
 
@@ -1354,6 +1527,7 @@ def _execute_item(
                 )
         item.status = "failed" if failures else "completed"
         item.error = "\n".join(failures)
+        _sync_agent_bulk_item(db, item)
         db.commit()
         return item.status
     except Exception as error:
@@ -1366,6 +1540,7 @@ def _execute_item(
                 if batch_run.status in {"queued", "running"}:
                     batch_run.status = "failed"
                     batch_run.error = item.error
+            _sync_agent_bulk_item(db, item)
             db.commit()
         return "failed"
     finally:
@@ -1470,14 +1645,24 @@ def execute_batch_plan(
         plan.status = "approved"
         plan.approved_at = utc_now()
         db.commit()
-    if plan.status not in {"approved", "failed", "completed_with_errors"}:
+    if plan.status not in {
+        "approved",
+        "failed",
+        "completed_with_errors",
+        "paused",
+    }:
         raise ValueError("批次计划尚未批准或当前不可执行")
     claimed = db.execute(
         update(AgentBatchPlan)
         .where(
             AgentBatchPlan.id == plan.id,
             AgentBatchPlan.status.in_(
-                ["approved", "failed", "completed_with_errors"]
+                [
+                    "approved",
+                    "failed",
+                    "completed_with_errors",
+                    "paused",
+                ]
             ),
         )
         .values(status="running", updated_at=utc_now())
@@ -1489,6 +1674,9 @@ def execute_batch_plan(
     plan = load_batch_plan(db, plan.id)
     try:
         _ensure_plan_datasets(db, plan)
+        for item in plan.items:
+            _sync_agent_bulk_item(db, item)
+        db.commit()
     except Exception:
         plan.status = "failed"
         db.commit()
@@ -1601,7 +1789,24 @@ def run_batch_plan_job(
                     item.status = "failed"
                     item.error = "批次执行器中断；请使用重试失败项继续"
         _refresh_plan_summary(final_plan)
-        if final_plan.status != "cancelled":
+        for item in final_plan.items:
+            _sync_agent_bulk_item(final_db, item)
+        bulk_batch = (
+            final_db.get(BulkBatch, final_plan.bulk_batch_id)
+            if final_plan.bulk_batch_id
+            else None
+        )
+        if final_plan.status == "cancelled" or (
+            bulk_batch is not None and bulk_batch.cancel_requested
+        ):
+            final_plan.status = "cancelled"
+        elif (
+            bulk_batch is not None
+            and bulk_batch.pause_requested
+            and any(item.status == "queued" for item in final_plan.items)
+        ):
+            final_plan.status = "paused"
+        else:
             final_plan.status = (
                 "completed_with_errors"
                 if final_plan.summary["failed"]
@@ -1653,6 +1858,7 @@ def retry_batch_items(
     for item in retryable:
         item.status = "queued"
         item.error = ""
+        _sync_agent_bulk_item(db, item)
     plan.status = "approved"
     _refresh_plan_summary(plan)
     db.commit()
@@ -1672,17 +1878,146 @@ def cancel_batch_plan(db: Session, plan: AgentBatchPlan) -> AgentBatchPlan:
     for item in plan.items:
         if item.status == "queued":
             item.status = "cancelled"
+            _sync_agent_bulk_item(db, item, message="批次计划已取消")
     _refresh_plan_summary(plan)
     db.commit()
     return load_batch_plan(db, plan.id)
 
 
-def batch_status(plan: AgentBatchPlan) -> dict[str, Any]:
+def cancel_agent_plans_for_bulk(
+    db: Session,
+    bulk_batch: BulkBatch,
+) -> None:
+    plans = list(
+        db.scalars(
+            select(AgentBatchPlan).where(
+                AgentBatchPlan.bulk_batch_id == bulk_batch.id,
+                AgentBatchPlan.status.notin_(
+                    (
+                        "completed",
+                        "completed_with_errors",
+                        "cancelled",
+                    )
+                ),
+            )
+        ).all()
+    )
+    for plan in plans:
+        plan.status = "cancelled"
+        for item in plan.items:
+            if item.status == "queued":
+                item.status = "cancelled"
+                item.error = "统一批次已取消"
+        _refresh_plan_summary(plan)
+
+
+def resume_agent_plans_for_bulk(
+    db: Session,
+    bulk_batch: BulkBatch,
+    *,
+    publish_context: PublicationContext | None = None,
+) -> list[AgentBatchPlan]:
+    if bulk_batch.batch_type != "agent_file_ingestion":
+        return []
+    plan_ids = list(
+        db.scalars(
+            select(AgentBatchPlan.id).where(
+                AgentBatchPlan.bulk_batch_id == bulk_batch.id,
+                AgentBatchPlan.status == "paused",
+            )
+        ).all()
+    )
+    resumed: list[AgentBatchPlan] = []
+    for plan_id in plan_ids:
+        plan = load_batch_plan(db, plan_id)
+        plan.status = "approved"
+        for item in plan.items:
+            if item.status == "queued":
+                item.error = ""
+        _refresh_plan_summary(plan)
+        db.commit()
+        resumed.append(
+            execute_batch_plan(
+                db,
+                plan,
+                publish_context=publish_context,
+            )
+        )
+    return resumed
+
+
+def retry_agent_plans_for_bulk(
+    db: Session,
+    bulk_batch: BulkBatch,
+    *,
+    publish_context: PublicationContext | None = None,
+) -> list[AgentBatchPlan]:
+    if bulk_batch.batch_type != "agent_file_ingestion":
+        return []
+    queued_bulk_ids = set(
+        db.scalars(
+            select(BulkBatchItem.id).where(
+                BulkBatchItem.batch_id == bulk_batch.id,
+                BulkBatchItem.status == "queued",
+            )
+        ).all()
+    )
+    if not queued_bulk_ids:
+        return []
+    plan_ids = list(
+        db.scalars(
+            select(AgentBatchPlan.id).where(
+                AgentBatchPlan.bulk_batch_id == bulk_batch.id,
+            )
+        ).all()
+    )
+    retry_plan_ids: list[str] = []
+    for plan_id in plan_ids:
+        plan = load_batch_plan(db, plan_id)
+        changed = False
+        for item in plan.items:
+            if (
+                item.bulk_item_id in queued_bulk_ids
+                and item.status in {"failed", "cancelled"}
+            ):
+                item.status = "queued"
+                item.error = ""
+                changed = True
+        if not changed:
+            continue
+        plan.status = "approved"
+        _refresh_plan_summary(plan)
+        db.commit()
+        retry_plan_ids.append(plan.id)
+    resumed: list[AgentBatchPlan] = []
+    for plan_id in retry_plan_ids:
+        plan = load_batch_plan(db, plan_id)
+        resumed.append(
+            execute_batch_plan(
+                db,
+                plan,
+                publish_context=publish_context,
+            )
+        )
+    return resumed
+
+
+def batch_status(
+    plan: AgentBatchPlan,
+    *,
+    page: int = 1,
+    page_size: int = 50,
+) -> dict[str, Any]:
     _refresh_plan_summary(plan)
-    return serialize_batch_plan(plan)
+    return serialize_batch_plan(plan, page=page, page_size=page_size)
 
 
-def serialize_batch_plan(plan: AgentBatchPlan) -> dict[str, Any]:
+def serialize_batch_plan(
+    plan: AgentBatchPlan,
+    *,
+    page: int = 1,
+    page_size: int = 50,
+) -> dict[str, Any]:
     _refresh_plan_summary(plan)
     summary = plan.summary or {}
     groups = sorted(
@@ -1699,8 +2034,13 @@ def serialize_batch_plan(plan: AgentBatchPlan) -> dict[str, Any]:
             str(item.id or ""),
         ),
     )
+    page = max(1, int(page or 1))
+    page_size = max(1, min(500, int(page_size or 50)))
+    item_start = (page - 1) * page_size
+    selected_items = items[item_start : item_start + page_size]
     return {
         "id": plan.id,
+        "bulk_batch_id": plan.bulk_batch_id,
         "session_id": plan.session_id,
         "data_space_id": plan.data_space_id,
         "status": plan.status,
@@ -1820,8 +2160,17 @@ def serialize_batch_plan(plan: AgentBatchPlan) -> dict[str, Any]:
                 ],
                 "error": item.error,
             }
-            for item in items
+            for item in selected_items
         ],
+        "item_page": page,
+        "item_page_size": page_size,
+        "item_total": len(items),
+        "item_has_more": item_start + len(selected_items) < len(items),
+        "next_page": (
+            page + 1
+            if item_start + len(selected_items) < len(items)
+            else None
+        ),
     }
 
 

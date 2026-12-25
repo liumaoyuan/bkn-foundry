@@ -358,6 +358,7 @@ def request_api_source(
     *,
     source_name: str = "api",
     response_metadata: dict[str, Any] | None = None,
+    include_records: bool = False,
 ) -> tuple[str, bytes, int]:
     url = str(config.get("url") or "").strip()
     if not url:
@@ -373,13 +374,32 @@ def request_api_source(
     page_param = str(config.get("page_param") or "page")
     page_size_param = str(config.get("page_size_param") or "page_size")
     page_size = int(config.get("page_size") or 100)
-    max_pages = max(1, min(int(config.get("max_pages") or 1), 100))
-    current_url = url
+    max_pages = max(
+        1,
+        min(int(config.get("run_max_pages") or config.get("max_pages") or 1), 100),
+    )
+    current_url = str(config.get("continuation_url") or url)
+    page_number = int(
+        config.get("continuation_page")
+        or config.get("start_page")
+        or 1
+    )
     records: list[dict[str, Any]] = []
     seen_pages: set[str] = set()
+    has_more = False
+    continuation_url = ""
+    continuation_page: int | None = None
+    page_count = 0
     for page_index in range(max_pages):
-        kwargs: dict[str, Any] = {"headers": headers}
-        page_number = int(config.get("start_page") or 1) + page_index
+        page_count += 1
+        request_headers = dict(headers)
+        if config.get("if_none_match"):
+            request_headers["If-None-Match"] = str(config["if_none_match"])
+        if config.get("if_modified_since"):
+            request_headers["If-Modified-Since"] = str(
+                config["if_modified_since"]
+            )
+        kwargs: dict[str, Any] = {"headers": request_headers}
         if method == "GET":
             params = dict(body) if isinstance(body, dict) else {}
             if pagination_type == "page":
@@ -399,6 +419,7 @@ def request_api_source(
             response_metadata=response_metadata,
             **kwargs,
         )
+        has_more = False
         if response.status_code == 304:
             if response_metadata is not None:
                 response_metadata.update(
@@ -480,6 +501,9 @@ def request_api_source(
         if pagination_type == "page":
             if len(page_records) < page_size:
                 break
+            has_more = True
+            continuation_page = page_number + 1
+            page_number += 1
             continue
         if pagination_type == "next_url":
             next_path = str(config.get("next_url_path") or "").strip()
@@ -488,17 +512,119 @@ def request_api_source(
             next_url = _path_value(response_payload, next_path)
             if not next_url:
                 break
-            current_url = urljoin(current_url, str(next_url))
+            continuation_url = urljoin(current_url, str(next_url))
+            has_more = True
+            continuation_page = page_number + 1
+            page_number += 1
+            current_url = continuation_url
             continue
         raise ValueError(f"不支持的 API 分页方式：{pagination_type}")
 
     if response_metadata is not None:
         response_metadata["schema_digest"] = _record_schema_digest(records)
+        response_metadata["pages"] = page_count
+        response_metadata["has_more"] = bool(has_more)
+        if has_more and pagination_type == "page":
+            response_metadata["continuation_page"] = continuation_page
+            response_metadata["continuation_url"] = current_url
+        elif has_more and pagination_type == "next_url":
+            response_metadata["continuation_page"] = continuation_page
+            response_metadata["continuation_url"] = continuation_url
+        if include_records:
+            response_metadata["records"] = records
     return (
         f"{Path(source_name).stem or 'api'}_{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}.csv",
         records_to_csv(records),
         len(records),
     )
+
+
+def iter_api_source_pages(
+    config: dict[str, Any],
+    *,
+    source_name: str = "api",
+):
+    """Yield bounded API pages while retaining a resumable continuation."""
+
+    run_max_pages = max(
+        1,
+        min(int(config.get("run_max_pages") or config.get("max_pages") or 1), 100),
+    )
+    current_url = str(config.get("continuation_url") or config.get("url") or "")
+    page_number = int(
+        config.get("continuation_page")
+        or config.get("start_page")
+        or 1
+    )
+    seen_pages: set[str] = set()
+    for index in range(run_max_pages):
+        metadata: dict[str, Any] = {}
+        page_config = {
+            **config,
+            "continuation_url": current_url,
+            "continuation_page": page_number,
+            "max_pages": 1,
+            "run_max_pages": 1,
+        }
+        filename, content, row_count = request_api_source(
+            page_config,
+            source_name=source_name,
+            response_metadata=metadata,
+            include_records=True,
+        )
+        records = list(metadata.pop("records", []) or [])
+        canonical = json.dumps(
+            records,
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        page_digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+        if records and page_digest in seen_pages:
+            yield {
+                "filename": filename,
+                "content": b"",
+                "records": [],
+                "row_count": 0,
+                "page_number": page_number,
+                "metadata": {
+                    **metadata,
+                    "page_digest": page_digest,
+                },
+                "has_more": False,
+                "completed": True,
+            }
+            return
+        if records:
+            seen_pages.add(page_digest)
+        reached_run_limit = (
+            index + 1 >= run_max_pages
+            and bool(metadata.get("has_more"))
+        )
+        completed = not bool(metadata.get("has_more"))
+        yield {
+            "filename": (
+                f"{Path(filename).stem}_page-{page_number:06d}.csv"
+            ),
+            "content": content,
+            "records": records,
+            "row_count": row_count,
+            "page_number": page_number,
+            "continuation_url": metadata.get("continuation_url") or current_url,
+            "continuation_page": metadata.get("continuation_page") or page_number + 1,
+            "metadata": {
+                **metadata,
+                "page_digest": page_digest,
+            },
+            "has_more": reached_run_limit,
+            "completed": completed,
+        }
+        if completed:
+            return
+        current_url = str(metadata.get("continuation_url") or current_url)
+        page_number = int(
+            metadata.get("continuation_page") or page_number + 1
+        )
 
 
 def _limited_api_response(
