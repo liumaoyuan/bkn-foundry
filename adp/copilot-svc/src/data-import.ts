@@ -1609,6 +1609,20 @@ function primaryKeyPropertyOf(mapping: ObjectMapping): string {
   return field?.propertyName || "id";
 }
 
+function primaryKeyPropertyOfObjectType(
+  objectType: PlatformObjectType,
+  mapping: ObjectMapping,
+): string {
+  const primaryKeys = Array.isArray(objectType.primary_keys)
+    ? objectType.primary_keys
+        .map((key) => String(key ?? "").trim())
+        .filter((key) => key.length > 0)
+    : [];
+  if (primaryKeys.length > 0) return primaryKeys[0];
+  const legacyPrimaryKey = String(objectType.primaryKey ?? "").trim();
+  return legacyPrimaryKey || primaryKeyPropertyOf(mapping);
+}
+
 async function writeTableInstance(
   token: string,
   networkId: string,
@@ -1617,9 +1631,15 @@ async function writeTableInstance(
   doc: Record<string, unknown>,
   writeMode: ImportWriteMode,
   resourceCreated = false,
+  primaryKeyPropertyOverride?: string,
+  identityMode: "system" | "business" = "business",
 ): Promise<void> {
-  const primaryKeyProperty = primaryKeyPropertyOf(mapping);
-  const primaryKeyValue = doc[primaryKeyProperty] ?? doc.id;
+  const primaryKeyProperty =
+    primaryKeyPropertyOverride || primaryKeyPropertyOf(mapping);
+  const primaryKeyValue =
+    identityMode === "system"
+      ? doc.id
+      : doc[primaryKeyProperty] ?? doc.id;
   if (primaryKeyValue === undefined || primaryKeyValue === null || primaryKeyValue === "") {
     throw new Error(`实例缺少主键属性 ${primaryKeyProperty}`);
   }
@@ -1629,6 +1649,12 @@ async function writeTableInstance(
       .filter((field) => field.propertyName)
       .map((field) => [field.propertyName, doc[field.propertyName]]),
   );
+  // The platform still validates the object type's configured primary key in
+  // system-identity mode. Use the generated stable id as that property value,
+  // while leaving any source business-key column available as a normal field.
+  if (identityMode === "system" || mappedProperties[primaryKeyProperty] === undefined) {
+    mappedProperties[primaryKeyProperty] = primaryKeyValue;
+  }
   const endpoint = `${GATEWAY_BASE}/api/bkn-backend/v1/knowledge-networks/${encodeURIComponent(networkId)}/object-types/${encodeURIComponent(objectTypeId)}/instances`;
   if (writeMode === "replace") {
     if (!resourceCreated) {
@@ -2153,6 +2179,7 @@ async function runImport(
   options: ImportOptions = {},
 ): Promise<ImportReport> {
   const startedAt = new Date();
+  const identityMode = mapping.identityMode ?? "business";
   const requestedUpsert = options.writeMode === "upsert";
   const watermarkField = options.watermark?.field;
   const lastImport = watermarkField
@@ -2272,7 +2299,7 @@ async function runImport(
             previousResource,
             fullObjectType,
             objectMapping.fields,
-            primaryKeyPropertyOf(objectMapping),
+            primaryKeyPropertyOfObjectType(fullObjectType, objectMapping),
           );
           resourceKind = "table";
         } else {
@@ -2285,7 +2312,7 @@ async function runImport(
             resourceName,
             `由「导入数据」从${source.sourceLabel}生成`,
             objectMapping.fields,
-            primaryKeyPropertyOf(objectMapping),
+            primaryKeyPropertyOfObjectType(fullObjectType, objectMapping),
           );
           resourceKind = "table";
           resourceCreated = true;
@@ -2328,6 +2355,8 @@ async function runImport(
                     doc,
                     writeMode,
                     resourceCreated,
+                    primaryKeyPropertyOfObjectType(fullObjectType, objectMapping),
+                    identityMode,
                   )
                 : writeDocument(token, resource.id as string, doc),
             ),
