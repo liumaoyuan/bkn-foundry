@@ -44,6 +44,15 @@ from app.models import (
 )
 from app.instance_mount_target import TargetCheck
 from app.main import app
+from app.report_graph.instance_mount import (
+    load_report_graph_record_snapshot,
+    report_graph_source_kind,
+    report_graph_stable_record_id,
+)
+from app.report_graph.models import (
+    Entity as ReportGraphEntity,
+    ReportGraphCollection,
+)
 from app.schemas import InstanceMountCreate
 from app.schemas import InstanceDeleteRequest
 
@@ -70,6 +79,156 @@ class InstanceMountTest(unittest.TestCase):
             len(_source_preview(source)),
             TEXT_PREVIEW_MAX_CHARS,
         )
+
+    def test_report_graph_entity_mount_is_resolved_from_public_record_identity(
+        self,
+    ) -> None:
+        suffix = uuid4().hex[:10]
+        space_db = session_for_space("default")
+        control_db = SessionLocal()
+        collection = ReportGraphCollection(
+            space_id="default",
+            name=f"Mount graph {suffix}",
+            description="",
+        )
+        space_db.add(collection)
+        space_db.flush()
+        entity = ReportGraphEntity(
+            space_id="default",
+            graph_id=collection.id,
+            entity_type="vessel",
+            canonical_name=f"测试舰艇 {suffix}",
+            canonical_key=f"vessel-{suffix}",
+            attributes_json={"hull_number": suffix},
+            status="approved",
+            review_status="approved",
+            confidence=0.9,
+            graph_sync_status="synced",
+        )
+        space_db.add(entity)
+        space_db.commit()
+        try:
+            stable_record_id = report_graph_stable_record_id(
+                space_id="default",
+                graph_id=collection.id,
+                record_type="entity",
+                record_id=entity.id,
+            )
+            snapshot = load_report_graph_record_snapshot(
+                space_db,
+                space_id="default",
+                graph_id=collection.id,
+                record_type="entity",
+                record_id=entity.id,
+                stable_record_id_value=stable_record_id,
+            )
+            self.assertIsNotNone(snapshot)
+            assert snapshot is not None
+            self.assertEqual(snapshot.data_type, report_graph_source_kind("entity"))
+            self.assertEqual(snapshot.stable_record_id, stable_record_id)
+            self.assertEqual(snapshot.source_locator["graph_id"], collection.id)
+            self.assertEqual(snapshot.payload["canonical_name"], entity.canonical_name)
+
+            target = TargetCheck(
+                True,
+                network_name="测试知识网络",
+                object_type_name="舰艇",
+                instance_display="测试实例",
+            )
+            with (
+                patch("app.auth.AUTH_ENABLED", False),
+                patch(
+                    "app.instance_mount_api._check_mount_target",
+                    return_value=target,
+                ),
+                TestClient(app) as client,
+            ):
+                response = client.post(
+                    "/api/instance-mounts",
+                    json={
+                        "source_space_id": "default",
+                        "dataset_id": collection.id,
+                        "record_id": entity.id,
+                        "stable_record_id": entity.id,
+                        "source_kind": report_graph_source_kind("entity"),
+                        "target_kn_id": f"report-graph-mount-{suffix}",
+                        "target_object_type_id": "vessel",
+                        "target_instance_key": {"id": suffix},
+                        "mount_kind": "evidence",
+                    },
+                )
+            self.assertEqual(response.status_code, 200, response.text)
+            result = response.json()
+            self.assertEqual(result["source_kind"], "report_graph_entity")
+            self.assertEqual(result["dataset_id"], collection.id)
+            self.assertEqual(result["table_id"], "entity")
+            self.assertEqual(result["stable_record_id"], stable_record_id)
+            self.assertFalse(result["asset_path"])
+            self.assertEqual(result["media_sync_status"], "not_applicable")
+
+            entity.canonical_name = f"修订舰艇 {suffix}"
+            entity.attributes_json = {"hull_number": suffix, "revision": 2}
+            space_db.commit()
+            with (
+                patch("app.auth.AUTH_ENABLED", False),
+                patch(
+                    "app.instance_mount_api._check_mount_target",
+                    return_value=target,
+                ),
+                TestClient(app) as client,
+            ):
+                reconcile_response = client.post(
+                    "/api/instance-mounts/reconcile",
+                    json={"mount_ids": [result["id"]]},
+                )
+            self.assertEqual(
+                reconcile_response.status_code,
+                200,
+                reconcile_response.text,
+            )
+            self.assertEqual(reconcile_response.json()["active"], 1)
+            mount = control_db.get(InstanceMount, result["id"])
+            assert mount is not None
+            control_db.refresh(mount)
+            self.assertIn("修订舰艇", mount.source_title)
+            self.assertIn("修订舰艇", mount.content_preview)
+
+            entity.deleted_at = datetime.now(UTC)
+            space_db.commit()
+            with (
+                patch("app.auth.AUTH_ENABLED", False),
+                patch(
+                    "app.instance_mount_api._check_mount_target",
+                    return_value=target,
+                ),
+                TestClient(app) as client,
+            ):
+                stale_response = client.post(
+                    "/api/instance-mounts/reconcile",
+                    json={"mount_ids": [result["id"]]},
+                )
+            self.assertEqual(stale_response.status_code, 200, stale_response.text)
+            self.assertEqual(stale_response.json()["stale"], 1)
+        finally:
+            mount_ids = [
+                item.id
+                for item in control_db.query(InstanceMount)
+                .filter(InstanceMount.target_kn_id == f"report-graph-mount-{suffix}")
+                .all()
+            ]
+            if mount_ids:
+                control_db.query(InstanceMountSource).filter(
+                    InstanceMountSource.mount_id.in_(mount_ids)
+                ).delete(synchronize_session=False)
+            control_db.query(InstanceMount).filter(
+                InstanceMount.target_kn_id == f"report-graph-mount-{suffix}"
+            ).delete(synchronize_session=False)
+            control_db.commit()
+            control_db.close()
+            space_db.delete(entity)
+            space_db.delete(collection)
+            space_db.commit()
+            space_db.close()
 
     def test_mount_is_idempotent_and_can_be_read_from_both_sides(self) -> None:
         suffix = uuid4().hex[:10]

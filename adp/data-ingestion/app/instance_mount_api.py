@@ -53,6 +53,10 @@ from .media_evidence_service import (
     sync_media_evidence,
 )
 from .models import DataAsset, Dataset, IngestionRun, InstanceMount, utc_now
+from .report_graph.instance_mount import (
+    load_report_graph_record_snapshot,
+    report_graph_record_type,
+)
 from .schemas import (
     InstanceDeleteOut,
     InstanceCleanupRequest,
@@ -112,16 +116,55 @@ def _string_payload_value(
     return str(value) if isinstance(value, str) else ""
 
 
-def _source_title(
-    source: SourceRecordSnapshot,
-    dataset: Dataset,
-) -> str:
-    return (
+def _source_title(source: SourceRecordSnapshot, source_name: str) -> str:
+    value = (
         _string_payload_value(source.payload, "filename")
         or source.source_object
         or source.stable_record_id
-        or dataset.name
+        or source_name
     )
+    return value[:255]
+
+
+def _load_mount_source(
+    space_db,
+    *,
+    source_space_id: str,
+    source_kind: str,
+    container_id: str,
+    record_id: str,
+    stable_record_id_value: str,
+    table_id: str = "",
+) -> tuple[SourceRecordSnapshot | None, str]:
+    record_type = report_graph_record_type(source_kind)
+    if record_type is not None:
+        if table_id and table_id != record_type:
+            return None, ""
+        source = load_report_graph_record_snapshot(
+            space_db,
+            space_id=source_space_id,
+            graph_id=container_id,
+            record_type=record_type,
+            record_id=record_id,
+            stable_record_id_value=stable_record_id_value,
+        )
+        source_name = (
+            str(source.source_locator.get("graph_name") or container_id)
+            if source is not None
+            else ""
+        )
+        return source, source_name[:120]
+    dataset = space_db.get(Dataset, container_id)
+    if dataset is None:
+        return None, ""
+    source = load_source_record_snapshot(
+        space_db,
+        dataset,
+        record_id=record_id,
+        stable_record_id_value=stable_record_id_value,
+        table_id=table_id,
+    )
+    return source, dataset.name[:120]
 
 
 def _source_preview(source: SourceRecordSnapshot) -> str:
@@ -236,19 +279,25 @@ def mount_instance(
     try:
         try:
             space_db = session_for_space(payload.source_space_id)
-            dataset = space_db.get(Dataset, payload.dataset_id)
         except Exception as error:
             raise HTTPException(status_code=503, detail="数据空间数据库不可用") from error
-        if dataset is None:
-            raise HTTPException(status_code=404, detail="数据集不存在")
-        source = load_source_record_snapshot(
+        source, source_name = _load_mount_source(
             space_db,
-            dataset,
+            source_space_id=payload.source_space_id,
+            source_kind=payload.source_kind,
+            container_id=payload.dataset_id,
             record_id=payload.record_id,
             stable_record_id_value=payload.stable_record_id,
             table_id=payload.table_id,
         )
         if source is None:
+            if report_graph_record_type(payload.source_kind) is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="报文图谱记录不存在、已失效或不属于该图谱库",
+                )
+            if space_db.get(Dataset, payload.dataset_id) is None:
+                raise HTTPException(status_code=404, detail="数据集不存在")
             raise HTTPException(
                 status_code=400,
                 detail="数据记录不存在、已失效或不属于该数据集",
@@ -288,11 +337,11 @@ def mount_instance(
             raise HTTPException(status_code=503, detail=target_check.message)
         if source.asset_path and not storage.exists(source.asset_path):
             raise HTTPException(status_code=409, detail="源记录关联文件不存在")
-        source_title = _source_title(source, dataset)
+        source_title = _source_title(source, source_name)
         authoritative_payload = payload.model_copy(
             update={
                 "source_space_name": space.name,
-                "dataset_name": dataset.name,
+                "dataset_name": source_name,
                 "table_id": source.table_id,
                 "table_name": source.table_name,
                 "record_id": source.record_id,
@@ -480,7 +529,6 @@ def reconcile_mounts(
 ) -> InstanceMountReconcileOut:
     db = SessionLocal()
     space_sessions = {}
-    datasets = {}
     target_cache: dict[tuple[str, str, str, str], TargetCheck] = {}
     counts = {
         "active": 0,
@@ -572,24 +620,14 @@ def reconcile_mounts(
                     if space_db is None:
                         space_db = session_for_space(source_link.source_space_id)
                         space_sessions[source_link.source_space_id] = space_db
-                    dataset_key = (
-                        source_link.source_space_id,
-                        source_link.dataset_id,
-                    )
-                    dataset = datasets.get(dataset_key)
-                    if dataset is None:
-                        dataset = space_db.get(Dataset, source_link.dataset_id)
-                        datasets[dataset_key] = dataset
-                    source = (
-                        load_source_record_snapshot(
-                            space_db,
-                            dataset,
-                            record_id=source_link.record_id,
-                            stable_record_id_value=source_link.stable_record_id,
-                            table_id=source_link.table_id,
-                        )
-                        if dataset is not None
-                        else None
+                    source, source_name = _load_mount_source(
+                        space_db,
+                        source_space_id=source_link.source_space_id,
+                        source_kind=source_link.source_kind,
+                        container_id=source_link.dataset_id,
+                        record_id=source_link.record_id,
+                        stable_record_id_value=source_link.stable_record_id,
+                        table_id=source_link.table_id,
                     )
                 except Exception as error:
                     source_link.status = "stale"
@@ -604,8 +642,11 @@ def reconcile_mounts(
                 if source is None:
                     source_link.status = "stale"
                     continue
-                if source_link.content_fingerprint.startswith(
-                    ("legacy:", "fallback:")
+                if (
+                    source_link.content_fingerprint.startswith(
+                        ("legacy:", "fallback:")
+                    )
+                    or report_graph_record_type(source_link.source_kind) is not None
                 ):
                     source_link.content_fingerprint = source.content_fingerprint
                     if len(mount.sources) == 1:
@@ -620,16 +661,16 @@ def reconcile_mounts(
                     "source_space_name": space_db.info.get(
                         "data_space_name", source_link.source_space_name
                     ),
-                    "dataset_name": dataset.name,
+                    "dataset_name": source_name,
                     "table_id": source.table_id,
                     "table_name": source.table_name,
                     "run_id": source.run_id,
                     "source_kind": source.data_type,
-                    "source_title": _source_title(source, dataset),
+                    "source_title": _source_title(source, source_name),
                     "source_object": source.source_object,
                     "asset_path": source.asset_path,
                     "media_type": _resolved_media_type(
-                        _source_title(source, dataset),
+                        _source_title(source, source_name),
                         _string_payload_value(source.payload, "media_type"),
                     ),
                     "file_size": _source_file_size(source),
@@ -934,7 +975,6 @@ def mount_instances_batch(
 
     db = SessionLocal()
     space_sessions: dict[str, Any] = {}
-    datasets: dict[tuple[str, str], Dataset | None] = {}
     try:
         for index in valid_indexes:
             item = payload.mounts[index]
@@ -958,33 +998,35 @@ def mount_instances_batch(
                 if space_db is None:
                     space_db = session_for_space(item.source_space_id)
                     space_sessions[item.source_space_id] = space_db
-                dataset_key = (item.source_space_id, item.dataset_id)
-                dataset = datasets.get(dataset_key)
-                if dataset_key not in datasets:
-                    dataset = space_db.get(Dataset, item.dataset_id)
-                    datasets[dataset_key] = dataset
-                if dataset is None:
-                    results[index].error = "数据集不存在"
-                    continue
-                source = load_source_record_snapshot(
+                source, source_name = _load_mount_source(
                     space_db,
-                    dataset,
+                    source_space_id=item.source_space_id,
+                    source_kind=item.source_kind,
+                    container_id=item.dataset_id,
                     record_id=item.record_id,
                     stable_record_id_value=item.stable_record_id,
                     table_id=item.table_id,
                 )
                 if source is None:
-                    results[index].error = "数据记录不存在、已失效或不属于该数据集"
+                    results[index].error = (
+                        "报文图谱记录不存在、已失效或不属于该图谱库"
+                        if report_graph_record_type(item.source_kind) is not None
+                        else (
+                            "数据集不存在"
+                            if space_db.get(Dataset, item.dataset_id) is None
+                            else "数据记录不存在、已失效或不属于该数据集"
+                        )
+                    )
                     continue
                 _ensure_mountable_media(source)
                 if source.asset_path and not storage.exists(source.asset_path):
                     results[index].error = "源记录关联文件不存在"
                     continue
-                source_title = _source_title(source, dataset)
+                source_title = _source_title(source, source_name)
                 authoritative = item.model_copy(
                     update={
                         "source_space_name": space.name,
-                        "dataset_name": dataset.name,
+                        "dataset_name": source_name,
                         "table_id": source.table_id,
                         "table_name": source.table_name,
                         "record_id": source.record_id,
