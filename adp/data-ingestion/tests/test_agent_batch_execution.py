@@ -41,6 +41,7 @@ from app.models import (
     AgentSession,
     Base,
     Dataset,
+    DatasetTable,
     IngestionRun,
     new_id,
 )
@@ -241,6 +242,80 @@ class AgentBatchExecutionTest(unittest.TestCase):
             self.assertEqual(status, "completed")
             self.assertEqual(len(stored.runs), 1)
             self.assertEqual(stored.runs[0].inserted_count, 2)
+
+    def test_failed_item_retry_reuses_the_same_empty_table(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "warships.csv"
+            path.write_text("id,length\nS18,64.41公尺\n", encoding="utf-8")
+            attachment = {
+                "id": "attachment-retry",
+                "sha256": "agent-retry-sha",
+                "file_path": str(path),
+            }
+            item = self._plan(attachment, file_type="csv", filename=path.name)
+            pipeline_calls = 0
+
+            def fake_create_run(db: Session, **kwargs):
+                run = IngestionRun(
+                    id=new_id(),
+                    dataset_id=kwargs["dataset_id"],
+                    table_id=kwargs["table_id"],
+                    template_code=kwargs["template_code"],
+                    status="queued",
+                    original_name=kwargs["filename"],
+                    file_type="csv",
+                    fingerprint="agent-retry-sha",
+                )
+                db.add(run)
+                db.commit()
+                return run
+
+            def pipeline_side_effect(run_id: str, _space_id: str):
+                nonlocal pipeline_calls
+                pipeline_calls += 1
+                db = self.factory()
+                try:
+                    run = db.get(IngestionRun, run_id)
+                    if pipeline_calls == 1:
+                        run.status = "failed"
+                        run.error_message = "simulated validation failure"
+                        run.error_count = 1
+                    else:
+                        run.status = "success"
+                        run.inserted_count = 1
+                    db.commit()
+                finally:
+                    db.close()
+
+            with (
+                patch("app.database.session_for_space", return_value=self.factory()),
+                patch(
+                    "app.agent_batch_service.create_ingestion_run",
+                    side_effect=fake_create_run,
+                ),
+                patch(
+                    "app.agent_batch_service.run_pipeline",
+                    side_effect=pipeline_side_effect,
+                ),
+            ):
+                first_status = _execute_item(item.id, "default")
+                self.db.expire_all()
+                first_item = self.db.get(AgentBatchItem, item.id)
+                first_table_id = first_item.target_table_id
+                second_status = _execute_item(item.id, "default")
+
+            self.db.expire_all()
+            stored = self.db.get(AgentBatchItem, item.id)
+            self.assertEqual(first_status, "failed")
+            self.assertEqual(second_status, "completed", stored.error)
+            self.assertEqual(stored.target_table_id, first_table_id)
+            self.assertEqual(pipeline_calls, 2)
+            self.assertEqual(
+                {run.status for run in stored.runs},
+                {"failed", "completed"},
+            )
+            table = self.db.get(DatasetTable, first_table_id)
+            self.assertEqual(table.record_count, 0)
 
     def test_batch_plan_aggregates_files_and_creates_a_dataset_suggestion(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
