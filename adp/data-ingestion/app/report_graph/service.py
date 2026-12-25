@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from hashlib import sha256
 import json
 import logging
@@ -1671,9 +1672,7 @@ def _process_extraction_run_impl(
             warnings=segment_warnings,
         )
         _raise_if_cancelled(db, run)
-        from ..task_executors import db_work_slot, db_write_slot
-
-        with db_work_slot(), db_write_slot():
+        with ExitStack() as lock_stack:
             counts, warnings = _persist_extraction(
                 db,
                 space_id=space_id,
@@ -1686,6 +1685,7 @@ def _process_extraction_run_impl(
                 reranker=reranker,
                 timezone=effective_timezone,
                 adapter_rule=adapter_rule,
+                lock_stack=lock_stack,
             )
         report.parse_status = report_status_for_warnings(
             [
@@ -1993,6 +1993,7 @@ def _persist_extraction(
     reranker: EntityReranker | None,
     timezone: str,
     adapter_rule=None,
+    lock_stack: ExitStack,
 ) -> tuple[dict[str, int], list[dict[str, Any]]]:
     projection_version = current_projection_version(
         db,
@@ -2011,7 +2012,12 @@ def _persist_extraction(
         (run.stage_status or {}).get("segment", {}).get("warnings") or []
     )
     ocr_requires_review = bool(parsed.metadata.get("ocr_used"))
-    from ..task_executors import db_write_slot, llm_call_slot, pause_db_slots
+    from ..task_executors import (
+        db_work_slot,
+        db_write_slot,
+        llm_call_slot,
+        pause_db_slots,
+    )
     fallback_reason = str(rule_profile.get("fallback_reason") or "").strip()
     if fallback_reason:
         extraction_warnings.append(
@@ -2234,10 +2240,15 @@ def _persist_extraction(
             graph_id=report.graph_id,
             owner_key=run.id,
         )
+    # Keep one global lock order: graph write lock, then database write
+    # slots. Entering the slots before the graph lock lets four workers hold
+    # every write slot while the fifth owns the graph lock and waits for a
+    # slot, which deadlocks the batch.
+    lock_stack.enter_context(db_work_slot())
+    lock_stack.enter_context(db_write_slot())
     # End any earlier transaction so MySQL REPEATABLE READ does not keep a
     # stale entity snapshot while this graph writer waited on the lock.
-    with db_write_slot():
-        db.commit()
+    db.commit()
     clear_alignment_cache(db, space_id=space_id, graph_id=report.graph_id)
     chunk_rows: dict[int, ReportChunk] = {}
     for chunk in chunks:

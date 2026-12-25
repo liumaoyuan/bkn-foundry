@@ -11,7 +11,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.agent_runtime import _stream_model_loop
+from app.agent_runtime import _history_messages, _stream_model_loop
 from app.models import AgentMessage, AgentSession, Base
 
 
@@ -216,6 +216,128 @@ class AgentStreamingTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 [item["role"] for item in messages].count("system"),
                 1,
+            )
+        finally:
+            db.close()
+
+    async def test_reasoning_content_is_persisted_and_replayed_to_model(self) -> None:
+        payloads: list[dict[str, object]] = []
+
+        def fake_stream(_access_token: str, payload: dict[str, object]):
+            payloads.append(payload)
+            call_index = len(payloads)
+
+            async def generate():
+                yield {
+                    "type": "completed",
+                    "response": {
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {
+                                    "content": (
+                                        "第一轮结论"
+                                        if call_index == 1
+                                        else "第二轮结论"
+                                    ),
+                                    "reasoning_content": (
+                                        "第一轮思考过程"
+                                        if call_index == 1
+                                        else "第二轮思考过程"
+                                    ),
+                                },
+                            }
+                        ]
+                    },
+                }
+
+            return generate()
+
+        class FakeMCPContext:
+            async def __aenter__(self):
+                return object()
+
+            async def __aexit__(self, *_args):
+                return None
+
+        db = self.factory()
+        try:
+            session = db.get(AgentSession, self.session_id)
+            assert session is not None
+            with (
+                patch(
+                    "app.agent_runtime._system_prompt",
+                    return_value="system",
+                ),
+                patch(
+                    "app.agent_runtime._mcp_session",
+                    return_value=FakeMCPContext(),
+                ),
+                patch(
+                    "app.agent_runtime._model_tools",
+                    AsyncMock(return_value=[]),
+                ),
+                patch(
+                    "app.agent_runtime.stream_chat_completion",
+                    side_effect=fake_stream,
+                ),
+            ):
+                _ = [
+                    event
+                    async for event in _stream_model_loop(
+                        db,
+                        session,
+                        access_token="token",
+                    )
+                ]
+
+                persisted = db.scalars(
+                    select(AgentMessage).where(
+                        AgentMessage.session_id == self.session_id,
+                        AgentMessage.role == "assistant",
+                    )
+                ).all()
+                self.assertEqual(
+                    persisted[0].reasoning_content,
+                    "第一轮思考过程",
+                )
+
+                db.add(
+                    AgentMessage(
+                        session_id=self.session_id,
+                        role="user",
+                        content="继续",
+                    )
+                )
+                db.commit()
+                history = _history_messages(db, self.session_id)
+                replayed_first_turn = next(
+                    item for item in history if item["role"] == "assistant"
+                )
+                self.assertEqual(
+                    replayed_first_turn["reasoning_content"],
+                    "第一轮思考过程",
+                )
+
+                _ = [
+                    event
+                    async for event in _stream_model_loop(
+                        db,
+                        session,
+                        access_token="token",
+                    )
+                ]
+
+            second_messages = payloads[1]["messages"]
+            self.assertIsInstance(second_messages, list)
+            replayed = next(
+                item
+                for item in second_messages
+                if item.get("role") == "assistant"
+            )
+            self.assertEqual(
+                replayed["reasoning_content"],
+                "第一轮思考过程",
             )
         finally:
             db.close()

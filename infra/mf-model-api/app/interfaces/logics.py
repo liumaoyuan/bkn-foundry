@@ -37,6 +37,10 @@ class Message(BaseModel):
     content: Optional[Union[StrictStr, List[Dict[str, Union[str, Dict[str, str]]]]]] = Field(default=None)
     tool_calls: List[dict] = Field(default=None)
     tool_call_id: StrictStr = Field(default=None)
+    # DeepSeek thinking-mode tool loops require assistant reasoning to be
+    # replayed verbatim on the next request. Keep the field on the OpenAI
+    # compatible request model so validation does not silently discard it.
+    reasoning_content: Optional[StrictStr] = Field(default=None)
 
     @validator('content', pre=True, always=True, check_fields=False)
     def coerce_null_content(cls, v):

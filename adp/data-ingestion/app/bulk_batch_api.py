@@ -203,6 +203,18 @@ async def append_uploaded_items(
                         "template_code": assignment.get("template_code")
                         or str((batch.config or {}).get("template_code") or ""),
                         "rule_profile_id": assignment.get("rule_profile_id") or "",
+                        "structured_profile_id": assignment.get(
+                            "structured_profile_id"
+                        )
+                        or "",
+                        "structured_profile_version": int(
+                            assignment.get("structured_profile_version") or 0
+                        ),
+                        "schema_snapshot": dict(
+                            assignment.get("schema_snapshot")
+                            or assignment_metadata.get("schema_snapshot")
+                            or {}
+                        ),
                         "table_type": assignment.get("table_type") or "",
                         "target_report_id": assignment.get("target_report_id") or "",
                         "status": "pending_upload",
@@ -313,6 +325,9 @@ def append_manifest_items(
                 "target_graph_id": item.target_graph_id,
                 "template_code": item.template_code,
                 "rule_profile_id": item.rule_profile_id,
+                "structured_profile_id": item.structured_profile_id,
+                "structured_profile_version": item.structured_profile_version,
+                "schema_snapshot": item.schema_snapshot,
                 "table_type": item.table_type,
                 "target_report_id": item.target_report_id,
                 "status": item.status,

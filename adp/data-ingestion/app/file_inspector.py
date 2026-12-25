@@ -541,10 +541,19 @@ def inspect_text(content: bytes) -> dict[str, Any]:
     }
 
 
-def inspect_structured(filename: str, content: bytes) -> dict[str, Any]:
+def inspect_structured(
+    filename: str,
+    content: bytes,
+    *,
+    structured_profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     from .structured_ingestion import inspect_structured_file
 
-    return inspect_structured_file(filename, content)
+    return inspect_structured_file(
+        filename,
+        content,
+        profile=structured_profile,
+    )
 
 
 def inspect_file(
@@ -553,8 +562,16 @@ def inspect_file(
     *,
     sheet_plans: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None,
     cancel_check: Callable[[], None] | None = None,
+    structured_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    cache_key = _inspection_cache_key(filename, content, sheet_plans)
+    cache_key = _inspection_cache_key(
+        filename,
+        content,
+        {
+            "sheet_plans": sheet_plans or {},
+            "structured_profile": structured_profile or {},
+        },
+    )
     with _INSPECTION_CACHE_LOCK:
         cached = _INSPECTION_CACHE.get(cache_key)
         if cached is not None:
@@ -575,7 +592,11 @@ def inspect_file(
         result = inspect_text(content)
     elif file_type == "structured":
         try:
-            result = inspect_structured(filename, content)
+            result = inspect_structured(
+                filename,
+                content,
+                structured_profile=structured_profile,
+            )
         except Exception as error:
             raise ValueError(f"结构化数据预览失败：{error}") from error
     elif file_type == "image":
@@ -607,3 +628,40 @@ def inspect_file(
         while len(_INSPECTION_CACHE) > _INSPECTION_CACHE_LIMIT:
             _INSPECTION_CACHE.popitem(last=False)
     return inspected
+
+
+def inspect_file_path(
+    filename: str,
+    path: Path,
+    *,
+    sheet_plans: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None,
+    structured_profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Inspect a local path without first loading its complete bytes."""
+
+    file_type, media_type = detect_file_type(filename, b"")
+    if file_type != "structured":
+        return inspect_file(
+            filename,
+            path.read_bytes(),
+            sheet_plans=sheet_plans,
+            structured_profile=structured_profile,
+        )
+    from .structured_ingestion import inspect_structured_path
+
+    try:
+        result = inspect_structured_path(
+            filename,
+            path,
+            profile=structured_profile,
+        )
+    except Exception as error:
+        raise ValueError(f"结构化数据预览失败：{error}") from error
+    return {
+        "filename": filename,
+        "file_type": "structured",
+        "media_type": media_type,
+        "size": path.stat().st_size,
+        "recommended_pipeline": "structured_standard",
+        **result,
+    }

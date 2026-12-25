@@ -156,6 +156,20 @@ MCP_TOOLS = [
         "requires_approval": False,
     },
     {
+        "name": "list_structured_profiles",
+        "display_name": "结构化解析 Profile",
+        "description": "列出当前数据空间可复用的结构化解析 Profile 及激活版本。",
+        "read_only": True,
+        "requires_approval": False,
+    },
+    {
+        "name": "get_structured_profile",
+        "display_name": "结构化 Profile 详情",
+        "description": "读取 Profile 的记录路径、容器、集合、映射、主键和 Schema 演进策略。",
+        "read_only": True,
+        "requires_approval": False,
+    },
+    {
         "name": "inspect_local_file",
         "display_name": "文件预览",
         "description": "识别文件、类型、样例、多 Sheet 和推荐管线，不写入数据。",
@@ -772,7 +786,6 @@ TOOL_INPUT_DETAILS: dict[str, dict[str, Any]] = {
     },
     "plan_batch_ingestion": {
         "arguments": [
-            {"name": "data_space_id", "type": "string", "required": True},
             {"name": "attachment_ids", "type": "array", "required": True},
             {"name": "groups", "type": "array", "required": True},
         ],

@@ -40,6 +40,7 @@ from .models import (
     utc_now,
 )
 from .record_storage import count_dedicated_records, ensure_record_table
+from .record_contract import normalize_field_schema, normalize_field_type
 from .cleaning import cleaning_rule_version, resolve_cleaning_rules
 from .query_safety import ordered_models
 
@@ -128,6 +129,8 @@ def _scalar_type(value: Any) -> str:
     if numeric_text.startswith("(") and numeric_text.endswith(")"):
         numeric_text = numeric_text[1:-1]
     if re.fullmatch(r"[+-]?\d+", numeric_text):
+        if re.fullmatch(r"[+-]?0\d+", numeric_text):
+            return "string"
         return "integer"
     if re.fullmatch(r"[+-]?(?:\d+\.\d*|\d*\.\d+)", numeric_text):
         return "number"
@@ -175,8 +178,10 @@ def _summarize_types(
     concrete = {value for value in values if value != "null"}
     if not concrete:
         return "string"
-    if concrete == {"integer", "number"}:
-        return "number"
+    if concrete <= {"integer", "number"}:
+        return "number" if "number" in concrete else "integer"
+    if concrete <= {"date", "datetime"}:
+        return "datetime" if "datetime" in concrete else "date"
     if len(concrete) == 1:
         return next(iter(concrete))
     if allow_majority:
@@ -235,13 +240,40 @@ def infer_table_field_schema(
     primary_keys: list[str] | None = None,
     media_kind: str = "",
     extraction_schema: dict[str, Any] | None = None,
+    field_schema_hint: list[dict[str, Any]] | None = None,
+    identifier_fields: list[str] | tuple[str, ...] | None = None,
+    type_overrides: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Build a stable table field contract from preview columns and rows."""
     rows = rows or []
     primary_key_set = {str(item).strip() for item in primary_keys or [] if str(item).strip()}
+    primary_key_folded = {item.casefold() for item in primary_key_set}
+    identifier_set = {
+        str(item).strip()
+        for item in (identifier_fields or [])
+        if str(item).strip()
+    }
+    identifier_folded = {item.casefold() for item in identifier_set}
+    normalized_overrides = {
+        str(key).strip(): normalize_field_type(value)
+        for key, value in (type_overrides or {}).items()
+        if str(key).strip()
+    }
+    hint_by_name = {
+        str(item.get("name") or ""): dict(item)
+        for item in normalize_field_schema(
+            field_schema_hint,
+            allow_reserved=True,
+        )
+        if str(item.get("name") or "").strip()
+    }
+    hint_folded = {
+        name.casefold(): name
+        for name in hint_by_name
+    }
     ordered_columns: list[str] = []
     seen: set[str] = set()
-    for raw in columns:
+    for raw in [*hint_by_name, *columns]:
         name = " ".join(str(raw or "").split()).strip()
         if not name or name.startswith("__"):
             continue
@@ -255,21 +287,62 @@ def infer_table_field_schema(
     for position, name in enumerate(ordered_columns, start=1):
         values = [row.get(name) for row in rows if isinstance(row, dict)]
         observed = [_scalar_type(value) for value in values]
-        fields.append(
+        hint_name = hint_folded.get(name.casefold())
+        hint = hint_by_name.get(hint_name) if hint_name else None
+        identifier = (
+            name.casefold() in identifier_folded
+            or _looks_like_identifier(name)
+        )
+        override = normalized_overrides.get(name) or normalized_overrides.get(
+            hint_name or ""
+        )
+        if hint is not None:
+            field = dict(hint)
+            data_type = normalize_field_type(field.get("data_type"))
+        else:
+            field = {"name": name}
+            concrete_observed = {
+                item for item in observed if item != "null"
+            }
+            identifier_text_only = identifier and not concrete_observed <= {
+                "array",
+                "object",
+            }
+            data_type = (
+                "string"
+                if identifier_text_only
+                else _summarize_types(
+                    observed,
+                    allow_majority=not identifier,
+                )
+            )
+        if (
+            identifier
+            and not override
+            and data_type not in {"array", "object"}
+        ):
+            data_type = "string"
+        if override:
+            data_type = override
+        field.update(
             {
                 "name": name,
-                "data_type": _summarize_types(
-                    observed,
-                    allow_majority=not _looks_like_identifier(name),
+                "data_type": data_type,
+                "nullable": (
+                    bool(field.get("nullable", True))
+                    or (
+                        any(value in (None, "") for value in values)
+                        if values
+                        else True
+                    )
                 ),
-                "nullable": any(value is None or value == "" for value in values)
-                if values
-                else True,
-                "primary_key": name in primary_key_set
-                or name.casefold() in {item.casefold() for item in primary_key_set},
+                "primary_key": bool(field.get("primary_key", False))
+                or name in primary_key_set
+                or name.casefold() in primary_key_folded,
                 "position": position,
             }
         )
+        fields.append(field)
     if not fields and (media_kind or extraction_schema):
         if media_kind:
             fields.append(
@@ -1224,6 +1297,188 @@ def _table_matches_identity(table: DatasetTable, source_identity: str) -> bool:
     return bool(identity and identity == source_identity)
 
 
+def _merge_schema_types(previous: str, incoming: str) -> str | None:
+    previous_type = normalize_field_type(previous)
+    incoming_type = normalize_field_type(incoming)
+    if previous_type == incoming_type:
+        return previous_type
+    if previous_type == "string":
+        return "string"
+    if incoming_type == "string":
+        return None
+    if previous_type in {"integer", "number"} and incoming_type in {
+        "integer",
+        "number",
+    }:
+        return (
+            "number"
+            if "number" in {previous_type, incoming_type}
+            else "integer"
+        )
+    if previous_type in {"date", "datetime"} and incoming_type in {
+        "date",
+        "datetime",
+    }:
+        return (
+            "datetime"
+            if "datetime" in {previous_type, incoming_type}
+            else "date"
+        )
+    return None
+
+
+def merge_compatible_field_schema(
+    previous_schema: list[dict[str, Any]] | None,
+    incoming_schema: list[dict[str, Any]] | None,
+    *,
+    allow_additions: bool = True,
+    allow_type_widening: bool = True,
+) -> tuple[list[dict[str, Any]], bool, list[str]]:
+    """Return the logical union schema when two contracts are compatible."""
+
+    previous = normalize_field_schema(previous_schema, allow_reserved=True)
+    incoming = normalize_field_schema(incoming_schema, allow_reserved=True)
+    previous_by_name = {
+        str(item["name"]): dict(item)
+        for item in previous
+    }
+    previous_folded = {
+        name.casefold(): name
+        for name in previous_by_name
+    }
+    incoming_by_name = {
+        str(item["name"]): dict(item)
+        for item in incoming
+    }
+    incoming_folded = {
+        name.casefold(): name
+        for name in incoming_by_name
+    }
+    merged = [dict(item) for item in previous]
+    changes: list[str] = []
+    for index, field in enumerate(merged):
+        incoming_name = incoming_folded.get(str(field["name"]).casefold())
+        if incoming_name is None:
+            continue
+        incoming_field = incoming_by_name[incoming_name]
+        resolved_type = _merge_schema_types(
+            str(field.get("data_type") or "unknown"),
+            str(incoming_field.get("data_type") or "unknown"),
+        )
+        if resolved_type is None:
+            return previous, False, [
+                f"字段 {field['name']} 类型冲突："
+                f"{normalize_field_type(field.get('data_type'))} -> "
+                f"{normalize_field_type(incoming_field.get('data_type'))}"
+            ]
+        if (
+            resolved_type != normalize_field_type(field.get("data_type"))
+            and not allow_type_widening
+        ):
+            return previous, False, [
+                f"字段 {field['name']} 不允许扩展类型"
+            ]
+        if resolved_type != normalize_field_type(field.get("data_type")):
+            merged[index]["data_type"] = resolved_type
+            changes.append(
+                f"字段 {field['name']} 类型由 "
+                f"{normalize_field_type(field.get('data_type'))} "
+                f"扩展为 {resolved_type}"
+            )
+    for field in incoming:
+        name = str(field["name"])
+        if name in previous_by_name or name.casefold() in previous_folded:
+            continue
+        if not allow_additions:
+            return previous, False, [f"不接受新增字段：{name}"]
+        appended = dict(field)
+        appended["nullable"] = True
+        appended["primary_key"] = False
+        appended["position"] = len(merged) + 1
+        merged.append(appended)
+        changes.append(f"新增可空字段：{name}")
+    return merged, True, changes
+
+
+def _structured_evolution_strategy(
+    inspection: dict[str, Any],
+) -> str:
+    profile = _inspection_structured_profile(inspection)
+    strategy = str(
+        profile.get("schema_evolution_strategy") or "union"
+    ).strip().lower()
+    return strategy if strategy in {"union", "strict", "new_table"} else "union"
+
+
+def _structured_evolution_table(
+    tables: list[DatasetTable],
+    *,
+    incoming_schema: list[dict[str, Any]],
+) -> tuple[DatasetTable | None, list[dict[str, Any]], list[str]]:
+    candidates = sorted(
+        (
+            table
+            for table in tables
+            if (table.source_metadata or {}).get("pipeline_family")
+            == "structured"
+            and table.lifecycle_status in {"active", ""}
+        ),
+        key=lambda item: (
+            not item.is_default,
+            item.created_at,
+            item.id,
+        ),
+    )
+    for table in candidates:
+        merged, compatible, changes = merge_compatible_field_schema(
+            list(table.field_schema or []),
+            incoming_schema,
+        )
+        if compatible:
+            return table, merged, changes
+    return None, [], []
+
+
+def _apply_structured_schema_evolution(
+    *,
+    table: DatasetTable,
+    merged_schema: list[dict[str, Any]],
+    changes: list[str],
+    template_code: str,
+    source_kind: str,
+) -> None:
+    metadata = dict(table.source_metadata or {})
+    previous_signature = str(table.schema_signature or "")
+    if changes or not previous_signature:
+        next_signature = table_schema_signature(
+            merged_schema,
+            table_type=str(table.table_type or "tabular"),
+            media_kind=str(metadata.get("media_kind") or ""),
+        )
+        history = list(metadata.get("schema_history") or [])
+        history.append(
+            {
+                "schema_signature": previous_signature,
+                "schema_version": str(metadata.get("schema_version") or ""),
+                "changes": changes,
+            }
+        )
+        metadata["schema_history"] = history[-50:]
+        metadata["schema_version"] = next_signature
+        metadata["schema_changes"] = changes
+        table.field_schema = merged_schema
+        table.schema_signature = next_signature
+        table.table_revision = int(table.table_revision or 0) + 1
+    metadata.update(
+        {
+            "pipeline_code": template_code,
+            "pipeline_family": "structured",
+            "source_kind": source_kind,
+        }
+    )
+    table.source_metadata = metadata
+
+
 def _adoptable_empty_default(
     tables: list[DatasetTable],
 ) -> DatasetTable | None:
@@ -1322,24 +1577,73 @@ def match_or_create_dataset_table(
 ) -> tuple[DatasetTable, str, str]:
     """Resolve an existing table or create one from the inspected schema."""
     tables = tables_for_dataset(db, dataset.id)
+    if not explicit_table_id:
+        profile = _inspection_structured_profile(inspection)
+        if (
+            str(profile.get("table_match_strategy") or "").strip().lower()
+            == "explicit"
+            and str(profile.get("target_table_id") or "").strip()
+        ):
+            explicit_table_id = str(profile["target_table_id"]).strip()
     if explicit_table_id:
         explicit = next((item for item in tables if item.id == explicit_table_id), None)
         if explicit is None:
             raise ValueError("目标表不存在或不属于当前数据集")
         if explicit.record_count and explicit.schema_signature:
-            incoming_signature = _inspection_schema_identity(
-                inspection,
+            file_type = str(inspection.get("file_type") or "")
+            explicit_family = _pipeline_family(
+                file_type=file_type,
                 template_code=template_code,
-                sheet_name=sheet_name,
-                dataset=dataset,
             )
-            if (
-                incoming_signature[0] != explicit.schema_signature
-                and not explicit.is_default
-            ):
-                raise ValueError(
-                    "目标表字段结构与文件不一致，不能自动合并到已有表"
+            explicit_table_type, explicit_media_kind, explicit_extraction = (
+                _inspection_table_shape(
+                    inspection,
+                    template_code=template_code,
+                    sheet_name=sheet_name,
                 )
+            )
+            explicit_fields = _inspection_field_schema(
+                inspection,
+                dataset=dataset,
+                table_type=explicit_table_type,
+                media_kind=explicit_media_kind,
+                extraction_schema=explicit_extraction,
+            )
+            explicit_profile = _inspection_structured_profile(inspection)
+            if explicit_family == "structured" and explicit_profile:
+                merged, compatible, changes = merge_compatible_field_schema(
+                    list(explicit.field_schema or []),
+                    explicit_fields,
+                )
+                if not compatible:
+                    raise ValueError(
+                        "固定目标表与结构化 Profile Schema 不兼容："
+                        + "；".join(changes)
+                    )
+                _apply_structured_schema_evolution(
+                    table=explicit,
+                    merged_schema=merged,
+                    changes=changes,
+                    template_code=template_code,
+                    source_kind=_source_kind(
+                        file_type,
+                        " ".join(str(sheet_name or "").split()),
+                    ),
+                )
+            else:
+                incoming_signature = _inspection_schema_identity(
+                    inspection,
+                    template_code=template_code,
+                    sheet_name=sheet_name,
+                    dataset=dataset,
+                )
+                if (
+                    incoming_signature[0] != explicit.schema_signature
+                    and not explicit.is_default
+                ):
+                    raise ValueError(
+                        "目标表字段结构与文件不一致，不能自动合并到已有表"
+                    )
         return explicit, "reuse", "用户指定目标表"
 
     file_type = str(inspection.get("file_type") or "")
@@ -1357,23 +1661,31 @@ def match_or_create_dataset_table(
         for item in (inspection.get("columns") or [])
         if str(item).strip()
     ]
+    profile = _inspection_structured_profile(inspection)
+    profile_primary_keys = [
+        str(item).strip()
+        for item in (profile.get("primary_key") or [])
+        if str(item).strip()
+    ]
+    preferred_keys = list(dataset.upsert_keys or []) or profile_primary_keys
     table_upsert_keys = [
         str(item)
-        for item in (dataset.upsert_keys or [])
+        for item in preferred_keys
         if str(item) in columns
     ]
-    preview_rows = [
-        row
-        for row in (inspection.get("rows") or [])
-        if isinstance(row, dict)
-    ]
-    field_schema = infer_table_field_schema(
-        columns,
-        preview_rows,
-        primary_keys=table_upsert_keys,
+    field_schema = _inspection_field_schema(
+        inspection,
+        dataset=dataset,
+        table_type=table_type,
         media_kind=media_kind,
         extraction_schema=extraction_schema,
     )
+    if not table_upsert_keys:
+        table_upsert_keys = [
+            str(item["name"])
+            for item in field_schema
+            if item.get("primary_key")
+        ]
     signature = table_schema_signature(
         field_schema,
         table_type=table_type,
@@ -1404,6 +1716,16 @@ def match_or_create_dataset_table(
         "sheet_name": normalized_sheet,
         "media_kind": media_kind,
         "extraction_schema": extraction_schema,
+        **(
+            {
+                "schema_version": signature,
+                "schema_evolution_strategy": _structured_evolution_strategy(
+                    inspection
+                ),
+            }
+            if family == "structured"
+            else {}
+        ),
     }
     if force_new:
         table = create_dataset_table_record(
@@ -1469,13 +1791,57 @@ def match_or_create_dataset_table(
         if exact_identity is not None:
             return exact_identity, "reuse", "复用同一来源且字段结构一致的表"
 
+    structured_strategy = (
+        _structured_evolution_strategy(inspection)
+        if family == "structured"
+        and _inspection_structured_profile(inspection)
+        else ""
+    )
+    if (
+        family == "structured"
+        and structured_strategy
+        and structured_strategy != "new_table"
+    ):
+        evolved, merged_schema, changes = _structured_evolution_table(
+            tables,
+            incoming_schema=field_schema,
+        )
+        if evolved is not None and not (
+            structured_strategy == "strict" and changes
+        ):
+            _apply_structured_schema_evolution(
+                table=evolved,
+                merged_schema=merged_schema,
+                changes=changes,
+                template_code=template_code,
+                source_kind=source_kind,
+            )
+            if not evolved.upsert_keys and table_upsert_keys:
+                evolved.upsert_keys = [
+                    key
+                    for key in table_upsert_keys
+                    if any(
+                        str(item.get("name") or "").casefold()
+                        == key.casefold()
+                        for item in merged_schema
+                    )
+                ]
+            reason = (
+                "按兼容字段并集复用同一张表"
+                if changes
+                else "复用字段结构一致的结构化数据表"
+            )
+            return evolved, "reuse", reason
+
     if family in {"structured", "document", "media", "ocr"}:
         unified = _unified_pipeline_table(
             tables,
             family=family,
             signature=signature,
         )
-        if unified is not None:
+        if unified is not None and not (
+            family == "structured" and structured_strategy == "new_table"
+        ):
             metadata = dict(unified.source_metadata or {})
             metadata.update(
                 {
@@ -1562,6 +1928,14 @@ def preview_dataset_table_match(
 ) -> dict[str, Any]:
     """Describe the table that would be reused or created without mutating data."""
     tables = tables_for_dataset(db, dataset.id)
+    if not explicit_table_id:
+        profile = _inspection_structured_profile(inspection)
+        if (
+            str(profile.get("table_match_strategy") or "").strip().lower()
+            == "explicit"
+            and str(profile.get("target_table_id") or "").strip()
+        ):
+            explicit_table_id = str(profile["target_table_id"]).strip()
     if explicit_table_id:
         explicit = next((item for item in tables if item.id == explicit_table_id), None)
         if explicit is None:
@@ -1571,6 +1945,40 @@ def preview_dataset_table_match(
                 "table_action": "invalid",
                 "reason": "目标表不存在或不属于当前数据集",
             }
+        file_type = str(inspection.get("file_type") or "")
+        explicit_family = _pipeline_family(
+            file_type=file_type,
+            template_code=template_code,
+        )
+        explicit_profile = _inspection_structured_profile(inspection)
+        if (
+            explicit_family == "structured"
+            and explicit_profile
+            and explicit.record_count
+        ):
+            table_type, media_kind, extraction_schema = _inspection_table_shape(
+                inspection,
+                template_code=template_code,
+                sheet_name=sheet_name,
+            )
+            incoming_fields = _inspection_field_schema(
+                inspection,
+                dataset=dataset,
+                table_type=table_type,
+                media_kind=media_kind,
+                extraction_schema=extraction_schema,
+            )
+            _merged, compatible, changes = merge_compatible_field_schema(
+                list(explicit.field_schema or []),
+                incoming_fields,
+            )
+            if not compatible:
+                return {
+                    "table_id": "",
+                    "display_name": explicit.display_name,
+                    "table_action": "invalid",
+                    "reason": "固定目标表不兼容：" + "；".join(changes),
+                }
         return {
             "table_id": explicit.id,
             "display_name": explicit.display_name,
@@ -1587,18 +1995,10 @@ def preview_dataset_table_match(
         template_code=template_code,
         sheet_name=sheet_name,
     )
-    fields = infer_table_field_schema(
-        [
-            str(item)
-            for item in (inspection.get("columns") or [])
-            if str(item).strip()
-        ],
-        [
-            row
-            for row in (inspection.get("rows") or [])
-            if isinstance(row, dict)
-        ],
-        primary_keys=list(dataset.upsert_keys or []),
+    fields = _inspection_field_schema(
+        inspection,
+        dataset=dataset,
+        table_type=table_type,
         media_kind=media_kind,
         extraction_schema=extraction_schema,
     )
@@ -1660,17 +2060,43 @@ def preview_dataset_table_match(
                 "reason": "复用同一来源且字段结构一致的表",
             }
     if family in {"structured", "document", "media", "ocr"}:
-        unified = _unified_pipeline_table(
-            tables,
-            family=family,
-            signature=signature,
-        )
+        unified = None
+        structured_force_new = False
+        if family == "structured":
+            profile_for_evolution = _inspection_structured_profile(
+                inspection
+            )
+            strategy = (
+                _structured_evolution_strategy(inspection)
+                if profile_for_evolution
+                else ""
+            )
+            structured_force_new = strategy == "new_table"
+            if strategy and strategy != "new_table":
+                evolved, _merged, changes = _structured_evolution_table(
+                    tables,
+                    incoming_schema=fields,
+                )
+                if evolved is not None and not (
+                    strategy == "strict" and changes
+                ):
+                    unified = evolved
+        if unified is None and not structured_force_new:
+            unified = _unified_pipeline_table(
+                tables,
+                family=family,
+                signature=signature,
+            )
         if unified is not None:
             return {
                 "table_id": unified.id,
                 "display_name": unified.display_name,
                 "table_action": "reuse",
-                "reason": "复用对应管线的统一数据表",
+                "reason": (
+                    "按兼容字段并集复用同一张结构化数据表"
+                    if family == "structured"
+                    else "复用对应管线的统一数据表"
+                ),
             }
     adoptable = (
         None
@@ -1845,6 +2271,75 @@ def _inspection_table_shape(
     )
 
 
+def _inspection_structured_profile(
+    inspection: dict[str, Any],
+) -> dict[str, Any]:
+    parse_plan = inspection.get("parse_plan")
+    if not isinstance(parse_plan, dict):
+        return {}
+    raw = parse_plan.get("structured_profile")
+    if not isinstance(raw, dict):
+        return {}
+    config = raw.get("config")
+    return dict(config) if isinstance(config, dict) else dict(raw)
+
+
+def _inspection_field_schema(
+    inspection: dict[str, Any],
+    *,
+    dataset: Dataset,
+    table_type: str,
+    media_kind: str,
+    extraction_schema: dict[str, Any],
+) -> list[dict[str, Any]]:
+    metadata = (
+        inspection.get("metadata")
+        if isinstance(inspection.get("metadata"), dict)
+        else {}
+    )
+    profile = _inspection_structured_profile(inspection)
+    primary_keys = list(dataset.upsert_keys or [])
+    profile_primary_keys = [
+        str(item).strip()
+        for item in (profile.get("primary_key") or [])
+        if str(item).strip()
+    ]
+    if not primary_keys and profile_primary_keys:
+        primary_keys = profile_primary_keys
+    field_hint = metadata.get("field_schema")
+    if not isinstance(field_hint, list):
+        field_hint = profile.get("fixed_schema")
+    type_rules = profile.get("type_rules")
+    if not isinstance(type_rules, dict):
+        type_rules = {}
+    identifiers = profile.get("identifier_fields")
+    if not isinstance(identifiers, (list, tuple)):
+        identifiers = []
+    return infer_table_field_schema(
+        [
+            str(item)
+            for item in (inspection.get("columns") or [])
+            if str(item).strip()
+        ],
+        [
+            row
+            for row in (inspection.get("rows") or [])
+            if isinstance(row, dict)
+        ],
+        primary_keys=primary_keys,
+        media_kind=media_kind,
+        extraction_schema=extraction_schema,
+        field_schema_hint=(
+            field_hint if isinstance(field_hint, list) else None
+        ),
+        identifier_fields=list(identifiers),
+        type_overrides={
+            str(key): str(value)
+            for key, value in type_rules.items()
+        },
+    )
+
+
 def _inspection_schema_identity(
     inspection: dict[str, Any],
     *,
@@ -1857,18 +2352,10 @@ def _inspection_schema_identity(
         template_code=template_code,
         sheet_name=sheet_name,
     )
-    fields = infer_table_field_schema(
-        [
-            str(item)
-            for item in (inspection.get("columns") or [])
-            if str(item).strip()
-        ],
-        [
-            row
-            for row in (inspection.get("rows") or [])
-            if isinstance(row, dict)
-        ],
-        primary_keys=list(dataset.upsert_keys or []),
+    fields = _inspection_field_schema(
+        inspection,
+        dataset=dataset,
+        table_type=table_type,
         media_kind=media_kind,
         extraction_schema=extraction_schema,
     )

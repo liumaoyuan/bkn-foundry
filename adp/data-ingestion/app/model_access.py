@@ -177,10 +177,17 @@ async def stream_chat_completion(
                 content = _content_delta(message.get("content"))
                 if content:
                     yield {"type": "content_delta", "content": content}
+                reasoning = _content_delta(
+                    message.get("reasoning_content") or message.get("reasoning")
+                )
+                if reasoning:
+                    yield {"type": "reasoning_delta", "content": reasoning}
                 yield {"type": "completed", "response": data}
                 return
 
             saw_data = False
+            reasoning_parts: list[str] = []
+            saw_reasoning_field = False
             async for line in response.aiter_lines():
                 stripped = line.strip()
                 if not stripped.startswith("data:"):
@@ -204,7 +211,13 @@ async def stream_chat_completion(
                 reasoning = _content_delta(
                     delta.get("reasoning_content") or delta.get("reasoning")
                 )
+                if (
+                    delta.get("reasoning_content") is not None
+                    or delta.get("reasoning") is not None
+                ):
+                    saw_reasoning_field = True
                 if reasoning:
+                    reasoning_parts.append(reasoning)
                     yield {"type": "reasoning_delta", "content": reasoning}
 
                 for tool_delta in delta.get("tool_calls") or []:
@@ -218,6 +231,8 @@ async def stream_chat_completion(
         "role": "assistant",
         "content": "".join(content_parts),
     }
+    if saw_reasoning_field:
+        message["reasoning_content"] = "".join(reasoning_parts)
     merged_tool_calls = [tool_calls[index] for index in sorted(tool_calls)]
     if merged_tool_calls:
         message["tool_calls"] = merged_tool_calls

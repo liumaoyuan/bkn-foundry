@@ -1,6 +1,6 @@
 ---
 name: multisource-ingestion
-description: 通过 MCP 批量检查并导入 CSV、Excel、PDF、DOCX、图片或视频；扫描 PDF 自动 OCR；按数据类型复用管线，生成和审批持久化批次，解析或创建目标数据集，配置数据源路由并核验结果。
+description: 通过 MCP 批量检查并导入 CSV、Excel、XML、JSON、JSONL、YAML、TSV、PDF、DOCX、图片或视频；扫描 PDF 自动 OCR；按数据类型与 Profile 复用管线和 Schema，生成和审批持久化批次，配置数据源路由并核验结果。
 ---
 
 # 多源数据入库
@@ -26,6 +26,7 @@ description: 通过 MCP 批量检查并导入 CSV、Excel、PDF、DOCX、图片�
 2. 按 `tabular_group`、`document_group`、`media_group` 聚合文件。
 3. 同一类别默认复用同一管线和同一目标数据集：
    - CSV、Excel → `tabular_standard`
+   - XML、JSON、JSONL/NDJSON、YAML、TSV → `structured_standard`
    - PDF、DOCX → `document_standard`
    - 图片、视频 → `media_standard`
 4. 生成计划前先汇总重复文件、未知类型、文件大小、Excel Sheet 和管线兼容性警告。
@@ -45,6 +46,12 @@ description: 通过 MCP 批量检查并导入 CSV、Excel、PDF、DOCX、图片�
 - 只有用户明确要求时，才允许类别内覆盖目标数据集或管线。
 - 不同类别指向同一数据集时必须提示混合数据类型风险。
 - 未知文件类型必须警告，不得执行。
+- 同一 `tabular_group` 中 CSV/Excel 与结构化文件必须拆成不同管线分组。
+- 结构化文件使用 `list_structured_profiles` / `get_structured_profile` 查找可复用配置，
+  在 `plan_batch_ingestion` 中固定 `structured_profile_id` 和版本；没有现成配置时可按
+  默认 Profile 执行，并在审批内容中说明。
+- 结构化文件的 `inspect_attachments` / `inspect_local_file` 结果包含记录路径候选、
+  完整 Schema 来源、集合规则和变体警告。不得依据前 20 条预览声称 Schema 已完整。
 - 用户指定的管线与文件类型不兼容时必须停止并说明正确管线。
 - PDF 优先读取文本层；没有文本层的扫描页由 `document_standard` 自动执行简繁中文和英文
   OCR。向用户汇报 OCR 页数、语言和警告，不要把 OCR 警告说成入库失败。

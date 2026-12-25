@@ -2075,13 +2075,24 @@ def _ensure_agent_message_columns(target_engine: Engine) -> None:
     if "agent_messages" not in inspector.get_table_names():
         return
     existing = {column["name"] for column in inspector.get_columns("agent_messages")}
-    if "attachments" in existing:
-        return
     json_type = "JSON" if target_engine.dialect.name != "sqlite" else "TEXT"
     with target_engine.begin() as connection:
-        connection.execute(
-            text(f"ALTER TABLE agent_messages ADD COLUMN attachments {json_type} NULL")
-        )
+        if "attachments" not in existing:
+            connection.execute(
+                text(f"ALTER TABLE agent_messages ADD COLUMN attachments {json_type} NULL")
+            )
+        if "reasoning_content" not in existing:
+            reasoning_type = (
+                "LONGTEXT NULL"
+                if target_engine.dialect.name in {"mysql", "mariadb"}
+                else "TEXT NOT NULL DEFAULT ''"
+            )
+            connection.execute(
+                text(
+                    "ALTER TABLE agent_messages "
+                    f"ADD COLUMN reasoning_content {reasoning_type}"
+                )
+            )
 
 
 def _ensure_agent_approval_columns(target_engine: Engine) -> None:
@@ -2261,6 +2272,9 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
             "deleted_at": "DATETIME NULL",
         },
         "ingestion_runs": {
+            "structured_profile_id": "VARCHAR(64) NOT NULL DEFAULT ''",
+            "structured_profile_version": "INTEGER NOT NULL DEFAULT 0",
+            "schema_snapshot": f"{json_type} NULL",
             "bulk_batch_id": "VARCHAR(32) NULL",
             "bulk_item_id": "VARCHAR(32) NULL",
             "table_id": "VARCHAR(32) NULL",
@@ -2306,10 +2320,21 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
         },
         "auto_scan_jobs": {
             "target_table_id": "VARCHAR(32) NULL",
+            "structured_profile_id": "VARCHAR(64) NOT NULL DEFAULT ''",
+            "structured_profile_version": "INTEGER NOT NULL DEFAULT 0",
+            "schema_snapshot": f"{json_type} NULL",
         },
         "data_source_routes": {
             "target_table_id": "VARCHAR(32) NULL",
             "matching_strategy": "VARCHAR(24) NOT NULL DEFAULT 'schema_match'",
+            "structured_profile_id": "VARCHAR(64) NOT NULL DEFAULT ''",
+            "structured_profile_version": "INTEGER NOT NULL DEFAULT 0",
+            "schema_snapshot": f"{json_type} NULL",
+        },
+        "bulk_batch_items": {
+            "structured_profile_id": "VARCHAR(64) NOT NULL DEFAULT ''",
+            "structured_profile_version": "INTEGER NOT NULL DEFAULT 0",
+            "schema_snapshot": f"{json_type} NULL",
         },
         "auto_scan_runs": {
             "table_id": "VARCHAR(32) NOT NULL DEFAULT ''",
@@ -2404,6 +2429,13 @@ def _ensure_ingestion_columns(target_engine: Engine) -> None:
                     text(
                         "CREATE INDEX ix_ingestion_runs_resource_member "
                         "ON ingestion_runs (dataset_id, resource_key, member_key)"
+                    )
+                )
+            if "ix_ingestion_runs_structured_profile_id" not in index_names:
+                connection.execute(
+                    text(
+                        "CREATE INDEX ix_ingestion_runs_structured_profile_id "
+                        "ON ingestion_runs (structured_profile_id)"
                     )
                 )
         if "datasets" in tables:

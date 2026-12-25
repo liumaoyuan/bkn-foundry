@@ -19,6 +19,9 @@ from .config import (
     MAX_DOCUMENT_TEXT_CHARS,
     TEXT_PREVIEW_MAX_CHARS,
     MAX_TABULAR_ROWS,
+    STRUCTURED_SEGMENT_BYTES,
+    STRUCTURED_SEGMENT_ROWS,
+    STORAGE_DIR,
 )
 from .database import session_for_space
 from .document_extraction import extract_document_content
@@ -27,6 +30,7 @@ from .file_inspector import (
     READ_ONLY_EXCEL_THRESHOLD_BYTES,
     decode_text,
     inspect_file,
+    inspect_file_path,
     read_csv_rows,
 )
 from .ingestion_service import (
@@ -42,6 +46,7 @@ from .cleaning import (
 from .tabular_plan import SheetParsePlan, parse_tabular_rows
 from .models import (
     DataAsset,
+    BulkBatchItem,
     Dataset,
     DatasetRecord,
     DatasetRecordRevision,
@@ -63,6 +68,7 @@ from .record_storage import (
 from .dataset_table_service import (
     ensure_default_dataset_table,
     infer_table_field_schema,
+    merge_compatible_field_schema,
     recalculate_dataset_record_count,
     shared_record_conditions,
     table_schema_signature,
@@ -70,7 +76,17 @@ from .dataset_table_service import (
     tables_for_dataset,
 )
 from .record_contract import field_schema_diff
-from .structured_ingestion import parse_structured_file
+from .structured_ingestion import parse_structured_file, structured_format
+from .structured_profile import StructuredParseProfileSpec
+from .structured_segments import (
+    StructuredCleaningOutput,
+    StructuredSegmentBundle,
+    clean_structured_segments,
+    cleanup_structured_work_dir,
+    iter_cleaned_segment_pairs,
+    sample_segment_rows,
+    stage_structured_file,
+)
 from .table_record_service import (
     create_version_snapshot,
     delete_stale_source_records,
@@ -2122,7 +2138,15 @@ def preview_replacement_pipeline(
     inspection = (
         dict(inspection_override)
         if isinstance(inspection_override, dict)
-        else inspect_file(filename, content)
+        else inspect_file(
+            filename,
+            content,
+            structured_profile=(
+                (context.get("structured_profile") or {}).get("config")
+                if isinstance(context.get("structured_profile"), dict)
+                else None
+            ),
+        )
     )
     file_type = str(inspection.get("file_type") or "")
     warnings = [
@@ -2383,6 +2407,59 @@ def run_pipeline(
     return result
 
 
+def _local_storage_path(uri: str) -> Path | None:
+    raw = str(uri or "").removeprefix("file://").strip()
+    if not raw or raw.startswith("s3://"):
+        return None
+    path = Path(raw)
+    if not path.is_absolute():
+        path = STORAGE_DIR / path
+    return path.resolve()
+
+
+def _structured_profile_from_context(
+    source_context: dict[str, Any],
+) -> StructuredParseProfileSpec:
+    raw = source_context.get("structured_profile")
+    if not isinstance(raw, dict) or not raw:
+        return StructuredParseProfileSpec(namespace_strategy="local")
+    config = raw.get("config") if isinstance(raw, dict) else None
+    if not isinstance(config, dict):
+        config = raw if isinstance(raw, dict) else {}
+    return StructuredParseProfileSpec.from_value(config)
+
+
+def _structured_work_parent() -> Path:
+    parent = (STORAGE_DIR / "structured-work").resolve()
+    parent.mkdir(parents=True, exist_ok=True)
+    return parent
+
+
+def _materialize_structured_source(
+    run: IngestionRun,
+    *,
+    space_id: str,
+) -> tuple[Path, str]:
+    local_path = _local_storage_path(run.source_path)
+    digest = hashlib.sha256()
+    if local_path is not None and local_path.is_file():
+        with local_path.open("rb") as handle:
+            while chunk := handle.read(1024 * 1024):
+                digest.update(chunk)
+        return local_path, digest.hexdigest()
+    parent = _structured_work_parent()
+    materialized_dir = (parent / run.id).resolve()
+    if not materialized_dir.is_relative_to(parent):
+        raise ValueError("结构化任务工作目录越界")
+    materialized_dir.mkdir(parents=True, exist_ok=True)
+    target = materialized_dir / f"source{Path(run.original_name).suffix.lower()}"
+    with target.open("wb") as handle:
+        for chunk in storage.iter_chunks(run.source_path):
+            digest.update(chunk)
+            handle.write(chunk)
+    return target, digest.hexdigest()
+
+
 def _run_pipeline(
     run_id: str,
     space_id: str,
@@ -2396,6 +2473,11 @@ def _run_pipeline(
     pre_run_records: list[dict[str, Any]] | None = None
     physical_write_target_id = ""
     physical_write_touched = False
+    structured_source_path: Path | None = None
+    structured_work_dir: Path | None = None
+    structured_bundle: StructuredSegmentBundle | None = None
+    structured_cleaned_segments: tuple[Path, ...] = ()
+    structured_profile: StructuredParseProfileSpec | None = None
     try:
         run = db.get(IngestionRun, run_id)
         if run is None:
@@ -2407,6 +2489,16 @@ def _run_pipeline(
 
         stages = {stage.stage_key: stage for stage in run.stages}
         file_type = run.file_type
+        source_context = dict(run.source_context or {})
+        structured_source_path: Path | None = None
+        structured_work_dir: Path | None = None
+        structured_bundle: StructuredSegmentBundle | None = None
+        structured_cleaned_segments: tuple[Path, ...] = ()
+        structured_profile: StructuredParseProfileSpec | None = None
+        structured_mode = bool(
+            run.template_code == "structured_standard"
+            and file_type == "structured"
+        )
 
         def activate_stage(stage: StageRun | None) -> None:
             nonlocal active_stage
@@ -2421,10 +2513,25 @@ def _run_pipeline(
                 input_count=1,
                 summary={"filename": run.original_name, "phase": "reading"},
             )
-        with pause_db_slots():
-            content = storage.read_bytes(run.source_path)
+        if structured_mode:
+            structured_profile = _structured_profile_from_context(
+                source_context
+            ).for_format(
+                structured_format(run.original_name)
+            )
+            with pause_db_slots():
+                structured_source_path, fingerprint = (
+                    _materialize_structured_source(
+                        run,
+                        space_id=space_id,
+                    )
+                )
+            content = b""
+        else:
+            with pause_db_slots():
+                content = storage.read_bytes(run.source_path)
+            fingerprint = sha256_bytes(content)
         _raise_if_cancelled(db, run)
-        source_context = run.source_context or {}
         selected_sheet_names = {
             str(item)
             for item in source_context.get("sheet_names", [])
@@ -2442,7 +2549,7 @@ def _run_pipeline(
                 input_count=1,
                 summary={"phase": "hashing"},
             )
-        run.fingerprint = sha256_bytes(content)
+        run.fingerprint = fingerprint
         db.commit()
 
         if run.template_code == "report_graph_standard":
@@ -2465,7 +2572,7 @@ def _run_pipeline(
                 output_count=1,
                 summary={
                     "filename": run.original_name,
-                    "size": len(content),
+                    "size": run.file_size if structured_mode else len(content),
                     "media_type": run.media_type,
                     "stored_path": run.source_path,
                 },
@@ -2504,13 +2611,37 @@ def _run_pipeline(
                 input_count=1,
                 summary={"phase": "validating"},
             )
-        with pause_db_slots():
-            inspection = inspect_file(
-                run.original_name,
-                content,
-                sheet_plans=source_context.get("sheet_plans"),
-                cancel_check=lambda: _raise_if_cancelled(db, run),
-            )
+        if structured_mode:
+            # The structured pipeline validates and accumulates the full schema
+            # in one streaming pass when it builds normalized segments.
+            inspection = {
+                "file_type": "structured",
+                "media_type": run.media_type,
+                "preview_type": "table",
+                "columns": [],
+                "rows": [],
+                "metadata": {"validation_status": "valid"},
+                "warnings": [],
+                "parse_plan": dict(source_context.get("parse_plan") or {}),
+            }
+        else:
+            with pause_db_slots():
+                inspection = inspect_file(
+                    run.original_name,
+                    content,
+                    sheet_plans=source_context.get("sheet_plans"),
+                    cancel_check=lambda: _raise_if_cancelled(db, run),
+                    structured_profile=(
+                        (source_context.get("structured_profile") or {}).get(
+                            "config"
+                        )
+                        if isinstance(
+                            source_context.get("structured_profile"),
+                            dict,
+                        )
+                        else None
+                    ),
+                )
         inspection = _inspection_for_selected_sheet(
             inspection,
             source_context,
@@ -2588,17 +2719,43 @@ def _run_pipeline(
                 input_count=1,
                 summary={"phase": "extracting"},
             )
-        with pause_db_slots():
-            rows, metadata, extracted_text = extract_rows(
-                file_type,
-                content,
-                source_context={
-                    **source_context,
-                    "filename": run.original_name,
-                },
-                include_sheet_markers=not selected_sheet_names,
-                cancel_check=lambda: _raise_if_cancelled(db, run),
+        if structured_mode and structured_source_path is not None:
+            work_parent = _structured_work_parent()
+            requested_work_dir = str(
+                source_context.get("structured_work_dir") or ""
+            ).strip()
+            structured_work_dir = (
+                Path(requested_work_dir).expanduser().resolve()
+                if requested_work_dir
+                else (work_parent / run.id / "segments").resolve()
             )
+            with pause_db_slots():
+                structured_bundle = stage_structured_file(
+                    run.original_name,
+                    structured_source_path,
+                    profile=structured_profile or {},
+                    source_context=source_context,
+                    work_dir=structured_work_dir,
+                    allowed_parent=work_parent,
+                    segment_rows=STRUCTURED_SEGMENT_ROWS,
+                    segment_bytes=STRUCTURED_SEGMENT_BYTES,
+                    cancel_check=lambda: _raise_if_cancelled(db, run),
+                )
+            rows = []
+            metadata = dict(structured_bundle.metadata)
+            extracted_text = ""
+        else:
+            with pause_db_slots():
+                rows, metadata, extracted_text = extract_rows(
+                    file_type,
+                    content,
+                    source_context={
+                        **source_context,
+                        "filename": run.original_name,
+                    },
+                    include_sheet_markers=not selected_sheet_names,
+                    cancel_check=lambda: _raise_if_cancelled(db, run),
+                )
         if file_type in {"image", "video"}:
             inspection_metadata = (
                 inspection.get("metadata")
@@ -2623,6 +2780,9 @@ def _run_pipeline(
                 )
             )
         extracted_count = (
+            structured_bundle.row_count
+            if structured_bundle is not None
+            else
             len(rows)
             if rows
             else (
@@ -2688,12 +2848,76 @@ def _run_pipeline(
                 rejected_count=int(metadata.get("rejected_count") or 0),
                 summary={
                     "metadata": metadata,
-                    "preview": rows[:5] if rows else extracted_text[:800],
+                    "preview": (
+                        sample_segment_rows(
+                            structured_bundle.segments,
+                            limit=5,
+                        )
+                        if structured_bundle is not None
+                        else rows[:5]
+                        if rows
+                        else extracted_text[:800]
+                    ),
                     "artifact_path": artifact_path,
                 },
                 logs=extraction_logs,
             )
         if run.template_code == "structured_standard":
+            structured_schema = list(metadata.get("field_schema") or [])
+            structured_schema_version = str(
+                metadata.get("schema_version") or ""
+            )
+            run.schema_snapshot = {
+                "field_schema": structured_schema,
+                "schema_version": structured_schema_version,
+                "source": "full_scan",
+                "profile_id": run.structured_profile_id,
+                "profile_version": run.structured_profile_version,
+                "record_path": str(metadata.get("record_path") or ""),
+            }
+            if target_table is not None and structured_schema:
+                merged_schema, schema_compatible, schema_changes = (
+                    merge_compatible_field_schema(
+                        list(target_table.field_schema or []),
+                        structured_schema,
+                    )
+                )
+                if not schema_compatible:
+                    raise ValueError(
+                        "结构化数据 Schema 与目标表不兼容："
+                        + "；".join(schema_changes)
+                    )
+                table_metadata = dict(target_table.source_metadata or {})
+                next_signature = table_schema_signature(
+                    merged_schema,
+                    table_type=str(target_table.table_type or "tabular"),
+                    media_kind=str(table_metadata.get("media_kind") or ""),
+                )
+                if (
+                    merged_schema != list(target_table.field_schema or [])
+                    or not target_table.schema_signature
+                ):
+                    target_table.field_schema = merged_schema
+                    target_table.schema_signature = next_signature
+                    target_table.table_revision = int(
+                        target_table.table_revision or 0
+                    ) + 1
+                table_metadata.update(
+                    {
+                        "pipeline_code": run.template_code,
+                        "pipeline_family": "structured",
+                        "schema_version": next_signature,
+                        "schema_changes": schema_changes,
+                    }
+                )
+                target_table.source_metadata = table_metadata
+                run.schema_snapshot = {
+                    **run.schema_snapshot,
+                    "field_schema": merged_schema,
+                    "schema_version": next_signature,
+                    "table_id": target_table.id,
+                }
+            db.flush()
             for key, log in (
                 ("record_path", "已完成记录路径或 XML 节点定位。"),
                 ("field_map", "已完成字段映射配置。"),
@@ -2706,7 +2930,7 @@ def _run_pipeline(
                         stage,
                         status="success",
                         input_count=extracted_count,
-                        output_count=len(rows),
+                        output_count=extracted_count,
                         summary={
                             "record_path": metadata.get("record_path") or "",
                             "format": metadata.get("format") or "",
@@ -2734,7 +2958,11 @@ def _run_pipeline(
         }
         db.commit()
 
-        extracted_row_count = len(rows)
+        extracted_row_count = (
+            structured_bundle.row_count
+            if structured_bundle is not None
+            else len(rows)
+        )
         cleaning_result = None
         cleaned_raw_rows: list[dict[str, Any]] = []
         cleaning_rejected_artifact = ""
@@ -2756,17 +2984,37 @@ def _run_pipeline(
                 db,
                 dataset=dataset_row,
                 target_table=target_table,
-                rows=rows,
+                rows=(
+                    sample_segment_rows(
+                        structured_bundle.segments,
+                        limit=2_000,
+                    )
+                    if structured_bundle is not None
+                    else rows
+                ),
                 base_config=base_cleaning_config,
             )
             with pause_db_slots():
-                cleaning_result = clean_records(
-                    rows,
-                    config=cleaning_config,
-                    raw_rows=rows,
-                    reference_values=cleaning_reference_values,
-                    reference_rows=cleaning_reference_rows,
-                )
+                if structured_bundle is not None:
+                    cleaning_output: StructuredCleaningOutput = (
+                        clean_structured_segments(
+                            structured_bundle,
+                            config=cleaning_config,
+                            reference_values=cleaning_reference_values,
+                            reference_rows=cleaning_reference_rows,
+                            cancel_check=lambda: _raise_if_cancelled(db, run),
+                        )
+                    )
+                    cleaning_result = cleaning_output.result
+                    structured_cleaned_segments = cleaning_output.segments
+                else:
+                    cleaning_result = clean_records(
+                        rows,
+                        config=cleaning_config,
+                        raw_rows=rows,
+                        reference_values=cleaning_reference_values,
+                        reference_rows=cleaning_reference_rows,
+                    )
             normalized_rows = cleaning_result.rows
             cleaned_raw_rows = cleaning_result.raw_rows
             normalized_text = ""
@@ -2815,7 +3063,9 @@ def _run_pipeline(
                     stage,
                     status=stage_status,
                     input_count=extracted_row_count,
-                    output_count=len(normalized_rows),
+                    output_count=int(
+                        cleaning_result.stats.get("output_rows") or 0
+                    ),
                     changed_count=(
                         int(cleaning_result.stats["changed_fields"])
                         if not index
@@ -2844,7 +3094,7 @@ def _run_pipeline(
                 )
             if (
                 extracted_row_count > 0
-                and not normalized_rows
+                and int(cleaning_result.stats.get("output_rows") or 0) == 0
                 and int(cleaning_result.stats["rejected_count"]) > 0
             ):
                 raise ValueError("所有记录均未通过清洗与行级校验")
@@ -2966,10 +3216,69 @@ def _run_pipeline(
         total_payload_count = (
             len(normalized_rows)
             if normalized_rows
+            else int(cleaning_result.stats.get("output_rows") or 0)
+            if structured_cleaned_segments and cleaning_result is not None
             else len(document_payloads) + len(media_payload_items)
         )
+        structured_batch_item = (
+            db.get(BulkBatchItem, run.bulk_item_id)
+            if run.bulk_item_id
+            else None
+        )
+        if structured_batch_item is not None and run.schema_snapshot:
+            structured_batch_item.schema_snapshot = dict(run.schema_snapshot)
+            if run.structured_profile_id:
+                structured_batch_item.structured_profile_id = (
+                    run.structured_profile_id
+                )
+                structured_batch_item.structured_profile_version = int(
+                    run.structured_profile_version or 0
+                )
+        structured_start_segment = int(
+            (structured_batch_item.checkpoint or {}).get(
+                "structured_committed_segments"
+            )
+            or 0
+        ) if structured_batch_item is not None else 0
+        active_segment_index = 0
 
         def iter_payload_batches():
+            nonlocal active_segment_index
+            if structured_cleaned_segments:
+                start_index = 0
+                batch: list[dict[str, Any]] = []
+                for segment_index, payload, raw_payload in iter_cleaned_segment_pairs(
+                    structured_cleaned_segments,
+                ):
+                    if segment_index < structured_start_segment:
+                        snapshot_fingerprints.add(
+                            payload_fingerprint(
+                                "row",
+                                payload,
+                                source_object=fingerprint_scope,
+                            )
+                        )
+                        continue
+                    active_segment_index = segment_index
+                    batch.append(
+                        {
+                            "data_type": "row",
+                            "fingerprint": payload_fingerprint(
+                                "row",
+                                payload,
+                                source_object=fingerprint_scope,
+                            ),
+                            "payload": payload,
+                            "raw_payload": raw_payload,
+                        }
+                    )
+                    if len(batch) >= INGESTION_INSERT_BATCH_SIZE:
+                        yield start_index, batch
+                        start_index += len(batch)
+                        batch = []
+                if batch:
+                    yield start_index, batch
+                return
             if normalized_rows:
                 for start_index in range(
                     0,
@@ -3358,6 +3667,27 @@ def _run_pipeline(
             run.updated_count = updated
             run.duplicate_count = duplicates
             run.fetched_count = processed
+            if (
+                structured_batch_item is not None
+                and structured_cleaned_segments
+            ):
+                committed_segments = max(
+                    int(
+                        (structured_batch_item.checkpoint or {}).get(
+                            "structured_committed_segments"
+                        )
+                        or 0
+                    ),
+                    active_segment_index + 1,
+                )
+                structured_batch_item.checkpoint = {
+                    **dict(structured_batch_item.checkpoint or {}),
+                    "structured_committed_segments": committed_segments,
+                    "structured_committed_rows": processed,
+                    "structured_checkpoint_kind": (
+                        "completed_normalized_segment_index"
+                    ),
+                }
             if active_stage:
                 with db_write_slot():
                     set_stage(
@@ -3645,6 +3975,11 @@ def _run_pipeline(
             )
         with db_write_slot():
             db.commit()
+        if structured_work_dir is not None:
+            cleanup_structured_work_dir(
+                structured_work_dir.parent,
+                allowed_parent=_structured_work_parent(),
+            )
         observe_throughput("ingestion_files", 1)
         observe_throughput("ingestion_rows", inserted)
         return snapshot_fingerprints
@@ -3694,6 +4029,11 @@ def _run_pipeline(
                     },
                     logs=["用户取消了正在执行或排队中的入库任务。"],
                 )
+        if structured_work_dir is not None:
+            cleanup_structured_work_dir(
+                structured_work_dir.parent,
+                allowed_parent=_structured_work_parent(),
+            )
     except Exception as error:
         logger.exception("Ingestion run failed: %s", run_id)
         db.rollback()

@@ -5260,6 +5260,164 @@ paths:
                 $ref: '#/components/schemas/HTTPValidationError'
       parameters:
       - $ref: '#/components/parameters/DataIngestionSpace'
+  /api/data-ingestion/structured-parse-profiles:
+    get:
+      tags:
+      - structured-parse-profiles
+      summary: List Structured Profiles
+      operationId: list_structured_profiles_api_structured_parse_profiles_get
+      parameters:
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 200
+          default: ''
+          title: Q
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  additionalProperties: true
+                  type: object
+    post:
+      tags:
+      - structured-parse-profiles
+      summary: Create Structured Profile
+      operationId: create_structured_profile_api_structured_parse_profiles_post
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StructuredProfileCreateRequest'
+      parameters:
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/data-ingestion/structured-parse-profiles/validate:
+    post:
+      tags:
+      - structured-parse-profiles
+      summary: Validate Structured Profile
+      operationId: validate_structured_profile_api_structured_parse_profiles_validate_post
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StructuredProfileValidateRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+  /api/data-ingestion/structured-parse-profiles/{profile_id}:
+    get:
+      tags:
+      - structured-parse-profiles
+      summary: Get Structured Profile
+      operationId: get_structured_profile_api_structured_parse_profiles__profile_id__get
+      parameters:
+      - name: profile_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Profile Id
+      - name: version
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+          title: Version
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+    put:
+      tags:
+      - structured-parse-profiles
+      summary: Update Structured Profile
+      operationId: update_structured_profile_api_structured_parse_profiles__profile_id__put
+      parameters:
+      - name: profile_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Profile Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StructuredProfileUpdateRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+  /api/data-ingestion/structured-parse-profiles/{profile_id}/copy:
+    post:
+      tags:
+      - structured-parse-profiles
+      summary: Copy Structured Profile
+      operationId: copy_structured_profile_api_structured_parse_profiles__profile_id__copy_post
+      parameters:
+      - name: profile_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Profile Id
+      - $ref: '#/components/parameters/DataIngestionSpace'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StructuredProfileCopyRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
   /api/data-ingestion/runs/excel-sheets:
     post:
       summary: Create Excel Sheet Runs
@@ -5785,6 +5943,16 @@ components:
           type: string
           title: Template Code
           default: auto
+        structured_profile_id:
+          type: string
+          maxLength: 64
+          title: Structured Profile Id
+          default: ''
+        structured_profile_version:
+          type: integer
+          minimum: 0
+          title: Structured Profile Version
+          default: 0
         scan_type:
           type: string
           title: Scan Type
@@ -5861,6 +6029,18 @@ components:
           - type: string
           - type: 'null'
           title: Template Code
+        structured_profile_id:
+          anyOf:
+          - type: string
+            maxLength: 64
+          - type: 'null'
+          title: Structured Profile Id
+        structured_profile_version:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+          title: Structured Profile Version
         path:
           anyOf:
           - type: string
@@ -5958,6 +6138,22 @@ components:
           maxLength: 64
           minLength: 1
           title: Template Code
+        structured_profile_id:
+          type: string
+          maxLength: 64
+          title: Structured Profile Id
+          default: ''
+        structured_profile_version:
+          type: integer
+          minimum: 0
+          title: Structured Profile Version
+          default: 0
+        structured_profile:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          title: Structured Profile
         attachment_ids:
           items:
             type: string
@@ -6072,6 +6268,18 @@ components:
           type: string
           title: Parse Plan
           default: ''
+        structured_profile:
+          type: string
+          title: Structured Profile
+          default: ''
+        structured_profile_id:
+          type: string
+          title: Structured Profile Id
+          default: ''
+        structured_profile_version:
+          type: integer
+          title: Structured Profile Version
+          default: 0
       type: object
       required:
       - file
@@ -6159,6 +6367,78 @@ components:
       required:
       - file
       title: Body_ingest_report_api_report_graph_reports_post
+    StructuredProfileCreateRequest:
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 160
+          title: Name
+        description:
+          type: string
+          maxLength: 4000
+          default: ''
+          title: Description
+        config:
+          additionalProperties: true
+          type: object
+          title: Config
+      required:
+      - name
+      type: object
+      title: StructuredProfileCreateRequest
+    StructuredProfileUpdateRequest:
+      properties:
+        name:
+          anyOf:
+          - type: string
+            minLength: 1
+            maxLength: 160
+          - type: 'null'
+          title: Name
+        description:
+          anyOf:
+          - type: string
+            maxLength: 4000
+          - type: 'null'
+          title: Description
+        config:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          title: Config
+      type: object
+      title: StructuredProfileUpdateRequest
+    StructuredProfileCopyRequest:
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 160
+          title: Name
+        description:
+          type: string
+          maxLength: 4000
+          default: ''
+          title: Description
+        version:
+          type: integer
+          minimum: 0
+          default: 0
+          title: Version
+      required:
+      - name
+      type: object
+      title: StructuredProfileCopyRequest
+    StructuredProfileValidateRequest:
+      properties:
+        config:
+          additionalProperties: true
+          type: object
+          title: Config
+      type: object
+      title: StructuredProfileValidateRequest
     Body_inspect_upload_api_uploads_inspect_post:
       properties:
         file:
@@ -6169,6 +6449,18 @@ components:
           type: string
           title: Sheet Plans
           default: ''
+        structured_profile:
+          type: string
+          title: Structured Profile
+          default: ''
+        structured_profile_id:
+          type: string
+          title: Structured Profile Id
+          default: ''
+        structured_profile_version:
+          type: integer
+          title: Structured Profile Version
+          default: 0
       type: object
       required:
       - file
@@ -8090,6 +8382,18 @@ components:
         template_code:
           type: string
           title: Template Code
+        structured_profile_id:
+          type: string
+          title: Structured Profile Id
+          default: ''
+        structured_profile_version:
+          type: integer
+          title: Structured Profile Version
+          default: 0
+        schema_snapshot:
+          additionalProperties: true
+          type: object
+          title: Schema Snapshot
         status:
           type: string
           title: Status
@@ -8413,6 +8717,16 @@ components:
           type: string
           title: Template Code
           default: auto
+        structured_profile_id:
+          type: string
+          maxLength: 64
+          title: Structured Profile Id
+          default: ''
+        structured_profile_version:
+          type: integer
+          minimum: 0
+          title: Structured Profile Version
+          default: 0
         enabled:
           type: boolean
           title: Enabled

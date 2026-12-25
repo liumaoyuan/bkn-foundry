@@ -16,6 +16,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app import bulk_worker
 from app.bulk_batch_service import (
     append_bulk_items,
     cancel_bulk_batch,
@@ -32,7 +33,7 @@ from app.bulk_batch_service import (
     wait_item_for_expansion,
 )
 from app.dataset_export_service import _profile_flat_row, _profile_row
-from app.models import Base, BulkBatchItem, utc_now
+from app.models import Base, BulkBatchItem, Dataset, IngestionRun, utc_now
 from app.runtime_metrics import METRICS
 
 
@@ -100,6 +101,55 @@ class BulkBatchStateTest(unittest.TestCase):
         )
         self.assertEqual(len(items), 1)
 
+    def test_open_append_batch_does_not_starve_a_later_sealed_batch(self) -> None:
+        self.batch.config = {"append_open": True}
+        append_bulk_items(
+            self.db,
+            self.batch,
+            [
+                {
+                    "kind": "file_ingestion",
+                    "idempotency_key": f"open-{index}",
+                    "filename": f"open-{index}.csv",
+                    "file_path": f"/tmp/open-{index}.csv",
+                    "status": "queued",
+                    "upload_complete": True,
+                }
+                for index in range(250)
+            ],
+        )
+        sealed_batch = create_bulk_batch(
+            self.db,
+            batch_type="file_ingestion",
+            space_id="space-1",
+        )
+        sealed_item = append_bulk_items(
+            self.db,
+            sealed_batch,
+            [
+                {
+                    "kind": "file_ingestion",
+                    "idempotency_key": "sealed-1",
+                    "filename": "sealed.csv",
+                    "file_path": "/tmp/sealed.csv",
+                    "status": "queued",
+                    "upload_complete": True,
+                }
+            ],
+        )[0]
+        self.db.commit()
+
+        claimed = claim_ready_item(
+            self.db,
+            space_id="space-1",
+            worker_id="worker-1",
+        )
+
+        self.assertIsNotNone(claimed)
+        assert claimed is not None
+        self.assertEqual(claimed.batch_id, sealed_batch.id)
+        self.assertEqual(claimed.id, sealed_item.id)
+
     def test_claim_lease_recovery_and_fencing(self) -> None:
         claimed = claim_ready_item(
             self.db,
@@ -145,6 +195,28 @@ class BulkBatchStateTest(unittest.TestCase):
         self.db.commit()
         self.db.refresh(reclaimed)
         self.assertEqual(reclaimed.status, "succeeded")
+
+    def test_completion_with_parent_hint_refreshes_batch_state(self) -> None:
+        claimed = claim_ready_item(
+            self.db,
+            space_id="space-1",
+            worker_id="worker-parent-hint",
+        )
+        self.assertIsNotNone(claimed)
+        assert claimed is not None
+        self.assertTrue(
+            complete_bulk_item(
+                self.db,
+                item_id=claimed.id,
+                claim_token=claimed.claim_token,
+                batch_id=claimed.batch_id,
+            )
+        )
+        self.db.commit()
+        self.db.refresh(self.batch)
+        self.assertEqual(self.batch.status, "completed")
+        self.assertEqual(self.batch.succeeded_count, 1)
+        self.assertEqual(self.batch.running_count, 0)
 
     def test_pause_resume_and_cancel_are_durable(self) -> None:
         pause_bulk_batch(self.db, self.batch)
@@ -608,6 +680,98 @@ class BulkUploadAndExportProfileTest(unittest.TestCase):
                 )
                 self.assertTrue(Path(path).is_file())
                 self.assertFalse(list(root.rglob("*.uploading")))
+
+    def test_existing_run_accepts_object_storage_source_uri(self) -> None:
+        engine = create_engine(
+            "sqlite+pysqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(engine)
+        factory = sessionmaker(
+            bind=engine,
+            class_=Session,
+            autoflush=False,
+            expire_on_commit=False,
+        )
+        db = factory()
+        batch = create_bulk_batch(
+            db,
+            batch_type="file_ingestion",
+            space_id="space-s3",
+        )
+        append_bulk_items(
+            db,
+            batch,
+            [
+                {
+                    "kind": "file_ingestion",
+                    "idempotency_key": "file-s3",
+                    "filename": "one.csv",
+                    "status": "queued",
+                    "upload_complete": True,
+                }
+            ],
+        )
+        dataset = Dataset(
+            id="dataset-s3-source",
+            name="对象存储来源",
+            slug="object-storage-source",
+            data_type="tabular",
+        )
+        run = IngestionRun(
+            id="run-s3-source",
+            dataset_id=dataset.id,
+            template_code="tabular_standard",
+            status="queued",
+            original_name="one.csv",
+            source_path="s3://bucket/prefix/one.csv",
+        )
+        item = db.scalar(
+            select(BulkBatchItem).where(
+                BulkBatchItem.batch_id == batch.id
+            )
+        )
+        assert item is not None
+        item.ingestion_run_id = run.id
+        item.file_path = run.source_path
+        item.staging_path = run.source_path
+        item.status = "running"
+        item.claim_token = "claim-s3"
+        db.add_all([dataset, run])
+        db.commit()
+        claimed = bulk_worker._ClaimedItem.from_model(item, "claim-s3")
+
+        def finish_run(run_id: str, _space_id: str, **_kwargs) -> None:
+            verify = factory()
+            try:
+                stored = verify.get(IngestionRun, run_id)
+                assert stored is not None
+                stored.status = "success"
+                stored.inserted_count = 1
+                stored.finished_at = utc_now()
+                verify.commit()
+            finally:
+                verify.close()
+
+        with (
+            patch(
+                "app.bulk_worker.session_for_space",
+                return_value=factory(),
+            ),
+            patch(
+                "app.bulk_worker.storage.exists",
+                return_value=True,
+            ) as exists,
+            patch("app.pipeline.run_pipeline", side_effect=finish_run),
+        ):
+            result = bulk_worker._run_existing_ingestion(claimed)
+
+        exists.assert_called_once_with("s3://bucket/prefix/one.csv")
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["inserted_count"], 1)
+        db.close()
+        engine.dispose()
 
     def test_clean_export_removes_outer_fields_but_keeps_payload_collisions(self) -> None:
         row = {

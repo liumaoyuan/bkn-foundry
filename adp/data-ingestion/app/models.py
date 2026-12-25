@@ -423,6 +423,61 @@ class SkillDefinition(Base):
     )
 
 
+class StructuredParseProfile(Base):
+    __tablename__ = "structured_parse_profiles"
+    __table_args__ = (
+        UniqueConstraint(
+            "space_id",
+            "name",
+            name="uq_structured_parse_profile_space_name",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    space_id: Mapped[str] = mapped_column(String(64), default="default", index=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="")
+    active_version: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    created_by: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        index=True,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+
+class StructuredParseProfileVersion(Base):
+    __tablename__ = "structured_parse_profile_versions"
+    __table_args__ = (
+        UniqueConstraint(
+            "profile_id",
+            "version",
+            name="uq_structured_parse_profile_version",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    profile_id: Mapped[str] = mapped_column(
+        ForeignKey("structured_parse_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    checksum: Mapped[str] = mapped_column(String(96), default="", index=True)
+    config: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_by: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=utc_now,
+        index=True,
+    )
+
+
 class AutoScanJob(Base):
     __tablename__ = "auto_scan_jobs"
 
@@ -447,6 +502,9 @@ class AutoScanJob(Base):
         String(64),
         default="auto",
     )
+    structured_profile_id: Mapped[str] = mapped_column(String(64), default="")
+    structured_profile_version: Mapped[int] = mapped_column(Integer, default=0)
+    schema_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     scan_type: Mapped[str] = mapped_column(String(32), nullable=False)
     path: Mapped[str] = mapped_column(Text, default="")
     recursive: Mapped[bool] = mapped_column(default=False)
@@ -513,6 +571,9 @@ class DataSourceRoute(Base):
         default="schema_match",
     )
     template_code: Mapped[str] = mapped_column(String(64), default="auto")
+    structured_profile_id: Mapped[str] = mapped_column(String(64), default="")
+    structured_profile_version: Mapped[int] = mapped_column(Integer, default=0)
+    schema_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     enabled: Mapped[bool] = mapped_column(default=True, index=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
@@ -560,6 +621,9 @@ class IngestionRun(Base):
         index=True,
     )
     template_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    structured_profile_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    structured_profile_version: Mapped[int] = mapped_column(Integer, default=0)
+    schema_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     status: Mapped[str] = mapped_column(String(24), default="queued", index=True)
     original_name: Mapped[str] = mapped_column(String(255), nullable=False)
     file_type: Mapped[str] = mapped_column(String(32), default="unknown")
@@ -1163,6 +1227,11 @@ class AgentMessage(Base):
     )
     role: Mapped[str] = mapped_column(String(24), nullable=False)
     content: Mapped[str] = mapped_column(Text, default="")
+    reasoning_content: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        default=None,
+    )
     attachments: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     tool_calls: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     tool_call_id: Mapped[str] = mapped_column(String(160), default="")
@@ -1502,6 +1571,9 @@ class BulkBatchItem(Base):
     target_graph_id: Mapped[str | None] = mapped_column(String(32), index=True)
     template_code: Mapped[str] = mapped_column(String(64), default="")
     rule_profile_id: Mapped[str] = mapped_column(String(64), default="")
+    structured_profile_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    structured_profile_version: Mapped[int] = mapped_column(Integer, default=0)
+    schema_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     table_type: Mapped[str] = mapped_column(String(32), default="")
     target_report_id: Mapped[str] = mapped_column(String(32), default="")
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)

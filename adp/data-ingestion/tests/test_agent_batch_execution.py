@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +29,7 @@ from app.agent_batch_service import (
     inspect_attachments,
     recover_interrupted_batch_plans,
     retry_batch_items,
+    run_batch_plan_job,
 )
 from app.dataset_service import (
     resolve_dataset_reference,
@@ -242,6 +245,136 @@ class AgentBatchExecutionTest(unittest.TestCase):
             self.assertEqual(status, "completed")
             self.assertEqual(len(stored.runs), 1)
             self.assertEqual(stored.runs[0].inserted_count, 2)
+
+    def test_structured_item_passes_streaming_source_path_to_run(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "records.xml"
+            path.write_text(
+                "<root><record><id>1</id></record>"
+                "<record><id>2</id></record></root>",
+                encoding="utf-8",
+            )
+            attachment = {
+                "id": "attachment-structured",
+                "sha256": "structured-sha",
+                "file_path": str(path),
+            }
+            item = self._plan(
+                attachment,
+                file_type="structured",
+                filename=path.name,
+            )
+            item.template_code = "structured_standard"
+            group = self.db.get(AgentBatchGroup, item.group_id)
+            assert group is not None
+            group.template_code = "structured_standard"
+            self.db.commit()
+            captured: dict = {}
+
+            def fake_create(db: Session, **kwargs):
+                captured.update(kwargs)
+                run = IngestionRun(
+                    id=new_id(),
+                    dataset_id=kwargs["dataset_id"],
+                    table_id=kwargs["table_id"],
+                    template_code=kwargs["template_code"],
+                    status="queued",
+                    original_name=kwargs["filename"],
+                    file_type="structured",
+                    fingerprint="structured-sha",
+                )
+                db.add(run)
+                db.commit()
+                return run
+
+            with (
+                patch("app.database.session_for_space", return_value=self.factory()),
+                patch(
+                    "app.agent_batch_service.create_ingestion_run",
+                    side_effect=fake_create,
+                ),
+                patch(
+                    "app.agent_batch_service.run_pipeline",
+                    side_effect=self._fake_run_pipeline,
+                ),
+            ):
+                status = _execute_item(item.id, "default")
+
+            self.assertEqual(status, "completed")
+            self.assertEqual(
+                captured.get("source_path_override"),
+                str(path.resolve()),
+            )
+            self.assertEqual(captured.get("content"), b"")
+            self.assertEqual(
+                captured.get("template_code"),
+                "structured_standard",
+            )
+
+    def test_items_targeting_same_dataset_execute_sequentially(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            first_path = Path(temporary) / "first.csv"
+            second_path = Path(temporary) / "second.csv"
+            first_path.write_text("id,name\n1,alpha\n", encoding="utf-8")
+            second_path.write_text("id,name\n2,beta\n", encoding="utf-8")
+            first = self._plan(
+                {
+                    "id": "attachment-first",
+                    "sha256": "first",
+                    "file_path": str(first_path),
+                },
+                file_type="csv",
+                filename=first_path.name,
+            )
+            second = AgentBatchItem(
+                id=new_id(),
+                plan_id=first.plan_id,
+                group_id=first.group_id,
+                attachment_id="attachment-second",
+                file_path=str(second_path),
+                filename=second_path.name,
+                file_type="csv",
+                template_code="tabular_standard",
+                target_dataset_id=self.dataset.id,
+                target_dataset_name=self.dataset.name,
+                dataset_action="use_existing",
+                status="queued",
+            )
+            self.db.add(second)
+            self.db.commit()
+
+            lock = threading.Lock()
+            active = 0
+            max_active = 0
+            executed: list[str] = []
+
+            def fake_execute(
+                item_id: str,
+                _space_id: str,
+                _publish_context=None,
+                _batch_id: str = "",
+            ) -> str:
+                nonlocal active, max_active
+                with lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                    executed.append(item_id)
+                time.sleep(0.05)
+                with lock:
+                    active -= 1
+                return "completed"
+
+            with (
+                patch("app.database.session_for_space", return_value=self.factory()),
+                patch(
+                    "app.agent_batch_service._execute_item",
+                    side_effect=fake_execute,
+                ),
+            ):
+                run_batch_plan_job(first.plan_id, "default")
+
+            self.assertEqual(max_active, 1)
+            self.assertEqual(set(executed), {first.id, second.id})
 
     def test_failed_item_retry_reuses_the_same_empty_table(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

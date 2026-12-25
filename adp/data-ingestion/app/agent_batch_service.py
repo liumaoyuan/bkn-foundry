@@ -32,7 +32,12 @@ from .dataset_table_service import (
     preview_dataset_table_match,
     tables_for_dataset,
 )
-from .file_inspector import inspect_file
+from .file_inspector import inspect_file, inspect_file_path
+from .structured_ingestion import structured_format
+from .structured_profile_service import (
+    profile_snapshot_payload,
+    resolve_structured_profile,
+)
 from .ingestion_service import (
     content_fingerprint,
     create_ingestion_run,
@@ -514,13 +519,36 @@ def create_batch_plan(
             raise ValueError(f"不支持的数据类型分组：{group.data_type_group}")
         if not group.attachment_ids:
             continue
-        resolved_template = group.template_code.strip()
-        if not resolved_template or resolved_template == "auto":
-            resolved_template = EXPECTED_PIPELINE[group.data_type_group]
-        if resolved_template != EXPECTED_PIPELINE[group.data_type_group]:
-            warnings.append(
-                f"{group.data_type_group} 使用了非默认管线 {resolved_template}，"
-                "请确认文件类型兼容。"
+        requested_template = group.template_code.strip()
+        structured_group = any(
+            structured_format(str(catalog[attachment_id].get("filename") or ""))
+            for attachment_id in group.attachment_ids
+        )
+        structured_snapshot: dict[str, Any] = {}
+        effective_structured_profile: dict[str, Any] | None = None
+        if (
+            structured_group
+            or group.structured_profile_id
+            or group.structured_profile
+            or requested_template == "structured_standard"
+        ):
+            (
+                resolved_profile_id,
+                resolved_profile_version,
+                checksum,
+                profile_spec,
+            ) = resolve_structured_profile(
+                db,
+                profile_id=group.structured_profile_id,
+                version=group.structured_profile_version,
+                inline_profile=group.structured_profile,
+            )
+            effective_structured_profile = profile_spec.to_dict()
+            structured_snapshot = profile_snapshot_payload(
+                profile_id=resolved_profile_id,
+                profile_version=resolved_profile_version,
+                checksum=checksum,
+                spec=profile_spec,
             )
         file_types: list[str] = []
         sheet_names_by_id: dict[str, list[str]] = {}
@@ -531,7 +559,11 @@ def create_batch_plan(
                 raise ValueError(f"附件文件已缺失：{attachment.get('filename') or attachment_id}")
             try:
                 content = path.read_bytes()
-                inspection = inspect_file(path.name, content)
+                inspection = inspect_file(
+                    path.name,
+                    content,
+                    structured_profile=effective_structured_profile,
+                )
             except Exception as error:
                 raise ValueError(
                     f"{path.name} 预览失败：{type(error).__name__}: {error}"
@@ -559,6 +591,44 @@ def create_batch_plan(
                 ):
                     warnings.append(f"{path.name} 已存在相同指纹的历史入库任务")
             sheet_names_by_id[attachment_id] = _visible_sheet_names(inspection)
+        resolved_template = requested_template
+        if not resolved_template or resolved_template == "auto":
+            if (
+                group.data_type_group == "tabular_group"
+                and "structured" in file_types
+            ):
+                if any(item in {"csv", "excel"} for item in file_types):
+                    raise ValueError(
+                        "同一分组不能同时包含 CSV/Excel 与结构化文件，"
+                        "请分别使用 tabular_standard 和 structured_standard 分组"
+                    )
+                resolved_template = "structured_standard"
+            else:
+                resolved_template = EXPECTED_PIPELINE[group.data_type_group]
+        if resolved_template != EXPECTED_PIPELINE[group.data_type_group]:
+            warnings.append(
+                f"{group.data_type_group} 使用了非默认管线 {resolved_template}，"
+                "请确认文件类型兼容。"
+            )
+        if structured_group and structured_snapshot:
+            first_inspection = inspections_by_id.get(
+                group.attachment_ids[0],
+                {},
+            )
+            first_metadata = (
+                first_inspection.get("metadata")
+                if isinstance(first_inspection.get("metadata"), dict)
+                else {}
+            )
+            structured_snapshot["schema_snapshot"] = {
+                "field_schema": list(
+                    first_metadata.get("field_schema") or []
+                ),
+                "schema_version": str(
+                    first_metadata.get("schema_version") or ""
+                ),
+                "source": "full_scan",
+            }
         if resolved_template != EXPECTED_PIPELINE[group.data_type_group]:
             template = load_pipeline_template(
                 resolved_template,
@@ -670,6 +740,7 @@ def create_batch_plan(
                 "file_types": list(dict.fromkeys(file_types)),
                 "attachment_ids": list(dict.fromkeys(group.attachment_ids)),
                 "template_code": resolved_template,
+                "structured_profile": structured_snapshot,
                 "sheet_names_by_id": sheet_names_by_id,
                 **target,
                 "table_intents_by_id": table_intents_by_id,
@@ -702,6 +773,15 @@ def create_batch_plan(
             target_table_name=group_payload["target_table_name"],
             table_intent={
                 "items": group_payload["table_intents_by_id"],
+                **(
+                    {
+                        "structured_profile": group_payload[
+                            "structured_profile"
+                        ]
+                    }
+                    if group_payload.get("structured_profile")
+                    else {}
+                ),
             },
             dataset_action=group_payload["dataset_action"],
             dataset_create_spec=group_payload["dataset_create_spec"],
@@ -734,10 +814,21 @@ def create_batch_plan(
                     .get("display_name")
                     or group.target_table_name
                 ),
-                table_intent=group_payload["table_intents_by_id"].get(
-                    attachment_id,
-                    {},
-                ),
+                table_intent={
+                    **group_payload["table_intents_by_id"].get(
+                        attachment_id,
+                        {},
+                    ),
+                    **(
+                        {
+                            "structured_profile": group_payload[
+                                "structured_profile"
+                            ]
+                        }
+                        if group_payload.get("structured_profile")
+                        else {}
+                    ),
+                },
                 target_source=group_payload["target_source"],
                 dataset_action=group.dataset_action,
                 dataset_create_spec=group.dataset_create_spec,
@@ -795,6 +886,16 @@ def create_batch_plan(
     for plan_item in plan.items:
         attachment = catalog.get(plan_item.attachment_id) or {}
         path = Path(plan_item.file_path)
+        structured_snapshot = (
+            (plan_item.table_intent or {}).get("structured_profile")
+            if isinstance(plan_item.table_intent, dict)
+            else None
+        )
+        structured_snapshot = (
+            dict(structured_snapshot)
+            if isinstance(structured_snapshot, dict)
+            else {}
+        )
         bulk_item = append_bulk_items(
             db,
             bulk_batch,
@@ -814,6 +915,15 @@ def create_batch_plan(
                     "target_dataset_id": plan_item.target_dataset_id,
                     "target_table_id": plan_item.target_table_id,
                     "template_code": plan_item.template_code,
+                    "structured_profile_id": str(
+                        structured_snapshot.get("profile_id") or ""
+                    ),
+                    "structured_profile_version": int(
+                        structured_snapshot.get("profile_version") or 0
+                    ),
+                    "schema_snapshot": dict(
+                        structured_snapshot.get("schema_snapshot") or {}
+                    ),
                     "status": (
                         "skipped"
                         if plan_item.status == "skipped"
@@ -835,6 +945,13 @@ def create_batch_plan(
                         "plan_item_id": plan_item.id,
                         "attachment_id": plan_item.attachment_id,
                         "sheet_names": list(plan_item.sheet_names or []),
+                        **(
+                            {
+                                "structured_profile": structured_snapshot
+                            }
+                            if structured_snapshot
+                            else {}
+                        ),
                     },
                 }
             ],
@@ -1186,6 +1303,12 @@ def _upsert_batch_run(
     batch_run.updated_count = int(run.updated_count or 0)
     batch_run.duplicate_count = int(run.duplicate_count or 0)
     batch_run.error = str(run.error_message or "")
+    if item.bulk_item_id and run.file_type == "structured":
+        bulk_item = db.get(BulkBatchItem, item.bulk_item_id)
+        if bulk_item is not None:
+            bulk_item.ingestion_run_id = run.id
+            run.bulk_batch_id = bulk_item.batch_id
+            run.bulk_item_id = bulk_item.id
     return batch_run
 
 
@@ -1295,8 +1418,46 @@ def _execute_item(
         path = Path(item.file_path)
         if not path.is_file():
             raise FileNotFoundError("附件文件不存在")
-        content = path.read_bytes()
-        inspection = inspect_file(item.filename, content)
+        structured_snapshot = (
+            (item.table_intent or {}).get("structured_profile")
+            if isinstance(item.table_intent, dict)
+            else None
+        )
+        structured_snapshot = (
+            dict(structured_snapshot)
+            if isinstance(structured_snapshot, dict)
+            else {}
+        )
+        structured_profile_config = (
+            structured_snapshot.get("config")
+            if isinstance(structured_snapshot.get("config"), dict)
+            else None
+        )
+        structured_file = bool(structured_format(item.filename))
+        content = b""
+        file_sha256 = ""
+        file_size_override = 0
+        if structured_file:
+            digest = hashlib.sha256()
+            file_size_override = 0
+            with path.open("rb") as stream:
+                while chunk := stream.read(1024 * 1024):
+                    file_size_override += len(chunk)
+                    digest.update(chunk)
+            file_sha256 = digest.hexdigest()
+            inspection = inspect_file_path(
+                item.filename,
+                path,
+                structured_profile=structured_profile_config,
+            )
+        else:
+            content = path.read_bytes()
+            file_size_override = len(content)
+            inspection = inspect_file(
+                item.filename,
+                content,
+                structured_profile=structured_profile_config,
+            )
         template_code = (
             inspection["recommended_pipeline"]
             if item.template_code == "auto"
@@ -1321,6 +1482,8 @@ def _execute_item(
                 "",
             )
         )
+        if structured_file:
+            fingerprint = file_sha256
         if not fingerprint:
             from .ingestion_service import content_fingerprint
 
@@ -1328,8 +1491,30 @@ def _execute_item(
         target_dataset = db.get(Dataset, item.target_dataset_id)
         if target_dataset is None:
             raise ValueError("目标数据集不存在")
+        if structured_snapshot:
+            structured_metadata = (
+                inspection.get("metadata")
+                if isinstance(inspection.get("metadata"), dict)
+                else {}
+            )
+            structured_snapshot = {
+                **structured_snapshot,
+                "schema_snapshot": {
+                    "field_schema": list(
+                        structured_metadata.get("field_schema") or []
+                    ),
+                    "schema_version": str(
+                        structured_metadata.get("schema_version") or ""
+                    ),
+                    "source": "full_scan",
+                },
+            }
         if inspection["file_type"] != "excel":
-            dedupe_fingerprint = ingestion_dedupe_fingerprint(content)
+            dedupe_fingerprint = ingestion_dedupe_fingerprint(
+                content,
+                parse_plans=inspection.get("parse_plan"),
+                content_sha256=fingerprint,
+            )
             duplicate = find_duplicate_ingestion_run(
                 db,
                 dataset_id=item.target_dataset_id,
@@ -1371,6 +1556,25 @@ def _execute_item(
                 "display_name": target_table.display_name,
                 "table_action": table_action,
                 "reason": table_reason,
+                **(
+                    {"structured_profile": structured_snapshot}
+                    if structured_snapshot
+                    else {}
+                ),
+            }
+            source_context = {
+                "kind": "agent_batch",
+                "batch_plan_id": plan.id,
+                "batch_item_id": item.id,
+                "attachment_id": item.attachment_id,
+                "table_id": target_table.id,
+                "table_name": target_table.display_name,
+                "parse_plan": dict(inspection.get("parse_plan") or {}),
+                **(
+                    {"structured_profile": structured_snapshot}
+                    if structured_snapshot
+                    else {}
+                ),
             }
             run = create_ingestion_run(
                 db,
@@ -1382,16 +1586,21 @@ def _execute_item(
                 template_code=template_code,
                 space_id=space_id,
                 source_object=item.filename,
-                source_context={
-                    "kind": "agent_batch",
-                    "batch_plan_id": plan.id,
-                    "batch_item_id": item.id,
-                    "attachment_id": item.attachment_id,
-                    "table_id": target_table.id,
-                    "table_name": target_table.display_name,
-                },
+                source_context=source_context,
                 inspection_override=inspection,
                 dedupe_fingerprint=dedupe_fingerprint,
+                source_path_override=str(path.resolve()),
+                structured_profile_id=str(
+                    structured_snapshot.get("profile_id") or ""
+                ),
+                structured_profile_version=int(
+                    structured_snapshot.get("profile_version") or 0
+                ),
+                schema_snapshot=dict(
+                    structured_snapshot.get("schema_snapshot") or {}
+                ),
+                content_sha256=fingerprint,
+                file_size_override=file_size_override,
             )
             batch_run = _upsert_batch_run(db, item, run)
             batch_run.status = "running"
@@ -1731,13 +1940,29 @@ def run_batch_plan_job(
             batch_ids: dict[str, str] = {}
             try:
                 plan = load_batch_plan(item_db, plan_id)
-                item_ids = [
-                    item.id for item in plan.items if item.status == "queued"
-                ]
+                queued_items = sorted(
+                    (
+                        item
+                        for item in plan.items
+                        if item.status == "queued"
+                    ),
+                    key=lambda item: (
+                        item.created_at or utc_now(),
+                        item.id,
+                    ),
+                )
+                grouped_item_ids: dict[str, list[str]] = {}
+                for item in queued_items:
+                    group_key = (
+                        f"dataset:{item.target_dataset_id}"
+                        if item.target_dataset_id
+                        else f"item:{item.id}"
+                    )
+                    grouped_item_ids.setdefault(group_key, []).append(item.id)
                 dataset_ids = {
                     str(item.target_dataset_id or "")
-                    for item in plan.items
-                    if item.status == "queued" and item.target_dataset_id
+                    for item in queued_items
+                    if item.target_dataset_id
                 }
                 for dataset_id in sorted(dataset_ids):
                     batch_id = hashlib.sha256(
@@ -1764,15 +1989,22 @@ def run_batch_plan_job(
                 }
             finally:
                 item_db.close()
+
+            def execute_dataset_group(queued_item_ids: list[str]) -> None:
+                # One dataset is written sequentially within a plan. Different
+                # datasets still run in parallel up to the configured worker
+                # limit, while shared table row locks cannot deadlock each other.
+                for queued_item_id in queued_item_ids:
+                    _execute_item(
+                        queued_item_id,
+                        space_id,
+                        publish_context,
+                        item_batch_ids.get(queued_item_id, ""),
+                    )
+
             futures = [
-                executor.submit(
-                    _execute_item,
-                    item_id,
-                    space_id,
-                    publish_context,
-                    item_batch_ids.get(item_id, ""),
-                )
-                for item_id in item_ids
+                executor.submit(execute_dataset_group, group_item_ids)
+                for group_item_ids in grouped_item_ids.values()
             ]
             for future in as_completed(futures):
                 future.result()
@@ -2193,6 +2425,11 @@ def serialize_source_route(route: Any) -> dict[str, Any]:
             route.target_table.display_name if route.target_table else ""
         ),
         "matching_strategy": route.matching_strategy or "schema_match",
+        "structured_profile_id": str(route.structured_profile_id or ""),
+        "structured_profile_version": int(
+            route.structured_profile_version or 0
+        ),
+        "schema_snapshot": dict(route.schema_snapshot or {}),
         "template_code": details["template_code"],
         "template_name": details["template_name"],
         "supported_types": details["supported_types"],

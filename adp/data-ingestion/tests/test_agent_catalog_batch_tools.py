@@ -400,7 +400,6 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
             return_value={"id": "plan-1"},
         ) as request:
             mcp_server.plan_batch_ingestion(
-                data_space_id="default",
                 attachment_ids=["attachment-1"],
                 groups=[
                     BatchGroupSpec(
@@ -412,6 +411,7 @@ class AgentCatalogBatchToolsTest(unittest.TestCase):
                 ],
             )
             body = request.call_args.kwargs["json"]
+            self.assertNotIn("data_space_id", body)
             self.assertEqual(
                 body["groups"][0]["target_dataset_id"],
                 "dataset-1",

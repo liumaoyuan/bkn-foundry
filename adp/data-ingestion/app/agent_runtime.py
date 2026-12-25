@@ -44,6 +44,8 @@ from .models import (
     Dataset,
     utc_now,
 )
+
+_HISTORY_TOOL_RESULT_CHAR_LIMIT = 6000
 from .query_safety import ordered_models
 
 
@@ -531,6 +533,15 @@ def _history_messages(db: Session, session_id: str) -> list[dict[str, Any]]:
         limit=AGENT_HISTORY_LIMIT,
     )
     messages.reverse()
+    last_user_index = max(
+        (index for index, message in enumerate(messages) if message.role == "user"),
+        default=-1,
+    )
+    historical_message_ids = (
+        {message.id for message in messages[:last_user_index]}
+        if last_user_index >= 0
+        else set()
+    )
     tools_by_call_id = {
         message.tool_call_id: message
         for message in messages
@@ -568,10 +579,26 @@ def _history_messages(db: Session, session_id: str) -> list[dict[str, Any]]:
         item["content"] = content
         if message.tool_calls:
             item["tool_calls"] = _sanitized_tool_calls(message.tool_calls)
+        reasoning_content = message.reasoning_content
+        if message.role == "assistant" and reasoning_content is not None:
+            item["reasoning_content"] = reasoning_content
         if message.tool_call_id:
             item["tool_call_id"] = message.tool_call_id
         if message.name:
             item["name"] = message.name
+        if (
+            message.role == "tool"
+            and message.id in historical_message_ids
+            and len(content) > _HISTORY_TOOL_RESULT_CHAR_LIMIT
+        ):
+            head_length = _HISTORY_TOOL_RESULT_CHAR_LIMIT // 2
+            tail_length = _HISTORY_TOOL_RESULT_CHAR_LIMIT - head_length - 96
+            omitted = len(content) - head_length - tail_length
+            item["content"] = (
+                f"{content[:head_length]}\n"
+                f"...[较早工具结果已截断，省略 {omitted} 个字符]...\n"
+                f"{content[-tail_length:]}"
+            )
         result.append(item)
 
     for message in conversation:
@@ -704,7 +731,8 @@ Agent Skill：
 工程约束：
 1. 所有数据操作必须通过 MCP 工具完成，不能直接写数据库或文件系统。
 2. 所有写入工具必须先请求人工批准；系统会自动中断。
-3. 不得创建不存在的数据集，不得猜测 dataset_id，不得修改表结构。
+3. 不得创建不存在的数据集，不得猜测 dataset_id；不得直接修改表结构。
+   结构化数据只能通过 structured_standard 入库管线按 Profile 演进逻辑 Schema。
 4. 单个附件可使用 inspect_local_file/ingest_local_file；多个附件必须先调用
    inspect_attachments，再按表格、文档、媒体分组调用 plan_batch_ingestion，
    展示计划并等待用户确认，最后只调用 ingest_batch（同时完成缺失数据集创建），
@@ -716,8 +744,13 @@ Agent Skill：
 8. Excel 必须通过批次执行走 Sheet 拆分逻辑，不能调用普通单文件入库。
 9. 数据源操作先 list_sources；创建后 test_source；再 list_source_tables；
    混合文件类型必须先 plan_source_routes，不能静默写入同一数据集。
-10. 同一数据类型分组默认复用同一管线和同一目标数据集，不得无理由拆分。
-11. 下面的批次状态来自数据库最新读取，是本轮对话中计划状态的权威来源；
+10. 同一数据类型和同一管线分组默认复用目标数据集，不得无理由拆分；
+    CSV/Excel 使用 tabular_standard，XML/JSON/JSONL/YAML/TSV 使用
+    structured_standard，两类不能混在同一分组。
+11. 结构化附件先查看 inspect_attachments/inspect_local_file 返回的记录路径候选、
+    完整 Schema 来源、集合规则和变体警告；必要时 list_structured_profiles 后
+    固定 structured_profile_id。不得根据前 20 条样例宣称完整 Schema。
+12. 下面的批次状态来自数据库最新读取，是本轮对话中计划状态的权威来源；
     历史消息或工具调用中过期的“草稿/未执行”描述必须忽略。
     用户询问计划状态时，若计划仍在运行，必须调用 get_batch_status 再回答。
 
@@ -1049,6 +1082,15 @@ async def _run_model_loop(
                     )
                 assistant = choice.get("message") or {}
                 content = assistant.get("content") or ""
+                reasoning_content: str | None = None
+                if "reasoning_content" in assistant:
+                    raw_reasoning = assistant.get("reasoning_content")
+                    if isinstance(raw_reasoning, str):
+                        reasoning_content = raw_reasoning
+                elif "reasoning" in assistant:
+                    raw_reasoning = assistant.get("reasoning")
+                    if isinstance(raw_reasoning, str):
+                        reasoning_content = raw_reasoning
                 raw_tool_calls = _normalize_tool_calls(
                     assistant.get("tool_calls") or []
                 )
@@ -1073,6 +1115,7 @@ async def _run_model_loop(
                     session_id=session.id,
                     role="assistant",
                     content=content,
+                    reasoning_content=reasoning_content,
                     tool_calls=tool_calls,
                 )
                 db.add(assistant_message)
@@ -1082,6 +1125,11 @@ async def _run_model_loop(
                     {
                         "role": "assistant",
                         "content": content,
+                        **(
+                            {"reasoning_content": reasoning_content}
+                            if reasoning_content is not None
+                            else {}
+                        ),
                         **({"tool_calls": tool_calls} if tool_calls else {}),
                     }
                 )
@@ -1306,6 +1354,8 @@ async def _stream_model_loop(
                 }
                 yield {"type": "assistant_start", "round": round_index}
                 content_parts: list[str] = []
+                reasoning_parts: list[str] = []
+                reasoning_fields_seen = False
                 conversation_messages = list(messages)
                 raw_tool_calls: list[dict[str, Any]] = []
                 tool_calls: list[dict[str, Any]] = []
@@ -1336,6 +1386,16 @@ async def _stream_model_loop(
                     choice = (completed_response.get("choices") or [{}])[0]
                     assistant = choice.get("message") or {}
                     content_parts.append(str(assistant.get("content") or ""))
+                    if "reasoning_content" in assistant:
+                        reasoning_fields_seen = True
+                        response_reasoning = assistant.get("reasoning_content")
+                        if isinstance(response_reasoning, str) and response_reasoning:
+                            reasoning_parts.append(response_reasoning)
+                    elif "reasoning" in assistant:
+                        reasoning_fields_seen = True
+                        response_reasoning = assistant.get("reasoning")
+                        if isinstance(response_reasoning, str) and response_reasoning:
+                            reasoning_parts.append(response_reasoning)
                     raw_tool_calls = _normalize_tool_calls(
                         assistant.get("tool_calls") or []
                     )
@@ -1359,6 +1419,11 @@ async def _stream_model_loop(
                         {
                             "role": "assistant",
                             "content": "".join(content_parts),
+                            **(
+                                {"reasoning_content": "".join(reasoning_parts)}
+                                if reasoning_fields_seen
+                                else {}
+                            ),
                         },
                         {
                             "role": "user",
@@ -1369,6 +1434,11 @@ async def _stream_model_loop(
                         },
                     ]
                 content = "".join(content_parts)
+                reasoning_content = (
+                    "".join(reasoning_parts)
+                    if reasoning_fields_seen
+                    else None
+                )
                 if not content.strip() and not tool_calls:
                     if not empty_response_retried:
                         empty_response_retried = True
@@ -1389,6 +1459,7 @@ async def _stream_model_loop(
                     session_id=session.id,
                     role="assistant",
                     content=content,
+                    reasoning_content=reasoning_content,
                     tool_calls=tool_calls,
                 )
                 db.add(assistant_message)
@@ -1408,6 +1479,11 @@ async def _stream_model_loop(
                     {
                         "role": "assistant",
                         "content": content,
+                        **(
+                            {"reasoning_content": reasoning_content}
+                            if reasoning_content is not None
+                            else {}
+                        ),
                         **({"tool_calls": tool_calls} if tool_calls else {}),
                     }
                 )

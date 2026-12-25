@@ -7,7 +7,9 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
+import hashlib
 import logging
+import mimetypes
 from pathlib import Path
 import random
 import socket
@@ -32,13 +34,18 @@ from .config import (
     BULK_BATCH_HEARTBEAT_SECONDS,
     BULK_BATCH_LEASE_SECONDS,
     BULK_BATCH_POLL_SECONDS,
+    BULK_BATCH_STAGING_RETENTION_HOURS,
     BULK_BATCH_WORKERS,
     DB_PRESSURE_MONITOR_SECONDS,
+    STORAGE_DIR,
+    STRUCTURED_SEGMENT_BYTES,
+    STRUCTURED_SEGMENT_ROWS,
 )
 from .database import list_data_spaces, session_for_space
 from .models import (
     BulkBatch,
     BulkBatchItem,
+    Dataset,
     DatasetExportTask,
     IngestionRun,
     utc_now,
@@ -85,6 +92,9 @@ class _ClaimedItem:
     target_graph_id: str
     template_code: str
     rule_profile_id: str
+    structured_profile_id: str
+    structured_profile_version: int
+    schema_snapshot: dict[str, Any]
     table_type: str
     target_report_id: str
     ingestion_run_id: str
@@ -112,6 +122,9 @@ class _ClaimedItem:
             target_graph_id=str(item.target_graph_id or ""),
             template_code=item.template_code,
             rule_profile_id=item.rule_profile_id,
+            structured_profile_id=item.structured_profile_id,
+            structured_profile_version=item.structured_profile_version,
+            schema_snapshot=dict(item.schema_snapshot or {}),
             table_type=item.table_type,
             target_report_id=item.target_report_id,
             ingestion_run_id=str(item.ingestion_run_id or ""),
@@ -166,6 +179,20 @@ def _read_file(path: str) -> bytes:
     return file_path.read_bytes()
 
 
+def _file_sha256(path: str) -> tuple[str, int]:
+    normalized = str(path or "").removeprefix("file://").strip()
+    file_path = Path(normalized)
+    if not file_path.is_file():
+        raise FileNotFoundError(f"批次暂存文件不存在：{file_path.name}")
+    digest = hashlib.sha256()
+    size = 0
+    with file_path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            size += len(chunk)
+            digest.update(chunk)
+    return digest.hexdigest(), size
+
+
 def _cancel_requested(space_id: str, item_id: str) -> bool:
     db = session_for_space(space_id)
     try:
@@ -189,6 +216,7 @@ def _run_existing_ingestion(item: _ClaimedItem) -> dict[str, Any]:
 
     db = session_for_space(item.space_id)
     already_finished = False
+    run = None
     try:
         run = db.get(IngestionRun, item.ingestion_run_id)
         if run is None:
@@ -211,19 +239,31 @@ def _run_existing_ingestion(item: _ClaimedItem) -> dict[str, Any]:
             age = (utc_now() - run.started_at).total_seconds()
             if age < max(30, BULK_BATCH_LEASE_SECONDS * 2):
                 raise TimeoutError("入库运行仍由原执行器处理，稍后重试")
-        source_path = str(run.source_path or "").removeprefix("file://").strip()
-        source_file = Path(source_path) if source_path else Path(item.file_path)
-        if not source_file.is_file():
-            raise FileNotFoundError(f"原始文件不存在：{source_file.name}")
-        if "bulk-staging" in str(source_file.resolve()).replace("\\", "/"):
-            with source_file.open("rb") as stream:
-                run.source_path = storage.save_stream(
-                    "raw",
-                    run.id,
-                    run.original_name or item.filename,
-                    stream,
-                    space_id=item.space_id,
-                )
+        source_uri = str(run.source_path or item.file_path or "").strip()
+        local_source: Path | None = None
+        if source_uri and not source_uri.startswith("s3://"):
+            local_source = Path(source_uri.removeprefix("file://"))
+            if not local_source.is_absolute():
+                local_source = STORAGE_DIR / local_source
+            local_source = local_source.resolve()
+        if local_source is not None and local_source.is_file():
+            if (
+                "bulk-staging" in local_source.as_posix()
+                or not str(run.source_path or "").strip()
+            ):
+                with local_source.open("rb") as stream:
+                    run.source_path = storage.save_stream(
+                        "raw",
+                        run.id,
+                        run.original_name or item.filename,
+                        stream,
+                        space_id=item.space_id,
+                    )
+        elif not source_uri or not storage.exists(source_uri):
+            missing_name = (
+                Path(source_uri).name if source_uri else item.filename
+            )
+            raise FileNotFoundError(f"原始文件不存在：{missing_name}")
         run.bulk_batch_id = item.batch_id
         run.bulk_item_id = item.id
         if (item.checkpoint or {}).get("cancel_requested"):
@@ -231,6 +271,14 @@ def _run_existing_ingestion(item: _ClaimedItem) -> dict[str, Any]:
         db.commit()
         run_id = run.id
         dataset_id = run.dataset_id
+    except Exception as error:
+        if run is not None and run.status == "queued":
+            run.status = "failed"
+            run.cancel_requested = False
+            run.finished_at = utc_now()
+            run.error_message = f"{type(error).__name__}: {error}"[:4000]
+            db.commit()
+        raise
     finally:
         db.close()
 
@@ -298,7 +346,10 @@ class _Cancelled(RuntimeError):
 
 
 def _create_or_reuse_ingestion(item: _ClaimedItem) -> tuple[str, bool]:
-    from .dataset_table_service import resolve_dataset_table
+    from .dataset_table_service import (
+        match_or_create_dataset_table,
+        resolve_dataset_table,
+    )
     from .ingestion_service import (
         content_fingerprint,
         create_ingestion_run,
@@ -306,8 +357,25 @@ def _create_or_reuse_ingestion(item: _ClaimedItem) -> tuple[str, bool]:
         ingestion_dedupe_fingerprint,
     )
     from .file_inspector import inspect_file
+    from .structured_ingestion import structured_format
+    from .structured_segments import (
+        sample_segment_rows,
+        stage_structured_file,
+    )
+    from .structured_profile_service import (
+        profile_snapshot_payload,
+        resolve_structured_profile,
+    )
+    from .record_storage import lock_dataset_for_write
 
-    content = _read_file(item.file_path)
+    structured_file = bool(structured_format(item.filename))
+    if structured_file:
+        content = b""
+        file_sha256, file_size = _file_sha256(item.file_path)
+    else:
+        content = _read_file(item.file_path)
+        file_sha256 = ""
+        file_size = len(content)
     sheet_name = str(item.metadata.get("sheet_name") or "").strip()
     parse_plan = item.metadata.get("parse_plan")
     source_context = {
@@ -323,6 +391,7 @@ def _create_or_reuse_ingestion(item: _ClaimedItem) -> tuple[str, bool]:
 
     db = session_for_space(item.space_id)
     try:
+        lock_dataset_for_write(db, item.target_dataset_id)
         existing = db.scalar(
             select(IngestionRun).where(
                 IngestionRun.bulk_batch_id == item.batch_id,
@@ -335,15 +404,112 @@ def _create_or_reuse_ingestion(item: _ClaimedItem) -> tuple[str, bool]:
                 bulk_item.ingestion_run_id = existing.id
                 db.commit()
             return existing.id, False
-        inspection = inspect_file(
-            item.filename,
-            content,
-            sheet_plans=(
-                {sheet_name or item.filename: parse_plan}
-                if isinstance(parse_plan, dict) and parse_plan
+        structured_snapshot: dict[str, Any] | None = None
+        effective_profile: dict[str, Any] | None = None
+        if structured_file:
+            inline_snapshot = item.metadata.get("structured_profile")
+            inline_config = (
+                inline_snapshot.get("config")
+                if isinstance(inline_snapshot, dict)
+                and isinstance(inline_snapshot.get("config"), dict)
+                else inline_snapshot
+                if isinstance(inline_snapshot, dict)
                 else None
-            ),
-        )
+            )
+            profile_id = item.structured_profile_id or (
+                str(inline_snapshot.get("profile_id") or "")
+                if isinstance(inline_snapshot, dict)
+                else ""
+            )
+            profile_version = item.structured_profile_version or (
+                int(inline_snapshot.get("profile_version") or 0)
+                if isinstance(inline_snapshot, dict)
+                else 0
+            )
+            (
+                resolved_profile_id,
+                resolved_profile_version,
+                checksum,
+                spec,
+            ) = resolve_structured_profile(
+                db,
+                profile_id=profile_id,
+                version=profile_version,
+                inline_profile=inline_config,
+            )
+            spec = spec.for_format(structured_format(item.filename))
+            effective_profile = spec.to_dict()
+            work_parent = (STORAGE_DIR / "structured-work").resolve()
+            work_parent.mkdir(parents=True, exist_ok=True)
+            work_dir = (work_parent / item.id / "segments").resolve()
+            bundle = stage_structured_file(
+                item.filename,
+                Path(item.file_path),
+                profile=spec,
+                source_context={"parse_plan": source_context.get("parse_plan")},
+                work_dir=work_dir,
+                allowed_parent=work_parent,
+                segment_rows=STRUCTURED_SEGMENT_ROWS,
+                segment_bytes=STRUCTURED_SEGMENT_BYTES,
+            )
+            preview_rows = sample_segment_rows(
+                bundle.segments,
+                limit=20,
+            )
+            structured_metadata = dict(bundle.metadata)
+            inspection = {
+                "filename": item.filename,
+                "file_type": "structured",
+                "media_type": mimetypes.guess_type(item.filename)[0]
+                or "application/octet-stream",
+                "size": file_size,
+                "recommended_pipeline": "structured_standard",
+                "preview_type": "table",
+                "columns": list(structured_metadata.get("columns") or []),
+                "rows": preview_rows,
+                "metadata": structured_metadata,
+                "warnings": list(
+                    structured_metadata.get("warnings") or []
+                ),
+                "parse_plan": {
+                    "record_path": str(
+                        structured_metadata.get("record_path") or ""
+                    ),
+                    "structured_profile": effective_profile,
+                },
+            }
+            structured_snapshot = profile_snapshot_payload(
+                profile_id=resolved_profile_id,
+                profile_version=resolved_profile_version,
+                checksum=checksum,
+                spec=spec,
+            )
+            structured_snapshot["schema_snapshot"] = {
+                "field_schema": list(
+                    structured_metadata.get("field_schema")
+                    or []
+                ),
+                "schema_version": str(
+                    structured_metadata.get("schema_version")
+                    or ""
+                ),
+                "source": "full_scan",
+            }
+            source_context["structured_profile"] = structured_snapshot
+            source_context["structured_work_dir"] = str(bundle.work_dir)
+            source_context["parse_plan"] = dict(
+                inspection.get("parse_plan") or {}
+            )
+        else:
+            inspection = inspect_file(
+                item.filename,
+                content,
+                sheet_plans=(
+                    {sheet_name or item.filename: parse_plan}
+                    if isinstance(parse_plan, dict) and parse_plan
+                    else None
+                ),
+            )
         if inspection.get("file_type") == "excel" and sheet_name:
             selected = next(
                 (
@@ -362,13 +528,21 @@ def _create_or_reuse_ingestion(item: _ClaimedItem) -> tuple[str, bool]:
                 "metadata": selected.get("metadata") or {},
                 "sheet_name": sheet_name,
             }
-        fingerprint = content_fingerprint(content)
+        fingerprint = file_sha256 or content_fingerprint(content)
+        dedupe_plan = (
+            source_context.get("parse_plan")
+            if inspection.get("file_type") == "structured"
+            else parse_plan
+            if inspection.get("file_type") == "excel" and sheet_name
+            else None
+        )
         dedupe_fingerprint = (
             ingestion_dedupe_fingerprint(
                 content,
-                parse_plans=parse_plan if isinstance(parse_plan, dict) else None,
+                parse_plans=dedupe_plan,
+                content_sha256=fingerprint,
             )
-            if inspection.get("file_type") == "excel" and sheet_name
+            if dedupe_plan
             else fingerprint
         )
         duplicate = find_duplicate_ingestion_run(
@@ -390,6 +564,32 @@ def _create_or_reuse_ingestion(item: _ClaimedItem) -> tuple[str, bool]:
             )
             if target_table is None:
                 raise ValueError("批次指定的目标表不存在或不属于目标数据集")
+        elif structured_file:
+            dataset = db.get(Dataset, item.target_dataset_id)
+            if dataset is None:
+                raise ValueError("目标数据集不存在")
+            target_table, table_action, table_reason = (
+                match_or_create_dataset_table(
+                    db,
+                    dataset=dataset,
+                    inspection=inspection,
+                    filename=item.filename,
+                    template_code=item.template_code,
+                    source_object=item.source_object or item.filename,
+                    source_id=item.source_id or None,
+                    explicit_table_id=item.target_table_id or None,
+                    ambiguous_policy="first",
+                    source_kind_override="bulk_upload",
+                )
+            )
+            source_context.update(
+                {
+                    "table_id": target_table.id,
+                    "table_name": target_table.display_name,
+                    "table_action": table_action,
+                    "table_match_reason": table_reason,
+                }
+            )
         run = create_ingestion_run(
             db,
             filename=item.filename,
@@ -404,12 +604,43 @@ def _create_or_reuse_ingestion(item: _ClaimedItem) -> tuple[str, bool]:
             inspection_override=inspection,
             source_path_override=str(Path(item.file_path).resolve()),
             dedupe_fingerprint=dedupe_fingerprint,
+            content_sha256=fingerprint,
+            file_size_override=file_size,
+            structured_profile_id=(
+                str(structured_snapshot.get("profile_id") or "")
+                if structured_snapshot
+                else ""
+            ),
+            structured_profile_version=(
+                int(structured_snapshot.get("profile_version") or 0)
+                if structured_snapshot
+                else 0
+            ),
+            schema_snapshot=(
+                dict(structured_snapshot.get("schema_snapshot") or {})
+                if structured_snapshot
+                else {}
+            ),
         )
         run.bulk_batch_id = item.batch_id
         run.bulk_item_id = item.id
         bulk_item = db.get(BulkBatchItem, item.id)
         if bulk_item is not None:
             bulk_item.ingestion_run_id = run.id
+            if structured_snapshot is not None:
+                bulk_item.structured_profile_id = str(
+                    structured_snapshot.get("profile_id") or ""
+                )
+                bulk_item.structured_profile_version = int(
+                    structured_snapshot.get("profile_version") or 0
+                )
+                bulk_item.schema_snapshot = dict(
+                    structured_snapshot.get("schema_snapshot") or {}
+                )
+                bulk_item.item_metadata = {
+                    **dict(bulk_item.item_metadata or {}),
+                    "structured_profile": structured_snapshot,
+                }
         db.commit()
         return run.id, False
     finally:
@@ -1133,6 +1364,7 @@ class BulkBatchWorker:
                             db,
                             item_id=item.id,
                             claim_token=item.claim_token,
+                            batch_id=item.batch_id,
                             checkpoint={
                                 "expanded": True,
                                 "expanded_at": time.time(),
@@ -1145,6 +1377,7 @@ class BulkBatchWorker:
                             db,
                             item_id=item.id,
                             claim_token=item.claim_token,
+                            batch_id=item.batch_id,
                             message="批次项执行完成",
                             checkpoint={
                                 "completed_at": time.time(),
@@ -1166,6 +1399,7 @@ class BulkBatchWorker:
                         db,
                         item_id=item.id,
                         claim_token=item.claim_token,
+                        batch_id=item.batch_id,
                         error=error,
                         error_type=error_type or "permanent",
                     )
@@ -1227,6 +1461,16 @@ class BulkBatchWorker:
                 ):
                     cleanup_bulk_staging(
                         active_batch_ids=self._staging_protected_batch_ids()
+                    )
+                    from .structured_segments import (
+                        cleanup_stale_structured_work,
+                    )
+
+                    cleanup_stale_structured_work(
+                        STORAGE_DIR / "structured-work",
+                        max_age_seconds=(
+                            BULK_BATCH_STAGING_RETENTION_HOURS * 3600
+                        ),
                     )
                     set_gauge(
                         "bulk_batch_staging_bytes",

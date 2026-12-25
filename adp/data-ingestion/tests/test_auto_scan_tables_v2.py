@@ -24,6 +24,7 @@ from app.models import (
     DataSource,
     Dataset,
     DatasetTable,
+    IngestionRun,
 )
 from app.record_storage import (
     count_dedicated_records,
@@ -35,6 +36,7 @@ from app.source_routing import (
     create_source_routes,
     resolve_scan_target,
 )
+from app.structured_profile_service import create_structured_profile
 
 
 def _workbook(path: Path) -> None:
@@ -126,6 +128,7 @@ class AutoScanTablesV2Test(unittest.TestCase):
                     "book_Right",
                 },
             )
+
             self.assertEqual(
                 count_dedicated_records(
                     db.get_bind(),
@@ -272,6 +275,97 @@ class AutoScanTablesV2Test(unittest.TestCase):
                 dataset_version_before_book_delete + 1,
             )
             db.close()
+
+    def test_local_structured_scan_uses_profile_and_full_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "records.xml").write_text(
+                """
+                <root>
+                  <record><device_no>00001</device_no><value>A</value></record>
+                  <record><device_no>00002</device_no><value>B</value><late>yes</late></record>
+                </root>
+                """,
+                encoding="utf-8",
+            )
+            db = SessionLocal()
+            try:
+                dataset = self._dataset(db, "Structured local scan")
+                dataset.data_type = "tabular"
+                profile = create_structured_profile(
+                    db,
+                    space_id="default",
+                    name=f"Local XML {uuid4().hex[:8]}",
+                    description="",
+                    config={
+                        "format": "xml",
+                        "record_path": "/root/record",
+                        "identifier_fields": ["device_no"],
+                    },
+                    created_by="tester",
+                )
+                source = DataSource(
+                    name=f"Structured local {uuid4().hex[:8]}",
+                    source_type="local_dir",
+                    config={"path": str(root)},
+                )
+                db.add(source)
+                db.flush()
+                job = AutoScanJob(
+                    name=f"Structured run {uuid4().hex[:8]}",
+                    source_id=source.id,
+                    dataset_id=dataset.id,
+                    template_code="structured_standard",
+                    structured_profile_id=profile["id"],
+                    structured_profile_version=1,
+                    scan_type="local",
+                    path=str(root),
+                    file_pattern="*.xml",
+                    enabled=True,
+                )
+                db.add(job)
+                db.commit()
+                with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]):
+                    AutoScanScheduler()._scan_local(db, job, source, "default")
+                db.expire_all()
+                runs = list(
+                    db.scalars(
+                        select(IngestionRun).where(
+                            IngestionRun.dataset_id == dataset.id,
+                            IngestionRun.template_code
+                            == "structured_standard",
+                        )
+                    ).all()
+                )
+                self.assertEqual(len(runs), 1)
+                self.assertEqual(
+                    runs[0].status,
+                    "success",
+                    runs[0].error_message,
+                )
+                self.assertEqual(
+                    runs[0].structured_profile_id,
+                    profile["id"],
+                )
+                table = db.get(DatasetTable, runs[0].table_id)
+                self.assertIn(
+                    "late",
+                    {field["name"] for field in table.field_schema},
+                )
+                self.assertIn(
+                    "late",
+                    {
+                        field["name"]
+                        for field in runs[0].schema_snapshot["field_schema"]
+                    },
+                )
+                db.refresh(job)
+                self.assertEqual(
+                    job.schema_snapshot["profile_id"],
+                    profile["id"],
+                )
+            finally:
+                db.close()
 
     def test_database_scan_uses_table_state_and_isolates_source_tables(
         self,

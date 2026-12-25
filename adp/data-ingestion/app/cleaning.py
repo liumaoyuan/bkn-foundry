@@ -15,6 +15,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .config import TEXT_PREVIEW_MAX_CHARS
 
@@ -285,6 +286,50 @@ def resolve_cleaning_rules(
     context_rules = (run_context or {}).get("cleaning_rules")
     if isinstance(context_rules, dict):
         config = _merge_rules(config, context_rules)
+    structured_snapshot = (run_context or {}).get("structured_profile")
+    if isinstance(structured_snapshot, dict):
+        profile_config = structured_snapshot.get("config")
+        if not isinstance(profile_config, dict):
+            profile_config = structured_snapshot
+        profile_cleaning = profile_config.get("cleaning_rules")
+        if isinstance(profile_cleaning, dict):
+            config = _merge_rules(config, profile_cleaning)
+        profile_timezone = str(profile_config.get("timezone") or "").strip()
+        if profile_timezone:
+            config["timezone"] = profile_timezone
+        profile_types = profile_config.get("type_rules")
+        if isinstance(profile_types, dict):
+            config["field_types"] = {
+                **dict(config.get("field_types") or {}),
+                **{
+                    str(field): str(value)
+                    for field, value in profile_types.items()
+                    if str(field).strip() and str(value).strip()
+                },
+            }
+        identifiers = profile_config.get("identifier_fields")
+        if isinstance(identifiers, (list, tuple)):
+            config["identifier_fields"] = [
+                str(field or "").strip()
+                for field in identifiers
+                if str(field or "").strip()
+            ]
+            for field in identifiers:
+                name = str(field or "").strip()
+                if name:
+                    config.setdefault("field_types", {}).setdefault(
+                        name,
+                        "string",
+                    )
+        primary_key = profile_config.get("primary_key")
+        if isinstance(primary_key, (list, tuple)):
+            resolved_primary = [
+                str(item).strip()
+                for item in primary_key
+                if str(item).strip()
+            ]
+            if resolved_primary:
+                config["primary_key_fields"] = resolved_primary
     return config
 
 
@@ -408,9 +453,12 @@ def _parse_number(
     return number
 
 
-def _parse_date(value: Any) -> str | None:
+def _parse_date(value: Any, *, timezone: str = "UTC") -> str | None:
     if isinstance(value, datetime):
-        return value.isoformat()
+        parsed = value
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=ZoneInfo(timezone or "UTC"))
+        return parsed.isoformat()
     text = unicodedata.normalize("NFKC", str(value)).strip()
     if not text:
         return None
@@ -419,13 +467,17 @@ def _parse_date(value: Any) -> str | None:
     iso_candidate = text.replace("Z", "+00:00")
     try:
         parsed = datetime.fromisoformat(iso_candidate)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=ZoneInfo(timezone or "UTC"))
         return parsed.isoformat()
     except ValueError:
         pass
     for pattern in _DATE_PATTERNS:
         try:
             parsed = datetime.strptime(text, pattern)
-            return parsed.replace(tzinfo=UTC).isoformat()
+            return parsed.replace(
+                tzinfo=ZoneInfo(timezone or "UTC")
+            ).isoformat()
         except ValueError:
             continue
     return None
@@ -443,6 +495,23 @@ def _convert_value(
         result = _normalize_text(result, config)
         if config.get("empty_to_null") and result.casefold() in _blank_set(config):
             result = None
+
+    identifier_fields = {
+        str(item).casefold()
+        for item in (config.get("identifier_fields") or [])
+        if str(item).strip()
+    }
+    if (
+        result is not None
+        and field.casefold() in identifier_fields
+        and not isinstance(result, str)
+    ):
+        if isinstance(result, bool):
+            result = "true" if result else "false"
+        elif isinstance(result, (dict, list)):
+            result = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+        else:
+            result = str(result)
 
     expected_type = str(
         (config.get("field_types") or {}).get(field) or ""
@@ -502,7 +571,10 @@ def _convert_value(
             else:
                 result = converted_bool
         elif expected_type in {"date", "datetime"}:
-            converted_date = _parse_date(result)
+            converted_date = _parse_date(
+                result,
+                timezone=str(config.get("timezone") or "UTC"),
+            )
             if converted_date is None:
                 issues.append(
                     {
@@ -561,6 +633,11 @@ def _is_identifier_field(name: str) -> bool:
     if normalized.endswith(_IDENTIFIER_SUFFIXES):
         return True
     return any(token in normalized for token in _IDENTIFIER_CHINESE)
+
+
+def _is_nested_field(name: str) -> bool:
+    text = str(name or "")
+    return "." in text or "[" in text or text.startswith("@")
 
 
 def _is_enum_field(name: str) -> bool:
@@ -880,7 +957,9 @@ def _infer_unique_keys(
         add(fields)
 
     identifier_columns = [
-        column for column in columns if _is_identifier_field(column)
+        column
+        for column in columns
+        if _is_identifier_field(column) and not _is_nested_field(column)
     ]
     selected_singles: set[str] = {
         fields[0] for fields in keys if len(fields) == 1
@@ -1227,7 +1306,7 @@ def infer_cleaning_rules(
             if _normalized_cell(row.get(column), effective) is not None
         )
         ratio = non_empty / len(rows)
-        if _is_identifier_field(column):
+        if _is_identifier_field(column) and not _is_nested_field(column):
             inferred_required.append(column)
         elif _is_required_core_field(column) and non_empty >= minimum_rows:
             # Inferred required means "observed complete in this sample".
@@ -1657,6 +1736,8 @@ def clean_records(
     skipped_empty_rows = 0
     duplicate_rows = 0
     rejected_row_count = 0
+    null_field_count = 0
+    type_conversion_count = 0
     reject_invalid = bool(config.get("reject_invalid_rows", True))
     unique_keys = _normalize_unique_keys(config.get("unique_keys"))
     primary_key_groups = {
@@ -1738,6 +1819,28 @@ def clean_records(
                 field=key,
                 config=config,
             )
+            if value is None:
+                null_field_count += 1
+            expected_type = str(
+                (config.get("field_types") or {}).get(key) or ""
+            ).strip().casefold()
+            if (
+                value is not None
+                and value != raw_value
+                and expected_type
+                in {
+                    "integer",
+                    "int",
+                    "number",
+                    "float",
+                    "decimal",
+                    "boolean",
+                    "bool",
+                    "date",
+                    "datetime",
+                }
+            ):
+                type_conversion_count += 1
             if value != raw_value:
                 row_changed += 1
                 rule_impacts["value_transform"] = (
@@ -1896,6 +1999,8 @@ def clean_records(
         "rejected_count": rejected_row_count,
         "skipped_empty_rows": skipped_empty_rows,
         "duplicate_rows": duplicate_rows,
+        "null_field_count": null_field_count,
+        "type_conversion_count": type_conversion_count,
         "unique_key_count": len(unique_keys),
         "rule_impacts": rule_impacts,
         "rule_version": rule_version,

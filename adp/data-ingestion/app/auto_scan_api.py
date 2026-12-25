@@ -27,6 +27,10 @@ from .schemas import (
     AutoScanRetryRequest,
 )
 from .source_connectors import configured_table_names
+from .structured_profile_service import (
+    profile_snapshot_payload,
+    resolve_structured_profile,
+)
 
 
 router = APIRouter(prefix="/api/auto-scan", tags=["auto-scan"])
@@ -47,6 +51,11 @@ def serialize_job(job: AutoScanJob) -> dict[str, Any]:
         ),
         "routing_mode": job.routing_mode,
         "template_code": job.template_code,
+        "structured_profile_id": str(job.structured_profile_id or ""),
+        "structured_profile_version": int(
+            job.structured_profile_version or 0
+        ),
+        "schema_snapshot": dict(job.schema_snapshot or {}),
         "scan_type": job.scan_type,
         "path": job.path,
         "recursive": job.recursive,
@@ -315,6 +324,33 @@ def create_job(
     ):
         raise HTTPException(status_code=400, detail="路由模式必须先配置数据源路由")
     validate_scan_requirements(source, payload.scan_type, payload.path)
+    structured_profile_snapshot: dict[str, Any] = {}
+    if (
+        payload.structured_profile_id
+        or payload.template_code == "structured_standard"
+    ):
+        try:
+            (
+                resolved_profile_id,
+                resolved_profile_version,
+                checksum,
+                spec,
+            ) = resolve_structured_profile(
+                db,
+                profile_id=payload.structured_profile_id,
+                version=payload.structured_profile_version,
+            )
+        except (LookupError, ValueError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        structured_profile_snapshot = {
+            **profile_snapshot_payload(
+                profile_id=resolved_profile_id,
+                profile_version=resolved_profile_version,
+                checksum=checksum,
+                spec=spec,
+            ),
+            "schema_snapshot": {},
+        }
     job = AutoScanJob(
         name=name,
         source_id=payload.source_id,
@@ -324,6 +360,13 @@ def create_job(
         ),
         routing_mode=payload.routing_mode,
         template_code=payload.template_code,
+        structured_profile_id=str(
+            structured_profile_snapshot.get("profile_id") or ""
+        ),
+        structured_profile_version=int(
+            structured_profile_snapshot.get("profile_version") or 0
+        ),
+        schema_snapshot=structured_profile_snapshot,
         scan_type=payload.scan_type,
         path=payload.path,
         recursive=payload.recursive,
@@ -367,6 +410,35 @@ def update_job(
         if key == "target_table_id" and value == "":
             value = None
         setattr(job, key, value)
+    if (
+        "structured_profile_id" in values
+        or "structured_profile_version" in values
+    ):
+        try:
+            (
+                resolved_profile_id,
+                resolved_profile_version,
+                checksum,
+                spec,
+            ) = resolve_structured_profile(
+                db,
+                profile_id=job.structured_profile_id,
+                version=job.structured_profile_version,
+            )
+        except (LookupError, ValueError) as error:
+            db.rollback()
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        job.structured_profile_id = resolved_profile_id
+        job.structured_profile_version = resolved_profile_version
+        job.schema_snapshot = {
+            **profile_snapshot_payload(
+                profile_id=resolved_profile_id,
+                profile_version=resolved_profile_version,
+                checksum=checksum,
+                spec=spec,
+            ),
+            "schema_snapshot": {},
+        }
     if job.source is None:
         raise HTTPException(status_code=404, detail="数据源不存在")
     if job.routing_mode not in {"single", "routes"}:

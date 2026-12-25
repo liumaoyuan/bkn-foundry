@@ -30,6 +30,7 @@ SERVER_INSTRUCTIONS = """
 按表格、文档和媒体分组，并为每组解析用户明确指定的目标数据集。多文件请求
 必须先生成批量计划并等待用户确认，再执行批次。Excel 必须按 Sheet 拆分。
 所有写入工具都需要人工批准。不要自行猜测文件路径、数据集 ID 或数据源 ID，
+也不要在工具参数中填写数据空间 ID，服务端会使用当前会话的数据空间。
 也不要在无匹配路由时把混合文件写入同一数据集。
 报文图谱只向用户展示数据空间、物理数据库和图谱库名称，不展示或索要内部 graph_id。
 存储位置由 Agent 页面选择并确认；写工具调用后由系统审批卡完成人工批准。
@@ -310,6 +311,31 @@ def list_pipeline_templates() -> list[dict[str, Any]]:
 
 
 @mcp.tool()
+def list_structured_profiles(query: str = "") -> list[dict[str, Any]]:
+    """列出当前数据空间可版本化复用的结构化解析 Profile。"""
+    return _request(
+        "GET",
+        "/api/structured-parse-profiles",
+        params={"q": query or None},
+        timeout=20,
+    )
+
+
+@mcp.tool()
+def get_structured_profile(
+    profile_id: str,
+    version: int = 0,
+) -> dict[str, Any]:
+    """读取结构化解析 Profile；version=0 时读取当前激活版本。"""
+    return _request(
+        "GET",
+        f"/api/structured-parse-profiles/{profile_id}",
+        params={"version": max(0, int(version))},
+        timeout=20,
+    )
+
+
+@mcp.tool()
 def inspect_local_file(file_path: str) -> dict[str, Any]:
     """
     预览 MCP 服务所在机器上的文件，不执行入库。
@@ -332,20 +358,22 @@ def inspect_attachments(attachment_ids: list[str]) -> dict[str, Any]:
 
 @mcp.tool()
 def plan_batch_ingestion(
-    data_space_id: str,
     attachment_ids: list[str],
     groups: list[BatchGroupSpec],
 ) -> dict[str, Any]:
     """
     生成持久化批量入库计划，不写数据。groups 必须提供 data_type_group、
     template_code、attachment_ids 和 dataset_ref；无匹配数据集时只能给出
-    dataset_action=create_dataset 及 dataset_create_spec。
+    dataset_action=create_dataset 及 dataset_create_spec；已有匹配数据集时使用
+    dataset_action=use_existing。
+    XML/JSON/JSONL/YAML/TSV 必须使用 structured_standard，且可提供
+    structured_profile_id 固定本次 Profile 版本；CSV/Excel 使用 tabular_standard。
+    数据空间由当前 MCP 会话自动确定，不要在参数中填写。
     """
     return _request(
         "POST",
         "/api/agent/batches",
         json={
-            "data_space_id": data_space_id,
             "attachment_ids": attachment_ids,
             "groups": [group.model_dump(mode="json") for group in groups],
         },
@@ -427,6 +455,8 @@ def ingest_local_file(
     source_id: str | None = None,
     resource_key: str = "",
     member_key: str = "",
+    structured_profile_id: str = "",
+    structured_profile_version: int = 0,
     wait: bool = False,
 ) -> dict[str, Any]:
     """
@@ -452,6 +482,11 @@ def ingest_local_file(
         data["resource_key"] = resource_key
     if member_key:
         data["member_key"] = member_key
+    if structured_profile_id:
+        data["structured_profile_id"] = structured_profile_id
+        data["structured_profile_version"] = str(
+            max(0, int(structured_profile_version))
+        )
     endpoint = (
         "/api/runs/excel-sheets" if inspection["file_type"] == "excel" else "/api/runs"
     )

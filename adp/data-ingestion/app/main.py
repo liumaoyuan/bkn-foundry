@@ -174,6 +174,13 @@ from .agent_catalog import AGENT_PROFILES, get_agent_manifest, get_skill_content
 from .agent_api import router as agent_router
 from .agent_batch_api import router as agent_batch_router
 from .bulk_batch_api import router as bulk_batch_router
+from .structured_profile_api import router as structured_profile_router
+from .structured_profile import StructuredParseProfileSpec
+from .structured_profile_service import (
+    profile_snapshot_payload,
+    resolve_structured_profile,
+)
+from .structured_ingestion import structured_format
 from .bulk_batch_service import enqueue_existing_ingestion_run
 from .auto_scan import auto_scan_scheduler
 from .auto_scan_api import router as auto_scan_router
@@ -944,6 +951,7 @@ app.include_router(instance_mount_router)
 app.include_router(agent_router)
 app.include_router(agent_batch_router)
 app.include_router(bulk_batch_router)
+app.include_router(structured_profile_router)
 app.include_router(auto_scan_router)
 app.include_router(data_asset_router)
 app.include_router(dataset_table_router)
@@ -3148,6 +3156,10 @@ def delete_run(
 async def inspect_upload(
     file: Annotated[UploadFile, File()],
     sheet_plans: Annotated[str, Form()] = "",
+    structured_profile: Annotated[str, Form()] = "",
+    structured_profile_id: Annotated[str, Form()] = "",
+    structured_profile_version: Annotated[int, Form()] = 0,
+    db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     filename = safe_upload_filename(file.filename or "", "unnamed")
     content = await read_upload_bytes(file)
@@ -3155,11 +3167,33 @@ async def inspect_upload(
         parsed_plans = json.loads(sheet_plans) if sheet_plans.strip() else None
         if parsed_plans is not None and not isinstance(parsed_plans, (dict, list)):
             raise ValueError("sheet_plans 必须是对象或数组")
+        parsed_structured_profile = (
+            json.loads(structured_profile)
+            if structured_profile.strip()
+            else None
+        )
+        if parsed_structured_profile is not None and not isinstance(
+            parsed_structured_profile,
+            dict,
+        ):
+            raise ValueError("structured_profile 必须是 JSON 对象")
+        effective_profile: dict[str, Any] | None = None
+        if structured_format(filename):
+            _profile_id, _version, _checksum, spec = resolve_structured_profile(
+                db,
+                profile_id=structured_profile_id,
+                version=structured_profile_version,
+                inline_profile=parsed_structured_profile,
+            )
+            effective_profile = spec.for_format(
+                structured_format(filename)
+            ).to_dict()
         return await run_upload_parse(
             inspect_file,
             filename,
             content,
             sheet_plans=parsed_plans,
+            structured_profile=effective_profile,
         )
     except Exception as error:
         raise HTTPException(
@@ -3183,6 +3217,9 @@ async def create_run(
     table_id: Annotated[str | None, Form()] = None,
     batch_id: Annotated[str, Form()] = "",
     bulk_batch_id: Annotated[str, Form()] = "",
+    structured_profile: Annotated[str, Form()] = "",
+    structured_profile_id: Annotated[str, Form()] = "",
+    structured_profile_version: Annotated[int, Form()] = 0,
 ) -> dict[str, Any]:
     viewer = viewer_from_request(request)
     filename = safe_upload_filename(file.filename or "", "unnamed")
@@ -3195,6 +3232,16 @@ async def create_run(
             parsed_plan,
             sheet_name=str((parsed_plan or {}).get("sheet_name") or ""),
         )
+        parsed_structured_profile = (
+            json.loads(structured_profile)
+            if structured_profile.strip()
+            else None
+        )
+        if parsed_structured_profile is not None and not isinstance(
+            parsed_structured_profile,
+            dict,
+        ):
+            raise ValueError("structured_profile 必须是 JSON 对象")
     except (TypeError, ValueError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     target_dataset = db.get(Dataset, dataset_id)
@@ -3215,6 +3262,28 @@ async def create_run(
             detail=str(error),
         ) from error
     try:
+        structured_snapshot: dict[str, Any] | None = None
+        effective_structured_profile: dict[str, Any] | None = None
+        if structured_format(filename):
+            (
+                resolved_profile_id,
+                resolved_profile_version,
+                profile_checksum,
+                profile_spec,
+            ) = resolve_structured_profile(
+                db,
+                profile_id=structured_profile_id,
+                version=structured_profile_version,
+                inline_profile=parsed_structured_profile,
+            )
+            profile_spec = profile_spec.for_format(structured_format(filename))
+            effective_structured_profile = profile_spec.to_dict()
+            structured_snapshot = profile_snapshot_payload(
+                profile_id=resolved_profile_id,
+                profile_version=resolved_profile_version,
+                checksum=profile_checksum,
+                spec=profile_spec,
+            )
         inspection = await run_upload_parse(
             inspect_file,
             filename,
@@ -3224,6 +3293,7 @@ async def create_run(
                 if parsed_plan is not None
                 else None
             ),
+            structured_profile=effective_structured_profile,
         )
     except Exception as error:
         raise HTTPException(
@@ -3315,6 +3385,25 @@ async def create_run(
         or str(source.source_type or "").strip().lower() in {"upload", "local_dir", "local"}
         else source.name
     )
+    if structured_snapshot is not None:
+        structured_snapshot = {
+            **structured_snapshot,
+            "schema_snapshot": {
+                "field_schema": list(
+                    (effective_inspection.get("metadata") or {}).get(
+                        "field_schema"
+                    )
+                    or []
+                ),
+                "schema_version": str(
+                    (effective_inspection.get("metadata") or {}).get(
+                        "schema_version"
+                    )
+                    or ""
+                ),
+                "source": "full_scan",
+            },
+        }
     duplicate = find_duplicate_ingestion_run(
         db,
         dataset_id=dataset_id,
@@ -3429,13 +3518,37 @@ async def create_run(
                 "owner_subject": viewer.subject,
                 "owner_is_admin": viewer.is_admin,
                 **resolved_plan.as_dict(),
+                "parse_plan": (
+                    effective_inspection.get("parse_plan")
+                    if effective_inspection.get("parse_plan")
+                    else resolved_plan.as_dict()
+                ),
                 "sheet_name": sheet_name or resolved_plan.sheet_name or "",
-                "parse_plan": resolved_plan.as_dict(),
                 "sheet_title": effective_inspection.get("sheet_title", ""),
                 "preamble_text": effective_inspection.get("preamble_text", []),
+                **(
+                    {"structured_profile": structured_snapshot}
+                    if structured_snapshot is not None
+                    else {}
+                ),
             },
             inspection_override=effective_inspection,
             dedupe_fingerprint=dedupe_fingerprint,
+            structured_profile_id=(
+                str(structured_snapshot.get("profile_id") or "")
+                if structured_snapshot
+                else ""
+            ),
+            structured_profile_version=(
+                int(structured_snapshot.get("profile_version") or 0)
+                if structured_snapshot
+                else 0
+            ),
+            schema_snapshot=(
+                dict(structured_snapshot.get("schema_snapshot") or {})
+                if structured_snapshot
+                else {}
+            ),
         )
     except IngestionValidationError as error:
         raise HTTPException(

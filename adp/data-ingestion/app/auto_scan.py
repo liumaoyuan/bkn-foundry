@@ -44,6 +44,9 @@ from .config import (
     FILESYSTEM_SOURCE_CONCURRENCY,
     MAX_UPLOAD_BYTES,
     MCP_ALLOWED_ROOTS,
+    STORAGE_DIR,
+    STRUCTURED_SEGMENT_BYTES,
+    STRUCTURED_SEGMENT_ROWS,
 )
 from .database import (
     SessionLocal,
@@ -63,7 +66,7 @@ from .dataset_table_service import (
     table_uses_physical_storage,
     tables_for_dataset,
 )
-from .file_inspector import inspect_file
+from .file_inspector import detect_file_type, inspect_file
 from .ingestion_service import (
     activate_dataset_version,
     content_fingerprint,
@@ -3973,11 +3976,74 @@ class AutoScanScheduler:
             source_object or filename,
         )
         sheet_plans = source_context.get("sheet_plans")
-        inspection = inspect_file(
-            filename,
-            content,
-            sheet_plans=sheet_plans,
+        structured_snapshot = source_context.get("structured_profile")
+        structured_profile_config = (
+            structured_snapshot.get("config")
+            if isinstance(structured_snapshot, dict)
+            and isinstance(structured_snapshot.get("config"), dict)
+            else None
         )
+        from .structured_ingestion import structured_format
+
+        structured_file = bool(structured_format(filename))
+        if structured_file:
+            from .structured_profile import StructuredParseProfileSpec
+            from .structured_segments import (
+                sample_segment_rows,
+                stage_structured_file,
+            )
+
+            profile_spec = StructuredParseProfileSpec.from_value(
+                structured_profile_config or {}
+            ).for_format(structured_format(filename))
+            work_parent = (STORAGE_DIR / "structured-work").resolve()
+            work_parent.mkdir(parents=True, exist_ok=True)
+            work_key = hashlib.sha256(
+                (
+                    f"{job.id}\0{content_fingerprint(content)}\0"
+                    f"{profile_spec.checksum or profile_spec.compute_checksum()}"
+                ).encode("utf-8")
+            ).hexdigest()[:32]
+            bundle = stage_structured_file(
+                filename,
+                content,
+                profile=profile_spec,
+                source_context=source_context,
+                work_dir=(work_parent / work_key / "segments").resolve(),
+                allowed_parent=work_parent,
+                segment_rows=STRUCTURED_SEGMENT_ROWS,
+                segment_bytes=STRUCTURED_SEGMENT_BYTES,
+            )
+            structured_metadata = dict(bundle.metadata)
+            inspection = {
+                "filename": filename,
+                "file_type": "structured",
+                "media_type": "application/octet-stream",
+                "size": len(content),
+                "recommended_pipeline": "structured_standard",
+                "preview_type": "table",
+                "columns": list(structured_metadata.get("columns") or []),
+                "rows": sample_segment_rows(bundle.segments, limit=20),
+                "metadata": structured_metadata,
+                "warnings": list(
+                    structured_metadata.get("warnings") or []
+                ),
+                "parse_plan": {
+                    "record_path": str(
+                        structured_metadata.get("record_path") or ""
+                    ),
+                    "structured_profile": profile_spec.to_dict(),
+                },
+            }
+            source_context["structured_work_dir"] = str(bundle.work_dir)
+            source_context["parse_plan"] = dict(inspection["parse_plan"])
+        else:
+            inspection = inspect_file(
+                filename,
+                content,
+                sheet_plans=sheet_plans,
+                structured_profile=structured_profile_config,
+            )
         if template_code == "auto":
             template_code = inspection["recommended_pipeline"]
         dataset = db.get(Dataset, dataset_id)
@@ -4043,6 +4109,21 @@ class AutoScanScheduler:
             "table_match_reason": table_match_reason,
             "replace_source_object": bool(replace_source_object),
         }
+        if isinstance(structured_snapshot, dict):
+            source_context["structured_profile"] = {
+                **structured_snapshot,
+                "schema_snapshot": {
+                    "field_schema": list(
+                        (inspection.get("metadata") or {}).get("field_schema")
+                        or []
+                    ),
+                    "schema_version": str(
+                        (inspection.get("metadata") or {}).get("schema_version")
+                        or ""
+                    ),
+                    "source": "full_scan",
+                },
+            }
         plan_value = (
             source_context.get("parse_plan")
             if isinstance(source_context.get("parse_plan"), dict)
@@ -4121,6 +4202,21 @@ class AutoScanScheduler:
             source_context=source_context,
             inspection_override=inspection,
             dedupe_fingerprint=dedupe_fingerprint,
+            structured_profile_id=(
+                str(structured_snapshot.get("profile_id") or "")
+                if isinstance(structured_snapshot, dict)
+                else ""
+            ),
+            structured_profile_version=(
+                int(structured_snapshot.get("profile_version") or 0)
+                if isinstance(structured_snapshot, dict)
+                else 0
+            ),
+            schema_snapshot=(
+                dict(source_context.get("structured_profile", {}).get("schema_snapshot") or {})
+                if isinstance(source_context.get("structured_profile"), dict)
+                else {}
+            ),
         )
         # Release the SQLite read transaction opened by create/refresh before
         # the pipeline worker writes from its own session.
@@ -4129,6 +4225,24 @@ class AutoScanScheduler:
         db.refresh(run)
         job.last_run_id = run.id
         if run.status == "success":
+            structured_snapshot = source_context.get("structured_profile")
+            if (
+                isinstance(structured_snapshot, dict)
+                and isinstance(run.schema_snapshot, dict)
+                and run.schema_snapshot
+            ):
+                persisted_snapshot = {
+                    **structured_snapshot,
+                    "schema_snapshot": dict(run.schema_snapshot),
+                }
+                job.schema_snapshot = persisted_snapshot
+                route_id = str(source_context.get("route_id") or "")
+                if route_id:
+                    from .models import DataSourceRoute
+
+                    route = db.get(DataSourceRoute, route_id)
+                    if route is not None:
+                        route.schema_snapshot = persisted_snapshot
             if replace_source_object and snapshot_fingerprints is not None:
                 self._replace_source_object_records(
                     db,
@@ -4215,11 +4329,31 @@ class AutoScanScheduler:
                 if isinstance(sheet_plans, dict)
                 else [dict(item) for item in sheet_plans]
             )
-        inspection = inspect_file(
-            filename,
-            content,
-            sheet_plans=sheet_plans,
-        )
+        from .structured_ingestion import structured_format
+
+        if structured_format(filename):
+            file_type, media_type = detect_file_type(filename, content)
+            inspection = {
+                "filename": filename,
+                "file_type": file_type,
+                "media_type": media_type,
+                "size": len(content),
+                "recommended_pipeline": "structured_standard",
+                "preview_type": "table",
+                "columns": [],
+                "rows": [],
+                "metadata": {
+                    "format": structured_format(filename),
+                },
+                "warnings": [],
+                "parse_plan": {},
+            }
+        else:
+            inspection = inspect_file(
+                filename,
+                content,
+                sheet_plans=sheet_plans,
+            )
         requires_header_confirmation = bool(
             inspection.get("requires_header_confirmation")
             or any(
@@ -4254,6 +4388,73 @@ class AutoScanScheduler:
         )
         dataset_id = target["dataset_id"]
         template_code = target["template_code"]
+        inspection_file_type = str(inspection.get("file_type") or "")
+        if (
+            inspection_file_type == "structured"
+            or template_code == "structured_standard"
+        ):
+            from .structured_profile_service import (
+                profile_snapshot_payload,
+                resolve_structured_profile,
+            )
+
+            snapshot = target.get("schema_snapshot")
+            snapshot = snapshot if isinstance(snapshot, dict) else {}
+            snapshot_config = snapshot.get("config")
+            profile_id = str(
+                target.get("structured_profile_id")
+                or snapshot.get("profile_id")
+                or ""
+            )
+            profile_version = int(
+                target.get("structured_profile_version")
+                or snapshot.get("profile_version")
+                or 0
+            )
+            (
+                resolved_profile_id,
+                resolved_profile_version,
+                checksum,
+                spec,
+            ) = resolve_structured_profile(
+                db,
+                profile_id=profile_id,
+                version=profile_version,
+                inline_profile=(
+                    snapshot_config
+                    if isinstance(snapshot_config, dict)
+                    else None
+                ),
+            )
+            persisted_schema_snapshot = snapshot.get("schema_snapshot")
+            if not isinstance(persisted_schema_snapshot, dict):
+                persisted_schema_snapshot = {}
+            resolved_parse_plan = dict(
+                inspection.get("parse_plan") or {}
+            )
+            if (
+                not resolved_parse_plan.get("record_path")
+                and persisted_schema_snapshot.get("record_path")
+            ):
+                resolved_parse_plan = {
+                    "record_path": persisted_schema_snapshot["record_path"],
+                    "structured_profile": spec.to_dict(),
+                }
+            source_context = {
+                **source_context,
+                "structured_profile": {
+                    **profile_snapshot_payload(
+                        profile_id=resolved_profile_id,
+                        profile_version=resolved_profile_version,
+                        checksum=checksum,
+                        spec=spec,
+                    ),
+                    "schema_snapshot": persisted_schema_snapshot,
+                },
+                "parse_plan": resolved_parse_plan,
+            }
+        if target.get("route_id"):
+            source_context["route_id"] = str(target["route_id"])
         if job.routing_mode == "routes":
             state = dict(job.scan_state or {})
             route_dataset_ids = list(state.get("route_dataset_ids") or [])

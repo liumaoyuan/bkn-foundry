@@ -156,6 +156,8 @@ async def used_model_openai(request, user_id, language, func_module, trace_heade
             messages[i].pop("tool_calls")
         if messages[i]["tool_call_id"] is None:
             messages[i].pop("tool_call_id")
+        if messages[i].get("reasoning_content") is None:
+            messages[i].pop("reasoning_content", None)
         # OpenAI permits null content for assistant messages with tool_calls.
         # Normalize it because downstream concatenation and metering require strings.
         if messages[i]["content"] is None:

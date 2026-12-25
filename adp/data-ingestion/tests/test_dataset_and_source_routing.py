@@ -36,6 +36,7 @@ from app.source_routing import (
     resolve_route,
     route_template_details,
 )
+from app.structured_profile_service import create_structured_profile
 
 
 class DatasetNamingTest(unittest.TestCase):
@@ -379,6 +380,45 @@ class SourceRoutingTest(unittest.TestCase):
                 source=self.source,
                 routes=[route],
             )
+
+    def test_structured_route_pins_versioned_profile(self) -> None:
+        profile = create_structured_profile(
+            self.db,
+            space_id="default",
+            name="Source XML route",
+            description="",
+            config={
+                "format": "xml",
+                "record_path": "/root/record",
+            },
+            created_by="tester",
+        )
+        route = SourceRouteSpec(
+            match={"file_type": "structured"},
+            target_dataset_id=self.dataset.id,
+            template_code="structured_standard",
+            structured_profile_id=profile["id"],
+            structured_profile_version=1,
+        )
+        created = create_source_routes(
+            self.db,
+            source=self.source,
+            routes=[route],
+        )[0]
+        self.assertEqual(
+            created.structured_profile_id,
+            profile["id"],
+        )
+        self.assertEqual(created.structured_profile_version, 1)
+        self.assertEqual(
+            created.schema_snapshot["config"]["record_path"],
+            "root/record",
+        )
+        serialized = serialize_source_route(created)
+        self.assertEqual(
+            serialized["structured_profile_id"],
+            profile["id"],
+        )
 
     def test_route_plan_rejects_missing_or_disabled_pipeline(self) -> None:
         route = SourceRouteSpec(

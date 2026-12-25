@@ -168,7 +168,7 @@ TEMPLATES = [
     {
         "code": "structured_standard",
         "name": "结构化数据入库",
-        "description": "适用于 JSON、JSONL/NDJSON、XML、YAML、TSV。解析记录路径、处理嵌套字段和数组，执行统一清洗、校验和去重。",
+        "description": "适用于 JSON、JSONL/NDJSON、XML、YAML、TSV。使用版本化 Profile 流式解析、累计全量 Schema、写入有界分段，并执行统一清洗、兼容演进、校验和去重。",
         "supported_types": ["structured"],
         "steps": [
             pipeline_step(
@@ -194,19 +194,19 @@ TEMPLATES = [
             ),
             pipeline_step(
                 "extract",
-                "JSON/XML/YAML 解析",
+                "结构化数据流式解析",
                 "extract",
-                "解析 JSON、JSONL、XML、YAML 或 TSV；流式处理 JSONL/XML，禁用 XML 外部实体并安全加载 YAML。",
+                "五种格式共用同一解析、归一化和 Schema 底座；禁用 XML DTD/外部实体，拒绝重复键，安全加载多文档 YAML，坏记录隔离并保留源位置。",
                 "原始结构化文件",
-                "原始记录和解析错误",
-                "structured_ingestion.parse_structured_file",
-                {"json_roots": ["array", "object", "data/items/records/rows"]},
+                "规范化分段、完整 Schema 和解析错误",
+                "structured_segments.stage_structured_file",
+                {"full_schema": True, "streaming": True, "profile_versioned": True},
             ),
             pipeline_step(
                 "record_path",
                 "记录路径/节点定位",
                 "extract",
-                "识别或使用配置的 JSON 记录路径与 XML 记录节点。",
+                "为五种格式发现记录路径候选；正式任务固定 Profile 的 record_path，不按文件名或标签特判。",
                 "解析结果",
                 "记录集合",
                 "structured_ingestion.parse_structured_file",
@@ -226,7 +226,7 @@ TEMPLATES = [
                 "nested_clean",
                 "嵌套字段和数组处理",
                 "transform",
-                "将嵌套对象展平为 parent.child，数组按规则保留为数组或序列化，不静默丢失。",
+                "按 Profile 处理对象容器、集合路径和展开路径；集合稳定为数组，默认不生成无限编号列。",
                 "映射后记录",
                 "规范化嵌套结构",
                 "structured_ingestion.parse_structured_file",

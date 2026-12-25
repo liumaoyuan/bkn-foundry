@@ -119,6 +119,8 @@ class RunResponseCompatibilityTest(unittest.TestCase):
             batch_id=None,
             source_id=None,
             template_code="tabular_standard",
+            structured_profile_id=None,
+            schema_snapshot=None,
             status="success",
             original_name="legacy.csv",
             file_type=None,
@@ -161,12 +163,15 @@ class RunResponseCompatibilityTest(unittest.TestCase):
         list_item = RunListItem.model_validate(legacy)
         detail = RunOut.model_validate(legacy)
         self.assertEqual(list_item.file_type, "")
+        self.assertEqual(list_item.structured_profile_id, "")
+        self.assertEqual(list_item.schema_snapshot, {})
         self.assertEqual(list_item.source_object, "")
         self.assertEqual(list_item.raw_snapshot_path, "")
         self.assertEqual(list_item.error_message, "")
         self.assertEqual(detail.media_type, "")
         self.assertEqual(detail.operation_type, "ingest")
         self.assertEqual(detail.change_reason, "")
+        self.assertEqual(detail.schema_snapshot, {})
         self.assertEqual(detail.raw_snapshot_path, "")
         self.assertEqual(detail.error_message, "")
         self.assertEqual(detail.stages[0].rule_version, "")

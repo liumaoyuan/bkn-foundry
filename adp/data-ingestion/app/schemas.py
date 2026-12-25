@@ -360,6 +360,8 @@ class SourceRouteSpec(BaseModel):
         pattern=r"^(fixed|schema_match)$",
     )
     template_code: str = "auto"
+    structured_profile_id: str = Field(default="", max_length=64)
+    structured_profile_version: int = Field(default=0, ge=0)
     enabled: bool = True
 
 
@@ -394,6 +396,9 @@ class BatchGroupSpec(BaseModel):
         pattern=r"^(tabular_group|document_group|media_group)$"
     )
     template_code: str = Field(min_length=1, max_length=64)
+    structured_profile_id: str = Field(default="", max_length=64)
+    structured_profile_version: int = Field(default=0, ge=0)
+    structured_profile: dict[str, Any] | None = None
     attachment_ids: list[str] = Field(min_length=1, max_length=500)
     dataset_ref: str = ""
     target_dataset_id: str = ""
@@ -467,6 +472,9 @@ class BulkBatchManifestItem(BaseModel):
     target_graph_id: str | None = Field(default=None, max_length=32)
     template_code: str = Field(default="", max_length=64)
     rule_profile_id: str = Field(default="", max_length=64)
+    structured_profile_id: str = Field(default="", max_length=64)
+    structured_profile_version: int = Field(default=0, ge=0)
+    schema_snapshot: dict[str, Any] = Field(default_factory=dict)
     table_type: str = Field(default="", max_length=32)
     target_report_id: str = Field(default="", max_length=32)
     status: str = Field(default="queued", max_length=24)
@@ -475,6 +483,11 @@ class BulkBatchManifestItem(BaseModel):
     max_retries: int = Field(default=3, ge=0, le=100)
     checkpoint: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("schema_snapshot", mode="before")
+    @classmethod
+    def _normalize_schema_snapshot(cls, value: Any) -> Any:
+        return value if isinstance(value, dict) else {}
 
 
 class BulkBatchManifestAppend(BaseModel):
@@ -557,6 +570,9 @@ class RunOut(ORMModel):
     batch_id: str | None = None
     source_id: str | None
     template_code: str
+    structured_profile_id: str = ""
+    structured_profile_version: int = 0
+    schema_snapshot: dict[str, Any] = Field(default_factory=dict)
     status: str
     original_name: str
     file_type: str
@@ -600,6 +616,7 @@ class RunOut(ORMModel):
 
     @field_validator(
         "table_name",
+        "structured_profile_id",
         "file_type",
         "media_type",
         "source_object",
@@ -622,6 +639,11 @@ class RunOut(ORMModel):
     def _normalize_legacy_blank_strings(cls, value: Any) -> Any:
         return "" if value is None else value
 
+    @field_validator("schema_snapshot", mode="before")
+    @classmethod
+    def _normalize_legacy_schema_snapshot(cls, value: Any) -> Any:
+        return value if isinstance(value, dict) else {}
+
     @field_validator("operation_type", mode="before")
     @classmethod
     def _normalize_legacy_operation_type(cls, value: Any) -> Any:
@@ -636,6 +658,9 @@ class RunListItem(ORMModel):
     batch_id: str | None = None
     source_id: str | None
     template_code: str
+    structured_profile_id: str = ""
+    structured_profile_version: int = 0
+    schema_snapshot: dict[str, Any] = Field(default_factory=dict)
     status: str
     original_name: str
     file_type: str
@@ -668,6 +693,7 @@ class RunListItem(ORMModel):
 
     @field_validator(
         "table_name",
+        "structured_profile_id",
         "file_type",
         "source_object",
         "pipeline_signature",
@@ -686,6 +712,11 @@ class RunListItem(ORMModel):
     @classmethod
     def _normalize_legacy_blank_strings(cls, value: Any) -> Any:
         return "" if value is None else value
+
+    @field_validator("schema_snapshot", mode="before")
+    @classmethod
+    def _normalize_legacy_schema_snapshot(cls, value: Any) -> Any:
+        return value if isinstance(value, dict) else {}
 
 
 class DatasetRecordOut(ORMModel):
@@ -1050,6 +1081,8 @@ class AutoScanJobCreate(BaseModel):
     target_table_id: str | None = None
     routing_mode: str = Field(default="single", pattern=r"^(single|routes)$")
     template_code: str = "auto"
+    structured_profile_id: str = Field(default="", max_length=64)
+    structured_profile_version: int = Field(default=0, ge=0)
     scan_type: str
     path: str = ""
     recursive: bool = False
@@ -1072,6 +1105,8 @@ class AutoScanJobUpdate(BaseModel):
         pattern=r"^(single|routes)$",
     )
     template_code: str | None = None
+    structured_profile_id: str | None = Field(default=None, max_length=64)
+    structured_profile_version: int | None = Field(default=None, ge=0)
     path: str | None = None
     recursive: bool | None = None
     file_pattern: str | None = None

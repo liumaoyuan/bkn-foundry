@@ -996,7 +996,11 @@ class ReportGraphTemporalHistoryTest(unittest.TestCase):
             include_events=False,
         )
         overview_nodes = {node["id"]: node for node in overview["nodes"]}
-        self.assertEqual(overview_nodes[event_entity.id]["kind"], "event")
+        self.assertEqual(overview_nodes[event_entity.id]["kind"], "entity")
+        self.assertEqual(
+            overview_nodes[event_entity.id]["entity_type"],
+            "Event",
+        )
         self.assertTrue(
             {self.subject.id, event_entity.id, self.object.id}.issubset(
                 overview_nodes

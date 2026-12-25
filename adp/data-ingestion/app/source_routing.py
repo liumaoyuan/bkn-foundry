@@ -331,6 +331,56 @@ def plan_source_routes(
             "incompatible",
         }:
             raise ValueError(template_details["compatibility_message"])
+        structured_profile_id = str(
+            getattr(route, "structured_profile_id", "") or ""
+        ).strip()
+        structured_profile_version = int(
+            getattr(route, "structured_profile_version", 0) or 0
+        )
+        structured_profile_snapshot: dict[str, Any] = {}
+        structured_file_match = str(
+            match.get("file_type") or ""
+        ).strip().lower() in {
+            "structured",
+            "xml",
+            "json",
+            "jsonl",
+            "ndjson",
+            "yaml",
+            "yml",
+            "tsv",
+        }
+        if (
+            structured_profile_id
+            or structured_file_match
+            or template_details["template_code"] == "structured_standard"
+        ):
+            from .structured_profile_service import (
+                profile_snapshot_payload,
+                resolve_structured_profile,
+            )
+
+            (
+                resolved_profile_id,
+                resolved_profile_version,
+                checksum,
+                spec,
+            ) = resolve_structured_profile(
+                db,
+                profile_id=structured_profile_id,
+                version=structured_profile_version,
+            )
+            structured_profile_id = resolved_profile_id
+            structured_profile_version = resolved_profile_version
+            structured_profile_snapshot = {
+                **profile_snapshot_payload(
+                    profile_id=resolved_profile_id,
+                    profile_version=resolved_profile_version,
+                    checksum=checksum,
+                    spec=spec,
+                ),
+                "schema_snapshot": {},
+            }
         planned.append(
             {
                 "source_id": source.id,
@@ -344,6 +394,9 @@ def plan_source_routes(
                     target_table.display_name if target_table else ""
                 ),
                 "matching_strategy": matching_strategy,
+                "structured_profile_id": structured_profile_id,
+                "structured_profile_version": structured_profile_version,
+                "schema_snapshot": structured_profile_snapshot,
                 **template_details,
                 "enabled": bool(route.enabled),
             }
@@ -383,6 +436,13 @@ def create_source_routes(
             existing.target_table_id = planned["target_table_id"] or None
             existing.matching_strategy = planned["matching_strategy"]
             existing.template_code = planned["template_code"]
+            existing.structured_profile_id = planned["structured_profile_id"]
+            existing.structured_profile_version = int(
+                planned["structured_profile_version"] or 0
+            )
+            existing.schema_snapshot = dict(
+                planned.get("schema_snapshot") or {}
+            )
             existing.enabled = planned["enabled"]
             created.append(existing)
             continue
@@ -394,6 +454,11 @@ def create_source_routes(
             target_table_id=planned["target_table_id"] or None,
             matching_strategy=planned["matching_strategy"],
             template_code=planned["template_code"],
+            structured_profile_id=planned["structured_profile_id"],
+            structured_profile_version=int(
+                planned["structured_profile_version"] or 0
+            ),
+            schema_snapshot=dict(planned.get("schema_snapshot") or {}),
             enabled=planned["enabled"],
         )
         db.add(route)
@@ -507,6 +572,15 @@ def resolve_scan_target(
             ),
             "template_code": template_code,
             "target_table_id": target_table_id,
+            "structured_profile_id": str(
+                getattr(job, "structured_profile_id", "") or ""
+            ),
+            "structured_profile_version": int(
+                getattr(job, "structured_profile_version", 0) or 0
+            ),
+            "schema_snapshot": dict(
+                getattr(job, "schema_snapshot", {}) or {}
+            ),
             "matching_strategy": (
                 "fixed" if target_table_id else "schema_match"
             ),
@@ -544,12 +618,20 @@ def resolve_scan_target(
         if table is None:
             raise ValueError("路由目标表不存在或不属于目标数据集")
     return {
+        "route_id": route.id,
         "dataset_id": route.target_dataset_id,
         "template_code": _resolve_route_template(
             route.template_code,
             file_type=file_type,
         ),
         "target_table_id": target_table_id,
+        "structured_profile_id": str(
+            route.structured_profile_id or ""
+        ),
+        "structured_profile_version": int(
+            route.structured_profile_version or 0
+        ),
+        "schema_snapshot": dict(route.schema_snapshot or {}),
         "matching_strategy": (
             "fixed"
             if target_table_id

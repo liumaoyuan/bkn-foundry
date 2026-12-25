@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import create_engine, delete, make_url, text
+from sqlalchemy import create_engine, delete, make_url
 from sqlalchemy.dialects.mysql import dialect as mysql_dialect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -152,24 +152,19 @@ class MariaDbAgentRegressionTest(unittest.TestCase):
             self.assertEqual(db.get(AgentBatchItem, item.id).status, "failed")
 
             normalized = normalize_dataset_name(dataset_name)
-            with self.assertRaises(IntegrityError):
-                db.execute(
-                    text(
-                        "INSERT INTO datasets "
-                        "(id, name, name_normalized, slug, description, "
-                        "data_type, target_table, storage_mode, upsert_keys, "
-                        "physical_table, partition_mode, record_count, "
-                        "created_at) VALUES "
-                        "(:id, :name, :normalized, :slug, '', 'tabular', "
-                        "'dup', 'dedicated', '[]', '', '', 0, CURRENT_TIMESTAMP)"
-                    ),
-                    {
-                        "id": uuid4().hex,
-                        "name": dataset_name,
-                        "normalized": normalized,
-                        "slug": f"duplicate-{suffix}",
-                    },
+            db.add(
+                Dataset(
+                    id=uuid4().hex,
+                    name=dataset_name,
+                    name_normalized=normalized,
+                    slug=f"duplicate-{suffix}",
+                    description="",
+                    data_type="tabular",
+                    target_table="dup",
                 )
+            )
+            with self.assertRaises(IntegrityError):
+                db.commit()
             db.rollback()
         finally:
             dataset_id = dataset.id if dataset is not None else ""

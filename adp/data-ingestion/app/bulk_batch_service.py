@@ -202,6 +202,9 @@ def _append_item(
     target_graph_id: str | None = None,
     template_code: str = "",
     rule_profile_id: str = "",
+    structured_profile_id: str = "",
+    structured_profile_version: int = 0,
+    schema_snapshot: dict[str, Any] | None = None,
     table_type: str = "",
     target_report_id: str = "",
     status: str = "pending_upload",
@@ -242,6 +245,9 @@ def _append_item(
         target_graph_id=target_graph_id,
         template_code=template_code,
         rule_profile_id=rule_profile_id,
+        structured_profile_id=structured_profile_id,
+        structured_profile_version=int(structured_profile_version or 0),
+        schema_snapshot=dict(schema_snapshot or {}),
         table_type=table_type,
         target_report_id=target_report_id,
         idempotency_key=idempotency_key[:128],
@@ -978,11 +984,37 @@ def claim_ready_item(
 ) -> BulkBatchItem | None:
     recover_expired_claims(db, space_id=space_id)
     now = utc_now()
+    active_batches = list(
+        db.scalars(
+            select(BulkBatch)
+            .where(
+                BulkBatch.space_id == space_id,
+                BulkBatch.status.in_(
+                    ("queued", "running", "waiting_capacity")
+                ),
+                BulkBatch.pause_requested.is_(False),
+                BulkBatch.cancel_requested.is_(False),
+            )
+            .order_by(
+                BulkBatch.created_at.asc(),
+                BulkBatch.id.asc(),
+            )
+        ).all()
+    )
+    claimable_batch_ids = [
+        batch.id
+        for batch in active_batches
+        if not bool((batch.config or {}).get("append_open"))
+    ]
+    if not claimable_batch_ids:
+        set_gauge("bulk_batch_claimable", 0)
+        return None
     statement = (
         select(BulkBatchItem)
         .join(BulkBatch, BulkBatch.id == BulkBatchItem.batch_id)
         .where(
             BulkBatchItem.space_id == space_id,
+            BulkBatchItem.batch_id.in_(claimable_batch_ids),
             BulkBatchItem.status.in_(CLAIMABLE_ITEM_STATUSES),
             BulkBatchItem.upload_complete.is_(True),
             BulkBatchItem.approval_state.in_(("not_required", "approved")),
@@ -1041,9 +1073,6 @@ def claim_ready_item(
             or batch.pause_requested
             or batch.cancel_requested
         ):
-            continue
-        if bool((batch.config or {}).get("append_open")):
-            reason = "awaiting_append"
             continue
         capacity_reason = _capacity_reason(db, batch, item)
         if capacity_reason:
@@ -1151,15 +1180,22 @@ def complete_bulk_item(
     *,
     item_id: str,
     claim_token: str,
+    batch_id: str = "",
     message: str = "",
     checkpoint: dict[str, Any] | None = None,
     result: dict[str, Any] | None = None,
 ) -> bool:
+    batch = (
+        get_locked_bulk_batch(db, batch_id)
+        if batch_id
+        else None
+    )
     item = _owned_item(db, item_id=item_id, claim_token=claim_token)
     if item is None:
         increment("bulk_batch_stale_completions_rejected")
         return False
-    batch = db.get(BulkBatch, item.batch_id)
+    if batch is None:
+        batch = get_locked_bulk_batch(db, item.batch_id)
     if batch is None:
         return False
     old = item.status
@@ -1198,13 +1234,20 @@ def wait_item_for_expansion(
     *,
     item_id: str,
     claim_token: str,
+    batch_id: str = "",
     checkpoint: dict[str, Any],
     message: str,
 ) -> bool:
+    batch = (
+        get_locked_bulk_batch(db, batch_id)
+        if batch_id
+        else None
+    )
     item = _owned_item(db, item_id=item_id, claim_token=claim_token)
     if item is None:
         return False
-    batch = db.get(BulkBatch, item.batch_id)
+    if batch is None:
+        batch = get_locked_bulk_batch(db, item.batch_id)
     if batch is None:
         return False
     old = item.status
@@ -1232,15 +1275,22 @@ def fail_bulk_item(
     *,
     item_id: str,
     claim_token: str,
+    batch_id: str = "",
     error: str,
     error_type: str = "permanent",
     retryable: bool | None = None,
 ) -> bool:
+    batch = (
+        get_locked_bulk_batch(db, batch_id)
+        if batch_id
+        else None
+    )
     item = _owned_item(db, item_id=item_id, claim_token=claim_token)
     if item is None:
         increment("bulk_batch_stale_failures_rejected")
         return False
-    batch = db.get(BulkBatch, item.batch_id)
+    if batch is None:
+        batch = get_locked_bulk_batch(db, item.batch_id)
     if batch is None:
         return False
     if retryable is None:
@@ -1306,6 +1356,9 @@ def serialize_bulk_item(item: BulkBatchItem) -> dict[str, Any]:
         "target_graph_id": item.target_graph_id,
         "template_code": item.template_code,
         "rule_profile_id": item.rule_profile_id,
+        "structured_profile_id": item.structured_profile_id,
+        "structured_profile_version": item.structured_profile_version,
+        "schema_snapshot": item.schema_snapshot or {},
         "table_type": item.table_type,
         "target_report_id": item.target_report_id,
         "idempotency_key": item.idempotency_key,
@@ -1587,6 +1640,9 @@ def enqueue_existing_ingestion_run(
         target_dataset_id=run.dataset_id,
         target_table_id=run.table_id,
         template_code=run.template_code,
+        structured_profile_id=run.structured_profile_id,
+        structured_profile_version=run.structured_profile_version,
+        schema_snapshot=run.schema_snapshot,
         status="queued",
         upload_complete=True,
         approval_state="not_required",
@@ -1595,6 +1651,19 @@ def enqueue_existing_ingestion_run(
             **(owner_metadata or {}),
             "source_kind": "upload",
             "filename": run.original_name,
+            **(
+                {
+                    "structured_profile": run.source_context.get(
+                        "structured_profile"
+                    )
+                }
+                if isinstance(run.source_context, dict)
+                and isinstance(
+                    run.source_context.get("structured_profile"),
+                    dict,
+                )
+                else {}
+            ),
         },
     )
     item.ingestion_run_id = run.id

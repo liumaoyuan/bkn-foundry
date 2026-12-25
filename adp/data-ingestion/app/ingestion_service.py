@@ -28,6 +28,7 @@ from .pipeline_compatibility import (
     pipeline_target_dataset_types,
 )
 from .query_safety import ordered_models
+from .record_storage import lock_dataset_for_write
 from .storage import storage
 
 
@@ -131,6 +132,7 @@ def ingestion_dedupe_fingerprint(
     *,
     parse_plans: list[dict[str, Any]] | dict[str, Any] | None = None,
     source_identity: str = "",
+    content_sha256: str = "",
 ) -> str:
     """Return the dataset/pipeline content identity for one file unit."""
     del source_identity
@@ -148,7 +150,7 @@ def ingestion_dedupe_fingerprint(
         )
     )
     payload = {
-        "content_sha256": content_fingerprint(content),
+        "content_sha256": content_sha256.strip() or content_fingerprint(content),
         "parse_plans": normalized_plans,
     }
     return hashlib.sha256(
@@ -947,11 +949,16 @@ def create_ingestion_run(
     inspection_override: dict[str, Any] | None = None,
     source_path_override: str = "",
     dedupe_fingerprint: str = "",
+    content_sha256: str = "",
+    file_size_override: int = 0,
+    structured_profile_id: str = "",
+    structured_profile_version: int = 0,
+    schema_snapshot: dict[str, Any] | None = None,
 ) -> IngestionRun:
-    dataset = db.get(Dataset, dataset_id)
+    dataset = lock_dataset_for_write(db, dataset_id)
     if dataset is None:
         raise IngestionValidationError(404, "目标数据集不存在")
-    if not content:
+    if not content and not source_path_override.strip():
         raise IngestionValidationError(400, "上传文件为空")
     if inspection_override is not None:
         inspection = inspection_override
@@ -994,7 +1001,11 @@ def create_ingestion_run(
         )
 
     safe_filename = Path(filename).name
-    fingerprint = content_fingerprint(content)
+    fingerprint = content_sha256.strip() or content_fingerprint(content)
+    effective_file_size = max(
+        len(content),
+        int(file_size_override or 0),
+    )
     target_table: DatasetTable | None = None
     if template_code == "report_graph_standard":
         target_table = None
@@ -1049,7 +1060,7 @@ def create_ingestion_run(
             dataset_id=dataset_id,
             original_name=safe_filename,
             file_sha256=fingerprint,
-            file_size=len(content),
+            file_size=effective_file_size,
             source=str((source_context or {}).get("kind") or "upload"),
             resource_key=resource_key.strip()[:160],
             member_key=member_key.strip()[:160],
@@ -1070,6 +1081,9 @@ def create_ingestion_run(
         batch_id=batch.id,
         source_id=source_id,
         template_code=template_code,
+        structured_profile_id=structured_profile_id,
+        structured_profile_version=int(structured_profile_version or 0),
+        schema_snapshot=dict(schema_snapshot or {}),
         status="queued",
         original_name=safe_filename,
         fingerprint=fingerprint,
@@ -1081,7 +1095,7 @@ def create_ingestion_run(
         source_context=source_context or {},
         file_type=inspection["file_type"],
         media_type=inspection["media_type"],
-        file_size=len(content),
+        file_size=effective_file_size,
     )
     db.add(run)
     db.flush()
