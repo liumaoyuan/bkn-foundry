@@ -22,6 +22,7 @@ from app.ingestion_service import (
     IngestionValidationError,
     create_ingestion_run,
     validate_dataset_file_type,
+    validate_pipeline_dataset_type,
 )
 from app.main import (
     app,
@@ -34,12 +35,15 @@ from app.models import (
     Dataset,
     DatasetPublication,
     IngestionRun,
+    PipelineTemplate,
 )
 from app.pipeline import run_pipeline
+from app.pipeline_compatibility import pipeline_target_dataset_types
 from app.record_storage import (
     drop_dedicated_table,
     insert_dedicated_records,
 )
+from app.schemas import TemplateOut
 from app.seed import seed_database
 from app.storage import storage
 
@@ -166,7 +170,7 @@ class PipelineAuditFixTest(unittest.TestCase):
                         },
                         files={"file": ("rows.csv", b"id,value\n1,a\n", "text/csv")},
                     )
-            self.assertEqual(response.status_code, 400, response.text)
+            self.assertEqual(response.status_code, 409, response.text)
             self.assertIn("媒体资产", response.json()["detail"])
             db.expire_all()
             self.assertEqual(
@@ -175,6 +179,55 @@ class PipelineAuditFixTest(unittest.TestCase):
                 .count(),
                 run_count_before,
             )
+        finally:
+            if dataset is not None:
+                current = db.get(Dataset, dataset.id)
+                if current is not None:
+                    db.rollback()
+                    drop_dedicated_table(db.get_bind(), current.physical_table)
+                    db.delete(current)
+                    db.commit()
+            db.close()
+
+    def test_template_api_exposes_pipeline_dataset_capabilities(self) -> None:
+        db = SessionLocal()
+        try:
+            templates = {
+                item.code: TemplateOut.model_validate(item).model_dump()
+                for item in db.scalars(select(PipelineTemplate)).all()
+            }
+        finally:
+            db.close()
+        self.assertEqual(templates["tabular_standard"]["target_dataset_types"], ["tabular"])
+        self.assertEqual(templates["media_standard"]["target_dataset_types"], ["media"])
+        self.assertEqual(
+            templates["ocr_standard"]["target_dataset_types"],
+            ["ocr", "document", "media"],
+        )
+        self.assertEqual(
+            pipeline_target_dataset_types("report_graph_standard"),
+            ["document"],
+        )
+
+    def test_pipeline_dataset_mismatch_is_a_recoverable_validation_error(self) -> None:
+        db = SessionLocal()
+        dataset = None
+        try:
+            dataset = create_dataset_record(
+                db,
+                name=f"API pipeline guard {uuid4().hex[:8]}",
+                description="",
+                data_type="tabular",
+            )
+            with self.assertRaises(IngestionValidationError) as raised:
+                validate_pipeline_dataset_type(
+                    dataset,
+                    "media_standard",
+                    "影像资产入库",
+                )
+            self.assertEqual(raised.exception.status_code, 409)
+            self.assertIn("影像资产入库", str(raised.exception))
+            self.assertIn("结构化数据", str(raised.exception))
         finally:
             if dataset is not None:
                 current = db.get(Dataset, dataset.id)

@@ -372,6 +372,12 @@ class PipelineTemplate(Base):
         default=utc_now,
     )
 
+    @property
+    def target_dataset_types(self) -> list[str]:
+        from .pipeline_compatibility import pipeline_target_dataset_types
+
+        return pipeline_target_dataset_types(self.code)
+
 
 class McpToolDefinition(Base):
     __tablename__ = "mcp_tool_definitions"

@@ -192,6 +192,7 @@ from .ingestion_service import (
     refresh_ingestion_batch_status,
     resolve_version_group_current_flags,
     validate_dataset_file_type,
+    validate_pipeline_dataset_type,
 )
 from .data_source_service import (
     prepare_source_config,
@@ -3051,6 +3052,23 @@ async def create_run(
         )
     except (TypeError, ValueError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+    target_dataset = db.get(Dataset, dataset_id)
+    if target_dataset is None:
+        raise HTTPException(status_code=404, detail="目标数据集不存在")
+    template = load_pipeline_template(template_code, enabled_only=True)
+    if template is None:
+        raise HTTPException(status_code=404, detail="入库管线不存在或已停用")
+    try:
+        validate_pipeline_dataset_type(
+            target_dataset,
+            template_code,
+            template.name,
+        )
+    except IngestionValidationError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail=str(error),
+        ) from error
     try:
         inspection = await run_upload_parse(
             inspect_file,
@@ -3332,6 +3350,20 @@ async def create_excel_sheet_runs(
     base_dataset = db.get(Dataset, dataset_id)
     if base_dataset is None:
         raise HTTPException(status_code=404, detail="命名基准数据集不存在")
+    template = load_pipeline_template(template_code, enabled_only=True)
+    if template is None:
+        raise HTTPException(status_code=404, detail="入库管线不存在或已停用")
+    try:
+        validate_pipeline_dataset_type(
+            base_dataset,
+            template_code,
+            template.name,
+        )
+    except IngestionValidationError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail=str(error),
+        ) from error
     try:
         validate_dataset_file_type(base_dataset, "excel")
     except IngestionValidationError as error:

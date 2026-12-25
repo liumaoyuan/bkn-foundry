@@ -23,6 +23,10 @@ from .models import (
     StageRun,
     utc_now,
 )
+from .pipeline_compatibility import (
+    dataset_type_supports_pipeline,
+    pipeline_target_dataset_types,
+)
 from .query_safety import ordered_models
 from .storage import storage
 
@@ -898,6 +902,33 @@ def validate_dataset_file_type(
     )
 
 
+def validate_pipeline_dataset_type(
+    dataset: Dataset,
+    template_code: str,
+    template_name: str,
+) -> None:
+    if dataset_type_supports_pipeline(dataset.data_type, template_code):
+        return
+    target_types = {
+        "tabular": "结构化数据",
+        "document": "文档数据",
+        "media": "媒体资产",
+        "ocr": "OCR 识别数据",
+    }
+    target_labels = []
+
+    for item in pipeline_target_dataset_types(template_code):
+        target_labels.append(target_types.get(item, item))
+    allowed = "、".join(target_labels) if target_labels else "兼容类型"
+    raise IngestionValidationError(
+        409,
+        f"入库管线“{template_name}”只能写入{allowed}或 mixed 数据集；"
+        f"当前目标数据集“{dataset.name}”的类型为"
+        f"{DATASET_TYPE_LABELS.get(dataset.data_type, dataset.data_type)}。"
+        "请更换兼容管线或目标数据集。",
+    )
+
+
 def create_ingestion_run(
     db: Session,
     *,
@@ -941,6 +972,7 @@ def create_ingestion_run(
     template = load_pipeline_template(template_code, enabled_only=True)
     if template is None:
         raise IngestionValidationError(404, "入库管线不存在或已停用")
+    validate_pipeline_dataset_type(dataset, template_code, template.name)
     if inspection["file_type"] not in template.supported_types:
         labels = {
             "csv": "CSV",

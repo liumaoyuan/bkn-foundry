@@ -436,6 +436,7 @@ class TemplateOut(ORMModel):
     name: str
     description: str
     supported_types: list[str]
+    target_dataset_types: list[str]
     steps: list[dict[str, Any]]
     enabled: bool
 
