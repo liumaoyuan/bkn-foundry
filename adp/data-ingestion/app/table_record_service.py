@@ -537,6 +537,45 @@ def load_version_snapshot(
         ),
     )
     if snapshots:
+        run_ids = {str(item.run_id or "") for item in snapshots}
+        run_times = {
+            str(run_id_value): created_at
+            for run_id_value, created_at in db.execute(
+                select(IngestionRun.id, IngestionRun.created_at).where(
+                    IngestionRun.id.in_(run_ids)
+                )
+            ).all()
+        } if run_ids else {}
+
+        def snapshot_order_key(item: DatasetRecordSnapshot) -> tuple[Any, ...]:
+            locator = item.source_locator or {}
+            payload = item.payload or {}
+            try:
+                row_number = int(locator.get("row_number") or 0)
+            except (TypeError, ValueError):
+                row_number = 0
+            if row_number <= 0:
+                raw_index = (
+                    payload.get("chunkIndex")
+                    if payload.get("chunkIndex") is not None
+                    else payload.get("page_number")
+                    if payload.get("page_number") is not None
+                    else payload.get("pageIndex")
+                )
+                try:
+                    row_number = int(raw_index) + 1
+                except (TypeError, ValueError):
+                    row_number = 0
+            run_created_at = run_times.get(str(item.run_id or ""))
+            return (
+                run_created_at.isoformat()
+                if hasattr(run_created_at, "isoformat")
+                else str(run_created_at or ""),
+                str(item.run_id or ""),
+                row_number,
+                str(item.record_id or item.id or ""),
+            )
+
         return [
             {
                 "id": item.record_id or item.id,
@@ -552,7 +591,7 @@ def load_version_snapshot(
                 "asset_path": item.asset_path,
                 "change_type": item.change_type,
             }
-            for item in snapshots
+            for item in sorted(snapshots, key=snapshot_order_key)
         ]
     # Compatibility for pre-migration runs.
     if table_uses_physical_storage(db, table):

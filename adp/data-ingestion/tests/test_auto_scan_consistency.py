@@ -35,6 +35,7 @@ from app.models import (
     DataSource,
     Dataset,
     DatasetRecord,
+    DatasetRecordSnapshot,
     DatasetTable,
     IngestionRun,
     utc_now,
@@ -331,7 +332,7 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
             self.dataset.id,
             create_default=False,
         )
-        self.assertEqual(len(tables), 5)
+        self.assertEqual(len(tables), 1)
         self.assertEqual(
             sum(int(table.record_count or 0) for table in tables),
             5,
@@ -345,6 +346,236 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
                 "remaining": 0,
             },
         )
+
+    def test_auto_scan_reuses_unified_pipeline_tables(self) -> None:
+        root = Path(self.temporary.name)
+        (root / "orders-1.csv").write_text("id,name\n1,Alpha\n", encoding="utf-8")
+        (root / "orders-2.csv").write_text("id,name\n2,Beta\n", encoding="utf-8")
+        (root / "notes-1.txt").write_text("first document", encoding="utf-8")
+        (root / "notes-2.txt").write_text("second document", encoding="utf-8")
+        self.dataset.data_type = "mixed"
+        self.db.commit()
+        source = DataSource(
+            name=f"Unified tables source {self.suffix}",
+            source_type="local_dir",
+            config={"path": str(root)},
+        )
+        self.db.add(source)
+        self.db.flush()
+        job = AutoScanJob(
+            name=f"Unified tables job {self.suffix}",
+            source_id=source.id,
+            dataset_id=self.dataset.id,
+            template_code="auto",
+            scan_type="local",
+            path=str(root),
+            file_pattern="*",
+            enabled=True,
+        )
+        self.db.add(job)
+        self.db.commit()
+        scheduler = AutoScanScheduler()
+
+        with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]):
+            scheduler._scan_local(self.db, job, source, "default")
+
+        self.db.expire_all()
+        tables = tables_for_dataset(
+            self.db,
+            self.dataset.id,
+            create_default=False,
+        )
+        self.assertEqual(len(tables), 2)
+        by_type = {table.table_type: table for table in tables}
+        self.assertEqual(by_type["tabular"].record_count, 2)
+        self.assertEqual(by_type["document"].record_count, 2)
+
+    def test_auto_scan_batch_writes_one_final_table_snapshot(self) -> None:
+        root = Path(self.temporary.name)
+        for index in range(5):
+            (root / f"item-{index}.csv").write_text(
+                f"id,name\n{index},item-{index}\n",
+                encoding="utf-8",
+            )
+        source = DataSource(
+            name=f"Batch snapshot source {self.suffix}",
+            source_type="local_dir",
+            config={"path": str(root)},
+        )
+        self.db.add(source)
+        self.db.flush()
+        job = AutoScanJob(
+            name=f"Batch snapshot job {self.suffix}",
+            source_id=source.id,
+            dataset_id=self.dataset.id,
+            template_code="tabular_standard",
+            scan_type="local",
+            path=str(root),
+            file_pattern="*.csv",
+            enabled=True,
+        )
+        self.db.add(job)
+        self.db.commit()
+        scheduler = AutoScanScheduler()
+
+        with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]):
+            asyncio.run(
+                scheduler.run_job_now(
+                    job.id,
+                    "default",
+                    drain=True,
+                )
+            )
+
+        self.db.expire_all()
+        table = next(
+            table
+            for table in tables_for_dataset(
+                self.db,
+                self.dataset.id,
+                create_default=False,
+            )
+            if table.table_type == "tabular"
+        )
+        snapshots = list(
+            self.db.scalars(
+                select(DatasetRecordSnapshot).where(
+                    DatasetRecordSnapshot.table_id == table.id
+                )
+            ).all()
+        )
+        self.assertEqual(len(snapshots), 5)
+        self.assertTrue(
+            all(snapshot.run_id == table.current_run_id for snapshot in snapshots)
+        )
+        self.assertEqual(table.record_count, 5)
+
+    def test_auto_scan_rediscovers_structured_record_path_per_format(self) -> None:
+        root = Path(self.temporary.name)
+        (root / "records.json").write_text(
+            '[{"record_id":"J-1","vessel_name":"Alpha"}]',
+            encoding="utf-8",
+        )
+        (root / "records.xml").write_text(
+            "<observations><record>"
+            "<record_id>X-1</record_id>"
+            "<vessel_name>Beta</vessel_name>"
+            "</record></observations>",
+            encoding="utf-8",
+        )
+        self.dataset.data_type = "tabular"
+        source = DataSource(
+            name=f"Structured formats source {self.suffix}",
+            source_type="local_dir",
+            config={"path": str(root)},
+        )
+        self.db.add(source)
+        self.db.flush()
+        job = AutoScanJob(
+            name=f"Structured formats job {self.suffix}",
+            source_id=source.id,
+            dataset_id=self.dataset.id,
+            template_code="auto",
+            scan_type="local",
+            path=str(root),
+            file_pattern="*",
+            enabled=True,
+        )
+        self.db.add(job)
+        self.db.commit()
+        scheduler = AutoScanScheduler()
+
+        with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]):
+            scheduler._scan_local(self.db, job, source, "default")
+
+        self.db.expire_all()
+        job = self.db.get(AutoScanJob, job.id)
+        assert job is not None
+        self.assertEqual(job.last_error, "")
+        runs = list(
+            self.db.scalars(
+                select(IngestionRun).where(
+                    IngestionRun.dataset_id == self.dataset.id
+                )
+            ).all()
+        )
+        self.assertEqual(len(runs), 2)
+        self.assertTrue(all(run.status == "success" for run in runs))
+        tables = tables_for_dataset(
+            self.db,
+            self.dataset.id,
+            create_default=False,
+        )
+        self.assertEqual(len(tables), 1)
+        self.assertEqual(tables[0].record_count, 2)
+
+    def test_report_graph_auto_scan_uses_specialized_storage(self) -> None:
+        root = Path(self.temporary.name)
+        (root / "report.txt").write_text(
+            "2026年12月26日09时30分，台湾海军“成功舰”"
+            "从高雄港出发，向西南海域航行。",
+            encoding="utf-8",
+        )
+        self.dataset.data_type = "document"
+        self.db.add(
+            DatasetTable(
+                dataset_id=self.dataset.id,
+                display_name="report-default",
+                slug=f"report-default-{self.suffix}",
+                table_type="document",
+                is_default=True,
+                physical_table="",
+            )
+        )
+        self.db.flush()
+        source = DataSource(
+            name=f"Report auto scan source {self.suffix}",
+            source_type="local_dir",
+            config={"path": str(root)},
+        )
+        self.db.add(source)
+        self.db.flush()
+        job = AutoScanJob(
+            name=f"Report auto scan job {self.suffix}",
+            source_id=source.id,
+            dataset_id=self.dataset.id,
+            template_code="report_graph_standard",
+            scan_type="local",
+            path=str(root),
+            file_pattern="*",
+            enabled=True,
+        )
+        self.db.add(job)
+        self.db.commit()
+        scheduler = AutoScanScheduler()
+
+        with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]):
+            scheduler._scan_local(self.db, job, source, "default")
+            self.db.expire_all()
+            run = self.db.scalar(
+                select(IngestionRun).where(
+                    IngestionRun.dataset_id == self.dataset.id
+                )
+            )
+            assert run is not None
+            self.assertEqual(run.status, "success")
+            self.assertEqual(run.template_code, "report_graph_standard")
+            self.assertEqual(self.dataset.record_count, run.inserted_count)
+            self.assertGreater(self.dataset.record_count, 0)
+            tables = tables_for_dataset(
+                self.db,
+                self.dataset.id,
+                create_default=False,
+            )
+            self.assertEqual(len(tables), 1)
+            self.assertTrue(tables[0].is_default)
+            self.assertEqual(tables[0].record_count, 0)
+
+            scheduler._scan_local(self.db, job, source, "default")
+            self.db.expire_all()
+            refreshed = self.db.get(Dataset, self.dataset.id)
+            assert refreshed is not None
+            self.assertEqual(refreshed.record_count, run.inserted_count)
 
     def test_manual_scan_returns_queued_without_waiting_for_completion(self) -> None:
         source = DataSource(

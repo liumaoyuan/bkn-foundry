@@ -87,6 +87,8 @@ from .models import (
     Dataset,
     DatasetPublication,
     DatasetRecord,
+    DatasetRecordDedupe,
+    DatasetRecordSnapshot,
     DatasetTable,
     DatasetTablePublication,
     IngestionBatch,
@@ -169,6 +171,8 @@ class SourceSizeLimitExceeded(ValueError):
 
 SUPPORTED_SUFFIXES = {
     ".csv",
+    ".txt",
+    ".md",
     ".json",
     ".jsonl",
     ".ndjson",
@@ -865,6 +869,79 @@ class AutoScanScheduler:
         scan_run.finished_at = utc_now()
         db.commit()
 
+    @staticmethod
+    def _finalize_deferred_snapshots(
+        db,
+        scan_run: AutoScanRun | None,
+    ) -> None:
+        """Persist one final snapshot per table for a multi-file scan pass."""
+        if scan_run is None:
+            return
+        table_ids = {
+            str(table_id)
+            for table_id in db.scalars(
+                select(AutoScanEvent.table_id).where(
+                    AutoScanEvent.scan_run_id == scan_run.id,
+                    AutoScanEvent.ingestion_run_id.is_not(None),
+                    AutoScanEvent.table_id != "",
+                )
+            ).all()
+            if table_id
+        }
+        for table_id in table_ids:
+            table = db.get(DatasetTable, table_id)
+            if table is None or not table.current_run_id:
+                continue
+            run = db.get(IngestionRun, table.current_run_id)
+            if run is None or not bool(
+                (run.source_context or {}).get("defer_version_snapshot")
+            ):
+                continue
+            existing = db.scalar(
+                select(DatasetRecordSnapshot.id)
+                .where(
+                    DatasetRecordSnapshot.table_id == table.id,
+                    DatasetRecordSnapshot.run_id == run.id,
+                )
+                .limit(1)
+            )
+            if existing is not None:
+                continue
+            batch_run_ids = (
+                list(
+                    db.scalars(
+                        select(IngestionRun.id).where(
+                            IngestionRun.table_id == table.id,
+                            IngestionRun.batch_id == run.batch_id,
+                        )
+                    ).all()
+                )
+                if run.batch_id
+                else [run.id]
+            )
+            outcomes = [
+                {
+                    "fingerprint": str(fingerprint or ""),
+                    "dedupe_result": str(dedupe_result or "unchanged"),
+                }
+                for fingerprint, dedupe_result in db.execute(
+                    select(
+                        DatasetRecordDedupe.fingerprint,
+                        DatasetRecordDedupe.dedupe_result,
+                    ).where(
+                        DatasetRecordDedupe.table_id == table.id,
+                        DatasetRecordDedupe.run_id.in_(batch_run_ids),
+                    )
+                ).all()
+            ]
+            create_version_snapshot(
+                db,
+                table=table,
+                run=run,
+                outcomes=outcomes,
+            )
+        db.commit()
+
     def _scan_job_sync(
         self,
         job_id: str,
@@ -911,6 +988,7 @@ class AutoScanScheduler:
                 self._scan_api(db, job, source, space_id, scan_run=scan_run)
             else:
                 raise ValueError(f"不支持的扫描类型：{job.scan_type}")
+            self._finalize_deferred_snapshots(db, scan_run)
             if hasattr(db, "refresh"):
                 db.refresh(job)
             pending_confirmations = dict(
@@ -1382,6 +1460,7 @@ class AutoScanScheduler:
                     "kind": "file",
                     "path": str(resolved_path),
                     "scan_run_id": scan_run.id if scan_run is not None else "",
+                    "defer_version_snapshot": scan_run is not None,
                 },
             )
             succeeded = self._succeeded_from_persisted_run(
@@ -1914,6 +1993,7 @@ class AutoScanScheduler:
                             "scan_run_id": (
                                 scan_run.id if scan_run is not None else ""
                             ),
+                            "defer_version_snapshot": scan_run is not None,
                         },
                     )
                     succeeded = self._succeeded_from_persisted_run(
@@ -2352,6 +2432,7 @@ class AutoScanScheduler:
                             "scan_run_id": (
                                 scan_run.id if scan_run is not None else ""
                             ),
+                            "defer_version_snapshot": scan_run is not None,
                         },
                     )
                     succeeded = self._succeeded_from_persisted_run(
@@ -3321,6 +3402,7 @@ class AutoScanScheduler:
                     "cursor_before": cursor_before,
                     "cursor_after": cursor_after,
                     "scan_run_id": scan_run.id if scan_run is not None else "",
+                    "defer_version_snapshot": scan_run is not None,
                 },
                 replace_source_object=not incremental,
                 dedupe_existing_file=False,
@@ -3609,6 +3691,7 @@ class AutoScanScheduler:
                             "scan_run_id": (
                                 scan_run.id if scan_run is not None else ""
                             ),
+                            "defer_version_snapshot": scan_run is not None,
                         },
                     )
                     succeeded = self._succeeded_from_persisted_run(
@@ -4088,7 +4171,11 @@ class AutoScanScheduler:
         resolved_table: DatasetTable | None = None
         table_action = "reuse"
         table_match_reason = ""
-        if table_id:
+        report_graph_pipeline = template_code == "report_graph_standard"
+        if report_graph_pipeline:
+            table_action = "specialized"
+            table_match_reason = "报文图谱使用独立专用存储"
+        elif table_id:
             resolved_table = next(
                 (
                     table
@@ -4139,8 +4226,10 @@ class AutoScanScheduler:
             **source_context,
             "source_kind": "auto_scan",
             "scan_job_id": job.id,
-            "table_id": resolved_table.id,
-            "table_name": resolved_table.display_name,
+            "table_id": resolved_table.id if resolved_table is not None else "",
+            "table_name": (
+                resolved_table.display_name if resolved_table is not None else ""
+            ),
             "table_action": table_action,
             "table_match_reason": table_match_reason,
             "replace_source_object": bool(replace_source_object),
@@ -4176,7 +4265,7 @@ class AutoScanScheduler:
                 db,
                 dataset_id=dataset_id,
                 fingerprint=content_fingerprint(content),
-                table_id=resolved_table.id,
+                table_id=resolved_table.id if resolved_table is not None else "",
                 template_code=template_code,
                 dedupe_fingerprint=dedupe_fingerprint,
                 source_id=job.source_id,
@@ -4210,23 +4299,30 @@ class AutoScanScheduler:
             return duplicate
         current_table_run = (
             db.get(IngestionRun, resolved_table.current_run_id)
-            if resolved_table.current_run_id
+            if resolved_table is not None and resolved_table.current_run_id
             else None
         )
         if (
-            bool((resolved_table.source_metadata or {}).get("manual_override"))
-            or (
-                current_table_run is not None
-                and str(current_table_run.operation_type or "ingest")
-                in {
-                    "edit",
-                    "replace",
-                    "delete",
-                    "permanent_delete",
-                    "restore",
-                    "restore_table",
-                    "delete_table",
-                }
+            resolved_table is not None
+            and (
+                bool(
+                    (resolved_table.source_metadata or {}).get("manual_override")
+                )
+                or (
+                    current_table_run is not None
+                    and str(
+                        current_table_run.operation_type or "ingest"
+                    )
+                    in {
+                        "edit",
+                        "replace",
+                        "delete",
+                        "permanent_delete",
+                        "restore",
+                        "restore_table",
+                        "delete_table",
+                    }
+                )
             )
         ):
             raise ValueError(
@@ -4238,7 +4334,7 @@ class AutoScanScheduler:
             filename=filename,
             content=content,
             dataset_id=dataset_id,
-            table_id=resolved_table.id,
+            table_id=resolved_table.id if resolved_table is not None else "",
             batch_id=self._operation_batch_id(
                 db,
                 source_context=source_context,
@@ -4294,7 +4390,11 @@ class AutoScanScheduler:
                     route = db.get(DataSourceRoute, route_id)
                     if route is not None:
                         route.schema_snapshot = persisted_snapshot
-            if replace_source_object and snapshot_fingerprints is not None:
+            if (
+                resolved_table is not None
+                and replace_source_object
+                and snapshot_fingerprints is not None
+            ):
                 self._replace_source_object_records(
                     db,
                     job,
@@ -4304,42 +4404,43 @@ class AutoScanScheduler:
                     fingerprints=snapshot_fingerprints,
                 )
             job.processed_count += 1
-            self._mark_publication_pending(
-                db,
-                dataset_id or job.dataset_id,
-                resolved_table.id,
-            )
-            state = dict(job.scan_state or {})
-            source_tables = dict(state.get("source_tables") or {})
-            source_tables[run.source_object or source_object or filename] = {
-                "dataset_id": dataset_id,
-                "table_id": resolved_table.id,
-                "table_name": resolved_table.display_name,
-                "schema_signature": resolved_table.schema_signature,
-                "table_action": table_action,
-                "last_seen_at": utc_now().isoformat(),
-            }
-            source_table_key = run.source_object or source_object or filename
-            source_table_maps = dict(
-                state.get("source_table_maps") or {}
-            )
-            table_ids = list(state.get("table_ids") or [])
-            if resolved_table.id not in table_ids:
-                table_ids.append(resolved_table.id)
-            source_table_maps[source_table_key] = [
-                {
+            if resolved_table is not None:
+                self._mark_publication_pending(
+                    db,
+                    dataset_id or job.dataset_id,
+                    resolved_table.id,
+                )
+                state = dict(job.scan_state or {})
+                source_tables = dict(state.get("source_tables") or {})
+                source_tables[run.source_object or source_object or filename] = {
                     "dataset_id": dataset_id,
                     "table_id": resolved_table.id,
                     "table_name": resolved_table.display_name,
-                    "sheet_name": "",
+                    "schema_signature": resolved_table.schema_signature,
                     "table_action": table_action,
-                    "table_match_reason": table_match_reason,
+                    "last_seen_at": utc_now().isoformat(),
                 }
-            ]
-            state["source_table_maps"] = source_table_maps
-            state["source_tables"] = source_tables
-            state["table_ids"] = table_ids
-            job.scan_state = state
+                source_table_key = run.source_object or source_object or filename
+                source_table_maps = dict(
+                    state.get("source_table_maps") or {}
+                )
+                table_ids = list(state.get("table_ids") or [])
+                if resolved_table.id not in table_ids:
+                    table_ids.append(resolved_table.id)
+                source_table_maps[source_table_key] = [
+                    {
+                        "dataset_id": dataset_id,
+                        "table_id": resolved_table.id,
+                        "table_name": resolved_table.display_name,
+                        "sheet_name": "",
+                        "table_action": table_action,
+                        "table_match_reason": table_match_reason,
+                    }
+                ]
+                state["source_table_maps"] = source_table_maps
+                state["source_tables"] = source_tables
+                state["table_ids"] = table_ids
+                job.scan_state = state
         elif run.error_message:
             job.last_error = job.last_error or run.error_message
         db.commit()
@@ -4483,9 +4584,15 @@ class AutoScanScheduler:
             resolved_parse_plan = dict(
                 inspection.get("parse_plan") or {}
             )
+            incoming_format = structured_format(filename)
+            persisted_format = str(
+                persisted_schema_snapshot.get("format") or ""
+            ).strip().lower()
             if (
                 not resolved_parse_plan.get("record_path")
                 and persisted_schema_snapshot.get("record_path")
+                and persisted_format
+                and persisted_format == incoming_format
             ):
                 resolved_parse_plan = {
                     "record_path": persisted_schema_snapshot["record_path"],
@@ -4530,6 +4637,7 @@ class AutoScanScheduler:
                 dedupe_existing_file=dedupe_existing_file,
             )
             return run.status == "success"
+        source_context.pop("defer_version_snapshot", None)
 
         base_dataset = db.get(Dataset, dataset_id)
         if base_dataset is None:

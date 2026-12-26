@@ -599,27 +599,10 @@ def list_versions(
     started_after: Annotated[str | None, Query()] = None,
     started_before: Annotated[str | None, Query()] = None,
     page: Annotated[int, Query(ge=1)] = 1,
-    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+    page_size: Annotated[int, Query(ge=1, le=1000)] = 20,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     space_id = current_space_id(request)
-    statement = select(IngestionRun).outerjoin(
-        DatasetTable,
-        DatasetTable.id == IngestionRun.table_id,
-    )
-    if dataset_id:
-        statement = statement.where(IngestionRun.dataset_id == dataset_id)
-    if table_id:
-        statement = statement.where(IngestionRun.table_id == table_id)
-    runs = ordered_models(
-        db,
-        statement,
-        model=IngestionRun,
-        order_by=(
-            IngestionRun.created_at.desc(),
-            IngestionRun.id.desc(),
-        ),
-    )
     normalized_asset_type = str(asset_type or "").strip().casefold()
     if normalized_asset_type not in {"", "dataset", "report_graph"}:
         raise HTTPException(status_code=400, detail="不支持的版本资产类型")
@@ -627,6 +610,49 @@ def list_versions(
     normalized_operation = str(operation_type or "").strip().casefold()
     graph_only = normalized_asset_type == "report_graph" or bool(normalized_graph_id)
     dataset_only = normalized_asset_type == "dataset"
+    # Version management groups lightweight run metadata by dataset in the
+    # browser. Loading full IngestionRun rows (large JSON payloads and long
+    # text) for thousands of runs makes this endpoint unusably slow.
+    runs = []
+    if not graph_only:
+        statement = select(
+            IngestionRun.id,
+            IngestionRun.dataset_id,
+            IngestionRun.table_id,
+            IngestionRun.batch_id,
+            IngestionRun.status,
+            IngestionRun.version_number,
+            IngestionRun.dataset_version_number,
+            IngestionRun.is_current,
+            IngestionRun.activated_at,
+            IngestionRun.finished_at,
+            IngestionRun.created_at,
+            IngestionRun.started_at,
+            IngestionRun.source_context,
+            IngestionRun.template_code,
+            IngestionRun.operation_type,
+            IngestionRun.original_name,
+            IngestionRun.source_object,
+            IngestionRun.resource_key,
+            IngestionRun.member_key,
+            IngestionRun.pipeline_signature,
+            IngestionRun.inserted_count,
+            IngestionRun.updated_count,
+            IngestionRun.duplicate_count,
+            IngestionRun.deleted_count,
+            IngestionRun.error_count,
+            IngestionRun.change_reason,
+            IngestionRun.restored_from_run_id,
+            IngestionRun.restore_mode,
+            IngestionRun.raw_snapshot_path,
+            IngestionRun.raw_snapshot_status,
+            IngestionRun.error_message,
+        )
+        if dataset_id:
+            statement = statement.where(IngestionRun.dataset_id == dataset_id)
+        if table_id:
+            statement = statement.where(IngestionRun.table_id == table_id)
+        runs = list(db.execute(statement).all())
     groups = [] if graph_only else _group_version_runs(runs)
 
     def parse_time(value: str | None) -> datetime | None:
@@ -708,33 +734,6 @@ def list_versions(
         for group in groups
         if matches(group)
     ]
-    representatives = [group["representative"] for group in filtered]
-    table_ids = {run.table_id for run in representatives if run.table_id}
-    tables = {
-        table.id: table
-        for table in db.scalars(
-            select(DatasetTable).where(DatasetTable.id.in_(table_ids))
-        ).all()
-    } if table_ids else {}
-    snapshot_counts = dict(
-        db.execute(
-            select(
-                DatasetRecordSnapshot.run_id,
-                func.count(DatasetRecordSnapshot.id),
-            )
-            .where(DatasetRecordSnapshot.table_id.in_(table_ids))
-            .group_by(DatasetRecordSnapshot.run_id)
-        ).all()
-    ) if table_ids else {}
-    dataset_ids = {
-        run.dataset_id for run in representatives if run.dataset_id
-    }
-    datasets = {
-        dataset.id: dataset
-        for dataset in db.scalars(
-            select(Dataset).where(Dataset.id.in_(dataset_ids))
-        ).all()
-    } if dataset_ids else {}
     offset = (page - 1) * page_size
     duplicate_skips = 0 if graph_only else sum(
         int(run.duplicate_count or 0) for run in runs
@@ -762,13 +761,9 @@ def list_versions(
                 "run_id": run.id,
                 "asset_type": "dataset",
                 "dataset_id": run.dataset_id,
-                "dataset_name": datasets.get(run.dataset_id).name
-                if run.dataset_id in datasets
-                else "",
+                "dataset_name": "",
                 "table_id": run.table_id or "",
-                "table_name": tables.get(run.table_id).display_name
-                if run.table_id in tables
-                else "",
+                "table_name": "",
                 "batch_id": run.batch_id,
                 "status": run.status,
                 "version_number": run.version_number,
@@ -800,11 +795,8 @@ def list_versions(
                 ),
                 "operation_type": str(run.operation_type or "ingest"),
                 "change_reason": str(run.change_reason or ""),
-                "snapshot_record_count": int(snapshot_counts.get(run.id, 0)),
-                "can_restore": bool(
-                    run.status == "success"
-                    and int(snapshot_counts.get(run.id, 0)) > 0
-                ),
+                "snapshot_record_count": 0,
+                "can_restore": False,
                 "restored_from_run_id": str(run.restored_from_run_id or ""),
                 "restore_mode": str(run.restore_mode or ""),
                 "raw_snapshot_path": str(run.raw_snapshot_path or ""),
@@ -953,6 +945,74 @@ def list_versions(
         reverse=True,
     )
     page_items = all_items[offset : offset + page_size]
+    page_dataset_items = [
+        item
+        for item in page_items
+        if item.get("asset_type") == "dataset"
+    ]
+    page_run_ids = [
+        str(item["id"]) for item in page_dataset_items if item.get("id")
+    ]
+    page_table_ids = {
+        str(item["table_id"])
+        for item in page_dataset_items
+        if item.get("table_id")
+    }
+    page_dataset_ids = {
+        str(item["dataset_id"])
+        for item in page_dataset_items
+        if item.get("dataset_id")
+    }
+    page_tables = (
+        {
+            table.id: table
+            for table in db.scalars(
+                select(DatasetTable).where(
+                    DatasetTable.id.in_(page_table_ids)
+                )
+            ).all()
+        }
+        if page_table_ids
+        else {}
+    )
+    page_datasets = (
+        {
+            dataset.id: dataset
+            for dataset in db.scalars(
+                select(Dataset).where(
+                    Dataset.id.in_(page_dataset_ids)
+                )
+            ).all()
+        }
+        if page_dataset_ids
+        else {}
+    )
+    page_snapshot_counts = (
+        dict(
+            db.execute(
+                select(
+                    DatasetRecordSnapshot.run_id,
+                    func.count(DatasetRecordSnapshot.id),
+                )
+                .where(DatasetRecordSnapshot.run_id.in_(page_run_ids))
+                .group_by(DatasetRecordSnapshot.run_id)
+            ).all()
+        )
+        if page_run_ids
+        else {}
+    )
+    for item in page_dataset_items:
+        table = page_tables.get(str(item.get("table_id") or ""))
+        dataset = page_datasets.get(str(item.get("dataset_id") or ""))
+        snapshot_count = int(
+            page_snapshot_counts.get(str(item.get("id") or ""), 0)
+        )
+        item["dataset_name"] = dataset.name if dataset is not None else ""
+        item["table_name"] = table.display_name if table is not None else ""
+        item["snapshot_record_count"] = snapshot_count
+        item["can_restore"] = bool(
+            item.get("status") == "success" and snapshot_count > 0
+        )
     current_count = (
         sum(1 for group in groups if group_is_current(group))
         + graph_current_count

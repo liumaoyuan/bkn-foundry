@@ -1833,6 +1833,43 @@ def match_or_create_dataset_table(
             )
             return evolved, "reuse", reason
 
+    if (
+        reuse_existing_source
+        and not database_source
+        and family == "file"
+        and not normalized_sheet
+    ):
+        schema_table = next(
+            (
+                table
+                for table in sorted(
+                    tables,
+                    key=lambda item: (
+                        not item.is_default,
+                        item.created_at,
+                        item.id,
+                    ),
+                )
+                if table.schema_signature == signature
+                and table.table_type in {"tabular", "mixed", ""}
+                and str(
+                    (table.source_metadata or {}).get("pipeline_family")
+                    or ""
+                )
+                in {"", "file", "tabular"}
+            ),
+            None,
+        )
+        if schema_table is not None:
+            schema_table.source_metadata = {
+                **dict(schema_table.source_metadata or {}),
+                "pipeline_code": template_code,
+                "pipeline_family": family,
+                "source_kind": source_kind,
+                "schema_signature": signature,
+            }
+            return schema_table, "reuse", "复用字段结构一致的表格数据表"
+
     if family in {"structured", "document", "media", "ocr"}:
         unified = _unified_pipeline_table(
             tables,
@@ -2058,6 +2095,40 @@ def preview_dataset_table_match(
                 "display_name": exact.display_name,
                 "table_action": "reuse",
                 "reason": "复用同一来源且字段结构一致的表",
+            }
+    if (
+        reuse_existing_source
+        and not database_source
+        and family == "file"
+        and not normalized_sheet
+    ):
+        schema_table = next(
+            (
+                table
+                for table in sorted(
+                    tables,
+                    key=lambda item: (
+                        not item.is_default,
+                        item.created_at,
+                        item.id,
+                    ),
+                )
+                if table.schema_signature == signature
+                and table.table_type in {"tabular", "mixed", ""}
+                and str(
+                    (table.source_metadata or {}).get("pipeline_family")
+                    or ""
+                )
+                in {"", "file", "tabular"}
+            ),
+            None,
+        )
+        if schema_table is not None:
+            return {
+                "table_id": schema_table.id,
+                "display_name": schema_table.display_name,
+                "table_action": "reuse",
+                "reason": "复用字段结构一致的表格数据表",
             }
     if family in {"structured", "document", "media", "ocr"}:
         unified = None

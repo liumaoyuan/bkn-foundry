@@ -1626,12 +1626,15 @@ def _finalize_versioned_run(
     run.finished_at = utc_now()
     if content_changed:
         activate_dataset_version(db, run, content_changed=True)
-        create_version_snapshot(
-            db,
-            table=target_table,
-            run=run,
-            outcomes=outcomes,
-        )
+        if not bool(
+            (run.source_context or {}).get("defer_version_snapshot")
+        ):
+            create_version_snapshot(
+                db,
+                table=target_table,
+                run=run,
+                outcomes=outcomes,
+            )
     else:
         activate_dataset_version(db, run, content_changed=False)
     refresh_ingestion_batch_status(db, run.batch_id)
@@ -2874,6 +2877,7 @@ def _run_pipeline(
                 "source": "full_scan",
                 "profile_id": run.structured_profile_id,
                 "profile_version": run.structured_profile_version,
+                "format": str(metadata.get("format") or ""),
                 "record_path": str(metadata.get("record_path") or ""),
             }
             if target_table is not None and structured_schema:
@@ -3936,12 +3940,13 @@ def _run_pipeline(
         run.error_count = 0
         if target_table is not None and create_version:
             activate_dataset_version(db, run, content_changed=True)
-            create_version_snapshot(
-                db,
-                table=target_table,
-                run=run,
-                outcomes=outcomes,
-            )
+            if not bool(source_context.get("defer_version_snapshot")):
+                create_version_snapshot(
+                    db,
+                    table=target_table,
+                    run=run,
+                    outcomes=outcomes,
+                )
         elif target_table is not None:
             activate_dataset_version(db, run, content_changed=False)
         refresh_ingestion_batch_status(db, run.batch_id)

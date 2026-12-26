@@ -122,7 +122,6 @@ class AutoScanTablesV2Test(unittest.TestCase):
                 },
                 {
                     "orders",
-                    "orders_more",
                     "suppliers",
                     "book_Left",
                     "book_Right",
@@ -134,14 +133,7 @@ class AutoScanTablesV2Test(unittest.TestCase):
                     db.get_bind(),
                     by_name["orders"].physical_table,
                 ),
-                2,
-            )
-            self.assertEqual(
-                count_dedicated_records(
-                    db.get_bind(),
-                    by_name["orders_more"].physical_table,
-                ),
-                1,
+                3,
             )
             self.assertEqual(
                 count_dedicated_records(
@@ -168,7 +160,7 @@ class AutoScanTablesV2Test(unittest.TestCase):
             self.assertIn("source_table_maps", job.scan_state)
             self.assertEqual(
                 len(job.scan_state["table_ids"]),
-                5,
+                4,
             )
 
             (root / "orders.csv").write_text(
@@ -196,6 +188,7 @@ class AutoScanTablesV2Test(unittest.TestCase):
                 {
                     "alpha-updated": original_id_by_name["alpha"],
                     "beta": original_id_by_name["beta"],
+                    "gamma": original_id_by_name["gamma"],
                 },
             )
             orders_version_before_delete = (
@@ -215,7 +208,7 @@ class AutoScanTablesV2Test(unittest.TestCase):
                         db.get_bind(),
                         orders_before_confirm.physical_table,
                     ),
-                    2,
+                    3,
                 )
                 scheduler._scan_local(db, job, source, "default")
             db.expire_all()
@@ -226,7 +219,7 @@ class AutoScanTablesV2Test(unittest.TestCase):
                     db.get_bind(),
                     orders_after.physical_table,
                 ),
-                0,
+                1,
             )
             self.assertEqual(
                 orders_after.current_version_number,

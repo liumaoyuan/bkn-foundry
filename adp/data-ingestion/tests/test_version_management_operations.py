@@ -2189,7 +2189,9 @@ class VersionManagementOperationsTest(unittest.TestCase):
             )
             self.assertEqual(len(runs), 3)
             table_ids = {run.table_id for run in runs}
-            self.assertEqual(len(table_ids), 3)
+            self.assertEqual(len(table_ids), 1)
+            auto_table = db.get(DatasetTable, next(iter(table_ids)))
+            self.assertEqual(auto_table.record_count, 3)
             self.assertEqual({run.batch_id for run in runs}, {runs[0].batch_id})
             self.assertTrue(all(run.version_number == 1 for run in runs))
             self.assertTrue(
