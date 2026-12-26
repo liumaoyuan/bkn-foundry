@@ -50,6 +50,7 @@ from app.report_graph.repository import (
     graph_overview,
     list_hard_cases,
     list_entities,
+    list_events,
     list_reports,
     report_detail,
     report_acls,
@@ -1432,6 +1433,21 @@ class ReportGraphGovernanceTest(unittest.TestCase):
         self.assertIsNotNone(source_event)
         self.assertIsNotNone(target_event)
         self.assertEqual(source_event.status, "review")
+        target_event.status = "review"
+        target_event.review_status = "pending"
+        self.db.commit()
+        pending_events = list_events(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=OWNER,
+            graph_id="default",
+            status="pending",
+            page=1,
+            page_size=20,
+        )
+        pending_event_ids = {item["id"] for item in pending_events["entries"]}
+        self.assertIn(target_event.id, pending_event_ids)
+        self.assertNotIn(source_event.id, pending_event_ids)
         second_version = self.db.scalar(
             select(ReportVersion).where(ReportVersion.original_name == "event-b.txt")
         )

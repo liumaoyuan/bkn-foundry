@@ -4698,6 +4698,18 @@ def list_events(
     if not as_of_system_time:
         if status:
             statement = statement.where(ReportEvent.review_status == status)
+            if status == "pending":
+                pending_alignment_sources = select(EventAlignment.source_event_id).where(
+                    EventAlignment.space_id == space_id,
+                    EventAlignment.review_status == "pending",
+                )
+                if graph_id:
+                    pending_alignment_sources = pending_alignment_sources.where(
+                        EventAlignment.graph_id == graph_id
+                    )
+                statement = statement.where(
+                    ReportEvent.id.notin_(pending_alignment_sources)
+                )
         elif include_superseded or include_history:
             statement = statement.where(
                 ReportEvent.review_status.in_(
