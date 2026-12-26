@@ -23,6 +23,7 @@ from .models import (
     DatasetRecordSnapshot,
     DatasetTable,
     IngestionRun,
+    new_id,
     utc_now,
 )
 from .query_safety import ordered_models
@@ -402,7 +403,8 @@ def create_version_snapshot(
         str(item.get("fingerprint") or ""): item
         for item in (outcomes or [])
     }
-    snapshots: list[DatasetRecordSnapshot] = []
+    snapshots: list[dict[str, Any]] = []
+    snapshot_created_at = utc_now()
     if table_uses_physical_storage(db, table):
         quoted = _quote_table(table.physical_table, db.connection())
         available = {
@@ -449,28 +451,30 @@ def create_version_snapshot(
                     fingerprint = str(row["fingerprint"] or "")
                     outcome = outcome_by_fingerprint.get(fingerprint, {})
                     snapshots.append(
-                        DatasetRecordSnapshot(
-                            dataset_id=table.dataset_id,
-                            table_id=table.id,
-                            run_id=run.id,
-                            record_id=str(row["id"] or ""),
-                            record_key=str(row["record_key"] or ""),
-                            fingerprint=fingerprint,
-                            data_type=str(row["data_type"] or "row"),
-                            payload=_parse_json(row["payload"]),
-                            raw_locator=_parse_json(row.get("raw_locator")),
-                            source_id=(
+                        {
+                            "id": new_id(),
+                            "dataset_id": table.dataset_id,
+                            "table_id": table.id,
+                            "run_id": run.id,
+                            "record_id": str(row["id"] or ""),
+                            "record_key": str(row["record_key"] or ""),
+                            "fingerprint": fingerprint,
+                            "data_type": str(row["data_type"] or "row"),
+                            "payload": _parse_json(row["payload"]),
+                            "raw_locator": _parse_json(row.get("raw_locator")),
+                            "source_id": (
                                 str(row["source_id"])
                                 if row.get("source_id") is not None
                                 else None
                             ),
-                            source_object=str(row.get("source_object") or ""),
-                            source_locator=_parse_json(row.get("source_locator")),
-                            asset_path=str(row.get("asset_path") or ""),
-                            change_type=str(
+                            "source_object": str(row.get("source_object") or ""),
+                            "source_locator": _parse_json(row.get("source_locator")),
+                            "asset_path": str(row.get("asset_path") or ""),
+                            "change_type": str(
                                 outcome.get("dedupe_result") or "unchanged"
                             ),
-                        )
+                            "created_at": snapshot_created_at,
+                        }
                     )
     else:
         records = ordered_models(
@@ -491,26 +495,27 @@ def create_version_snapshot(
         for record in records:
             outcome = outcome_by_fingerprint.get(record.fingerprint, {})
             snapshots.append(
-                DatasetRecordSnapshot(
-                    dataset_id=table.dataset_id,
-                    table_id=table.id,
-                    run_id=run.id,
-                    record_id=record.id,
-                    record_key=record.record_key,
-                    fingerprint=record.fingerprint,
-                    data_type=record.data_type,
-                    payload=record.payload or {},
-                    raw_locator=record.raw_locator or {},
-                    source_id=record.source_id,
-                    source_object=record.source_object or "",
-                    source_locator=record.source_locator or {},
-                    asset_path=record.asset_path or "",
-                    change_type=str(outcome.get("dedupe_result") or "unchanged"),
-                )
+                {
+                    "id": new_id(),
+                    "dataset_id": table.dataset_id,
+                    "table_id": table.id,
+                    "run_id": run.id,
+                    "record_id": record.id,
+                    "record_key": record.record_key,
+                    "fingerprint": record.fingerprint,
+                    "data_type": record.data_type,
+                    "payload": record.payload or {},
+                    "raw_locator": record.raw_locator or {},
+                    "source_id": record.source_id,
+                    "source_object": record.source_object or "",
+                    "source_locator": record.source_locator or {},
+                    "asset_path": record.asset_path or "",
+                    "change_type": str(outcome.get("dedupe_result") or "unchanged"),
+                    "created_at": snapshot_created_at,
+                }
             )
     for chunk in _chunks(snapshots, 500):
-        db.add_all(chunk)
-    db.flush()
+        db.execute(DatasetRecordSnapshot.__table__.insert(), chunk)
     return len(snapshots)
 
 

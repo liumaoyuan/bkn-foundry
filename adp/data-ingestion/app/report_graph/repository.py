@@ -3977,7 +3977,11 @@ def list_entities(
     if entity_type:
         statement = statement.where(Entity.entity_type == entity_type)
     if status:
-        if status == "review":
+        if status == "all":
+            statement = statement.where(
+                Entity.status.notin_(("merged", "rejected"))
+            )
+        elif status == "review":
             statement = statement.where(
                 Entity.status.in_(("review", "candidate")),
                 Entity.review_status == "pending",
@@ -4490,7 +4494,12 @@ def list_assertions(
         statement = statement.where(Assertion.object_entity_id == object_entity_id)
     if not as_of_system_time:
         if status:
-            statement = statement.where(Assertion.status == status)
+            if status == "all":
+                statement = statement.where(
+                    Assertion.status.notin_(("rejected", "withdrawn"))
+                )
+            else:
+                statement = statement.where(Assertion.status == status)
         elif include_superseded or include_history:
             statement = statement.where(
                 Assertion.status.in_(
@@ -4697,7 +4706,17 @@ def list_events(
         statement = statement.where(ReportEvent.title.ilike(f"%{q.strip()}%"))
     if not as_of_system_time:
         if status:
-            statement = statement.where(ReportEvent.review_status == status)
+            if status == "all":
+                statement = statement.where(
+                    ReportEvent.review_status.in_(("approved", "pending")),
+                    ReportEvent.status.notin_(
+                        ("rejected", "withdrawn", "superseded", "merged")
+                    ),
+                )
+            else:
+                statement = statement.where(
+                    ReportEvent.review_status == status
+                )
             if status == "pending":
                 pending_alignment_sources = select(EventAlignment.source_event_id).where(
                     EventAlignment.space_id == space_id,

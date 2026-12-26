@@ -37,6 +37,7 @@ from .config import (
     AUTO_SCAN_ENABLED,
     AUTO_SCAN_MAX_FILES_PER_RUN,
     AUTO_SCAN_TICK_SECONDS,
+    BULK_BATCH_LEASE_SECONDS,
     DATABASE_SOURCE_CONCURRENCY,
     DATABASE_SOURCE_BATCH_SIZE,
     DATABASE_SOURCE_MAX_ROWS,
@@ -370,8 +371,20 @@ class AutoScanScheduler:
         }
         self._job_events: dict[str, tuple[threading.Event, threading.Event]] = {}
         self._cancel_requested: set[str] = set()
+        self._active_job_ids: set[str] = set()
         self._event_lock = threading.Lock()
         self._concurrency_lock = asyncio.Lock()
+
+    def _reserve_job(self, job_id: str) -> bool:
+        with self._event_lock:
+            if job_id in self._active_job_ids:
+                return False
+            self._active_job_ids.add(job_id)
+            return True
+
+    def _release_job(self, job_id: str) -> None:
+        with self._event_lock:
+            self._active_job_ids.discard(job_id)
 
     async def start(self) -> None:
         if not AUTO_SCAN_ENABLED or self.task:
@@ -449,11 +462,17 @@ class AutoScanScheduler:
         if job_refs:
             await asyncio.gather(
                 *(
-                    self._run_job_limited(job_id, space_id)
+                    self._run_reserved_job(job_id, space_id)
                     for space_id, job_id in job_refs
                 )
             )
         return len(job_refs)
+
+    async def _run_reserved_job(self, job_id: str, space_id: str) -> None:
+        try:
+            await self._run_job_limited(job_id, space_id)
+        finally:
+            self._release_job(job_id)
 
     async def _run_job_limited(self, job_id: str, space_id: str) -> None:
         db = session_for_space(space_id)
@@ -511,12 +530,24 @@ class AutoScanScheduler:
                 order_by=(AutoScanJob.next_scan_at.asc(),),
                 limit=5,
             )
-            job_ids = [job.id for job in jobs]
+            job_ids: list[str] = []
             for job in jobs:
-                job.status = "running"
-                job.last_scan_at = now
-                job.next_scan_at = next_scan_at(job, now)
-            db.commit()
+                if not self._reserve_job(job.id):
+                    continue
+                try:
+                    job.status = "running"
+                    job.last_scan_at = now
+                    job.next_scan_at = next_scan_at(job, now)
+                except Exception:
+                    self._release_job(job.id)
+                    raise
+                job_ids.append(job.id)
+            try:
+                db.commit()
+            except Exception:
+                for job_id in job_ids:
+                    self._release_job(job_id)
+                raise
         finally:
             db.close()
         return job_ids
@@ -534,51 +565,56 @@ class AutoScanScheduler:
         # further progress. The item count is not a business limit.
         max_passes = 0 if drain else 1
         pass_index = 0
-        while drain or pass_index < max_passes:
-            pass_index += 1
-            db = session_for_space(space_id)
-            try:
-                job = db.get(AutoScanJob, job_id)
-                if job is None:
-                    raise LookupError("扫描任务不存在")
-                if job.status == "running":
-                    raise RuntimeError("扫描任务正在运行")
-                if job.status == "paused":
-                    raise RuntimeError("扫描任务已暂停，请先恢复")
-                job.status = "running"
-                job.last_scan_at = utc_now()
-                job.next_scan_at = next_scan_at(job, utc_now())
-                db.commit()
-            finally:
-                db.close()
-            await self._run_job_limited(job_id, space_id)
-            if not drain:
-                break
-            db = session_for_space(space_id)
-            try:
-                job = db.get(AutoScanJob, job_id)
-                if job is None:
-                    raise LookupError("扫描任务不存在")
-                if job.last_error:
+        if not self._reserve_job(job_id):
+            raise RuntimeError("扫描任务正在运行")
+        try:
+            while drain or pass_index < max_passes:
+                pass_index += 1
+                db = session_for_space(space_id)
+                try:
+                    job = db.get(AutoScanJob, job_id)
+                    if job is None:
+                        raise LookupError("扫描任务不存在")
+                    if job.status == "running":
+                        raise RuntimeError("扫描任务正在运行")
+                    if job.status == "paused":
+                        raise RuntimeError("扫描任务已暂停，请先恢复")
+                    job.status = "running"
+                    job.last_scan_at = utc_now()
+                    job.next_scan_at = next_scan_at(job, utc_now())
+                    db.commit()
+                finally:
+                    db.close()
+                await self._run_job_limited(job_id, space_id)
+                if not drain:
                     break
-                api_state = dict(
-                    (job.scan_state or {}).get("api") or {}
-                )
-                if (
-                    job.scan_type == "api"
-                    and api_state.get("completed") is True
-                    and not api_state.get("has_more")
-                ):
-                    break
-                if (
-                    job.processed_count == previous_processed
-                    and job.last_run_id == previous_run_id
-                ):
-                    break
-                previous_processed = job.processed_count
-                previous_run_id = job.last_run_id
-            finally:
-                db.close()
+                db = session_for_space(space_id)
+                try:
+                    job = db.get(AutoScanJob, job_id)
+                    if job is None:
+                        raise LookupError("扫描任务不存在")
+                    if job.last_error:
+                        break
+                    api_state = dict(
+                        (job.scan_state or {}).get("api") or {}
+                    )
+                    if (
+                        job.scan_type == "api"
+                        and api_state.get("completed") is True
+                        and not api_state.get("has_more")
+                    ):
+                        break
+                    if (
+                        job.processed_count == previous_processed
+                        and job.last_run_id == previous_run_id
+                    ):
+                        break
+                    previous_processed = job.processed_count
+                    previous_run_id = job.last_run_id
+                finally:
+                    db.close()
+        finally:
+            self._release_job(job_id)
 
     async def cancel_job(self, job_id: str, timeout: float = 30.0) -> bool:
         with self._event_lock:
@@ -1560,8 +1596,8 @@ class AutoScanScheduler:
         state = dict(job.scan_state or {})
         state["queue"] = {
             "discovered": len(all_items),
-            "processed": visited,
-            "failed": max(0, attempted - processed),
+            "processed": max(0, len(all_items) - remaining),
+            "failed": sum(item.status == "failed" for item in all_items),
             "remaining": remaining,
         }
         if complete_snapshot:
@@ -1983,8 +2019,8 @@ class AutoScanScheduler:
                     state = dict(job.scan_state or {})
                     state["queue"] = {
                         "discovered": len(all_items),
-                        "processed": visited,
-                        "failed": max(0, attempted - processed),
+                        "processed": max(0, len(all_items) - remaining),
+                        "failed": sum(item.status == "failed" for item in all_items),
                         "remaining": remaining,
                     }
                     job.scan_state = state
@@ -2018,8 +2054,8 @@ class AutoScanScheduler:
                     state = dict(job.scan_state or {})
                     state["queue"] = {
                         "discovered": len(all_items),
-                        "processed": visited,
-                        "failed": max(0, attempted - processed),
+                        "processed": max(0, len(all_items) - remaining),
+                        "failed": sum(item.status == "failed" for item in all_items),
                         "remaining": remaining,
                     }
                     job.scan_state = state
@@ -4149,6 +4185,21 @@ class AutoScanScheduler:
             if dedupe_existing_file
             else None
         )
+        if duplicate is not None and duplicate.status in {"queued", "running"}:
+            reference_time = duplicate.started_at or duplicate.created_at
+            stale_after_seconds = max(300, BULK_BATCH_LEASE_SECONDS * 2)
+            if (
+                reference_time is not None
+                and (utc_now() - reference_time).total_seconds()
+                >= stale_after_seconds
+            ):
+                duplicate.status = "failed"
+                duplicate.finished_at = utc_now()
+                duplicate.error_message = (
+                    "上次入库执行已中断，自动扫描重新执行。"
+                )
+                db.commit()
+                duplicate = None
         if duplicate is not None:
             job.last_run_id = duplicate.id
             job.scan_state = {

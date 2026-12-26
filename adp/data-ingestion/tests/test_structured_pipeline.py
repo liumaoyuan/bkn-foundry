@@ -145,6 +145,12 @@ class StructuredPipelineIntegrationTest(unittest.TestCase):
             )
             first_run = _wait_for_run(db, first["id"])
             self.assertEqual(first_run.status, "success", first_run.error_message)
+            row_validate = next(
+                stage
+                for stage in first_run.stages
+                if stage.stage_key == "row_validate"
+            )
+            self.assertEqual(row_validate.error_message, "")
             self.assertEqual(first_run.structured_profile_id, profile["id"])
             self.assertEqual(first_run.structured_profile_version, 1)
             bulk_item = db.get(BulkBatchItem, first_run.bulk_item_id)

@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from .bulk_batch_service import (
@@ -72,6 +73,11 @@ def _parse_upload_assignments(value: str, count: int) -> list[dict[str, Any]]:
             )
         return [dict(item or {}) for item in parsed]
     raise HTTPException(status_code=400, detail="item_assignments 必须是数组或对象")
+
+
+def _next_upload_item_position(batch: BulkBatch) -> int:
+    """Uploads append one item at a time, so each refresh advances the total."""
+    return int(batch.total_items or 0) + 1
 
 
 @router.get("/config")
@@ -189,7 +195,7 @@ async def append_uploaded_items(
                         "idempotency_key": item_key,
                         "position": int(
                             assignment.get("position")
-                            or ((batch.total_items or 0) + index)
+                            or _next_upload_item_position(batch)
                         ),
                         "source_kind": assignment.get("source_kind") or "upload",
                         "source_id": assignment.get("source_id")
@@ -263,20 +269,28 @@ async def append_uploaded_items(
             db.refresh(item)
             created_items.append(item)
         except Exception as error:
-            db.rollback()
-            if staged_path:
-                Path(staged_path).unlink(missing_ok=True)
-            interrupted = db.get(BulkBatchItem, item_id)
-            if interrupted is not None and not interrupted.upload_complete:
-                db.delete(interrupted)
-                current_batch = db.get(BulkBatch, batch_id)
-                if current_batch is not None:
-                    from .bulk_batch_service import refresh_batch_state
+            try:
+                db.rollback()
+                if staged_path:
+                    Path(staged_path).unlink(missing_ok=True)
+                interrupted = db.get(BulkBatchItem, item_id)
+                if interrupted is not None and not interrupted.upload_complete:
+                    db.delete(interrupted)
+                    current_batch = db.get(BulkBatch, batch_id)
+                    if current_batch is not None:
+                        from .bulk_batch_service import refresh_batch_state
 
-                    refresh_batch_state(db, current_batch)
-                db.commit()
+                        refresh_batch_state(db, current_batch)
+                    db.commit()
+            except Exception:
+                db.rollback()
             if isinstance(error, HTTPException):
                 raise
+            if isinstance(error, OperationalError):
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"{filename}: 数据库暂时不可用，请稍后重试",
+                ) from error
             raise HTTPException(
                 status_code=422,
                 detail=f"{filename}: {type(error).__name__}: {error}",

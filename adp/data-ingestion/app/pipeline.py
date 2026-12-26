@@ -1764,7 +1764,7 @@ def _run_ocr_pipeline(
     db.commit()
 
     for key, output_count in (
-        ("raw_save", len(pages)),
+        ("ocr_raw_save", len(pages)),
         ("text_clean", len(pages)),
         ("layout_clean", len(pages)),
     ):
@@ -2468,6 +2468,7 @@ def _run_pipeline(
 
     db = session_for_space(space_id)
     active_stage: StageRun | None = None
+    persistence_guard = None
     snapshot_fingerprints: set[str] | None = None
     committed_count = 0
     pre_run_records: list[dict[str, Any]] | None = None
@@ -3088,7 +3089,14 @@ def _run_pipeline(
                         "所有记录均未通过行级校验"
                         if key == "row_validate"
                         and extracted_row_count > 0
-                        and not normalized_rows
+                        and int(
+                            cleaning_result.stats.get("output_rows") or 0
+                        )
+                        == 0
+                        and int(
+                            cleaning_result.stats.get("rejected_count") or 0
+                        )
+                        > 0
                         else ""
                     ),
                 )
@@ -3394,6 +3402,10 @@ def _run_pipeline(
                     "processed": 0,
                 },
             )
+        from .task_executors import dataset_write_guard
+
+        persistence_guard = dataset_write_guard(run.dataset_id)
+        persistence_guard.__enter__()
         with pause_db_slots(), timed_metric("ingestion_dataset_lock_wait_ms"):
             dataset = lock_dataset_for_write(db, run.dataset_id)
         target_table = (
@@ -3975,6 +3987,8 @@ def _run_pipeline(
             )
         with db_write_slot():
             db.commit()
+        persistence_guard.__exit__(None, None, None)
+        persistence_guard = None
         if structured_work_dir is not None:
             cleanup_structured_work_dir(
                 structured_work_dir.parent,
@@ -4093,5 +4107,7 @@ def _run_pipeline(
                     logs=[str(error)],
                 )
     finally:
+        if persistence_guard is not None:
+            persistence_guard.__exit__(None, None, None)
         db.close()
     return None

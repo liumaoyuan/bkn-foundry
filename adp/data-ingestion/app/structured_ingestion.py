@@ -1940,6 +1940,7 @@ def _yaml_records(
     provider: _SourceProvider,
     encoding: str,
     profile: StructuredParseProfileSpec,
+    stats: StructuredParseStats | None = None,
 ) -> Iterator[tuple[Any, int, dict[str, Any]]]:
     yaml, loader = _yaml_loader()
     with provider.open_binary() as binary:
@@ -1988,7 +1989,33 @@ def _yaml_records(
                 if profile.record_path
                 else document
             )
+            discovered_path = ""
+            if (
+                not profile.record_path
+                and isinstance(selected, dict)
+                and len(selected) == 1
+            ):
+                only_key, only_value = next(iter(selected.items()))
+                if (
+                    isinstance(only_value, list)
+                    and only_value
+                    and all(isinstance(item, dict) for item in only_value)
+                ):
+                    discovered_path = str(only_key)
+                    selected = only_value
             if isinstance(selected, list):
+                if stats is not None and discovered_path:
+                    stats.record_path = discovered_path
+                    stats.record_mode = "array"
+                    stats.record_confidence = 0.95
+                    stats.record_candidates = [
+                        {
+                            "record_path": discovered_path,
+                            "record_count": len(selected),
+                            "confidence": 0.95,
+                            "mode": "array",
+                        }
+                    ]
                 for offset, item in enumerate(selected, start=1):
                     yield item, index * 1000 + offset, document_context
             else:
@@ -2611,6 +2638,7 @@ def stream_structured_file(
                 provider,
                 encoding,
                 spec,
+                stats,
             ):
                 if document_context:
                     yaml_context.update(document_context)

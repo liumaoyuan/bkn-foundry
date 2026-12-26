@@ -146,9 +146,16 @@ def _retryable_error(error: BaseException) -> bool:
         for marker in (
             "capacity",
             "timeout",
+            "timed out",
             "temporar",
             "deadlock",
+            "operationalerror",
             "connection reset",
+            "connection refused",
+            "can't connect to mysql",
+            "lost connection",
+            "server has gone away",
+            "broken pipe",
             "database is locked",
             "too many connections",
         )
@@ -324,11 +331,17 @@ def _run_existing_ingestion(item: _ClaimedItem) -> dict[str, Any]:
             run.finished_at = None
             run.error_message = ""
         elif run.status == "failed":
+            error_message = run.error_message or "入库任务失败"
+            retryable = _retryable_error(RuntimeError(error_message))
             run.cancel_requested = False
             run.status = "queued"
             run.started_at = None
             run.finished_at = None
             run.error_message = ""
+            verify_db.commit()
+            if retryable:
+                raise TimeoutError(error_message)
+            raise RuntimeError(error_message)
         raise RuntimeError(run.error_message or f"入库任务状态异常：{run.status}")
     finally:
         verify_db.close()

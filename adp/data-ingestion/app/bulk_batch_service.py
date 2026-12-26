@@ -1001,105 +1001,113 @@ def claim_ready_item(
             )
         ).all()
     )
-    claimable_batch_ids = [
-        batch.id
+    claimable_batches = [
+        batch
         for batch in active_batches
         if not bool((batch.config or {}).get("append_open"))
     ]
-    if not claimable_batch_ids:
+    if not claimable_batches:
         set_gauge("bulk_batch_claimable", 0)
         return None
-    statement = (
-        select(BulkBatchItem)
-        .join(BulkBatch, BulkBatch.id == BulkBatchItem.batch_id)
-        .where(
-            BulkBatchItem.space_id == space_id,
-            BulkBatchItem.batch_id.in_(claimable_batch_ids),
-            BulkBatchItem.status.in_(CLAIMABLE_ITEM_STATUSES),
-            BulkBatchItem.upload_complete.is_(True),
-            BulkBatchItem.approval_state.in_(("not_required", "approved")),
-            or_(
-                BulkBatchItem.next_attempt_at.is_(None),
-                BulkBatchItem.next_attempt_at <= now,
-            ),
-            BulkBatch.status.in_(("queued", "running", "waiting_capacity")),
-            BulkBatch.pause_requested.is_(False),
-            BulkBatch.cancel_requested.is_(False),
-        )
-        .order_by(
-            BulkBatch.created_at.asc(),
-            BulkBatchItem.position.asc(),
-            BulkBatchItem.created_at.asc(),
-        )
-        .limit(200)
-    )
-    if allowed_kinds:
-        statement = statement.where(BulkBatchItem.item_kind.in_(allowed_kinds))
-    candidates = list(db.scalars(statement).all())
     chosen: BulkBatchItem | None = None
     chosen_batch: BulkBatch | None = None
     reason = ""
-    for candidate in candidates:
-        batch = get_locked_bulk_batch(
-            db,
-            candidate.batch_id,
-            skip_locked=True,
+    scanned = 0
+    global_blocked = False
+    for candidate_batch in claimable_batches:
+        candidate_statement = (
+            select(BulkBatchItem)
+            .where(
+                BulkBatchItem.space_id == space_id,
+                BulkBatchItem.batch_id == candidate_batch.id,
+                BulkBatchItem.status.in_(CLAIMABLE_ITEM_STATUSES),
+                BulkBatchItem.upload_complete.is_(True),
+                BulkBatchItem.approval_state.in_(("not_required", "approved")),
+                or_(
+                    BulkBatchItem.next_attempt_at.is_(None),
+                    BulkBatchItem.next_attempt_at <= now,
+                ),
+            )
+            .order_by(
+                BulkBatchItem.position.asc(),
+                BulkBatchItem.created_at.asc(),
+            )
+            .limit(50)
         )
+        if allowed_kinds:
+            candidate_statement = candidate_statement.where(
+                BulkBatchItem.item_kind.in_(allowed_kinds)
+            )
+        batch_candidates = list(db.scalars(candidate_statement).all())
+        if not batch_candidates:
+            continue
+        scanned += len(batch_candidates)
+        batch = get_locked_bulk_batch(db, candidate_batch.id, skip_locked=True)
         if batch is None:
             continue
-        item_statement = select(BulkBatchItem).where(
-            BulkBatchItem.id == candidate.id,
-            BulkBatchItem.status.in_(CLAIMABLE_ITEM_STATUSES),
-            BulkBatchItem.upload_complete.is_(True),
-            BulkBatchItem.approval_state.in_(("not_required", "approved")),
-            or_(
-                BulkBatchItem.next_attempt_at.is_(None),
-                BulkBatchItem.next_attempt_at <= now,
-            ),
-        )
-        if db.bind is not None and db.bind.dialect.name in {
-            "mysql",
-            "mariadb",
-            "postgresql",
-        }:
-            item_statement = item_statement.with_for_update(skip_locked=True)
-        item = db.scalar(
-            item_statement.execution_options(populate_existing=True)
-        )
-        if item is None or (item.checkpoint or {}).get("expanded"):
+        if batch.status not in {"queued", "running", "waiting_capacity"}:
             continue
-        if (
-            batch.status not in {"queued", "running", "waiting_capacity"}
-            or batch.pause_requested
-            or batch.cancel_requested
-        ):
-            continue
-        capacity_reason = _capacity_reason(db, batch, item)
-        if capacity_reason:
-            if item.status != "waiting_capacity":
-                old = item.status
-                item.status = "waiting_capacity"
-                item.checkpoint = {
-                    **(item.checkpoint or {}),
-                    "capacity_reason": capacity_reason,
-                }
-                mark_batch_event(
-                    db,
-                    batch,
-                    item=item,
-                    event_type="waiting_capacity",
-                    from_status=old,
-                    to_status="waiting_capacity",
-                    message=f"等待容量：{capacity_reason}",
-                )
-                refresh_batch_state(db, batch, status_reason=capacity_reason)
-            reason = capacity_reason
-            continue
-        chosen = item
-        chosen_batch = batch
-        break
+        for candidate in batch_candidates:
+            item_statement = select(BulkBatchItem).where(
+                BulkBatchItem.id == candidate.id,
+                BulkBatchItem.status.in_(CLAIMABLE_ITEM_STATUSES),
+                BulkBatchItem.upload_complete.is_(True),
+                BulkBatchItem.approval_state.in_(("not_required", "approved")),
+                or_(
+                    BulkBatchItem.next_attempt_at.is_(None),
+                    BulkBatchItem.next_attempt_at <= now,
+                ),
+            )
+            if db.bind is not None and db.bind.dialect.name in {
+                "mysql",
+                "mariadb",
+                "postgresql",
+            }:
+                item_statement = item_statement.with_for_update(skip_locked=True)
+            item = db.scalar(
+                item_statement.execution_options(populate_existing=True)
+            )
+            if item is None or (item.checkpoint or {}).get("expanded"):
+                continue
+            if batch.pause_requested or batch.cancel_requested:
+                break
+            capacity_reason = _capacity_reason(db, batch, item)
+            if capacity_reason:
+                if item.status != "waiting_capacity":
+                    old = item.status
+                    item.status = "waiting_capacity"
+                    item.checkpoint = {
+                        **(item.checkpoint or {}),
+                        "capacity_reason": capacity_reason,
+                    }
+                    mark_batch_event(
+                        db,
+                        batch,
+                        item=item,
+                        event_type="waiting_capacity",
+                        from_status=old,
+                        to_status="waiting_capacity",
+                        message=f"等待容量：{capacity_reason}",
+                    )
+                    refresh_batch_state(db, batch, status_reason=capacity_reason)
+                reason = capacity_reason
+                if capacity_reason in {
+                    "database_pressure",
+                    "global_concurrency",
+                    "space_concurrency",
+                }:
+                    global_blocked = True
+                    break
+                if capacity_reason == "batch_concurrency":
+                    break
+                continue
+            chosen = item
+            chosen_batch = batch
+            break
+        if global_blocked or chosen is not None:
+            break
     if chosen is None or chosen_batch is None:
-        if candidates and reason:
+        if scanned and reason:
             db.flush()
         set_gauge("bulk_batch_claimable", 0)
         return None

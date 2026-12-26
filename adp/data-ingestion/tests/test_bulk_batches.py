@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app import bulk_worker
+from app.bulk_batch_api import _next_upload_item_position
 from app.bulk_batch_service import (
     append_bulk_items,
     cancel_bulk_batch,
@@ -101,6 +102,49 @@ class BulkBatchStateTest(unittest.TestCase):
         )
         self.assertEqual(len(items), 1)
 
+    def test_upload_append_positions_stay_contiguous(self) -> None:
+        batch = create_bulk_batch(
+            self.db,
+            batch_type="file_ingestion",
+            space_id="space-1",
+        )
+        positions = []
+        for index in range(3):
+            item = append_bulk_items(
+                self.db,
+                batch,
+                [
+                    {
+                        "kind": "file_ingestion",
+                        "idempotency_key": f"position-{index}",
+                        "filename": f"position-{index}.csv",
+                        "file_path": f"/tmp/position-{index}.csv",
+                        "position": _next_upload_item_position(batch),
+                        "status": "queued",
+                        "upload_complete": True,
+                    }
+                ],
+            )[0]
+            positions.append(item.position)
+        self.assertEqual(positions, [1, 2, 3])
+
+    def test_wrapped_transient_database_errors_are_retryable(self) -> None:
+        self.assertTrue(
+            bulk_worker._retryable_error(
+                RuntimeError(
+                    "OperationalError: (pymysql.err.OperationalError) "
+                    "(2003, \"Can't connect to MySQL server on "
+                    "'host.docker.internal' (timed out)\")"
+                )
+            )
+        )
+        self.assertTrue(
+            bulk_worker._retryable_error(
+                RuntimeError("OperationalError: (1213, 'Deadlock found')")
+            )
+        )
+        self.assertFalse(bulk_worker._retryable_error(ValueError("bad schema")))
+
     def test_open_append_batch_does_not_starve_a_later_sealed_batch(self) -> None:
         self.batch.config = {"append_open": True}
         append_bulk_items(
@@ -149,6 +193,83 @@ class BulkBatchStateTest(unittest.TestCase):
         assert claimed is not None
         self.assertEqual(claimed.batch_id, sealed_batch.id)
         self.assertEqual(claimed.id, sealed_item.id)
+
+    def test_large_running_batch_does_not_starve_later_batch(self) -> None:
+        large_batch = create_bulk_batch(
+            self.db,
+            batch_type="file_ingestion",
+            space_id="space-starve",
+        )
+        append_bulk_items(
+            self.db,
+            large_batch,
+            [
+                {
+                    "kind": "file_ingestion",
+                    "idempotency_key": f"large-{index}",
+                    "filename": f"large-{index}.csv",
+                    "file_path": f"/tmp/large-{index}.csv",
+                    "status": "queued",
+                    "upload_complete": True,
+                }
+                for index in range(210)
+            ],
+        )
+        self.db.commit()
+        with (
+            patch("app.bulk_batch_service.pressure_active", return_value=False),
+            patch("app.bulk_batch_service.BULK_BATCH_MAX_RUNNING_GLOBAL", 8),
+            patch("app.bulk_batch_service.BULK_BATCH_MAX_RUNNING_PER_SPACE", 6),
+            patch("app.bulk_batch_service.BULK_BATCH_MAX_RUNNING_PER_BATCH", 4),
+        ):
+            running = []
+            for index in range(4):
+                claimed = claim_ready_item(
+                    self.db,
+                    space_id="space-starve",
+                    worker_id=f"worker-large-{index}",
+                )
+                self.assertIsNotNone(claimed)
+                assert claimed is not None
+                self.assertEqual(claimed.batch_id, large_batch.id)
+                running.append(claimed)
+                self.db.commit()
+
+            later_batch = create_bulk_batch(
+                self.db,
+                batch_type="report_extraction",
+                space_id="space-starve",
+                target_type="report_graph",
+                target_id="graph-1",
+            )
+            later_item = append_bulk_items(
+                self.db,
+                later_batch,
+                [
+                    {
+                        "kind": "report_extraction",
+                        "idempotency_key": "later-1",
+                        "filename": "later.txt",
+                        "file_path": "/tmp/later.txt",
+                        "target_graph_id": "graph-1",
+                        "status": "queued",
+                        "upload_complete": True,
+                    }
+                ],
+            )[0]
+            later_batch.created_at = utc_now() + timedelta(seconds=1)
+            self.db.commit()
+
+            claimed_later = claim_ready_item(
+                self.db,
+                space_id="space-starve",
+                worker_id="worker-later",
+            )
+            self.assertIsNotNone(claimed_later)
+            assert claimed_later is not None
+            self.assertEqual(claimed_later.batch_id, later_batch.id)
+            self.assertEqual(claimed_later.id, later_item.id)
+            self.db.commit()
 
     def test_claim_lease_recovery_and_fencing(self) -> None:
         claimed = claim_ready_item(
@@ -770,6 +891,107 @@ class BulkUploadAndExportProfileTest(unittest.TestCase):
         exists.assert_called_once_with("s3://bucket/prefix/one.csv")
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["inserted_count"], 1)
+        db.close()
+        engine.dispose()
+
+    def test_existing_run_keeps_retryable_pipeline_failure(self) -> None:
+        engine = create_engine(
+            "sqlite+pysqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(engine)
+        factory = sessionmaker(
+            bind=engine,
+            class_=Session,
+            autoflush=False,
+            expire_on_commit=False,
+        )
+        db = factory()
+        batch = create_bulk_batch(
+            db,
+            batch_type="file_ingestion",
+            space_id="space-retry",
+        )
+        append_bulk_items(
+            db,
+            batch,
+            [
+                {
+                    "kind": "file_ingestion",
+                    "idempotency_key": "retryable-failure",
+                    "filename": "one.csv",
+                    "status": "queued",
+                    "upload_complete": True,
+                }
+            ],
+        )
+        dataset = Dataset(
+            id="dataset-retry",
+            name="重试数据集",
+            slug="retry-dataset",
+            data_type="tabular",
+        )
+        run = IngestionRun(
+            id="run-retry",
+            dataset_id=dataset.id,
+            template_code="tabular_standard",
+            status="queued",
+            original_name="one.csv",
+            source_path="s3://bucket/prefix/one.csv",
+        )
+        item = db.scalar(
+            select(BulkBatchItem).where(
+                BulkBatchItem.batch_id == batch.id
+            )
+        )
+        assert item is not None
+        item.ingestion_run_id = run.id
+        item.file_path = run.source_path
+        item.staging_path = run.source_path
+        item.status = "running"
+        item.claim_token = "claim-retry"
+        db.add_all([dataset, run])
+        db.commit()
+        claimed = bulk_worker._ClaimedItem.from_model(item, "claim-retry")
+
+        failure = (
+            "OperationalError: (1205, 'Lock wait timeout exceeded; "
+            "try restarting transaction')"
+        )
+
+        def fail_run(run_id: str, _space_id: str, **_kwargs) -> None:
+            verify = factory()
+            try:
+                stored = verify.get(IngestionRun, run_id)
+                assert stored is not None
+                stored.status = "failed"
+                stored.error_message = failure
+                stored.finished_at = utc_now()
+                verify.commit()
+            finally:
+                verify.close()
+
+        with (
+            patch(
+                "app.bulk_worker.session_for_space",
+                return_value=factory(),
+            ),
+            patch(
+                "app.bulk_worker.storage.exists",
+                return_value=True,
+            ),
+            patch("app.pipeline.run_pipeline", side_effect=fail_run),
+        ):
+            with self.assertRaises(TimeoutError) as raised:
+                bulk_worker._run_existing_ingestion(claimed)
+
+        self.assertIn("Lock wait timeout exceeded", str(raised.exception))
+        db.expire_all()
+        stored = db.get(IngestionRun, run.id)
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored.status, "queued")
+        self.assertEqual(stored.error_message, "")
         db.close()
         engine.dispose()
 

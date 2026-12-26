@@ -719,6 +719,36 @@ class TableIngestionV2Test(unittest.TestCase):
             )
         db.close()
 
+    def test_yaml_records_list_is_unwrapped(self) -> None:
+        db, dataset = self._dataset(name="Structured yaml records")
+        table, run = self._ingest(
+            db,
+            dataset,
+            filename="records.yaml",
+            content=(
+                b"records:\n"
+                b"  - id: 1\n"
+                b"    name: Alpha\n"
+                b"  - id: 2\n"
+                b"    name: Beta\n"
+            ),
+            template_code="structured_standard",
+        )
+        self.assertEqual(run.status, "success")
+        rows = sample_dedicated_records(
+            db.get_bind(),
+            table.physical_table,
+            limit=5,
+        )
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({item["payload"]["id"] for item in rows}, {1, 2})
+        self.assertEqual(
+            {item["payload"]["name"] for item in rows},
+            {"Alpha", "Beta"},
+        )
+        self.assertNotIn("records", rows[0]["payload"])
+        db.close()
+
     def test_structured_inspection_streams_jsonl_and_counts_all_xml_rows(
         self,
     ) -> None:
@@ -888,6 +918,12 @@ class TableIngestionV2Test(unittest.TestCase):
         self.assertEqual(records[0]["payload"]["record_type"], "ocr_page")
         self.assertEqual(records[0]["payload"]["recognized_text"], "Hello OCR")
         self.assertEqual(run.version_number, 1)
+        ocr_raw_save = next(
+            stage
+            for stage in run.stages
+            if stage.stage_key == "ocr_raw_save"
+        )
+        self.assertEqual(ocr_raw_save.status, "success")
         db.close()
 
     def test_failed_dedicated_write_does_not_change_current_version(self) -> None:

@@ -6257,6 +6257,36 @@ class ReportGraphTest(unittest.TestCase):
                 )["entries"]
             },
         )
+        self.assertIn(
+            entity.id,
+            {
+                item["id"]
+                for item in list_entities(
+                    self.db,
+                    **{**common, "status": "all"},
+                )["entries"]
+            },
+        )
+        self.assertIn(
+            assertion.id,
+            {
+                item["id"]
+                for item in list_assertions(
+                    self.db,
+                    **{**common, "status": "all"},
+                )["entries"]
+            },
+        )
+        self.assertIn(
+            event.id,
+            {
+                item["id"]
+                for item in list_events(
+                    self.db,
+                    **{**common, "status": "all"},
+                )["entries"]
+            },
+        )
 
     def test_review_terms_hard_cases_and_dead_letters_are_server_paged(self) -> None:
         self.ingest()

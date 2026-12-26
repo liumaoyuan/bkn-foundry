@@ -9,6 +9,7 @@ import tempfile
 import unittest
 import asyncio
 import hashlib
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -35,6 +36,8 @@ from app.models import (
     Dataset,
     DatasetRecord,
     DatasetTable,
+    IngestionRun,
+    utc_now,
 )
 from app.record_storage import (
     count_dedicated_records,
@@ -224,6 +227,63 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
             {"ok"},
         )
 
+    def test_stale_running_duplicate_is_recovered(self) -> None:
+        root = Path(self.temporary.name)
+        file_path = root / "stale.csv"
+        file_path.write_text("id,value\n1,ok\n", encoding="utf-8")
+        source = DataSource(
+            name=f"Stale duplicate source {self.suffix}",
+            source_type="local_dir",
+            config={"path": str(root)},
+        )
+        self.db.add(source)
+        self.db.flush()
+        job = AutoScanJob(
+            name=f"Stale duplicate job {self.suffix}",
+            source_id=source.id,
+            dataset_id=self.dataset.id,
+            template_code="tabular_standard",
+            scan_type="local",
+            path=str(root),
+            file_pattern="*.csv",
+            enabled=True,
+        )
+        self.db.add(job)
+        self.db.commit()
+        scheduler = AutoScanScheduler()
+
+        with patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]):
+            scheduler._scan_local(self.db, job, source, "default")
+            first_run = self.db.scalar(
+                select(IngestionRun)
+                .where(IngestionRun.dataset_id == self.dataset.id)
+                .order_by(IngestionRun.created_at.desc())
+            )
+            self.assertIsNotNone(first_run)
+            assert first_run is not None
+            first_run.status = "running"
+            first_run.started_at = utc_now() - timedelta(minutes=30)
+            first_run.finished_at = None
+            self.db.commit()
+
+            second_job = AutoScanJob(
+                name=f"Stale duplicate repair job {self.suffix}",
+                source_id=source.id,
+                dataset_id=self.dataset.id,
+                template_code="tabular_standard",
+                scan_type="local",
+                path=str(root),
+                file_pattern="*.csv",
+                enabled=True,
+            )
+            self.db.add(second_job)
+            self.db.commit()
+            scheduler._scan_local(self.db, second_job, source, "default")
+
+        self.db.refresh(first_run)
+        self.assertEqual(first_run.status, "failed")
+        self.assertGreaterEqual(second_job.processed_count, 1)
+
     def test_manual_folder_ingestion_drains_all_files(self) -> None:
         root = Path(self.temporary.name)
         for index in range(5):
@@ -265,6 +325,7 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
             )
 
         self.db.expire_all()
+        job = self.db.get(AutoScanJob, job.id)
         tables = tables_for_dataset(
             self.db,
             self.dataset.id,
@@ -274,6 +335,15 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
         self.assertEqual(
             sum(int(table.record_count or 0) for table in tables),
             5,
+        )
+        self.assertEqual(
+            (job.scan_state or {}).get("queue"),
+            {
+                "discovered": 5,
+                "processed": 5,
+                "failed": 0,
+                "remaining": 0,
+            },
         )
 
     def test_manual_scan_returns_queued_without_waiting_for_completion(self) -> None:
@@ -325,6 +395,35 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
         self.assertEqual(result["status"], "queued")
         self.assertEqual(job.status, "queued")
         self.assertEqual(len(background_tasks.tasks), 1)
+
+    def test_claimed_job_cannot_start_concurrently(self) -> None:
+        source = DataSource(
+            name=f"Concurrent guard source {self.suffix}",
+            source_type="local_dir",
+            config={"path": self.temporary.name},
+        )
+        self.db.add(source)
+        self.db.flush()
+        job = AutoScanJob(
+            name=f"Concurrent guard job {self.suffix}",
+            source_id=source.id,
+            dataset_id=self.dataset.id,
+            template_code="auto",
+            scan_type="local",
+            path=self.temporary.name,
+            enabled=True,
+        )
+        self.db.add(job)
+        self.db.commit()
+        scheduler = AutoScanScheduler()
+
+        self.assertEqual(scheduler._claim_due_jobs("default"), [job.id])
+        job.status = "queued"
+        self.db.commit()
+        with self.assertRaises(RuntimeError):
+            asyncio.run(scheduler.run_job_now(job.id, "default"))
+        self.assertEqual(scheduler._claim_due_jobs("default"), [])
+        scheduler._release_job(job.id)
 
     def test_api_pages_keep_all_seen_digests_across_cursor_progress(self) -> None:
         source = DataSource(
