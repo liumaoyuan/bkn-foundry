@@ -26,6 +26,11 @@ from app.auto_scan_api import (
     router as auto_scan_router,
     run_job_now as run_scan_job_now,
 )
+from app.publication_context import (
+    PublicationContext,
+    clear_publication_contexts,
+    remember_publication_context,
+)
 from app.database import SessionLocal, get_db, init_database
 from app.dataset_table_service import tables_for_dataset
 from app.models import (
@@ -449,6 +454,71 @@ class AutoScanSnapshotConsistencyTest(unittest.TestCase):
             all(snapshot.run_id == table.current_run_id for snapshot in snapshots)
         )
         self.assertEqual(table.record_count, 5)
+
+    def test_auto_scan_batch_publishes_each_table_once(self) -> None:
+        root = Path(self.temporary.name)
+        for index in range(3):
+            (root / f"item-{index}.csv").write_text(
+                f"id,name\n{index},item-{index}\n",
+                encoding="utf-8",
+            )
+        source = DataSource(
+            name=f"Batch publish source {self.suffix}",
+            source_type="local_dir",
+            config={"path": str(root)},
+        )
+        self.db.add(source)
+        self.db.flush()
+        job = AutoScanJob(
+            name=f"Batch publish job {self.suffix}",
+            source_id=source.id,
+            dataset_id=self.dataset.id,
+            template_code="tabular_standard",
+            scan_type="local",
+            path=str(root),
+            file_pattern="*.csv",
+            enabled=True,
+        )
+        self.db.add(job)
+        self.db.commit()
+        scheduler = AutoScanScheduler()
+        response = SimpleNamespace(status_code=200, text='{"status":"ready"}')
+        response.json = lambda: {"status": "ready"}
+
+        clear_publication_contexts()
+        remember_publication_context(
+            "default",
+            PublicationContext(access_token="test-token"),
+        )
+        try:
+            with (
+                patch("app.auto_scan.MCP_ALLOWED_ROOTS", [str(root)]),
+                patch("app.auto_publish.httpx.post", return_value=response) as post,
+            ):
+                asyncio.run(
+                    scheduler.run_job_now(
+                        job.id,
+                        "default",
+                        drain=True,
+                    )
+                )
+        finally:
+            clear_publication_contexts()
+
+        self.assertEqual(post.call_count, 1)
+        table = next(
+            table
+            for table in tables_for_dataset(
+                self.db,
+                self.dataset.id,
+                create_default=False,
+            )
+            if table.table_type == "tabular"
+        )
+        self.assertIn(
+            f"/api/datasets/{self.dataset.id}/tables/{table.id}/publish",
+            post.call_args.args[0],
+        )
 
     def test_auto_scan_rediscovers_structured_record_path_per_format(self) -> None:
         root = Path(self.temporary.name)

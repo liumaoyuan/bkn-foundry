@@ -171,6 +171,22 @@ class AutoPublicationTest(unittest.TestCase):
         self.assertIsNotNone(publication)
         self.assertEqual(publication.status, "pending")
 
+    def test_deferred_snapshot_run_waits_for_batch_final_publication(self) -> None:
+        run = self.db.get(IngestionRun, self.run_id)
+        run.source_context = {"defer_version_snapshot": True}
+        self.db.commit()
+        context = PublicationContext(access_token="user-token")
+
+        with patch("app.auto_publish.httpx.post") as post:
+            status = auto_publish_completed_run(
+                self.run_id,
+                "default",
+                publish_context=context,
+            )
+
+        self.assertEqual(status, "")
+        post.assert_not_called()
+
     def test_retries_transient_publish_failure(self) -> None:
         failed = Mock(status_code=503, text="temporarily unavailable")
         succeeded = Mock(status_code=200, text='{"status":"discovering"}')

@@ -84,6 +84,7 @@ def auto_publish_completed_run(
     space_id: str,
     *,
     publish_context: PublicationContext | None = None,
+    allow_deferred: bool = False,
 ) -> str:
     """Publish a successfully ingested table without relying on the browser.
 
@@ -107,6 +108,12 @@ def auto_publish_completed_run(
             or run.template_code == "report_graph_standard"
             or not run.table_id
         ):
+            return ""
+        if (
+            not allow_deferred
+            and bool((run.source_context or {}).get("defer_version_snapshot"))
+        ):
+            # Auto-scan batches publish once per table after the final snapshot.
             return ""
         table = db.get(DatasetTable, run.table_id)
         if table is None:

@@ -873,10 +873,12 @@ class AutoScanScheduler:
     def _finalize_deferred_snapshots(
         db,
         scan_run: AutoScanRun | None,
+        space_id: str = "",
     ) -> None:
-        """Persist one final snapshot per table for a multi-file scan pass."""
+        """Persist one final snapshot and publication per table for a scan pass."""
         if scan_run is None:
             return
+        publish_run_ids: list[str] = []
         table_ids = {
             str(table_id)
             for table_id in db.scalars(
@@ -897,6 +899,7 @@ class AutoScanScheduler:
                 (run.source_context or {}).get("defer_version_snapshot")
             ):
                 continue
+            publish_run_ids.append(run.id)
             existing = db.scalar(
                 select(DatasetRecordSnapshot.id)
                 .where(
@@ -941,6 +944,23 @@ class AutoScanScheduler:
                 outcomes=outcomes,
             )
         db.commit()
+        if not space_id:
+            return
+        from .auto_publish import auto_publish_completed_run
+
+        for run_id in publish_run_ids:
+            try:
+                auto_publish_completed_run(
+                    run_id,
+                    space_id,
+                    allow_deferred=True,
+                )
+            except Exception:
+                logger.exception(
+                    "Automatic publication dispatch failed after scan run %s for run %s",
+                    scan_run.id,
+                    run_id,
+                )
 
     def _scan_job_sync(
         self,
@@ -988,7 +1008,7 @@ class AutoScanScheduler:
                 self._scan_api(db, job, source, space_id, scan_run=scan_run)
             else:
                 raise ValueError(f"不支持的扫描类型：{job.scan_type}")
-            self._finalize_deferred_snapshots(db, scan_run)
+            self._finalize_deferred_snapshots(db, scan_run, space_id)
             if hasattr(db, "refresh"):
                 db.refresh(job)
             pending_confirmations = dict(

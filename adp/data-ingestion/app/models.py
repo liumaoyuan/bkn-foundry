@@ -589,6 +589,21 @@ class DataSourceRoute(Base):
 
 class IngestionRun(Base):
     __tablename__ = "ingestion_runs"
+    __table_args__ = (
+        Index(
+            "ix_ingestion_runs_batch_table_version",
+            "dataset_id",
+            "table_id",
+            "batch_id",
+            "version_number",
+        ),
+        Index(
+            "ix_ingestion_runs_batch_dataset_version",
+            "dataset_id",
+            "batch_id",
+            "dataset_version_number",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     bulk_batch_id: Mapped[str | None] = mapped_column(
