@@ -2298,10 +2298,18 @@ export async function copilotRoutes(app: FastifyInstance) {
       });
       reply.raw.end();
     } catch (error) {
+      const rawMessage =
+        error instanceof Error ? error.message : "流式构建失败";
+      const message = /reach files limit/i.test(rawMessage)
+        ? "单次分析选择的文件或数据表过多，请减少后重试"
+        : /file too large/i.test(rawMessage)
+          ? "单个分析文件超过 50 MB 上限"
+          : rawMessage;
       send({
         type: "result",
         ok: false,
-        error: error instanceof Error ? error.message : "流式构建失败",
+        error: message,
+        errors: [message],
       });
       if (!reply.raw.writableEnded) reply.raw.end();
     }
