@@ -11,7 +11,9 @@ export function buildApp() {
   const app = Fastify({ logger: false });
   app.register(cors, { origin: true });
   app.register(multipart, {
-    limits: { fileSize: 50 * 1024 * 1024, files: 10 },
+    // A single smart-build request may contain samples from many dataset
+    // tables plus report-graph entity/assertion/event samples.
+    limits: { fileSize: 50 * 1024 * 1024, files: 256 },
   });
   app.register(copilotRoutes, { prefix: "/api/copilot" });
   return app;

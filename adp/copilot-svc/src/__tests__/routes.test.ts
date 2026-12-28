@@ -267,6 +267,51 @@ describe("copilot routes", () => {
     }
   });
 
+  it("analyze/stream accepts samples from more than ten dataset tables", async () => {
+    const boundary = "----copilot-batch-boundary";
+    const parts: string[] = [
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="text"',
+      "",
+      "根据以下数据表推断本体。",
+    ];
+    for (let index = 1; index <= 17; index += 1) {
+      parts.push(
+        `--${boundary}`,
+        `Content-Disposition: form-data; name="dataFiles"; filename="table-${index}.csv"`,
+        "Content-Type: text/csv",
+        "",
+        "id,name,category",
+        `${index},对象${index},分类${index}`,
+      );
+    }
+    parts.push(`--${boundary}--`, "");
+    const app = buildApp();
+    try {
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/copilot/analyze/stream",
+        headers: {
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+        },
+        payload: Buffer.from(parts.join("\r\n"), "utf8"),
+      });
+
+      expect(res.statusCode).toBe(200);
+      const resultLine = res.body
+        .split("\n")
+        .filter((line) => line.includes('"type":"result"'))
+        .pop();
+      expect(resultLine).toBeTruthy();
+      const result = JSON.parse(resultLine ?? "{}");
+      expect(result.ok).toBe(true);
+      expect(result.files).toHaveLength(17);
+      expect(result.errors).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
   it("compile/kn-payload never imports generated action types", async () => {
     const app = buildApp();
     const res = await app.inject({
