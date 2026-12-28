@@ -71,7 +71,6 @@ from ..query_safety import count_models, ordered_models
 from .temporal_coalescing import coalesce_graph_assertions
 from .schemas import (
     CANONICAL_ENTITY_TYPES,
-    ENTITY_TYPES,
     MODALITIES,
     SOURCE_STANCES,
     EntityAlignmentDecisionRequest,
@@ -111,6 +110,13 @@ from .security import (
 from .warning_policy import visible_report_warnings
 
 GRAPH_ENTITY_TYPES = CANONICAL_ENTITY_TYPES
+NON_GRAPH_ENTITY_TYPES = (
+    "Event",
+    "Report",
+    "Role",
+    "Other",
+    "unknown",
+)
 GENERIC_GRAPH_ENTITY_LABELS = (
     "锚地",
     "该锚地",
@@ -155,6 +161,15 @@ GRAPH_TEMPORAL_MAX_WINDOW_DAYS = max(
 )
 
 
+def _normalized_entity_type(value: object) -> str:
+    normalized = str(value or "").strip()
+    if not normalized:
+        raise ValueError("实体类型不能为空")
+    if len(normalized) > 32:
+        raise ValueError("实体类型不能超过 32 个字符")
+    return normalized
+
+
 def _graph_entity_is_visible(
     entity: Entity,
     *,
@@ -162,13 +177,13 @@ def _graph_entity_is_visible(
     include_event_entities: bool = False,
 ) -> bool:
     allowed_statuses = {"active", "candidate"} if include_unreviewed else {"active"}
-    allowed_types = (
-        (*GRAPH_ENTITY_TYPES, "Event") if include_event_entities else GRAPH_ENTITY_TYPES
+    allowed_type = entity.entity_type not in NON_GRAPH_ENTITY_TYPES or (
+        include_event_entities and entity.entity_type == "Event"
     )
     return bool(
         entity.deleted_at is None
         and entity.status in allowed_statuses
-        and entity.entity_type in allowed_types
+        and allowed_type
         and entity.canonical_name not in GENERIC_GRAPH_ENTITY_LABELS
         and (include_unreviewed or entity.review_status == "approved")
     )
@@ -1397,7 +1412,7 @@ def list_reports(
                     Entity.graph_id == report.graph_id,
                     Entity.deleted_at.is_(None),
                     Entity.status.in_(("review", "candidate")),
-                    Entity.entity_type.in_(CANONICAL_ENTITY_TYPES),
+                    Entity.entity_type.notin_(NON_GRAPH_ENTITY_TYPES),
                     Entity.canonical_name.notin_(GENERIC_GRAPH_ENTITY_LABELS),
                     Entity.review_status == "pending",
                     EntityMention.report_id == report.id,
@@ -1842,7 +1857,7 @@ def report_detail(
                 Entity.graph_id == report.graph_id,
                 Entity.deleted_at.is_(None),
                 Entity.status.in_(("review", "candidate")),
-                Entity.entity_type.in_(CANONICAL_ENTITY_TYPES),
+                Entity.entity_type.notin_(NON_GRAPH_ENTITY_TYPES),
                 Entity.canonical_name.notin_(GENERIC_GRAPH_ENTITY_LABELS),
                 Entity.review_status == "pending",
                 EntityMention.report_id == report.id,
@@ -3947,7 +3962,7 @@ def list_entities(
     statement = select(Entity).where(
         Entity.space_id == space_id,
         Entity.deleted_at.is_(None),
-        Entity.entity_type.in_(CANONICAL_ENTITY_TYPES),
+        Entity.entity_type.notin_(NON_GRAPH_ENTITY_TYPES),
         Entity.canonical_name.notin_(GENERIC_GRAPH_ENTITY_LABELS),
     )
     if graph_id:
@@ -5953,7 +5968,7 @@ def subgraph(
         or entity.space_id != space_id
         or entity.deleted_at is not None
         or (graph_id and entity.graph_id != graph_id)
-        or entity.entity_type not in GRAPH_ENTITY_TYPES
+        or entity.entity_type in NON_GRAPH_ENTITY_TYPES
         or entity.canonical_name in GENERIC_GRAPH_ENTITY_LABELS
     ):
         raise LookupError("实体不存在")
@@ -6232,6 +6247,7 @@ def subgraph(
             "entity_type": item.entity_type,
             "status": item.status,
             "confidence": item.confidence,
+            "is_manual": bool(item.is_manual),
         }
     for item in event_by_id.values():
         revision = node_event_revisions.get(item.id)
@@ -6866,6 +6882,21 @@ def graph_overview(
         viewer=viewer,
         graph_id=graph_id,
     )
+    has_manual_entities = (
+        db.scalar(
+            select(Entity.id)
+            .where(
+                Entity.space_id == space_id,
+                Entity.graph_id == graph_id,
+                Entity.deleted_at.is_(None),
+                Entity.is_manual.is_(True),
+                Entity.entity_type.notin_(NON_GRAPH_ENTITY_TYPES),
+                Entity.canonical_name.notin_(GENERIC_GRAPH_ENTITY_LABELS),
+            )
+            .limit(1)
+        )
+        is not None
+    )
     sync = sync_status(
         db,
         space_id=space_id,
@@ -6875,7 +6906,7 @@ def graph_overview(
             graph_id=graph_id,
         ),
     )
-    if not report_ids:
+    if not report_ids and not has_manual_entities:
         return {
             "root_entity_id": "",
             "query": {
@@ -6932,9 +6963,9 @@ def graph_overview(
         Entity.graph_id == graph_id,
         Entity.deleted_at.is_(None),
         Entity.status.in_(allowed_entity_statuses),
-        Entity.entity_type.in_(GRAPH_ENTITY_TYPES),
+        Entity.entity_type.notin_(NON_GRAPH_ENTITY_TYPES),
         Entity.canonical_name.notin_(GENERIC_GRAPH_ENTITY_LABELS),
-        Entity.id.in_(entity_mentions),
+        or_(Entity.id.in_(entity_mentions), Entity.is_manual.is_(True)),
     )
     if not include_unreviewed:
         entity_statement = entity_statement.where(Entity.review_status == "approved")
@@ -7067,6 +7098,7 @@ def graph_overview(
             "entity_type": entity.entity_type,
             "status": entity.status,
             "confidence": entity.confidence,
+            "is_manual": bool(entity.is_manual),
         }
         for entity in entities
     }
@@ -9057,10 +9089,10 @@ def _apply_entity_correction(
     if not correction:
         return
     old_name = entity.canonical_name
-    new_type = str(correction.get("entity_type") or entity.entity_type)
+    new_type = _normalized_entity_type(
+        correction.get("entity_type") or entity.entity_type
+    )
     new_name = str(correction.get("canonical_name") or entity.canonical_name)
-    if new_type not in ENTITY_TYPES:
-        raise ValueError(f"不支持的实体类型：{new_type}")
     new_key = canonical_entity_key(new_type, new_name)
     duplicate = db.scalar(
         select(Entity.id)
@@ -9634,10 +9666,8 @@ def create_manual_entity(
         graph_id=graph_id,
         viewer=viewer,
     )
-    entity_type = payload.entity_type.strip()
+    entity_type = _normalized_entity_type(payload.entity_type)
     canonical_name = payload.canonical_name.strip()
-    if entity_type not in ENTITY_TYPES:
-        raise ValueError(f"不支持的实体类型：{entity_type}")
     if not canonical_name:
         raise ValueError("实体名称不能为空")
     canonical_key = canonical_entity_key(entity_type, canonical_name)
@@ -9742,7 +9772,22 @@ def update_manual_entity(
         )
         _apply_entity_correction(db, entity, correction_payload)
     if payload.attributes is not None:
-        entity.attributes_json = {**payload.attributes, "_manual": True}
+        existing_attributes = dict(entity.attributes_json or {})
+        preserved_internal = {
+            key: value
+            for key, value in existing_attributes.items()
+            if str(key).startswith("_")
+        }
+        editable_attributes = {
+            key: value
+            for key, value in payload.attributes.items()
+            if not str(key).startswith("_")
+        }
+        entity.attributes_json = {
+            **editable_attributes,
+            **preserved_internal,
+            "_manual": True,
+        }
     else:
         entity.attributes_json = {
             **(entity.attributes_json or {}),
