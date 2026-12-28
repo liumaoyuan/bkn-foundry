@@ -182,6 +182,18 @@ def _manual_assertion_time_precision(
     return "unknown"
 
 
+def _manual_assertion_validity_state(
+    valid_from: datetime | None,
+    valid_to: datetime | None,
+    occurred_at: datetime | None,
+) -> str:
+    if valid_to is not None:
+        return "closed"
+    if valid_from is not None or occurred_at is not None:
+        return "open"
+    return "unknown"
+
+
 def _graph_entity_is_visible(
     entity: Entity,
     *,
@@ -10042,7 +10054,11 @@ def create_manual_assertion(
         valid_from=payload.valid_from,
         valid_to=payload.valid_to,
         occurred_at=payload.occurred_at,
-        validity_state="closed" if payload.valid_to is not None else "unknown",
+        validity_state=_manual_assertion_validity_state(
+            payload.valid_from,
+            payload.valid_to,
+            payload.occurred_at,
+        ),
         modality=modality,
         source_stance=source_stance,
         certainty=payload.confidence,
@@ -10190,8 +10206,12 @@ def update_manual_assertion(
         assertion.valid_from = payload.valid_from
     if "valid_to" in payload.model_fields_set:
         assertion.valid_to = payload.valid_to
-        assertion.validity_state = "closed" if payload.valid_to is not None else "unknown"
     assertion.time_precision = _manual_assertion_time_precision(
+        assertion.valid_from,
+        assertion.valid_to,
+        assertion.occurred_at,
+    )
+    assertion.validity_state = _manual_assertion_validity_state(
         assertion.valid_from,
         assertion.valid_to,
         assertion.occurred_at,

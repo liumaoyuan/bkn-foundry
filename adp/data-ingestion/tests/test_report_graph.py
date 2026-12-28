@@ -4632,9 +4632,12 @@ class ReportGraphTest(unittest.TestCase):
                 subject_entity_id=left["id"],
                 predicate="关联",
                 object_entity_id=right["id"],
+                occurred_at=datetime(2027, 3, 1, tzinfo=UTC),
                 reason="测试建关系一",
             ),
         )
+        self.assertEqual(first["validity_state"], "open")
+        self.assertEqual(first["time_precision"], "exact")
         second = create_manual_assertion(
             self.db,
             space_id=SPACE_ID,
