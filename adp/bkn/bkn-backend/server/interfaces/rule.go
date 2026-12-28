@@ -191,6 +191,8 @@ type RuleBranch struct {
 
 // RuleDefinition is a rule whose branches may address different subject object types.
 type RuleDefinition struct {
+	// InitialRun is set only by the create handler and never stored in the definition.
+	InitialRun     *RuleInitialRun `json:"-" mapstructure:"-"`
 	RuleID         string `json:"id" mapstructure:"id"`
 	RuleName       string `json:"name" mapstructure:"name"`
 	CommonInfo     `mapstructure:",squash"`
@@ -210,6 +212,10 @@ type RuleDefinition struct {
 
 	ModuleType string   `json:"module_type" mapstructure:"module_type"`
 	Operations []string `json:"operations,omitempty"`
+}
+
+type RuleInitialRun struct {
+	Queued int
 }
 
 // RuleDefinitionsQueryParams contains rule-definition query parameters.

@@ -63,6 +63,11 @@ func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID stri
 	if err != nil {
 		return nil, err
 	}
+	// The definition could have changed since the worker selected the target.
+	if event := request.Trigger; event != nil && event.Event == interfaces.RULE_TRIGGER_EVENT_EXISTING &&
+		!matchesInitialRule(evaluation.rule, event.Target) {
+		return nil, fmt.Errorf("rule changed during initial evaluation")
+	}
 	if missing := missingRuleIdentities(evaluation, identities); len(missing) > 0 {
 		return nil, rest.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_Rule_InstanceNotFound).
 			WithDescription(map[string]any{

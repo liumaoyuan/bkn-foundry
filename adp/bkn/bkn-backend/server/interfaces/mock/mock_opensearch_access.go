@@ -212,6 +212,20 @@ func (mr *MockOpenSearchAccessMockRecorder) Refresh(ctx, indexName any) *gomock.
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Refresh", reflect.TypeOf((*MockOpenSearchAccess)(nil).Refresh), ctx, indexName)
 }
 
+// ScanFields mocks base method.
+func (m *MockOpenSearchAccess) ScanFields(ctx context.Context, indexName string, fields []string, visit func([]interfaces.Hit) error) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ScanFields", ctx, indexName, fields, visit)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ScanFields indicates an expected call of ScanFields.
+func (mr *MockOpenSearchAccessMockRecorder) ScanFields(ctx, indexName, fields, visit any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ScanFields", reflect.TypeOf((*MockOpenSearchAccess)(nil).ScanFields), ctx, indexName, fields, visit)
+}
+
 // SearchData mocks base method.
 func (m *MockOpenSearchAccess) SearchData(ctx context.Context, indexName string, query any) ([]interfaces.Hit, error) {
 	m.ctrl.T.Helper()

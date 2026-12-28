@@ -7,14 +7,16 @@ package interfaces
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 )
 
-// Instance write events that trigger the rules whose branch subject owns the instance.
+// Write events match all applicable rules. Existing instances target one new rule.
 const (
-	RULE_TRIGGER_EVENT_DELETE = "delete"
-	RULE_TRIGGER_EVENT_CREATE = "create"
-	RULE_TRIGGER_EVENT_UPDATE = "update"
+	RULE_TRIGGER_EVENT_DELETE   = "delete"
+	RULE_TRIGGER_EVENT_CREATE   = "create"
+	RULE_TRIGGER_EVENT_UPDATE   = "update"
+	RULE_TRIGGER_EVENT_EXISTING = "existing"
 )
 
 // Rule trigger outbox states. A row is pending until a worker claims it, processing while it runs,
@@ -46,11 +48,11 @@ type RuleChain struct {
 	Depth       int    `json:"depth"`
 }
 
-// RuleTriggerEvent is one instance write that must be evaluated against the enabled rules whose
-// branch subject is the written object type. It is persisted in the trigger outbox so a process
-// restart does not lose the evaluation.
+// RuleTriggerEvent persists an instance write or initial evaluation in the trigger outbox.
 type RuleTriggerEvent struct {
 	RuleChain
+	// Existing instances are scoped to the exact definition that requested the run.
+	Target *RuleTriggerTarget `json:"target,omitempty"`
 	// CleanupOnly preserves cleanup-only delete events queued before the cascade upgrade.
 	CleanupOnly bool `json:"-"`
 	// Updates carry just the condition inputs needed for transition checks.
@@ -72,6 +74,12 @@ type RuleTriggerEvent struct {
 	LastError        string         `json:"last_error,omitempty"`
 	CreateTime       int64          `json:"create_time"`
 	UpdateTime       int64          `json:"update_time"`
+}
+
+type RuleTriggerTarget struct {
+	RuleID     string `json:"rule_id"`
+	Version    int    `json:"version"`
+	CreateTime int64  `json:"create_time"`
 }
 
 // RuleRunLog captures one rule evaluation or manual execution against one instance. Result keeps the full
@@ -126,6 +134,9 @@ var RuleRunLogSort = map[string]string{
 //
 //go:generate mockgen -source rule_trigger.go -destination mock/mock_rule_trigger.go
 type RuleTriggerAccess interface {
+	// EnqueueBatch commits existing-instance events together with their new rule.
+	EnqueueBatch(ctx context.Context, tx *sql.Tx, events []*RuleTriggerEvent) error
+
 	// Enqueue appends one trigger event to the outbox.
 	Enqueue(ctx context.Context, event *RuleTriggerEvent) error
 	// ClaimRuleAction reserves one matched rule/instance per root, across all workers.

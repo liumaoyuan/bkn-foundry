@@ -799,6 +799,17 @@ func (rs *ruleService) CreateRules(ctx context.Context, tx *sql.Tx,
 			return nil, err
 		}
 
+		if rule.InitialRun != nil {
+			if mode != interfaces.ImportMode_Normal || model != nil || isDeleteRule(rule) || rule.Status != interfaces.RULE_STATUS_ENABLED {
+				return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+					WithErrorDetails(ruleInvalidParameterDetail(ctx, "InitialRunInvalid", nil))
+			}
+			if rs.triggers == nil {
+				return nil, rest.NewHTTPError(ctx, http.StatusServiceUnavailable, berrors.BknBackend_Rule_InternalError).
+					WithErrorDetails(ruleInvalidParameterDetail(ctx, "InitialRunUnavailable", nil))
+			}
+		}
+
 		ruleID, idErr := permission.PrepareKNChildResourceID(ctx, rule.RuleID)
 		if idErr != nil {
 			return nil, idErr
@@ -876,7 +887,11 @@ func (rs *ruleService) CreateRules(ctx context.Context, tx *sql.Tx,
 					otellog.LogError(ctx, "CreateRules transaction rollback failed", rollbackErr)
 				}
 			} else if commitErr := tx.Commit(); commitErr != nil {
+				span.SetStatus(codes.Error, "Commit rule creation failed")
 				otellog.LogError(ctx, "CreateRules transaction commit failed", commitErr)
+				ids = nil
+				err = rest.NewHTTPError(ctx, http.StatusInternalServerError,
+					berrors.BknBackend_Rule_InternalError).WithErrorDetails(commitErr.Error())
 			}
 		}()
 	}
@@ -909,6 +924,11 @@ func (rs *ruleService) CreateRules(ctx context.Context, tx *sql.Tx,
 
 	ids = make([]string, 0, len(createList)+len(overwriteList))
 	for _, rule := range createList {
+		if rule.InitialRun != nil {
+			if err = rs.enqueueExisting(ctx, tx, rule, validationCache); err != nil {
+				return nil, err
+			}
+		}
 		ids = append(ids, rule.RuleID)
 	}
 	for _, rule := range overwriteList {
