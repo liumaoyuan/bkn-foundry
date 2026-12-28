@@ -219,6 +219,65 @@ class VersionManagementOperationsTest(unittest.TestCase):
         db.expire_all()
         return db.get(DatasetTable, table.id), db.get(IngestionRun, run.id)
 
+    def test_dataset_creation_waits_for_first_ingest_to_create_version(
+        self,
+    ) -> None:
+        db, dataset = self._dataset("First ingest version")
+        self.assertEqual(dataset.current_version_number, 0)
+        initial_table = db.scalar(
+            select(DatasetTable).where(DatasetTable.dataset_id == dataset.id)
+        )
+        self.assertIsNotNone(initial_table)
+        assert initial_table is not None
+        self.assertEqual(initial_table.current_version_number, 0)
+        self.assertEqual(
+            db.scalar(
+                select(func.count(IngestionRun.id)).where(
+                    IngestionRun.dataset_id == dataset.id
+                )
+            ),
+            0,
+        )
+
+        table, first_run = self._ingest(
+            db,
+            dataset,
+            filename="first-version.csv",
+            content=b"name,value\nalpha,1\n",
+            template_code="tabular_standard",
+        )
+        db.expire_all()
+        refreshed_dataset = db.get(Dataset, dataset.id)
+        refreshed_table = db.get(DatasetTable, table.id)
+        assert refreshed_dataset is not None
+        assert refreshed_table is not None
+        self.assertEqual(first_run.version_number, 1)
+        self.assertEqual(first_run.dataset_version_number, 1)
+        self.assertEqual(refreshed_table.current_version_number, 1)
+        self.assertEqual(refreshed_dataset.current_version_number, 1)
+        with (
+            patch("app.auth.AUTH_ENABLED", False),
+            TestClient(app) as client,
+        ):
+            grouped = client.get(
+                "/api/versions",
+                params={
+                    "asset_type": "dataset",
+                    "dataset_id": dataset.id,
+                    "group_by": "dataset",
+                    "page": 1,
+                    "page_size": 20,
+                },
+                headers={"x-data-ingestion-space": "default"},
+            )
+        self.assertEqual(grouped.status_code, 200, grouped.text)
+        body = grouped.json()
+        self.assertEqual(body["group_total"], 1)
+        self.assertEqual(body["total"], 1)
+        self.assertEqual(len(body["items"]), 1)
+        self.assertEqual(body["items"][0]["version_number"], 1)
+        db.close()
+
     def test_partial_table_edit_creates_versions_and_keeps_history(self) -> None:
         db, dataset = self._dataset("Version edit")
         table, first_run = self._ingest(
@@ -2986,7 +3045,7 @@ class VersionManagementOperationsTest(unittest.TestCase):
             description="",
             status="active",
             lifecycle_status="active",
-            current_version_number=2,
+            current_version_number=3,
             is_default=False,
             created_by="tester",
         )
@@ -3026,6 +3085,16 @@ class VersionManagementOperationsTest(unittest.TestCase):
                     snapshot_json={},
                 ),
                 ReportGraphCollectionVersion(
+                    space_id="default",
+                    graph_id=graph_id,
+                    version_number=3,
+                    operation_type="manual_entity_create",
+                    lifecycle_status="active",
+                    reason="人工新增节点",
+                    actor="tester",
+                    snapshot_json={},
+                ),
+                ReportGraphCollectionVersion(
                     space_id="other-space",
                     graph_id=other_space_graph_id,
                     version_number=1,
@@ -3059,7 +3128,7 @@ class VersionManagementOperationsTest(unittest.TestCase):
         self.assertEqual(len(items), 2)
         self.assertEqual(
             [item["operation_type"] for item in items],
-            ["manual_entity_update", "create_collection"],
+            ["manual_entity_create", "manual_entity_update"],
         )
         self.assertEqual(items[0]["asset_type"], "report_graph_collection")
         self.assertTrue(items[0]["is_current"])
@@ -3084,6 +3153,16 @@ class VersionManagementOperationsTest(unittest.TestCase):
                 },
                 headers={"x-data-ingestion-space": "default"},
             )
+            paged_response = client.get(
+                "/api/versions",
+                params={
+                    "asset_type": "report_graph",
+                    "graph_id": graph_id,
+                    "page": 1,
+                    "page_size": 1,
+                },
+                headers={"x-data-ingestion-space": "default"},
+            )
             dataset_response = client.get(
                 "/api/versions",
                 params={"asset_type": "dataset", "page_size": 50},
@@ -3097,6 +3176,27 @@ class VersionManagementOperationsTest(unittest.TestCase):
             filtered["items"][0]["operation_type"],
             "manual_entity_update",
         )
+        self.assertEqual(paged_response.status_code, 200, paged_response.text)
+        paged = paged_response.json()
+        self.assertEqual(paged["total"], 2)
+        self.assertEqual(len(paged["items"]), 1)
+        self.assertEqual(
+            paged["items"][0]["operation_type"],
+            "manual_entity_create",
+        )
+        self.assertEqual(
+            paged["stats"],
+            {
+                "datasets_with_versions": 1,
+                "graph_libraries_with_versions": 1,
+                "graph_versions": 2,
+                "current_versions": 1,
+                "history_versions": 1,
+                "duplicate_skips": 0,
+                "latest_updated_at": paged["stats"]["latest_updated_at"],
+            },
+        )
+        self.assertIsNotNone(paged["stats"]["latest_updated_at"])
         self.assertEqual(dataset_response.status_code, 200, dataset_response.text)
         self.assertFalse(
             any(

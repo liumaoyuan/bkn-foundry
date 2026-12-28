@@ -1144,8 +1144,8 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
         (
             "report_graph_collection",
             "current_version_number",
-            "INTEGER NOT NULL DEFAULT 1",
-            "1",
+            "INTEGER NOT NULL DEFAULT 0",
+            "0",
         ),
         (
             "report_graph_collection",
@@ -1524,50 +1524,85 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
                 )
             ).mappings().all()
             for collection in collections:
-                version_number = int(collection["current_version_number"] or 1)
-                exists = connection.execute(
+                version_rows = connection.execute(
                     text(
-                        "SELECT 1 FROM report_graph_collection_version "
+                        "SELECT id, version_number, operation_type "
+                        "FROM report_graph_collection_version "
                         "WHERE space_id = :space_id AND graph_id = :graph_id "
-                        "AND version_number = :version_number LIMIT 1"
+                        "ORDER BY version_number ASC, created_at ASC, id ASC"
                     ),
                     {
                         "space_id": collection["space_id"],
                         "graph_id": collection["id"],
-                        "version_number": version_number,
                     },
-                ).first()
-                if exists:
-                    continue
-                snapshot = {
-                    "id": collection["id"],
-                    "space_id": collection["space_id"],
-                    "name": collection["name"],
-                    "description": collection["description"] or "",
-                    "status": collection["status"] or "active",
-                    "lifecycle_status": collection["lifecycle_status"] or "active",
-                    "current_version_number": version_number,
-                    "is_default": bool(collection["is_default"]),
-                    "created_by": collection["created_by"] or "",
-                }
+                ).mappings().all()
+                create_rows = [
+                    row
+                    for row in version_rows
+                    if row["operation_type"] == "create_collection"
+                ]
+                remaining_rows = [
+                    row
+                    for row in version_rows
+                    if row["operation_type"] != "create_collection"
+                ]
+                for row in create_rows:
+                    connection.execute(
+                        text(
+                            "DELETE FROM report_graph_collection_version "
+                            "WHERE id = :id"
+                        ),
+                        {"id": row["id"]},
+                    )
+                existing_numbers = [
+                    int(row["version_number"] or 0)
+                    for row in remaining_rows
+                ]
+                if existing_numbers != list(
+                    range(1, len(remaining_rows) + 1)
+                ):
+                    temporary_start = (
+                        min(existing_numbers, default=0)
+                        - len(remaining_rows)
+                        - 1
+                    )
+                    for offset, row in enumerate(remaining_rows):
+                        connection.execute(
+                            text(
+                                "UPDATE report_graph_collection_version "
+                                "SET version_number = :version_number "
+                                "WHERE id = :id"
+                            ),
+                            {
+                                "id": row["id"],
+                                "version_number": temporary_start + offset,
+                            },
+                        )
+                    for version_number, row in enumerate(
+                        remaining_rows,
+                        start=1,
+                    ):
+                        connection.execute(
+                            text(
+                                "UPDATE report_graph_collection_version "
+                                "SET version_number = :version_number "
+                                "WHERE id = :id"
+                            ),
+                            {
+                                "id": row["id"],
+                                "version_number": version_number,
+                            },
+                        )
+                current_version_number = len(remaining_rows)
                 connection.execute(
                     text(
-                        "INSERT INTO report_graph_collection_version "
-                        "(id, space_id, graph_id, version_number, operation_type, "
-                        "lifecycle_status, reason, actor, snapshot_json, created_at) "
-                        "VALUES (:id, :space_id, :graph_id, :version_number, "
-                        "'create_collection', :lifecycle_status, '', :actor, "
-                        ":snapshot_json, :created_at)"
+                        "UPDATE report_graph_collection "
+                        "SET current_version_number = :version_number "
+                        "WHERE id = :graph_id"
                     ),
                     {
-                        "id": new_id(),
-                        "space_id": collection["space_id"],
                         "graph_id": collection["id"],
-                        "version_number": version_number,
-                        "lifecycle_status": collection["lifecycle_status"] or "active",
-                        "actor": collection["created_by"] or "system",
-                        "snapshot_json": json.dumps(snapshot, ensure_ascii=False),
-                        "created_at": collection["created_at"] or utc_now(),
+                        "version_number": current_version_number,
                     },
                 )
         if inspector.has_table("report_graph_assertion"):
@@ -1627,7 +1662,7 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
                         "current_version_number, is_default, created_by, deleted_by, "
                         "delete_reason, created_at, updated_at) "
                         "SELECT :id, :space_id, :name, :name_normalized, :description, 'active', 'active', "
-                        "1, TRUE, 'system', '', '', :created_at, :updated_at "
+                        "0, TRUE, 'system', '', '', :created_at, :updated_at "
                         "WHERE NOT EXISTS ("
                         "SELECT 1 FROM report_graph_collection WHERE space_id = :space_id"
                         ")"
@@ -1649,38 +1684,6 @@ def _ensure_report_graph_columns(target_engine: Engine) -> None:
                         "AND (graph_id IS NULL OR graph_id = '')"
                     ),
                     {"space_id": space_id},
-                )
-                connection.execute(
-                    text(
-                        "INSERT INTO report_graph_collection_version "
-                        "(id, space_id, graph_id, version_number, operation_type, "
-                        "lifecycle_status, reason, actor, snapshot_json, created_at) "
-                        "SELECT :version_id, :space_id, 'default', 1, "
-                        "'create_collection', 'active', '', 'system', :snapshot_json, "
-                        ":created_at WHERE NOT EXISTS ("
-                        "SELECT 1 FROM report_graph_collection_version "
-                        "WHERE space_id = :space_id AND graph_id = 'default' AND "
-                        "version_number = 1)"
-                    ),
-                    {
-                        "version_id": new_id(),
-                        "space_id": space_id,
-                        "snapshot_json": json.dumps(
-                            {
-                                "id": "default",
-                                "space_id": space_id,
-                                "name": "默认图谱",
-                                "description": "升级前已有报文所属的默认图谱库",
-                                "status": "active",
-                                "lifecycle_status": "active",
-                                "current_version_number": 1,
-                                "is_default": True,
-                                "created_by": "system",
-                            },
-                            ensure_ascii=False,
-                        ),
-                        "created_at": now,
-                    },
                 )
         _ensure_versioned_unique_index(
             connection,
