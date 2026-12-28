@@ -95,7 +95,11 @@ func matchesSnapshot(c *interfaces.RuleCondition, source map[string]any) bool {
 	default:
 		return false
 	}
-	switch c.Operation {
+	return matchesRuleComparison(c.Operation, cmp)
+}
+
+func matchesRuleComparison(operation string, cmp int) bool {
+	switch operation {
 	case "==":
 		return cmp == 0
 	case "!=":

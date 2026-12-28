@@ -159,7 +159,7 @@ func validateRuleConditionTree(ctx context.Context, cfg *interfaces.RuleConditio
 		}
 		if strings.TrimSpace(cfg.ObjectTypeID) != "" || strings.TrimSpace(cfg.RelationTypeID) != "" ||
 			strings.TrimSpace(cfg.RelationDirection) != "" || strings.TrimSpace(cfg.Field) != "" ||
-			cfg.Value != nil || strings.TrimSpace(cfg.ValueFrom) != "" {
+			cfg.Value != nil || cfg.CompareProperty != nil || strings.TrimSpace(cfg.ValueFrom) != "" {
 			return invalid("ConditionGroupInvalid", nil)
 		}
 		for _, sub := range cfg.SubConds {
@@ -182,7 +182,11 @@ func validateRuleConditionTree(ctx context.Context, cfg *interfaces.RuleConditio
 		operation == cond.OperationAnd || operation == cond.OperationOr {
 		return invalid("ConditionOperationInvalid", map[string]any{"operation": operation})
 	}
-	if valueFrom := strings.TrimSpace(cfg.ValueFrom); valueFrom != "" && valueFrom != cond.ValueFrom_Const {
+	if cfg.ValueFrom == interfaces.RULE_CONDITION_VALUE_PROPERTY || cfg.CompareProperty != nil {
+		if !validPropertyComparison(cfg) {
+			return invalid("ConditionPropertyInvalid", nil)
+		}
+	} else if valueFrom := strings.TrimSpace(cfg.ValueFrom); valueFrom != "" && valueFrom != cond.ValueFrom_Const {
 		return invalid("ActionValueSourceInvalid", nil)
 	}
 	if scope.IsSubject() {

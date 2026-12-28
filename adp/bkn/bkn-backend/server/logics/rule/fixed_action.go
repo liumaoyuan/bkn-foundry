@@ -178,6 +178,14 @@ func (rs *ruleService) resolveFixedAction(ctx context.Context, kn, branch string
 			}
 			continue
 		}
+		if source.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_AUTO_ID {
+			if op != createInstance || !p.PrimaryKey || p.Type != "string" || len(source.Property) != 0 ||
+				source.Value != nil || source.Scope != nil || !singlePrimaryKey(schema.Parameters) {
+				return nil, fixedInvalid(ctx, "ActionValueSourceInvalid", p.Name)
+			}
+			delete(provided, p.Name)
+			continue
+		}
 		if source.Kind != "" && source.Kind != interfaces.RULE_ACTION_VALUE_SOURCE_CONST &&
 			source.Kind != interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY &&
 			!(op == createRelationInstance && p.Type == "instance" && source.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_BRANCH_INSTANCE) {
@@ -203,6 +211,16 @@ func (rs *ruleService) resolveFixedAction(ctx context.Context, kn, branch string
 		return nil, fixedInvalid(ctx, "ActionPropertyRequired", "")
 	}
 	return &schema, nil
+}
+
+func singlePrimaryKey(parameters []FixedParameter) bool {
+	count := 0
+	for _, p := range parameters {
+		if p.PrimaryKey {
+			count++
+		}
+	}
+	return count == 1
 }
 
 func fixedJSON(value any) (any, error) {

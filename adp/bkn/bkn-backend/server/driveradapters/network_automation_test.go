@@ -31,8 +31,8 @@ func TestNetworkAutomationBindingValidation(t *testing.T) {
 		t.Fatal("source function must not be rebound alongside the imported copy")
 	}
 	kn.ActionTypes = []*interfaces.ActionType{
-		{ActionSource: interfaces.ActionSource{BoxID: "box", ToolID: "ref"}},
-		{ActionSource: interfaces.ActionSource{BoxID: "api", ToolID: "ref"}},
+		{ActionTypeWithKeyField: interfaces.ActionTypeWithKeyField{ActionSource: interfaces.ActionSource{BoxID: "box", ToolID: "ref"}}},
+		{ActionTypeWithKeyField: interfaces.ActionTypeWithKeyField{ActionSource: interfaces.ActionSource{BoxID: "api", ToolID: "ref"}}},
 	}
 	detachBKNExternalBindings(kn)
 	if kn.ActionTypes[0].ActionSource.ToolID != "ref" || kn.ActionTypes[1].ActionSource.ToolID != "" {
@@ -41,5 +41,31 @@ func TestNetworkAutomationBindingValidation(t *testing.T) {
 	kn.Functions[0].MountedToolIDs = []string{"outside"}
 	if err := validateNetworkAutomation(context.Background(), kn); err == nil {
 		t.Fatal("unexpected mount outside archived toolbox")
+	}
+}
+
+func TestRuleFieldComparisonArchive(t *testing.T) {
+	raw := []byte(`{"rules":[{"branches":[{"object_type_id":"line",
+		"condition":{"object_type_id":"line","field":"qty","operation":">","value_from":"property",
+			"compare_property":{"field":"available","aggregate":"sum","path":[
+				{"object_type_id":"product","relation_type_id":"line_product","relation_direction":"forward"},
+				{"object_type_id":"inventory","relation_type_id":"product_stock","relation_direction":"forward"}]}},
+		"action":{"kind":"execute_operation","action_type_id":"builtin:create_instance:alert",
+			"parameters":[{"name":"alert_id","value":{"kind":"auto_id"}}]}}]}]}`)
+	var archive interfaces.NetworkAutomation
+	if err := json.Unmarshal(raw, &archive); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := validateRuleActionConclusion(ctx, archive.Rules[0]); err != nil {
+		t.Fatal(err)
+	}
+	branch := archive.Rules[0].Branches[0]
+	if len(branch.Condition.CompareProperty.Path) != 2 {
+		t.Fatal("comparison path lost")
+	}
+	branch.Action.ActionTypeID = "builtin:update_instance:alert"
+	if validateRuleActionConclusion(ctx, archive.Rules[0]) == nil {
+		t.Fatal("generated IDs must not be accepted for updates")
 	}
 }

@@ -30,6 +30,8 @@ const (
 // Rule action value sources.
 const (
 	RULE_ACTION_VALUE_SOURCE_BRANCH_INSTANCE   = "branch_instance"
+	RULE_ACTION_VALUE_SOURCE_AUTO_ID           = "auto_id"
+	RULE_CONDITION_VALUE_PROPERTY              = "property"
 	RULE_ACTION_VALUE_SOURCE_CONST             = "const"
 	RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY = "instance_property"
 	RULE_ACTION_VALUE_SOURCE_TARGET_PROPERTY   = "target_property"
@@ -91,6 +93,16 @@ func (scope RuleScope) Key() string {
 	return scope.RelationTypeID + ":" + scope.RelationDirection
 }
 
+// RulePropertyOperand addresses a numeric field on the subject or at the end of
+// a bounded path of direct relations. LatestBy selects one snapshot per group before summing.
+type RulePropertyOperand struct {
+	Field     string      `json:"field" mapstructure:"field"`
+	Path      []RuleScope `json:"path,omitempty" mapstructure:"path"`
+	Aggregate string      `json:"aggregate" mapstructure:"aggregate"`
+	GroupBy   []string    `json:"group_by,omitempty" mapstructure:"group_by"`
+	LatestBy  string      `json:"latest_by,omitempty" mapstructure:"latest_by"`
+}
+
 // RuleCondition is one node of a rule condition tree. A group node carries only an operation and
 // sub-conditions; a leaf carries the object type that owns the field and, for an associated leaf,
 // the direct relation and direction that lead to it from the branch subject.
@@ -101,6 +113,7 @@ type RuleCondition struct {
 	Field             string           `json:"field,omitempty" mapstructure:"field"`
 	Operation         string           `json:"operation,omitempty" mapstructure:"operation"`
 	ValueFrom         string           `json:"value_from,omitempty" mapstructure:"value_from"`
+	CompareProperty   *RulePropertyOperand `json:"compare_property,omitempty" mapstructure:"compare_property"`
 	Value             any              `json:"value,omitempty" mapstructure:"value"`
 	SubConds          []*RuleCondition `json:"sub_conditions,omitempty" mapstructure:"sub_conditions"`
 }
@@ -117,7 +130,7 @@ const RuleRunTraceLimitDefault = 20
 // RuleRunTraceLimitMax is the hard upper bound of trace entries a run returns.
 const RuleRunTraceLimitMax = 100
 
-// RuleActionValueSource is a constant or an instance property reference used by an action.
+// RuleActionValueSource can also request a fresh string primary key for a create action.
 type RuleActionValueSource struct {
 	Scope    *RuleScope `json:"scope,omitempty" mapstructure:"scope"`
 	Kind     string `json:"kind" mapstructure:"kind"`

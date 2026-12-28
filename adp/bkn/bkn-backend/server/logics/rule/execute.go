@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/oteltrace"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/rest"
 	"go.opentelemetry.io/otel/codes"
@@ -75,7 +76,7 @@ func (rs *ruleService) ExecuteRule(ctx context.Context, knID string, ruleID stri
 	// A lower-priority branch must not run instead.
 	for _, instance := range evaluation.instances {
 		if instance.Matched && instance.BranchIndex >= 0 && instance.BranchIndex < len(evaluation.rule.Branches) {
-			instance.skipTransition = skipUnchangedBranch(evaluation.rule.Branches[instance.BranchIndex], request.Trigger)
+			instance.skipTransition = skipRuleTransition(evaluation.rule.Branches[instance.BranchIndex], request.Trigger, instance)
 		}
 	}
 	plans, err := rs.buildRuleExecutionPlans(ctx, knID, branch, evaluation)
@@ -338,6 +339,16 @@ func (rs *ruleService) applyRuleAction(ctx context.Context, knID, branch string,
 	warnings := make([]string, 0)
 	for _, entry := range action.Parameters {
 		if entry == nil {
+			continue
+		}
+		if entry.Value != nil && entry.Value.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_AUTO_ID {
+			id, err := uuid.NewV7()
+			if err != nil {
+				execution.Status = interfaces.RULE_EXECUTE_STATUS_FAILED
+				execution.Error = err.Error()
+				return execution
+			}
+			parameters[entry.Name] = id.String()
 			continue
 		}
 		value, warning := resolveBranchActionValue(entry.Value, plan.instance.Source, mapping, plan.instance.Witnesses, plan.instance.PrimaryKeyValues)

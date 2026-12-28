@@ -338,6 +338,10 @@ func (rs *ruleService) validateRuleActionReferences(ctx context.Context, knID st
 				leaves := collectRuleConditionLeaves(branchDef.Condition)
 				for _, entry := range action.Parameters {
 					source := entry.Value
+					if source.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_AUTO_ID {
+						// resolveFixedAction only accepts generated string keys on creates.
+						continue
+					}
 					if source.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_BRANCH_INSTANCE {
 						if !branchHasInstance(leaves, branchDef.ObjectTypeID, source.Scope) {
 							return invalid("FixedEndpointInvalid", map[string]any{"name": entry.Name})
@@ -469,6 +473,11 @@ func (rs *ruleService) validateRuleConditionReferences(ctx context.Context, knID
 			})
 		}
 		if scope.IsSubject() {
+			if leaf.CompareProperty != nil {
+				if err := rs.validatePropertyOperand(ctx, knID, branch, leaf, objectType, cache); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 
@@ -1055,6 +1064,9 @@ func (rs *ruleService) DeleteRulesByIDs(ctx context.Context, tx *sql.Tx, knID st
 }
 
 func validTransitionCondition(condition *interfaces.RuleCondition) bool {
+	if propertyTransitionLeaf(condition) != nil {
+		return true
+	}
 	if !validSnapshotCondition(condition) {
 		return false
 	}
