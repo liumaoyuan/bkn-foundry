@@ -134,6 +134,7 @@ func (r *restHandler) RegisterPublic(c *gin.Engine) {
 	bknApiV1.Use(rest.PrivateNoCacheMiddleware(), confirmClearDeclarations())
 	bknApiV2.Use(rest.PrivateNoCacheMiddleware(), confirmClearDeclarations())
 	otlApiV1.Use(rest.PrivateNoCacheMiddleware(), confirmClearDeclarations())
+	r.registerManaged(bknApiV1)
 	bknApiV1.GET("/proxy-accounts", r.ListKNProxiesByEx)
 	bknApiV1.GET("/knowledge-networks/:kn_id/proxy-account", r.GetKNProxyByEx)
 	bknApiV1.GET("/knowledge-networks/:kn_id/proxy-account/plan", r.PlanKNProxySyncByEx)

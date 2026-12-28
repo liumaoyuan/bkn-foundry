@@ -227,6 +227,21 @@ func (rs *resourceService) Create(ctx context.Context, req *interfaces.ResourceR
 		req.SourceMetadata[ownerNetwork] = owner.Network
 		req.SourceMetadata[ownerObject] = owner.Object
 	}
+	if req.ManagedClock != "" {
+		if !req.AutoCreateTable || req.ObjectOwner == nil || parentCatalog == nil ||
+			(parentCatalog.ConnectorType != "mysql" && parentCatalog.ConnectorType != "mariadb") {
+			return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody)
+		}
+		found := false
+		for _, p := range req.SchemaDefinition {
+			if p.Name == req.ManagedClock && p.Type == interfaces.DataType_Datetime {
+				p.ManagedClock, found = true, true
+			}
+		}
+		if !found {
+			return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody)
+		}
+	}
 	var tableRef *physicalTableRef
 	if req.AutoCreateTable {
 		tableRef = &physicalTableRef{

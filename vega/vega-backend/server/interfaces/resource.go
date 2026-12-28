@@ -161,10 +161,11 @@ type ResourceSummary struct {
 }
 
 type Property struct {
-	Name        string `json:"name"`
-	DisplayName string `json:"display_name"`
-	Type        string `json:"type"`
-	Description string `json:"description"`
+	ManagedClock bool   `json:"-"` // Set by the table creation service only.
+	Name         string `json:"name"`
+	DisplayName  string `json:"display_name"`
+	Type         string `json:"type"`
+	Description  string `json:"description"`
 
 	OriginalName        string `json:"original_name"`
 	OriginalType        string `json:"original_type"`
@@ -289,6 +290,8 @@ type ResourceRequest struct {
 
 	ExpectedUpdateTime int64 `json:"expected_update_time,omitempty"`
 
+	// ManagedClock names an automatic change timestamp on a new BKN-owned table.
+	ManagedClock string `json:"managed_clock,omitempty"`
 	// AutoCreateTable asks the service to create a physical table for a table
 	// resource before persisting the resource metadata. Only valid on create.
 	AutoCreateTable bool             `json:"auto_create_table,omitempty"`

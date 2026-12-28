@@ -69,6 +69,9 @@ func (c *MariaDBConnector) CreateTable(ctx context.Context, schema, table string
 			return interfaces.NewUnsupportedOperationError("create table",
 				fmt.Errorf("field %q type %q is not supported", property.Name, property.Type))
 		}
+		if property.ManagedClock {
+			columnType += " NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"
+		}
 		columns = append(columns, fmt.Sprintf("%s %s", mariadbQuoteIdent(name), columnType))
 	}
 	if len(columns) == 0 {

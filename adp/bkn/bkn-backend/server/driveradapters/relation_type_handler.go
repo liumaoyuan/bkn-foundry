@@ -175,6 +175,19 @@ func (r *restHandler) CreateRelationTypes(c *gin.Context, visitor hydra.Visitor)
 	}
 
 	// Validate model names in the request body.
+	if managedRoute(c) {
+		ctx = managedContext(ctx, c)
+		mode = interfaces.ImportMode_Normal
+		if e := ValidateRelationTypes(ctx, knID, relationTypes, false); e != nil {
+			rest.ReplyError(c, e)
+			return
+		}
+		if e := r.prepareManagedChild(ctx, knID, branch, nil, relationTypes); e != nil {
+			rest.ReplyError(c, e)
+			return
+		}
+		strictMode = true
+	}
 	err = ValidateRelationTypes(ctx, knID, relationTypes, strictMode)
 	if err != nil {
 		httpErr := err.(*rest.HTTPError)
