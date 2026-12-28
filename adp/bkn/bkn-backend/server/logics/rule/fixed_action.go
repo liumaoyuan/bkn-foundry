@@ -16,6 +16,7 @@ import (
 
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
+	ms "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/managed_storage"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/permission"
 )
 
@@ -81,6 +82,39 @@ func FixedActions(objects []*interfaces.ObjectType) []FixedAction {
 		}
 	}
 	return actions
+}
+
+// Managed networks can infer keys and mappings. Keep the ordinary catalog
+// immutable so concurrent requests never change other networks' requirements.
+func managedModelAction(action FixedAction) FixedAction {
+	if action.ID != createObjectType && action.ID != createRelationType {
+		return action
+	}
+	action.Parameters = slices.Clone(action.Parameters)
+	for n, p := range action.Parameters {
+		switch p.Name {
+		case "primary_keys", "display_key", "mapping_rules":
+			action.Parameters[n].Required = false
+		}
+	}
+	if action.ID == createRelationType {
+		action.Parameters = append(action.Parameters, FixedParameter{Name: "reference_side", Type: "string"})
+	}
+	return action
+}
+
+func NetworkFixedActions(ctx context.Context, kn, branch string, objects []*interfaces.ObjectType) ([]FixedAction, error) {
+	target, err := ms.Network(ctx, kn, branch)
+	if err != nil {
+		return nil, err
+	}
+	actions := FixedActions(objects)
+	if target.Generation != "" {
+		for n := range globalActions {
+			actions[n] = managedModelAction(actions[n])
+		}
+	}
+	return actions, nil
 }
 
 func objectAction(op string, ot *interfaces.ObjectType) FixedAction {
@@ -152,6 +186,15 @@ func (rs *ruleService) resolveFixedAction(ctx context.Context, kn, branch string
 		}
 	}
 
+	if op == createObjectType || op == createRelationType {
+		target, err := ms.Network(ctx, kn, branch)
+		if err != nil {
+			return nil, err
+		}
+		if target.Generation != "" {
+			schema = managedModelAction(schema)
+		}
+	}
 	provided := make(map[string]*interfaces.RuleActionValueSource)
 	for _, entry := range a.Parameters {
 		if entry == nil || entry.Value == nil {

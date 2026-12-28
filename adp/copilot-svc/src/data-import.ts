@@ -15,9 +15,9 @@ import {
 
 /**
  * 数据导入（知识网络「导入数据」功能）：
- * - 数据源：平台「数据入库」产出的数据集（tabular/document，记录为 JSON payload）
+ * - 数据源：Excel / CSV 文件、数据集、数据库表
  * - 处理：字段画像 -> 映射到本体对象类型/属性 -> 类型转换/校验 -> 生成实例文档
- * - 落地：在平台创建 dataset 资源（catalog_id = data-ingestion）-> 写入文档 -> 绑定对象类型 data_source
+ * - 落地：由 BKN 检查或准备存储，按模型主键调用实例接口
  */
 
 const DATA_BASE = (
@@ -30,9 +30,6 @@ const HISTORY_PATH =
   process.env.COPILOT_IMPORT_HISTORY_PATH ??
   resolve(process.cwd(), "data", "data-imports.json");
 const MAX_RECORDS = Number(process.env.COPILOT_IMPORT_MAX_RECORDS ?? 20000);
-const DATASET_CATALOG_ID =
-  process.env.COPILOT_DATASET_CATALOG_ID ?? "copilot_import_catalog";
-
 export type DataSpace = {
   id: string;
   name: string;
@@ -96,12 +93,6 @@ export type ObjectMapping = {
   fields: FieldMapping[];
 };
 
-/**
- * Resolves the physical field used by an object property when binding an
- * imported resource. A generated table uses the single business primary key
- * as its physical key, while the object model may also expose a synthetic
- * `id` property.
- */
 export type ImportRoutingMode = "single" | "project";
 
 export type ImportMapping = {
@@ -715,6 +706,7 @@ function generatedDocumentId(row: Record<string, unknown>): string {
 export function transformRecords(
   items: Array<Record<string, unknown>>,
   mapping: ImportMapping,
+  modelKeys?: ReadonlyMap<string, string[]>,
 ): TransformResult {
   const identityMode = mapping.identityMode ?? "business";
   const routingMode = mapping.routingMode ?? "single";
@@ -846,7 +838,14 @@ export function transformRecords(
       const primaryKeyValue = objectMapping.primaryKeyColumn
         ? row[objectMapping.primaryKeyColumn]
         : undefined;
-      if (identityMode === "business" && objectMapping.primaryKeyColumn) {
+      const keys = modelKeys?.get(objectMapping.objectTypeId) ?? [];
+      if (keys.length > 1) {
+        const missing = keys.filter((key) => !valuePresent(doc[key]));
+        if (missing.length) {
+          issues.push({ row: index + 1, message: "缺少联合主键值：" + missing.join("、") });
+          continue;
+        }
+      } else if (identityMode === "business" && objectMapping.primaryKeyColumn) {
         if (!valuePresent(primaryKeyValue)) {
           issues.push({
             row: index + 1,
@@ -857,7 +856,7 @@ export function transformRecords(
           });
           continue;
         }
-        doc.id = String(primaryKeyValue);
+        if (!keys.length || !valuePresent(doc.id)) doc.id = String(primaryKeyValue);
       } else {
         doc.id = generatedDocumentId(row);
       }
@@ -879,8 +878,11 @@ export function transformRecords(
   let deduped = 0;
   for (const objectTypeId of Object.keys(documents)) {
     const seen = new Map<string, Record<string, unknown>>();
+    const keys = modelKeys?.get(objectTypeId) ?? [];
     for (const doc of documents[objectTypeId]) {
-      const key = String(doc.id);
+      const key = keys.length > 1
+        ? JSON.stringify(keys.map((name) => doc[name]))
+        : String(identityMode === "business" && keys.length ? doc[keys[0]] ?? doc.id : doc.id);
       if (seen.has(key)) deduped += 1;
       seen.set(key, doc);
     }
@@ -1035,7 +1037,13 @@ export function validateImportMapping(
       ? objectType.primary_keys.map(String)
       : [];
     const requiredPrimaryKey = primaryKeys[0];
-    if (identityMode === "business" && requiredPrimaryKey) {
+    if (primaryKeys.length > 1) {
+      for (const key of primaryKeys) {
+        if (!targetProperties.has(key)) {
+          errors.push(`对象类型 ${objectType.name || objectType.id} 必须映射联合主键属性 ${key}`);
+        }
+      }
+    } else if (identityMode === "business" && requiredPrimaryKey) {
       const primaryField = objectMapping.fields.find(
         (field) => field.propertyName === requiredPrimaryKey,
       );
@@ -1116,292 +1124,6 @@ export function classifyImportTarget(
   return undefined;
 }
 
-async function readVegaResource(
-  token: string,
-  resourceId: string,
-): Promise<VegaResource | undefined> {
-  const res = await fetch(
-    `${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(resourceId)}`,
-    { headers: authHeaders(token) },
-  );
-  if (res.status === 404) return undefined;
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`读取数据资源失败（HTTP ${res.status}）：${text.slice(0, 300)}`);
-  }
-  const raw = (await res.json()) as unknown;
-  if (raw && typeof raw === "object") {
-    const record = raw as Record<string, unknown>;
-    const entry = record.entry ?? record.resource ?? record.data;
-    if (entry && typeof entry === "object") return entry as VegaResource;
-    if (Array.isArray(record.entries) && record.entries[0]) {
-      return record.entries[0] as VegaResource;
-    }
-    return record as VegaResource;
-  }
-  return undefined;
-}
-
-type ManagedStorageTarget = { catalogId: string; schema: string };
-
-async function readManagedStorageTarget(
-  token: string,
-): Promise<ManagedStorageTarget | undefined> {
-  const catalogId = process.env.COPILOT_MANAGED_STORAGE_CATALOG_ID?.trim();
-  const schema = process.env.COPILOT_MANAGED_STORAGE_SCHEMA?.trim();
-  if (catalogId && schema) return { catalogId, schema };
-  try {
-    const res = await fetch(
-      `${GATEWAY_BASE}/api/bkn-backend/v1/managed-storage/default`,
-      { headers: authHeaders(token) },
-    );
-    if (!res.ok) return undefined;
-    const raw = (await res.json()) as Record<string, unknown>;
-    const resolvedCatalog = String(raw.catalog_id ?? "").trim();
-    const resolvedSchema = String(raw.schema ?? "").trim();
-    if (!resolvedCatalog || !resolvedSchema) return undefined;
-    return { catalogId: resolvedCatalog, schema: resolvedSchema };
-  } catch {
-    return undefined;
-  }
-}
-
-async function readCatalogBuiltIn(
-  token: string,
-  catalogId: string,
-): Promise<boolean> {
-  const res = await fetch(
-    `${GATEWAY_BASE}/api/vega-backend/v1/catalogs/${encodeURIComponent(catalogId)}`,
-    {
-      headers: { authorization: `Bearer ${token}` },
-    },
-  );
-  if (!res.ok) return true;
-  const data = (await res.json()) as {
-    built_in?: boolean;
-    entry?: { built_in?: boolean };
-    entries?: Array<{ built_in?: boolean }>;
-  };
-  const entry = data.entry ?? data.entries?.[0];
-  return Boolean(data.built_in ?? entry?.built_in ?? false);
-}
-
-async function ensureImportCatalog(token: string): Promise<string> {
-  const catalogId = DATASET_CATALOG_ID;
-  const res = await fetch(
-    `${GATEWAY_BASE}/api/vega-backend/v1/catalogs/${encodeURIComponent(catalogId)}`,
-    {
-      headers: { authorization: `Bearer ${token}` },
-    },
-  );
-  if (res.ok) return catalogId;
-  if (res.status !== 404) {
-    const text = await res.text();
-    throw new Error(
-      `读取导入目录失败（HTTP ${res.status}）：${text.slice(0, 200)}`,
-    );
-  }
-  await sendJson(
-    "POST",
-    `${GATEWAY_BASE}/api/vega-backend/v1/catalogs`,
-    token,
-    {
-      id: catalogId,
-      name: catalogId,
-      tags: [],
-      description:
-        "智能构建「导入数据」使用的资源目录（非内置，供知识网络托管代理读取）",
-      enabled: true,
-      connector_type: "",
-      connector_config: {},
-    },
-    60000,
-  );
-  return catalogId;
-}
-
-function vegaFieldType(type?: string): string {
-  switch ((type ?? "").toLowerCase()) {
-    case "integer":
-    case "unsigned integer":
-      return "integer";
-    case "float":
-    case "number":
-    case "double":
-      return "float";
-    case "boolean":
-      return "boolean";
-    case "datetime":
-    case "timestamp":
-      return "datetime";
-    case "json":
-      return "json";
-    default:
-      return "string";
-  }
-}
-
-function extraSchemaFields(
-  fields: FieldMapping[],
-  objectType: PlatformObjectType,
-) {
-  // Keep every object property that is not supplied by the source mapping in
-  // the Vega schema.  The managed table may create a synthetic `id` column,
-  // but BKN still validates the object binding against schema_definition.
-  // Omitting it here makes the physical table and the resource metadata
-  // disagree and can surface as ObjectType.InvalidParameter during import.
-  const mapped = new Set(fields.map((field) => field.propertyName));
-  const usedColumns = new Set(mapped);
-  const usedDisplayNames = new Set<string>();
-  const result: Array<Record<string, unknown>> = [];
-  for (const property of objectType.data_properties ?? []) {
-    const column = property.name;
-    if (!column || usedColumns.has(column)) continue;
-    usedColumns.add(column);
-    let displayName = property.display_name ?? column;
-    if (usedDisplayNames.has(displayName)) displayName = column;
-    if (usedDisplayNames.has(displayName))
-      displayName = column + "_" + result.length;
-    usedDisplayNames.add(displayName);
-    result.push({
-      name: column,
-      display_name: displayName,
-      type: vegaFieldType(property.type),
-      description: property.comment ?? "",
-      original_name: column,
-      features: [],
-      attributes: {},
-    });
-  }
-  return result;
-}
-
-async function createDatasetResource(
-  token: string,
-  name: string,
-  description: string,
-  fields: FieldMapping[],
-  objectType: PlatformObjectType,
-): Promise<VegaResource> {
-  const catalogId = await ensureImportCatalog(token);
-  const catalogBuiltIn = await readCatalogBuiltIn(token, catalogId);
-  const body = {
-    catalog_id: catalogId,
-    built_in: catalogBuiltIn,
-    category: "dataset",
-    name,
-    description,
-    enabled: true,
-    status: "active",
-    schema_definition: (() => {
-      const seen = new Set<string>();
-      const list: Array<Record<string, unknown>> = [];
-      const push = (
-        name: string,
-        displayName: string,
-        type: string,
-        originalName: string,
-      ) => {
-        const key = name.trim();
-        if (!key || seen.has(key)) return;
-        seen.add(key);
-        list.push({
-          name: key,
-          display_name: displayName || key,
-          type,
-          description: "",
-          original_name: originalName,
-          features: [],
-          attributes: {},
-        });
-      };
-      push("id", "ID", "string", "id");
-      for (const field of fields) {
-        push(
-          field.propertyName,
-          field.propertyName,
-          field.type === "number"
-            ? "float"
-            : field.type === "datetime"
-              ? "datetime"
-              : field.type === "boolean"
-                ? "boolean"
-                : "string",
-          field.sourceColumn,
-        );
-      }
-      for (const extra of extraSchemaFields(fields, objectType)) {
-        push(
-          String((extra as Record<string, unknown>).name ?? ""),
-          String((extra as Record<string, unknown>).display_name ?? ""),
-          String((extra as Record<string, unknown>).type ?? "string"),
-          String((extra as Record<string, unknown>).original_name ?? ""),
-        );
-      }
-      return list;
-    })(),
-  };
-  return sendJson<VegaResource>(
-    "POST",
-    `${GATEWAY_BASE}/api/vega-backend/v1/resources`,
-    token,
-    body,
-    60000,
-  );
-}
-
-function importSchemaDefinition(
-  fields: FieldMapping[],
-  objectType: PlatformObjectType,
-  primaryKeyProperty = "id",
-): Array<Record<string, unknown>> {
-  const seen = new Set<string>();
-  const list: Array<Record<string, unknown>> = [];
-  const push = (
-    name: string,
-    displayName: string,
-    type: string,
-    originalName: string,
-  ) => {
-    const key = name.trim();
-    if (!key || seen.has(key)) return;
-    seen.add(key);
-    list.push({
-      name: key,
-      display_name: displayName || key,
-      type,
-      description: "",
-      original_name: originalName,
-      features: [],
-      attributes: {},
-    });
-  };
-  push(primaryKeyProperty, primaryKeyProperty, "string", primaryKeyProperty);
-  for (const field of fields) {
-    push(
-      field.propertyName,
-      field.propertyName,
-      field.type === "number"
-        ? "float"
-        : field.type === "datetime"
-          ? "datetime"
-          : field.type === "boolean"
-            ? "boolean"
-            : "string",
-      field.sourceColumn,
-    );
-  }
-  for (const extra of extraSchemaFields(fields, objectType)) {
-    push(
-      String((extra as Record<string, unknown>).name ?? ""),
-      String((extra as Record<string, unknown>).display_name ?? ""),
-      String((extra as Record<string, unknown>).type ?? "string"),
-      String((extra as Record<string, unknown>).original_name ?? ""),
-    );
-  }
-  return list;
-}
-
 function schemaFieldNames(resource: VegaResource): Set<string> {
   const schema = Array.isArray(resource.schema_definition)
     ? resource.schema_definition
@@ -1444,139 +1166,57 @@ export function importResourceNeedsSchemaRepair(
   return primaryKeys.length === 0 || !primaryKeys.includes(primaryKeyProperty);
 }
 
-async function repairImportedTableResource(
-  token: string,
-  networkId: string,
-  resource: VegaResource,
-  objectType: PlatformObjectType,
-  fields: FieldMapping[],
-  primaryKeyProperty: string,
-): Promise<VegaResource> {
-  if (!resource.id || !resource.name || !importResourceNeedsSchemaRepair(resource, objectType, primaryKeyProperty)) {
-    return resource;
-  }
-  const importPrefix = `${networkId}_${objectType.id}_import_`.toLowerCase();
-  if (!resource.name.toLowerCase().startsWith(importPrefix)) return resource;
-  const updateTime = Number(resource.update_time ?? 0);
-  if (!Number.isFinite(updateTime) || updateTime <= 0) {
-    throw new Error("导入资源元数据缺少更新时间，无法自动修复，请重新选择数据源后导入");
-  }
-  const primaryKeys = [primaryKeyProperty];
-  const sourceMetadata = {
-    ...(resource.source_metadata ?? {}),
-    primary_keys: primaryKeys,
+type ImportStorage = {
+  state: string;
+  resource_id: string;
+  resource_name: string;
+  created: boolean;
+  primary_keys: string[];
+  missing_fields?: string[];
+  conflicts?: string[];
+};
+
+export function usableImportStorage(storage: ImportStorage): ImportStorage {
+  const reason: Record<string, string> = {
+    table_unavailable: "原物理表不存在或不可访问，请检查数据库权限或恢复原表",
+    missing_resource: "绑定资源不存在，请先恢复原资源",
+    not_writable: "当前绑定不是可写的表资源，已保留原绑定",
+    protected_binding: "资源归属或物理表标识不一致",
+    missing_fields: "物理表缺少字段",
+    schema_conflict: "物理表字段或主键与模型不一致",
   };
-  const indexConfig = {
-    ...(resource.index_config ?? {}),
-    primary_key_fields: primaryKeys,
-    incremental_fields: Array.isArray(resource.index_config?.incremental_fields)
-      ? resource.index_config.incremental_fields
-      : ["bkn_updated_at"],
-  };
-  await sendJson(
-    "PUT",
-    `${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(resource.id)}`,
-    token,
-    {
-      id: resource.id,
-      catalog_id: resource.catalog_id,
-      name: resource.name,
-      tags: resource.tags ?? [],
-      description: resource.description ?? "",
-      category: "table",
-      enabled: resource.enabled !== false,
-      status: resource.status ?? "active",
-      schema: resource.schema ?? "",
-      source_identifier: resource.source_identifier ?? resource.name,
-      source_metadata: sourceMetadata,
-      schema_definition: importSchemaDefinition(fields, objectType, primaryKeyProperty),
-      index_config: indexConfig,
-      expected_update_time: updateTime,
-    },
-    60000,
-  );
-  const repaired = await readVegaResource(token, resource.id);
-  if (!repaired) throw new Error("导入资源修复后无法重新读取资源");
-  return repaired;
+  if (!storage.resource_id || !["ready", "external", "dataset"].includes(storage.state)) {
+    const fields = [...(storage.missing_fields ?? []), ...(storage.conflicts ?? [])];
+    const message = reason[storage.state] ?? "存储检查未通过，请查看对象类存储详情";
+    throw new Error(fields.length ? message + "：" + fields.join("、") : message);
+  }
+  return storage;
 }
 
-async function createTableResource(
-  token: string,
-  networkId: string,
-  objectType: PlatformObjectType,
-  name: string,
-  description: string,
-  fields: FieldMapping[],
-  primaryKeyProperty?: string,
-): Promise<VegaResource> {
-  const target = await readManagedStorageTarget(token);
-  if (!target) {
-    throw new Error(
-      "没有可用的托管存储配置，无法自动创建物理表。请先配置托管存储目录和 schema。",
-    );
+async function ensureImportStorage(token: string, networkId: string, objectId: string) {
+  const path = `${GATEWAY_BASE}/api/bkn-backend/v1/managed-storage/networks/${encodeURIComponent(networkId)}/storage/object/${encodeURIComponent(objectId)}?operation=ensure`;
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { ...authHeaders(token), "content-type": "application/json" },
+    body: "{}",
+    signal: AbortSignal.timeout(60000),
+  });
+  if (!res.ok) {
+    const error = (await res.json().catch(() => ({}))) as {
+      error_details?: { managed_storage?: string };
+    };
+    const messages: Record<string, string> = {
+      missing_default: "请先在知识网络列表配置默认存储。",
+      protected_binding: "无法验证资源归属，请检查原绑定或共享情况。",
+      catalog_forbidden: "没有目标连接的资源管理权限。",
+      request_conflict: "另一个存储操作尚未完成，请检查存储详情后重试。",
+      create_table_failed: "建表失败，请检查数据库连接、建表权限和字段类型。",
+      storage_unavailable: "无法检查存储，请检查服务和数据库连接。",
+    };
+    throw new Error(messages[error.error_details?.managed_storage ?? ""] ??
+      `无法准备导入存储（HTTP ${res.status}），请检查对象类存储详情和操作权限。`);
   }
-  const schemaDefinition = importSchemaDefinition(
-    fields,
-    objectType,
-    primaryKeyProperty,
-  );
-  const primaryKeys = primaryKeyProperty ? [primaryKeyProperty] : ["id"];
-  return sendJson<VegaResource>(
-    "POST",
-    `${GATEWAY_BASE}/api/vega-backend/v1/resources`,
-    token,
-    {
-      catalog_id: target.catalogId,
-      name,
-      description,
-      category: "table",
-      enabled: true,
-      status: "active",
-      schema: target.schema,
-      auto_create_table: true,
-      managed_clock: "bkn_updated_at",
-      object_owner: { kn_id: networkId, object_type_id: objectType.id },
-      source_metadata: { primary_keys: primaryKeys },
-      index_config: {
-        primary_key_fields: primaryKeys,
-        incremental_fields: ["bkn_updated_at"],
-      },
-      schema_definition: schemaDefinition,
-    },
-    60000,
-  );
-}
-
-async function deleteDocumentsByKeys(
-  token: string,
-  resourceId: string,
-  ids: string[],
-): Promise<void> {
-  const unique = Array.from(
-    new Set(ids.map((id) => id.trim()).filter(Boolean)),
-  );
-  if (unique.length === 0) return;
-  for (let index = 0; index < unique.length; index += 100) {
-    const chunk = unique.slice(index, index + 100);
-    const url = `${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(resourceId)}/data`;
-    const res = await fetch(url, {
-      method: "POST",
-      headers: {
-        ...authHeaders(token),
-        "content-type": "application/json",
-        "x-http-method-override": "DELETE",
-      },
-      body: JSON.stringify({
-        filter_condition: { field: "id", operation: "in", value: chunk },
-      }),
-    });
-    if (!res.ok && res.status !== 404 && res.status !== 204) {
-      const text = await res.text();
-      throw new Error(
-        `按主键清理旧文档失败（HTTP ${res.status}）：${text.slice(0, 300)}`,
-      );
-    }
-  }
+  return usableImportStorage((await res.json()) as ImportStorage);
 }
 
 async function deleteObjectInstance(
@@ -1631,30 +1271,24 @@ async function writeTableInstance(
   doc: Record<string, unknown>,
   writeMode: ImportWriteMode,
   resourceCreated = false,
-  primaryKeyPropertyOverride?: string,
+  keys: string[] = [primaryKeyPropertyOf(mapping)],
   identityMode: "system" | "business" = "business",
 ): Promise<void> {
-  const primaryKeyProperty =
-    primaryKeyPropertyOverride || primaryKeyPropertyOf(mapping);
-  const primaryKeyValue =
-    identityMode === "system"
-      ? doc.id
-      : doc[primaryKeyProperty] ?? doc.id;
-  if (primaryKeyValue === undefined || primaryKeyValue === null || primaryKeyValue === "") {
-    throw new Error(`实例缺少主键属性 ${primaryKeyProperty}`);
+  const primaryKeyValues: Record<string, unknown> = {};
+  for (const key of keys) {
+    const generated = identityMode === "system" && keys.length === 1;
+    const value = generated ? doc.id : doc[key] ?? (keys.length === 1 ? doc.id : undefined);
+    if (value === undefined || value === null || value === "") {
+      throw new Error(`实例缺少主键属性 ${key}`);
+    }
+    primaryKeyValues[key] = value;
   }
-  const primaryKeyValues = { [primaryKeyProperty]: primaryKeyValue };
   const mappedProperties = Object.fromEntries(
     mapping.fields
       .filter((field) => field.propertyName)
       .map((field) => [field.propertyName, doc[field.propertyName]]),
   );
-  // The platform still validates the object type's configured primary key in
-  // system-identity mode. Use the generated stable id as that property value,
-  // while leaving any source business-key column available as a normal field.
-  if (identityMode === "system" || mappedProperties[primaryKeyProperty] === undefined) {
-    mappedProperties[primaryKeyProperty] = primaryKeyValue;
-  }
+  Object.assign(mappedProperties, primaryKeyValues);
   const endpoint = `${GATEWAY_BASE}/api/bkn-backend/v1/knowledge-networks/${encodeURIComponent(networkId)}/object-types/${encodeURIComponent(objectTypeId)}/instances`;
   if (writeMode === "replace") {
     if (!resourceCreated) {
@@ -1662,7 +1296,7 @@ async function writeTableInstance(
     }
   } else {
     const properties = { ...mappedProperties };
-    delete properties[primaryKeyProperty];
+    for (const key of keys) delete properties[key];
     const update = await fetch(endpoint, {
       method: "PATCH",
       headers: { ...authHeaders(token), "content-type": "application/json" },
@@ -1687,66 +1321,6 @@ async function writeTableInstance(
     const text = await create.text();
     throw new Error(`写入实例失败（HTTP ${create.status}）：${text.slice(0, 300)}`);
   }
-}
-
-async function writeDocument(
-  token: string,
-  resourceId: string,
-  doc: Record<string, unknown>,
-): Promise<void> {
-  const url = `${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(resourceId)}/data`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      ...authHeaders(token),
-      "content-type": "application/json",
-      "x-http-method-override": "POST",
-    },
-    body: JSON.stringify(doc),
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(
-      `写入文档失败（HTTP ${res.status}）：${text.slice(0, 300)}`,
-    );
-  }
-}
-
-async function bindObjectType(
-  token: string,
-  networkId: string,
-  objectType: PlatformObjectType,
-  resource: VegaResource,
-  fields: FieldMapping[],
-): Promise<void> {
-  const fieldTypes = new Map(
-    fields.map((field) => [field.propertyName, field.type]),
-  );
-  const properties = Array.isArray(objectType.data_properties)
-    ? objectType.data_properties
-    : [];
-  const nextProperties = properties.map((property) => ({
-    ...property,
-    mapped_field: {
-      name: property.name,
-      type: property.type ?? fieldTypes.get(property.name) ?? "string",
-      display_name: property.display_name ?? property.name,
-    },
-  }));
-  const payload = {
-    ...objectType,
-    data_properties: nextProperties,
-    data_source: { type: "resource", id: resource.id, name: resource.name },
-  };
-  await sendJson(
-    "PUT",
-    `${GATEWAY_BASE}/api/bkn-backend/v1/knowledge-networks/${encodeURIComponent(networkId)}/object-types/${encodeURIComponent(
-      objectType.id,
-    )}`,
-    token,
-    payload,
-    60000,
-  );
 }
 
 export async function suggestMapping(
@@ -1797,6 +1371,7 @@ export async function suggestMappingByProfile(
     id: string;
     name: string;
     primaryKey?: string;
+    primaryKeys: string[];
     properties: Array<{ name: string; displayName: string; type: string }>;
   }> = [];
   for (const objectType of objectTypes) {
@@ -1811,6 +1386,7 @@ export async function suggestMappingByProfile(
     detailed.push({
       id: objectType.id,
       name: objectType.name,
+      primaryKeys: primaryKeys.map(String),
       primaryKey:
         primaryKeys.length > 0 ? String(primaryKeys[0] ?? "") : undefined,
       properties: properties.map((property) => ({
@@ -2238,7 +1814,10 @@ async function runImport(
     if (mappingErrors.length > 0) {
       throw new Error(`字段映射无效：${mappingErrors.slice(0, 5).join("；")}`);
     }
-    const transformed = transformRecords(filtered, mapping);
+    const modelKeys = new Map<string, string[]>(objectTypes.map((item) => [
+      item.id, Array.isArray(item.primary_keys) ? item.primary_keys.map(String) : [],
+    ]));
+    const transformed = transformRecords(filtered, mapping, modelKeys);
     report.issues = transformed.issues.slice(0, 200);
     report.routing = {
       total: filtered.length,
@@ -2251,14 +1830,9 @@ async function runImport(
     if (requestedUpsert && !watermarkValue) {
       report.issues.push({
         row: 0,
-        message: "未提供水位：本次按主键 upsert（删除同主键旧文档后写入）",
+        message: "未提供水位，本次按主键更新或新增实例",
       });
     }
-    // The object type's current data_source is authoritative. Import history is
-    // append-only and can contain stale or deleted resource ids; using it here
-    // made replace/upsert operate on an old resource while the real one stayed
-    // bound and accumulated or lost data unpredictably.
-    const boundResources = boundResourceIdsByObjectType(objectTypes);
     for (const objectMapping of mapping.objects) {
       const entry: ImportReport["objects"][number] = {
         objectTypeId: objectMapping.objectTypeId,
@@ -2277,88 +1851,28 @@ async function runImport(
         continue;
       }
       try {
-        const previousId = boundResources.get(objectMapping.objectTypeId);
-        const previousResource = previousId
-          ? await readVegaResource(token, previousId)
-          : undefined;
-        const previousKind = classifyImportTarget(previousResource);
-        const fullObjectType = await getObjectType(
-          token,
-          networkId,
-          objectMapping.objectTypeId,
-        );
-        let resource: VegaResource;
-        let resourceKind: ImportTargetKind;
-        let resourceCreated = false;
-        if (previousResource?.id && previousKind === "table") {
-          // A bound physical table is authoritative. Import only its rows and
-          // never delete or replace the resource metadata.
-          resource = await repairImportedTableResource(
-            token,
-            networkId,
-            previousResource,
-            fullObjectType,
-            objectMapping.fields,
-            primaryKeyPropertyOfObjectType(fullObjectType, objectMapping),
-          );
-          resourceKind = "table";
-        } else {
-          const resourceName =
-            `${networkId}_${objectMapping.objectTypeId}_import_${Date.now()}`.toLowerCase();
-          resource = await createTableResource(
-            token,
-            networkId,
-            fullObjectType,
-            resourceName,
-            `由「导入数据」从${source.sourceLabel}生成`,
-            objectMapping.fields,
-            primaryKeyPropertyOfObjectType(fullObjectType, objectMapping),
-          );
-          resourceKind = "table";
-          resourceCreated = true;
-        }
-        entry.resourceId = resource.id;
-        entry.resourceName = resource.name ?? String(resource.id ?? "");
-        entry.storageKind = resourceKind;
-        entry.resourceCreated = resourceCreated;
-        if (!resource.id) throw new Error("创建数据资源失败：未返回资源 ID");
-        const target = objectTypes.find(
-          (item) => item.id === objectMapping.objectTypeId,
-        );
-        if (resourceCreated && target) {
-          await bindObjectType(
-            token,
-            networkId,
-            fullObjectType,
-            resource,
-            objectMapping.fields,
-          );
-          entry.bound = true;
-        }
-        if (resourceKind === "dataset" && writeMode === "upsert") {
-          const ids = docs
-            .map((doc) => String(doc.id ?? ""))
-            .filter((id) => id.length > 0);
-          await deleteDocumentsByKeys(token, resource.id, ids);
-        }
+        // Ensure once per populated model. BKN owns binding, physical storage
+        // and index scheduling. Never PUT a copy of a stale model after writes.
+        const target = objectTypes.find((item) => item.id === objectMapping.objectTypeId);
+        if (!target) throw new Error("对象类不存在");
+        const storage = await ensureImportStorage(token, networkId, target.id);
+        entry.resourceId = storage.resource_id;
+        entry.resourceName = storage.resource_name || storage.resource_id;
+        entry.storageKind = storage.state === "dataset" ? "dataset" : "table";
+        entry.resourceCreated = storage.created;
+        entry.bound = true;
+        const keys = storage.primary_keys?.length
+          ? storage.primary_keys
+          : [primaryKeyPropertyOfObjectType(target, objectMapping)];
         const concurrency = 4;
         for (let index = 0; index < docs.length; index += concurrency) {
           const chunk = docs.slice(index, index + concurrency);
           const results = await Promise.allSettled(
             chunk.map((doc) =>
-              resourceKind === "table"
-                ? writeTableInstance(
-                    token,
-                    networkId,
-                    objectMapping.objectTypeId,
-                    objectMapping,
-                    doc,
-                    writeMode,
-                    resourceCreated,
-                    primaryKeyPropertyOfObjectType(fullObjectType, objectMapping),
-                    identityMode,
-                  )
-                : writeDocument(token, resource.id as string, doc),
+              writeTableInstance(
+                token, networkId, target.id, objectMapping, doc, writeMode,
+                storage.created, keys, identityMode,
+              ),
             ),
           );
           results.forEach((result) => {
@@ -2375,25 +1889,15 @@ async function runImport(
             }
           });
         }
-        if (writeMode === "upsert" && watermark) {
+        if (!entry.failed && writeMode === "upsert" && watermark) {
           entry.watermark = computeObjectWatermark(
             docs,
             objectMapping,
             watermark.field,
           );
         }
-        if (target && !entry.bound) {
-          const full = await getObjectType(token, networkId, target.id);
-          await bindObjectType(
-            token,
-            networkId,
-            full,
-            resource,
-            objectMapping.fields,
-          );
-          entry.bound = true;
-        }
       } catch (error) {
+        entry.failed = docs.length - entry.written;
         entry.error = error instanceof Error ? error.message : String(error);
       }
     }
@@ -2407,7 +1911,7 @@ async function runImport(
         .filter((item): item is string => Boolean(item));
       report.watermark = {
         field: watermark.field,
-        value: maxWatermark(values) || watermark.value,
+        value: report.ok ? maxWatermark(values) || watermark.value : watermark.value,
       };
     }
     if (report.ok) {
@@ -3537,7 +3041,10 @@ export async function previewTable(
   const suggestion = await suggestMappingByProfile(token, networkId, profile);
   const resolvedMapping =
     mapping && mapping.objects.length > 0 ? mapping : suggestion.mapping;
-  const transformed = transformRecords(rows.slice(0, 50), resolvedMapping);
+  const transformed = transformRecords(
+    rows.slice(0, 50), resolvedMapping,
+    new Map(suggestion.objectTypes.map((item) => [item.id, item.primaryKeys])),
+  );
   return {
     tableName,
     rows: total,

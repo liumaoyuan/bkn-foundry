@@ -349,6 +349,52 @@ paths:
           $ref: "#/components/responses/InternalServerError"
         "501":
           $ref: "#/components/responses/NotImplemented"
+  /resources/{id}/object-storage:
+    post:
+      servers:
+        - url: /api/vega-backend/in/v1
+      summary: 检查对象或关系存储，仅供 BKN 内部调用
+      description: |
+        使用原调用者身份读取资源和物理表。仅在归属、表标识和主键一致且具备修改及目录资源管理权限时，
+        才能为专属表补充缺失的普通列。外部表只读检查，不接受自定义表名或列定义。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kn_id, object_type_id]
+              properties:
+                kn_id: { type: string }
+                object_type_id: { type: string, description: "对象类 ID 或 relation:<关系类 ID>" }
+                repair: { type: boolean, default: false }
+      responses:
+        "200":
+          description: 请根据 state 判断是否可用
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  state:
+                    type: string
+                    enum: [ready, external, table_unavailable, protected_binding, not_writable, missing_fields, schema_conflict]
+                  catalog_name: { type: string }
+                  schema: { type: string }
+                  table: { type: string }
+                  columns: { type: integer }
+                  missing_fields: { type: array, items: { type: string } }
+                  conflicts: { type: array, items: { type: string } }
+                  repaired: { type: boolean }
+        "403":
+          description: 调用者权限不足
+        "404":
+          description: 资源不存在
   /resources/{id}/object-sync:
     post:
       servers:
@@ -982,6 +1028,13 @@ components:
               type: string
             object_type_id:
               type: string
+              description: "对象类 ID 或 relation:<关系类 ID>。专属表名分别采用 o_ 或 r_ 加模型编码和唯一短码。"
+            table_comment:
+              type: string
+              description: 新建专属表的业务备注，字段注释取显示名和描述
+        managed_clock:
+          type: string
+          description: MySQL 或 MariaDB 专属表中由数据库自动维护的 datetime 列名，须存在于 schema_definition
         auto_create_table:
           description: |
             仅创建 `category=table` 资源时生效；为 true 时服务端先创建与 `schema_definition`

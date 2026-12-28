@@ -63,8 +63,23 @@ type Catalog struct {
 	ConnectorType string   `json:"connector_type"`
 }
 
+// StorageCheck describes a physical table without exposing credentials.
+type StorageCheck struct {
+	State       string   `json:"state"`
+	CatalogName string   `json:"catalog_name"`
+	Schema      string   `json:"schema"`
+	Table       string   `json:"table"`
+	Columns     int      `json:"columns"`
+	Missing     []string `json:"missing_fields,omitempty"`
+	Conflicts   []string `json:"conflicts,omitempty"`
+	Repaired    bool     `json:"repaired,omitempty"`
+}
+
 // VegaResource represents a Resource entity in vega-backend.
 type VegaResource struct {
+	Schema           string      `json:"schema"`
+	SourceIdentifier string      `json:"source_identifier"`
+	UpdateTime       int64       `json:"update_time"`
 	ID               string      `json:"id"`
 	CatalogID        string      `json:"catalog_id"`
 	Name             string      `json:"name"`

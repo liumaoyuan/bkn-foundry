@@ -16,6 +16,44 @@ info:
 security:
   - OAuth2: []
 paths:
+  /api/bkn-backend/v1/managed-storage/networks/{kn_id}/storage/{kind}/{model}:
+    parameters:
+      - { name: kn_id, in: path, required: true, schema: { type: string } }
+      - { name: kind, in: path, required: true, schema: { type: string, enum: [object, relation] } }
+      - { name: model, in: path, required: true, schema: { type: string } }
+      - { name: branch, in: query, schema: { type: string, default: main } }
+    get:
+      summary: 只读检查对象类或间接关系类的存储
+      responses:
+        "200":
+          description: 存储详情，物理表不可用时也会返回具体状态
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ModelStorage" }
+        "403":
+          description: 无权查看模型或资源
+    post:
+      summary: 处理导入存储准备、修复或索引重建
+      description: |
+        ensure 供数据导入调用。复用已有绑定，无绑定时优先恢复本网络的归属记录，否则按默认配置建表。
+        repair 用于人工修复。只补齐可安全恢复的字段，不替换外部绑定或重建丢失的历史表。
+        rebuild 对已检查的专属资源提交索引任务。托管变更需要模型和网络修改权限及相应 Vega 权限。
+        返回 200 后须检查 state，queued 只表示任务已排队或正在执行。
+      parameters:
+        - name: operation
+          in: query
+          required: true
+          schema: { type: string, enum: [ensure, repair, rebuild] }
+      responses:
+        "200":
+          description: 处理后的存储状态
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ModelStorage" }
+        "403":
+          description: 权限不足
+        "409":
+          description: 无法确认归属、配置、版本或请求状态，详见 error_details.managed_storage
   /api/bkn-backend/v1/knowledge-networks:
     get:
       parameters:
@@ -547,6 +585,27 @@ components:
     OAuth2:
       $ref: '../_shared/auth.yaml#/components/securitySchemes/OAuth2'
   schemas:
+    ModelStorage:
+      type: object
+      required: [state, managed, created, queued]
+      properties:
+        state:
+          type: string
+          enum: [ready, external, dataset, unbound, missing_resource, not_writable, table_unavailable, protected_binding, schema_conflict, missing_fields]
+        resource_id: { type: string }
+        resource_name: { type: string }
+        catalog_name: { type: string }
+        schema: { type: string }
+        table: { type: string }
+        columns: { type: integer }
+        primary_keys: { type: array, nullable: true, items: { type: string } }
+        missing_fields: { type: array, items: { type: string } }
+        conflicts: { type: array, items: { type: string } }
+        index_status: { type: string }
+        managed: { type: boolean }
+        created: { type: boolean }
+        repaired: { type: boolean }
+        queued: { type: boolean }
     OverviewGraph:
       type: object
       required:

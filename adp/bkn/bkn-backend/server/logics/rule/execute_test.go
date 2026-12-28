@@ -327,6 +327,22 @@ func (w *recordingModelWriter) CreateActionRelationType(_ context.Context, rt *i
 	return nil
 }
 
+func TestManagedCatalogDoesNotChangeOrdinaryModelActions(t *testing.T) {
+	for _, action := range FixedActions(nil) {
+		managed := managedModelAction(action)
+		for n, p := range action.Parameters {
+			if p.Name == "primary_keys" || p.Name == "display_key" || p.Name == "mapping_rules" {
+				require.True(t, p.Required)
+				require.False(t, managed.Parameters[n].Required)
+			}
+		}
+		if action.ID == createRelationType {
+			require.Len(t, managed.Parameters, len(action.Parameters)+1)
+			require.Equal(t, "reference_side", managed.Parameters[len(action.Parameters)].Name)
+		}
+	}
+}
+
 func TestGlobalActionsUseRuleNetworkAndBranch(t *testing.T) {
 	writer := &recordingModelWriter{}
 	rs := &ruleService{modelWriter: writer}

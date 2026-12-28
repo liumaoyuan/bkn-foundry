@@ -750,7 +750,10 @@ export async function copilotRoutes(app: FastifyInstance) {
         mapping && mapping.objects.length > 0 ? mapping : suggestion.mapping;
       mapping = resolvedMapping;
       warnings = mapping === suggestion.mapping ? suggestion.warnings : [];
-      const transformed = transformRecords(sampledItems, resolvedMapping);
+      const transformed = transformRecords(
+        sampledItems, resolvedMapping,
+        new Map(suggestion.objectTypes.map((item) => [item.id, item.primaryKeys])),
+      );
       const datasetLabel = table
         ? `数据集「${dataset.name}」·表「${table.displayName}」`
         : sheetName
@@ -1346,6 +1349,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       const transformed = transformRecords(
         table.records.slice(0, 50),
         resolvedMapping,
+        new Map(suggestion.objectTypes.map((item) => [item.id, item.primaryKeys])),
       );
       const fileNameLabel = `文件「${file.fileName}」`;
       return {

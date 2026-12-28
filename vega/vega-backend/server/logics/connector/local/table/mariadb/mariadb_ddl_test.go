@@ -13,6 +13,26 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 )
 
+func TestManagedCommentsAreQuoted(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c := &MariaDBConnector{db: db}
+	statement := "CREATE TABLE `demo`.`orders` (`name` VARCHAR(255) COMMENT '姓名，O''Brien') COMMENT '履约｜对象类：客户'"
+	mock.ExpectExec(regexp.QuoteMeta(statement)).WillReturnResult(sqlmock.NewResult(0, 0))
+	err = c.CreateObjectTable(context.Background(), "demo", "orders", []*interfaces.Property{
+		{Name: "name", DisplayName: "姓名", Description: "O'Brien", Type: interfaces.DataType_String},
+	}, nil, "履约｜对象类：客户")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestOnlyManagedClockUpdatesAutomatically(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {

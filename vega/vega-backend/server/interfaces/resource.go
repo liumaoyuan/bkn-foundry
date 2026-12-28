@@ -302,6 +302,7 @@ type ResourceRequest struct {
 type ObjectOwner struct {
 	Network string `json:"kn_id"`
 	Object  string `json:"object_type_id"`
+	Comment string `json:"table_comment,omitempty"`
 }
 
 // ObjectTableSync is accepted only on the internal BKN route.
