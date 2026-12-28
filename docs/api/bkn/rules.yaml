@@ -826,8 +826,9 @@ components:
         property:
           type: string
           description: |
-            Use a field from the current branch conditions. Same-subject updates and deletes
-            may also bind each key parameter to the corresponding subject key.
+            Use any declared data property of the branch subject or of an instance
+            matched by a direct relation condition in this branch. The property itself
+            does not need to appear in a condition. Each parameter has its own source.
         scope:
           type: object
           description: |

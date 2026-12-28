@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"reflect"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -323,6 +322,7 @@ func (rs *ruleService) validateRuleActionReferences(ctx context.Context, knID st
 			return err
 		}
 
+		leaves := collectRuleConditionLeaves(branchDef.Condition)
 		for _, action := range branchDef.ActionList() {
 			if op, _ := fixedOperation(action.ActionTypeID); op != "" {
 				schema, resolveErr := rs.resolveFixedAction(ctx, knID, branch, action, cache)
@@ -335,7 +335,6 @@ func (rs *ruleService) validateRuleActionReferences(ctx context.Context, knID st
 						types[p.Name] = p.Type
 					}
 				}
-				leaves := collectRuleConditionLeaves(branchDef.Condition)
 				for _, entry := range action.Parameters {
 					source := entry.Value
 					if source.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_AUTO_ID {
@@ -348,20 +347,23 @@ func (rs *ruleService) validateRuleActionReferences(ctx context.Context, knID st
 						}
 						continue
 					}
-					if source.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY {
-						// A same-object update or delete may bind its own key without a key predicate.
-						boundKey := (op == updateInstance || op == deleteInstance) && schema.ObjectTypeID == branchDef.ObjectTypeID &&
-							source.Scope == nil && source.Property == entry.Name && slices.Contains(objectType.PrimaryKeys, entry.Name)
-						if !boundKey && !branchHasActionProperty(leaves, branchDef.ObjectTypeID, source) {
+					// Conditions select instances. Each input can read any declared data property
+					// of the subject or of a matching instance on that exact relation path.
+					sourceProperties := properties
+					if scope := source.Scope; scope != nil {
+						if source.Kind != interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY {
+							return invalid("ActionValueSourceInvalid", nil)
+						}
+						if scope.IsSubject() || !branchHasInstance(leaves, branchDef.ObjectTypeID, scope) {
 							return invalid("ActionBranchFieldInvalid", map[string]any{"property": source.Property})
 						}
-						// Every condition field was checked against its own object type above.
-						continue
+						related, loadErr := rs.loadRuleObjectType(ctx, knID, branch, scope.ObjectTypeID, cache)
+						if loadErr != nil {
+							return loadErr
+						}
+						sourceProperties = ruleObjectTypeProperties(related)
 					}
-					if source.Scope != nil {
-						return invalid("ActionValueSourceInvalid", nil)
-					}
-					if err = validateRuleActionValue(ctx, source, properties, nil, types[entry.Name]); err != nil {
+					if err = validateRuleActionValue(ctx, source, sourceProperties, nil, types[entry.Name]); err != nil {
 						return err
 					}
 				}

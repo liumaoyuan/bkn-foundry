@@ -168,20 +168,56 @@ func TestFixedSchemaRejectsLegacyAndInvalidMappings(t *testing.T) {
 	}
 }
 
+func TestBranchActionInputsUsePropertiesOutsideConditions(t *testing.T) {
+	cache := newRuleValidationCache()
+	order := newRiskyOrderObjectType()
+	order.DataProperties = append(order.DataProperties, &interfaces.DataProperty{Name: "discount", Type: "double"})
+	cache.objectTypes["ot1"] = order
+	cache.objectTypes["invoice"] = &interfaces.ObjectType{ObjectTypeWithKeyField: interfaces.ObjectTypeWithKeyField{
+		OTID: "invoice", DataProperties: []*interfaces.DataProperty{
+			{Name: "status", Type: "string"}, {Name: "total", Type: "double"},
+		},
+	}}
+	cache.relations["invoices"] = &interfaces.RelationType{RelationTypeWithKeyField: interfaces.RelationTypeWithKeyField{
+		RTID: "invoices", Type: interfaces.RELATION_TYPE_DIRECT, SourceObjectTypeID: "ot1", TargetObjectTypeID: "invoice",
+	}}
+	action := fixedOrderUpdate()
+	source := &interfaces.RuleActionValueSource{
+		Kind: interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY, Property: "discount",
+	}
+	action.Parameters[1].Value = source
+	rule := newSingleActionRule(action)
+	service := &ruleService{}
+	validate := func() error {
+		return service.validateRuleActionReferences(context.Background(), "kn1", "main", rule, cache)
+	}
+	require.NoError(t, validate())
+	source.Property = "total"
+	require.Error(t, validate(), "an invoice field is not a subject field")
+	source.Scope = &interfaces.RuleScope{ObjectTypeID: "invoice", RelationTypeID: "invoices", RelationDirection: "forward"}
+	require.Error(t, validate(), "a cached object type must not expose unrelated instances")
+
+	related := ruleLeaf("invoice", "status", "==", "open")
+	related.RelationTypeID, related.RelationDirection = "invoices", "forward"
+	branch := rule.Branches[0]
+	branch.Condition = &interfaces.RuleCondition{
+		Operation: "and", SubConds: []*interfaces.RuleCondition{branch.Condition, related},
+	}
+	require.NoError(t, validate())
+	source.Scope.RelationDirection = "backward"
+	require.Error(t, validate())
+	source.Scope.RelationDirection = "forward"
+	source.Property = "discount"
+	require.Error(t, validate(), "a subject field is not an invoice field")
+	source.Scope = &interfaces.RuleScope{ObjectTypeID: "ot1"}
+	require.Error(t, validate(), "subject property sources must omit scope")
+}
+
 func TestBranchActionInputsUseOnlyTheSelectedPath(t *testing.T) {
 	scope := interfaces.RuleScope{ObjectTypeID: "invoice", RelationTypeID: "invoices", RelationDirection: "forward"}
 	source := &interfaces.RuleActionValueSource{
 		Kind: interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY, Property: "amount", Scope: &scope,
 	}
-	leaves := []*interfaces.RuleCondition{{
-		Field: "amount", ObjectTypeID: "invoice", RelationTypeID: "invoices", RelationDirection: "forward",
-	}}
-	require.True(t, branchHasActionProperty(leaves, "order", source))
-	scope.RelationDirection = "backward"
-	require.False(t, branchHasActionProperty(leaves, "order", source))
-	scope.RelationDirection = "forward"
-	require.False(t, branchHasActionProperty(leaves, "order", &interfaces.RuleActionValueSource{Property: "amount"}))
-
 	witnesses := map[string]map[string]*ruleRelatedInstance{
 		scope.Key(): {"one": {
 			ObjectTypeID: "invoice", Mapping: map[string]string{"amount": "total"},
