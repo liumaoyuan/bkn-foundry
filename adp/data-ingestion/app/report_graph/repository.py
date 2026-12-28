@@ -170,6 +170,18 @@ def _normalized_entity_type(value: object) -> str:
     return normalized
 
 
+def _manual_assertion_time_precision(
+    valid_from: datetime | None,
+    valid_to: datetime | None,
+    occurred_at: datetime | None,
+) -> str:
+    if valid_from is not None and valid_to is not None:
+        return "range"
+    if valid_from is not None or valid_to is not None or occurred_at is not None:
+        return "exact"
+    return "unknown"
+
+
 def _graph_entity_is_visible(
     entity: Entity,
     *,
@@ -10042,7 +10054,11 @@ def create_manual_assertion(
         version=1,
         revision_no=1,
         time_granularity="unknown",
-        time_precision="unknown",
+        time_precision=_manual_assertion_time_precision(
+            payload.valid_from,
+            payload.valid_to,
+            payload.occurred_at,
+        ),
         asserted_at=utc_now(),
         graph_sync_status="pending",
     )
@@ -10175,6 +10191,11 @@ def update_manual_assertion(
     if "valid_to" in payload.model_fields_set:
         assertion.valid_to = payload.valid_to
         assertion.validity_state = "closed" if payload.valid_to is not None else "unknown"
+    assertion.time_precision = _manual_assertion_time_precision(
+        assertion.valid_from,
+        assertion.valid_to,
+        assertion.occurred_at,
+    )
     assertion.modality = modality
     assertion.source_stance = source_stance
     if payload.confidence is not None:

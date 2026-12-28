@@ -4475,11 +4475,14 @@ class ReportGraphTest(unittest.TestCase):
                 "subject_entity_id": left_id,
                 "predicate": "驻泊于",
                 "object_entity_id": right_id,
+                "valid_from": "2027-01-01T00:00:00+00:00",
+                "valid_to": "2027-02-01T00:00:00+00:00",
                 "confidence": 0.8,
                 "reason": "人工建关系",
             },
         )
         self.assertEqual(relation.status_code, 201, relation.text)
+        self.assertEqual(relation.json()["time_precision"], "range")
         assertion_id = relation.json()["id"]
         updated_relation = client.put(
             f"/api/report-graph/assertions/{assertion_id}",
