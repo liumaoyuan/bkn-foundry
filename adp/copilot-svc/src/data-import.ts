@@ -67,6 +67,17 @@ export type DataTable = {
   tableRevision: number;
 };
 
+export type ReportGraphSource = {
+  id: string;
+  name: string;
+  description: string;
+  reportCount: number;
+  currentVersionNumber: number;
+  updatedAt?: string;
+};
+
+export type ReportGraphRecordType = "entity" | "assertion" | "event";
+
 export type ImportFieldProfile = {
   name: string;
   type: "string" | "number" | "boolean" | "datetime" | "array" | "object";
@@ -188,7 +199,7 @@ export type ImportReport = {
   writeMode?: ImportWriteMode;
   watermark?: ImportWatermark;
   sourceLabel?: string;
-  sourceKind?: "file" | "dataset" | "table";
+  sourceKind?: "file" | "dataset" | "table" | "report_graph";
   sourceName?: string;
   routingMode?: ImportRoutingMode;
   routing?: {
@@ -220,12 +231,13 @@ async function getJson<T>(
   url: string,
   token: string,
   timeoutMs = 60000,
+  extraHeaders: Record<string, string> = {},
 ): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
-      headers: authHeaders(token),
+      headers: { ...authHeaders(token), ...extraHeaders },
       signal: controller.signal,
     });
     const text = await res.text();
@@ -289,6 +301,222 @@ export async function listDataDatasets(
   const url = `${DATA_BASE}/api/datasets?space_id=${encodeURIComponent(spaceId)}`;
   const raw = await getJson<Array<Record<string, unknown>>>(url, token, 30000);
   return (Array.isArray(raw) ? raw : []).map(mapDataDataset);
+}
+
+export async function listReportGraphs(
+  token: string,
+  spaceId: string,
+): Promise<ReportGraphSource[]> {
+  const raw = await getJson<Array<Record<string, unknown>>>(
+    `${DATA_BASE}/api/report-graph/graph-collections`,
+    token,
+    30000,
+    { "x-data-ingestion-space": spaceId },
+  );
+  return (Array.isArray(raw) ? raw : [])
+    .map((item) => ({
+      id: String(item.id ?? ""),
+      name: String(item.name ?? item.id ?? ""),
+      description: String(item.description ?? ""),
+      reportCount: Number(item.report_count ?? 0),
+      currentVersionNumber: Number(item.current_version_number ?? 0),
+      updatedAt: item.updated_at ? String(item.updated_at) : undefined,
+    }))
+    .filter((item) => item.id)
+    .sort((left, right) =>
+      String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")),
+    );
+}
+
+const REPORT_GRAPH_ENDPOINTS: Record<ReportGraphRecordType, string> = {
+  entity: "entities",
+  assertion: "assertions",
+  event: "events",
+};
+
+export const REPORT_GRAPH_RECORD_LABELS: Record<
+  ReportGraphRecordType,
+  string
+> = {
+  entity: "实体",
+  assertion: "关系事实",
+  event: "事件",
+};
+
+function reportGraphValue(value: unknown): unknown {
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean"
+  ) {
+    return value;
+  }
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function numericTuple(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+  const numbers = value.map((item) => Number(item));
+  return numbers.every((item) => Number.isFinite(item)) ? numbers : [];
+}
+
+export function normalizeReportGraphRecord(
+  raw: Record<string, unknown>,
+  recordType: ReportGraphRecordType,
+  graphId: string,
+): Record<string, unknown> {
+  const output: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (["attributes", "participants", "evidence", "roles"].includes(key)) {
+      continue;
+    }
+    output[key] = reportGraphValue(value);
+  }
+
+  const attributes = raw.attributes;
+  if (attributes && typeof attributes === "object" && !Array.isArray(attributes)) {
+    for (const [key, value] of Object.entries(
+      attributes as Record<string, unknown>,
+    )) {
+      output[key] = reportGraphValue(value);
+    }
+    output.attributes_json = JSON.stringify(attributes);
+  }
+
+  const attributeRecord =
+    attributes && typeof attributes === "object" && !Array.isArray(attributes)
+      ? (attributes as Record<string, unknown>)
+      : {};
+  const centroid = numericTuple(attributeRecord.centroid);
+  if (centroid.length >= 2) {
+    output.centroid_longitude = centroid[0];
+    output.centroid_latitude = centroid[1];
+  }
+  const bbox = numericTuple(attributeRecord.bbox);
+  if (bbox.length >= 4) {
+    output.bbox_min_longitude = bbox[0];
+    output.bbox_min_latitude = bbox[1];
+    output.bbox_max_longitude = bbox[2];
+    output.bbox_max_latitude = bbox[3];
+  }
+
+  const participants = Array.isArray(raw.participants) ? raw.participants : [];
+  if (participants.length > 0) {
+    output.participants_json = JSON.stringify(participants);
+    output.participant_names = participants
+      .map((item) =>
+        item && typeof item === "object"
+          ? String((item as Record<string, unknown>).name ?? "")
+          : String(item ?? ""),
+      )
+      .filter(Boolean)
+      .join("、");
+  }
+
+  const roles = Array.isArray(raw.roles) ? raw.roles : [];
+  if (roles.length > 0) output.roles_json = JSON.stringify(roles);
+
+  const evidence = Array.isArray(raw.evidence) ? raw.evidence : [];
+  if (evidence.length > 0) {
+    output.evidence_json = JSON.stringify(evidence);
+    output.evidence_count = evidence.length;
+    output.evidence_quote = evidence
+      .map((item) =>
+        item && typeof item === "object"
+          ? String((item as Record<string, unknown>).quote ?? "")
+          : "",
+      )
+      .filter(Boolean)
+      .join("；");
+  }
+
+  output.record_type = recordType;
+  output.source_graph_id = graphId;
+  const stableText = String(
+    raw.id ?? raw.entity_id ?? raw.assertion_id ?? raw.event_id ?? "",
+  ).trim();
+  if (stableText) {
+    output.__stable_record_id = stableText;
+    if (recordType === "entity" && !output.entity_id) output.entity_id = stableText;
+    if (recordType === "assertion" && !output.assertion_id) {
+      output.assertion_id = stableText;
+    }
+    if (recordType === "event" && !output.event_id) output.event_id = stableText;
+  }
+  if (recordType === "event") {
+    if (output.height_limit === undefined && output.height !== undefined) {
+      output.height_limit = output.height;
+    }
+    if (output.area_name === undefined && output.location_name !== undefined) {
+      output.area_name = output.location_name;
+    }
+  }
+  return output;
+}
+
+export async function fetchReportGraphRecordPage(
+  token: string,
+  spaceId: string,
+  graphId: string,
+  recordType: ReportGraphRecordType,
+  page = 1,
+  pageSize = 200,
+): Promise<{ total: number; items: Array<Record<string, unknown>> }> {
+  const endpoint = REPORT_GRAPH_ENDPOINTS[recordType];
+  if (!endpoint) throw new Error("不支持的报文图谱记录类型");
+  const raw = await getJson<{
+    total?: number;
+    entries?: Array<Record<string, unknown>>;
+  }>(
+    `${DATA_BASE}/api/report-graph/${endpoint}?page=${page}&page_size=${Math.min(
+      Math.max(pageSize, 1),
+      200,
+    )}&status=all&graph_id=${encodeURIComponent(graphId)}`,
+    token,
+    60000,
+    {
+      "x-data-ingestion-space": spaceId,
+      "x-data-ingestion-graph": graphId,
+    },
+  );
+  const entries = Array.isArray(raw.entries) ? raw.entries : [];
+  return {
+    total: Number(raw.total ?? entries.length),
+    items: entries.map((item) =>
+      normalizeReportGraphRecord(item, recordType, graphId),
+    ),
+  };
+}
+
+export async function collectReportGraphRecords(
+  token: string,
+  spaceId: string,
+  graphId: string,
+  recordType: ReportGraphRecordType,
+  maxRecords = MAX_RECORDS,
+): Promise<Array<Record<string, unknown>>> {
+  const collected: Array<Record<string, unknown>> = [];
+  for (let page = 1; page <= 100; page += 1) {
+    const chunk = await fetchReportGraphRecordPage(
+      token,
+      spaceId,
+      graphId,
+      recordType,
+      page,
+      200,
+    );
+    if (chunk.items.length === 0) break;
+    collected.push(...chunk.items);
+    if (collected.length >= maxRecords) break;
+    if (chunk.total > 0 && page * 200 >= chunk.total) break;
+  }
+  return collected.slice(0, maxRecords);
 }
 
 export function mapDataDataset(
@@ -565,7 +793,11 @@ function inferValueType(values: unknown[]): ImportFieldProfile["type"] {
     }
     const text = String(value).trim();
     if (/^-?\d+(\.\d+)?$/.test(text)) numbers += 1;
-    else if (/^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?)?/.test(text))
+    else if (
+      /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?(?:Z|[+-]\d{2}:\d{2})?$/.test(
+        text,
+      )
+    )
       dates += 1;
     else if (/^(true|false|是|否|yes|no)$/i.test(text)) booleans += 1;
   }
@@ -1699,7 +1931,7 @@ export async function suggestMappingByProfile(
 type ImportSource = {
   datasetId?: string;
   sourceLabel: string;
-  sourceKind?: "file" | "dataset" | "table";
+  sourceKind?: "file" | "dataset" | "table" | "report_graph";
   sourceName?: string;
 };
 
@@ -2040,6 +2272,37 @@ export async function importDataset(
       sourceLabel: `数据集「${dataset.name}」${sheetSuffix}`,
       sourceKind: "dataset",
       sourceName: options.sheetName || dataset.name,
+    },
+    options,
+  );
+}
+
+export async function importReportGraph(
+  token: string,
+  spaceId: string,
+  graph: ReportGraphSource,
+  recordType: ReportGraphRecordType,
+  networkId: string,
+  mapping: ImportMapping,
+  options: ImportOptions = {},
+): Promise<ImportReport> {
+  const items = await collectReportGraphRecords(
+    token,
+    spaceId,
+    graph.id,
+    recordType,
+  );
+  const recordLabel = REPORT_GRAPH_RECORD_LABELS[recordType];
+  return runImport(
+    token,
+    networkId,
+    mapping,
+    items,
+    {
+      datasetId: `report_graph:${graph.id}:${recordType}`,
+      sourceLabel: `报文图谱「${graph.name}」·${recordLabel}`,
+      sourceKind: "report_graph",
+      sourceName: `${graph.name} · ${recordLabel}`,
     },
     options,
   );
@@ -3169,7 +3432,7 @@ export type ProvenanceObject = {
   resourceName?: string;
   bound: boolean;
   sourceLabel?: string;
-  sourceKind?: "file" | "dataset" | "table";
+  sourceKind?: "file" | "dataset" | "table" | "report_graph";
   sourceName?: string;
   importedAt?: string;
   writeMode?: ImportWriteMode;
@@ -3179,7 +3442,7 @@ export type ProvenanceObject = {
 
 export type ProvenanceBatch = {
   sourceLabel: string;
-  sourceKind?: "file" | "dataset" | "table";
+  sourceKind?: "file" | "dataset" | "table" | "report_graph";
   sourceName?: string;
   writeMode?: ImportWriteMode;
   finishedAt?: string;
