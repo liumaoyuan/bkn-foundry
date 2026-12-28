@@ -447,15 +447,8 @@ class EntitySplitRequest(BaseModel):
     source_entity_id: str
     mention_ids: list[str] = Field(min_length=1, max_length=500)
     canonical_name: str = Field(min_length=1, max_length=500)
-    entity_type: str
+    entity_type: str = Field(min_length=1, max_length=32)
     reason: str = Field(default="", max_length=4000)
-
-    @field_validator("entity_type")
-    @classmethod
-    def validate_entity_type(cls, value: str) -> str:
-        if value not in ENTITY_TYPES:
-            raise ValueError(f"unsupported entity_type: {value}")
-        return value
 
 
 class EntityAlignmentDecisionRequest(BaseModel):

@@ -4378,12 +4378,13 @@ class ReportGraphTest(unittest.TestCase):
             "/api/report-graph/entities",
             headers=graph_headers,
             json={
-                "entity_type": "Facility",
+                "entity_type": "InspectionFacility",
                 "canonical_name": "人工节点乙",
                 "reason": "人工建点",
             },
         )
         self.assertEqual(right.status_code, 201, right.text)
+        self.assertEqual(right.json()["entity_type"], "InspectionFacility")
         left_id = left.json()["id"]
         right_id = right.json()["id"]
         left_row = self.db.get(Entity, left_id)
@@ -4391,7 +4392,11 @@ class ReportGraphTest(unittest.TestCase):
         self.assertTrue(left_row.is_manual)
         # Visibility must be based on the indexed boolean column, not a
         # JSON_EXTRACT expression that can exhaust MySQL's sort buffer.
-        left_row.attributes_json = {"code": "M-1"}
+        left_row.attributes_json = {
+            "code": "M-1",
+            "_manual": True,
+            "_attribute_evidence": {"code": [{"evidence_id": "ev-1"}]},
+        }
         self.db.commit()
         listed_before_update = client.get(
             "/api/report-graph/entities",
@@ -4406,11 +4411,34 @@ class ReportGraphTest(unittest.TestCase):
             },
             {"人工节点甲", "人工节点乙"},
         )
+        overview_before_update = client.get(
+            "/api/report-graph/graph-overview",
+            headers=graph_headers,
+        )
+        self.assertEqual(
+            overview_before_update.status_code,
+            200,
+            overview_before_update.text,
+        )
+        self.assertEqual(
+            {
+                item["label"]
+                for item in overview_before_update.json()["nodes"]
+            },
+            {"人工节点甲", "人工节点乙"},
+        )
+        self.assertTrue(
+            all(
+                item.get("is_manual") is True
+                for item in overview_before_update.json()["nodes"]
+            )
+        )
 
         updated = client.put(
             f"/api/report-graph/entities/{left_id}",
             headers=graph_headers,
             json={
+                "entity_type": "InspectionOrganization",
                 "canonical_name": "人工节点甲（修订）",
                 "attributes": {"code": "M-2", "note": "人工修改"},
                 "reason": "人工修订节点",
@@ -4418,7 +4446,27 @@ class ReportGraphTest(unittest.TestCase):
         )
         self.assertEqual(updated.status_code, 200, updated.text)
         self.assertEqual(updated.json()["canonical_name"], "人工节点甲（修订）")
+        self.assertEqual(updated.json()["entity_type"], "InspectionOrganization")
         self.assertEqual(updated.json()["attributes"]["code"], "M-2")
+        self.db.refresh(left_row)
+        self.assertEqual(left_row.attributes_json["code"], "M-2")
+        self.assertEqual(
+            left_row.attributes_json["_attribute_evidence"],
+            {"code": [{"evidence_id": "ev-1"}]},
+        )
+        self.assertTrue(left_row.attributes_json["_manual"])
+        capabilities = client.get(
+            "/api/report-graph/capabilities",
+            headers=graph_headers,
+        )
+        self.assertEqual(capabilities.status_code, 200, capabilities.text)
+        self.assertIn("InspectionFacility", capabilities.json()["entity_types"])
+        self.assertIn("InspectionOrganization", capabilities.json()["entity_types"])
+        self.assertIn(
+            "InspectionFacility",
+            capabilities.json()["graph_entity_types"],
+        )
+        self.assertNotIn("unknown", capabilities.json()["graph_entity_types"])
 
         relation = client.post(
             "/api/report-graph/assertions",
@@ -4427,11 +4475,14 @@ class ReportGraphTest(unittest.TestCase):
                 "subject_entity_id": left_id,
                 "predicate": "驻泊于",
                 "object_entity_id": right_id,
+                "valid_from": "2027-01-01T00:00:00+00:00",
+                "valid_to": "2027-02-01T00:00:00+00:00",
                 "confidence": 0.8,
                 "reason": "人工建关系",
             },
         )
         self.assertEqual(relation.status_code, 201, relation.text)
+        self.assertEqual(relation.json()["time_precision"], "range")
         assertion_id = relation.json()["id"]
         updated_relation = client.put(
             f"/api/report-graph/assertions/{assertion_id}",
@@ -4581,9 +4632,12 @@ class ReportGraphTest(unittest.TestCase):
                 subject_entity_id=left["id"],
                 predicate="关联",
                 object_entity_id=right["id"],
+                occurred_at=datetime(2027, 3, 1, tzinfo=UTC),
                 reason="测试建关系一",
             ),
         )
+        self.assertEqual(first["validity_state"], "open")
+        self.assertEqual(first["time_precision"], "exact")
         second = create_manual_assertion(
             self.db,
             space_id=SPACE_ID,

@@ -160,6 +160,7 @@ from .repository import (
     update_manual_entity,
 )
 from .schemas import (
+    CANONICAL_ENTITY_TYPES,
     ENTITY_TYPES,
     AdapterRuleDraftRequest,
     CancelRunRequest,
@@ -1138,6 +1139,21 @@ def capabilities(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     space_id = current_space_id(request)
+    graph_id = current_graph_id(request)
+    stored_entity_types = [
+        item
+        for item in db.scalars(
+            select(Entity.entity_type)
+            .where(
+                Entity.space_id == space_id,
+                Entity.graph_id == graph_id,
+                Entity.deleted_at.is_(None),
+            )
+            .distinct()
+            .order_by(Entity.entity_type.asc())
+        ).all()
+        if item
+    ]
     predicates = list(
         db.scalars(
             select(Predicate)
@@ -1147,7 +1163,19 @@ def capabilities(
     )
     return {
         "pipeline": REPORT_GRAPH_PIPELINE_TEMPLATE,
-        "entity_types": ENTITY_TYPES,
+        "entity_types": list(dict.fromkeys([*ENTITY_TYPES, *stored_entity_types])),
+        "graph_entity_types": list(
+            dict.fromkeys(
+                [
+                    *CANONICAL_ENTITY_TYPES,
+                    *(
+                        item
+                        for item in stored_entity_types
+                        if item not in ENTITY_TYPES
+                    ),
+                ]
+            )
+        ),
         "predicates": [
             {
                 "id": item.id,
