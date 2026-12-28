@@ -502,6 +502,7 @@ export async function copilotRoutes(app: FastifyInstance) {
   });
 
   // ---- 模型连接配置（只在本机服务端读写，key 不下发浏览器） ----
+  class ImportOptionsError extends Error {}
   const dataImportError = (error: unknown): string =>
     error instanceof Error ? error.message : String(error);
   const readSpaceId = (request: unknown): string => {
@@ -898,7 +899,8 @@ export async function copilotRoutes(app: FastifyInstance) {
       );
       return { ok: report.ok, report };
     } catch (error) {
-      return reply.code(502).send({ ok: false, error: dataImportError(error) });
+      return reply.code(error instanceof ImportOptionsError ? 400 : 502)
+        .send({ ok: false, error: dataImportError(error) });
     }
   });
 
@@ -944,7 +946,7 @@ export async function copilotRoutes(app: FastifyInstance) {
       return { ok: result.report.ok, joinKey: result.joinKey, sourceCount: result.sourceCount, recordCount: result.recordCount, links: result.links, report: result.report };
     } catch (error) {
       const message = dataImportError(error);
-      const isInputError = /没有可用于合并的公共列|至少需要两个数据集/.test(message);
+      const isInputError = error instanceof ImportOptionsError || /没有可用于合并的公共列|至少需要两个数据集/.test(message);
       return reply.code(isInputError ? 400 : 502).send({ ok: false, error: message });
     }
   });
@@ -1249,13 +1251,19 @@ export async function copilotRoutes(app: FastifyInstance) {
 
   const readImportOptions = (body: {
     writeMode?: string;
+    replaceScope?: string;
     watermarkField?: string;
     watermarkValue?: string;
     sheetName?: string;
     excludeIndexes?: unknown;
     overrides?: unknown;
   }): ImportOptions => {
-    const writeMode = body.writeMode === "upsert" ? "upsert" : "replace";
+    // Legacy clients defaulted to replace for per-key writes. Never silently
+    // turn a request from an old tab into deletion of every instance.
+    if (body.writeMode === "replace" && body.replaceScope !== "all") {
+      throw new ImportOptionsError("请刷新页面后重新选择全量替换。直接调用接口时需指定 replaceScope=all。");
+    }
+    const writeMode = body.writeMode === "replace" ? "replace" : "upsert";
     const field = String(body.watermarkField ?? "").trim();
     const value = String(body.watermarkValue ?? "").trim();
     const sheetName = String(body.sheetName ?? "").trim();
@@ -1425,7 +1433,8 @@ export async function copilotRoutes(app: FastifyInstance) {
       );
       return { ok: report.ok, report };
     } catch (error) {
-      return reply.code(502).send({ ok: false, error: dataImportError(error) });
+      return reply.code(error instanceof ImportOptionsError ? 400 : 502)
+        .send({ ok: false, error: dataImportError(error) });
     }
   });
 
@@ -1556,7 +1565,8 @@ export async function copilotRoutes(app: FastifyInstance) {
       );
       return { ok: report.ok, report };
     } catch (error) {
-      return reply.code(502).send({ ok: false, error: dataImportError(error) });
+      return reply.code(error instanceof ImportOptionsError ? 400 : 502)
+        .send({ ok: false, error: dataImportError(error) });
     }
   });
 

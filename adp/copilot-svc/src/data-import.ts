@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
@@ -96,6 +95,7 @@ export type ObjectMapping = {
 export type ImportRoutingMode = "single" | "project";
 
 export type ImportMapping = {
+  /** @deprecated Accepted from older clients only. Mapped values always take precedence. */
   identityMode?: "system" | "business";
   /**
    * single: one source row writes to at most one object type.
@@ -176,6 +176,7 @@ export type ImportReport = {
     resourceName?: string;
     storageKind?: ImportTargetKind;
     resourceCreated?: boolean;
+    deleted?: number;
     written: number;
     failed: number;
     bound: boolean;
@@ -245,13 +246,14 @@ async function sendJson<T>(
   token: string,
   body: unknown,
   timeoutMs = 60000,
+  extraHeaders: Record<string, string> = {},
 ): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       method,
-      headers: { ...authHeaders(token), "content-type": "application/json" },
+      headers: { ...authHeaders(token), "content-type": "application/json", ...extraHeaders },
       body: JSON.stringify(body),
       signal: controller.signal,
     });
@@ -478,10 +480,12 @@ export async function collectDatasetRecords(
   token: string,
   spaceId: string,
   datasetId: string,
-  options: { sheetName?: string; tableId?: string; maxRecords?: number } = {},
+  options: { sheetName?: string; tableId?: string; maxRecords?: number; requireComplete?: boolean } = {},
 ): Promise<Array<Record<string, unknown>>> {
   const limit = options.maxRecords ?? MAX_RECORDS;
   const collected: Array<Record<string, unknown>> = [];
+  let scanned = 0;
+  let total: number | undefined;
   for (let page = 1; page <= 100; page += 1) {
     const chunk = await fetchDatasetRecords(
       token,
@@ -491,10 +495,18 @@ export async function collectDatasetRecords(
       200,
       options.tableId,
     );
+    total ??= chunk.total;
+    if (options.requireComplete && total !== chunk.total) {
+      throw new Error("数据集行数已变化，已取消全量替换");
+    }
+    scanned += chunk.items.length;
     if (chunk.items.length === 0) break;
     collected.push(...filterRecordsBySheet(chunk.items, options.sheetName));
     if (collected.length >= limit) break;
     if (chunk.total > 0 && page * 200 >= chunk.total) break;
+  }
+  if (options.requireComplete && (scanned !== total || collected.length > limit)) {
+    throw new Error("数据集未完整读取或超出导入上限，已取消全量替换");
   }
   return collected.slice(0, limit);
 }
@@ -636,7 +648,7 @@ export async function profileDataset(
 }
 
 function coerceValue(value: unknown, type: FieldMapping["type"]): unknown {
-  if (value === null || value === undefined || value === "") return null;
+  if (!valuePresent(value)) return null;
   switch (type) {
     case "number": {
       const parsed =
@@ -652,7 +664,10 @@ function coerceValue(value: unknown, type: FieldMapping["type"]): unknown {
     case "datetime": {
       const text = String(value).trim();
       if (!text) return null;
-      const normalized = text.replace(/[./]/g, "-").replace(" ", "T");
+      // Normalize date separators only. The dot before fractional seconds is significant.
+      const normalized = text
+        .replace(/^\d{4}[./]\d{1,2}[./]\d{1,2}/, (date) => date.replace(/[./]/g, "-"))
+        .replace(" ", "T");
       const parsed = new Date(normalized);
       return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
     }
@@ -682,25 +697,22 @@ function valuePresent(value: unknown): boolean {
   );
 }
 
-function generatedDocumentId(row: Record<string, unknown>): string {
-  const stableRecordId =
-    typeof row.__stable_record_id === "string"
-      ? row.__stable_record_id.trim()
-      : "";
-  if (stableRecordId) return `auto_${stableRecordId}`;
-  const digest = createHash("sha256")
-    .update(
-      JSON.stringify(
-        Object.fromEntries(
-          Object.entries(row)
-            .filter(([name]) => !name.startsWith("__"))
-            .sort(([left], [right]) => left.localeCompare(right)),
-        ),
-      ),
-    )
-    .digest("hex")
-    .slice(0, 24);
-  return `auto_${digest}`;
+// The BKN create endpoint alone can allocate a managed technical key.
+// A business key (including "id") must come from its own mapped field.
+function isTechnicalKey(keys: string[]): boolean {
+  return keys.length === 1 && /^bkn_instance_id_*$/.test(keys[0]);
+}
+
+function missingTechnicalKey(keys: string[], doc: Record<string, unknown>): boolean {
+  return isTechnicalKey(keys) && !valuePresent(doc[keys[0]]);
+}
+
+function objectKeys(objectType: PlatformObjectType): string[] {
+  const keys = Array.isArray(objectType.primary_keys)
+    ? objectType.primary_keys.map((key) => String(key ?? "").trim()).filter(Boolean)
+    : [];
+  const legacy = String(objectType.primaryKey ?? "").trim();
+  return keys.length === 0 && legacy ? [legacy] : keys;
 }
 
 export function transformRecords(
@@ -708,7 +720,6 @@ export function transformRecords(
   mapping: ImportMapping,
   modelKeys?: ReadonlyMap<string, string[]>,
 ): TransformResult {
-  const identityMode = mapping.identityMode ?? "business";
   const routingMode = mapping.routingMode ?? "single";
   const documents: Record<string, Array<Record<string, unknown>>> = {};
   const issues: TransformIssue[] = [];
@@ -720,7 +731,15 @@ export function transformRecords(
     skippedReasons[reason] = (skippedReasons[reason] ?? 0) + 1;
   };
 
+  const keysByType = new Map<string, string[]>();
   for (const objectMapping of mapping.objects) {
+    const mappedKey = objectMapping.fields.find(
+      (field) => field.sourceColumn === objectMapping.primaryKeyColumn,
+    )?.propertyName;
+    keysByType.set(
+      objectMapping.objectTypeId,
+      modelKeys?.get(objectMapping.objectTypeId) ?? (mappedKey ? [mappedKey] : []),
+    );
     documents[objectMapping.objectTypeId] =
       documents[objectMapping.objectTypeId] ?? [];
     byObjectType[objectMapping.objectTypeId] = 0;
@@ -760,10 +779,11 @@ export function transformRecords(
           exclusiveScore += 1;
         }
       }
-      const primaryKeyValue = objectMapping.primaryKeyColumn
-        ? row[objectMapping.primaryKeyColumn]
-        : undefined;
-      const hasPrimaryKey = valuePresent(primaryKeyValue);
+      const keys = keysByType.get(objectMapping.objectTypeId) ?? [];
+      const hasPrimaryKey = keys.length > 0 && keys.every((key) => {
+        const field = objectMapping.fields.find((f) => f.propertyName === key);
+        return field && valuePresent(field.fixedValue ?? row[field.sourceColumn]);
+      });
       // Two independent fields (or all fields when the object has only one)
       // are required before a mapping can claim a row in multi-object mode.
       const minimumEvidence = Math.max(
@@ -835,30 +855,16 @@ export function transformRecords(
           field.type,
         );
       }
-      const primaryKeyValue = objectMapping.primaryKeyColumn
-        ? row[objectMapping.primaryKeyColumn]
-        : undefined;
-      const keys = modelKeys?.get(objectMapping.objectTypeId) ?? [];
-      if (keys.length > 1) {
-        const missing = keys.filter((key) => !valuePresent(doc[key]));
-        if (missing.length) {
-          issues.push({ row: index + 1, message: "缺少联合主键值：" + missing.join("、") });
-          continue;
-        }
-      } else if (identityMode === "business" && objectMapping.primaryKeyColumn) {
-        if (!valuePresent(primaryKeyValue)) {
-          issues.push({
-            row: index + 1,
-            field: objectMapping.primaryKeyColumn,
-            message: multiMapping
-              ? `对象类 ${objectMapping.objectTypeName || objectMapping.objectTypeId} 缺少主键值，已跳过该对象写入`
-              : "缺少主键值，已跳过该行",
-          });
-          continue;
-        }
-        if (!keys.length || !valuePresent(doc.id)) doc.id = String(primaryKeyValue);
-      } else {
-        doc.id = generatedDocumentId(row);
+      const keys = keysByType.get(objectMapping.objectTypeId) ?? [];
+      const missing = keys.filter((key) => !valuePresent(doc[key]));
+      if (missing.length && !missingTechnicalKey(keys, doc)) {
+        issues.push({
+          row: index + 1,
+          field: missing.join("、"),
+          message: "对象类 " + (objectMapping.objectTypeName || objectMapping.objectTypeId) +
+            " 缺少主键值 " + missing.join("、") + "，已跳过该行",
+        });
+        continue;
       }
       const bucket = documents[objectMapping.objectTypeId] ?? [];
       bucket.push(doc);
@@ -867,22 +873,19 @@ export function transformRecords(
     }
     if (emitted === 0) {
       skipped += 1;
-      noteSkip(
-        identityMode === "business"
-          ? "missing_primary_key"
-          : "no_object_match",
-      );
+      noteSkip("missing_primary_key");
     }
   });
 
   let deduped = 0;
   for (const objectTypeId of Object.keys(documents)) {
-    const seen = new Map<string, Record<string, unknown>>();
-    const keys = modelKeys?.get(objectTypeId) ?? [];
-    for (const doc of documents[objectTypeId]) {
-      const key = keys.length > 1
-        ? JSON.stringify(keys.map((name) => doc[name]))
-        : String(identityMode === "business" && keys.length ? doc[keys[0]] ?? doc.id : doc.id);
+    const seen = new Map<string | number, Record<string, unknown>>();
+    const keys = keysByType.get(objectTypeId) ?? [];
+    for (const [index, doc] of documents[objectTypeId].entries()) {
+      // Without a supplied identity, each row is an independent create.
+      const key = !keys.length || missingTechnicalKey(keys, doc)
+        ? index
+        : JSON.stringify(keys.map((name) => doc[name]));
       if (seen.has(key)) deduped += 1;
       seen.set(key, doc);
     }
@@ -949,7 +952,6 @@ export function validateImportMapping(
   objectTypes: PlatformObjectType[],
   items: Array<Record<string, unknown>>,
 ): string[] {
-  const identityMode = mapping.identityMode ?? "business";
   const routingMode = mapping.routingMode ?? "single";
   const objectTypeMap = new Map(objectTypes.map((item) => [item.id, item]));
   const sourceColumns = new Set(items.flatMap((item) => Object.keys(item)));
@@ -1033,35 +1035,13 @@ export function validateImportMapping(
       }
       targetProperties.add(field.propertyName);
     }
-    const primaryKeys = Array.isArray(objectType.primary_keys)
-      ? objectType.primary_keys.map(String)
-      : [];
-    const requiredPrimaryKey = primaryKeys[0];
-    if (primaryKeys.length > 1) {
-      for (const key of primaryKeys) {
-        if (!targetProperties.has(key)) {
-          errors.push(`对象类型 ${objectType.name || objectType.id} 必须映射联合主键属性 ${key}`);
-        }
+    const primaryKeys = objectKeys(objectType);
+    if (isTechnicalKey(primaryKeys)) continue;
+    for (const key of primaryKeys) {
+      if (!targetProperties.has(key)) {
+        const label = primaryKeys.length > 1 ? "联合主键" : "主键";
+        errors.push(`对象类型 ${objectType.name || objectType.id} 必须映射${label}属性 ${key}`);
       }
-    } else if (identityMode === "business" && requiredPrimaryKey) {
-      const primaryField = objectMapping.fields.find(
-        (field) => field.propertyName === requiredPrimaryKey,
-      );
-      if (!primaryField) {
-        errors.push(
-          `对象类型 ${objectType.name || objectType.id} 必须映射主键属性 ${requiredPrimaryKey}`,
-        );
-      } else if (objectMapping.primaryKeyColumn !== primaryField.sourceColumn) {
-        errors.push(`主键列必须映射到属性 ${requiredPrimaryKey}`);
-      }
-    } else if (
-      identityMode === "business" &&
-      objectMapping.primaryKeyColumn &&
-      !objectMapping.fields.some(
-        (field) => field.sourceColumn === objectMapping.primaryKeyColumn,
-      )
-    ) {
-      errors.push("主键列没有对应的目标属性映射");
     }
   }
   return [...new Set(errors)];
@@ -1082,11 +1062,12 @@ async function getObjectType(
   token: string,
   networkId: string,
   objectTypeId: string,
+  includeResourceUsage = false,
 ): Promise<PlatformObjectType> {
   const raw = await getJson<{ entries?: PlatformObjectType[] }>(
     `${GATEWAY_BASE}/api/bkn-backend/v1/knowledge-networks/${encodeURIComponent(
       networkId,
-    )}/object-types/${encodeURIComponent(objectTypeId)}`,
+    )}/object-types/${encodeURIComponent(objectTypeId)}${includeResourceUsage ? "?include_resource_usage=true" : ""}`,
     token,
   );
   const entry = Array.isArray(raw.entries) ? raw.entries[0] : undefined;
@@ -1219,6 +1200,93 @@ async function ensureImportStorage(token: string, networkId: string, objectId: s
   return usableImportStorage((await res.json()) as ImportStorage);
 }
 
+type InstanceKey = Record<string, unknown>;
+
+async function replacementTarget(
+  token: string,
+  networkId: string,
+  objectId: string,
+  resourceId: string,
+  keys: string[],
+): Promise<PlatformObjectType> {
+  const current = await getObjectType(token, networkId, objectId, true);
+  const currentKeys = objectKeys(current);
+  if (
+    current.id !== objectId || current.data_source?.id !== resourceId ||
+    currentKeys.length !== keys.length || !keys.every((key) => currentKeys.includes(key))
+  ) {
+    throw new Error("资源绑定或主键已变化，请刷新后重新导入");
+  }
+  if (current.resource_shared !== false) {
+    throw new Error("资源已被其他对象类共用或无法确认独占使用，请改用增量更新");
+  }
+  return current;
+}
+
+// Read every old key before deleting anything. Paging while deleting can
+// skip rows, and incoming keys alone cannot identify rows absent from the file.
+async function readReplacementKeys(
+  token: string,
+  target: PlatformObjectType,
+  storage: ImportStorage,
+  keys: string[],
+): Promise<InstanceKey[]> {
+  const fields = keys.map((key) => {
+    const property = target.data_properties?.find((item) => item.name === key);
+    return property?.mapped_field?.name?.trim() || key;
+  });
+  if (new Set(fields).size !== keys.length) throw new Error("主键字段映射重复，无法全量替换");
+  const rows: InstanceKey[] = [];
+  const seen = new Set<string>();
+  let total: number | undefined;
+  let cursor: string | undefined;
+  do {
+    const page: {
+      entries: Array<Record<string, unknown>> | null;
+      total_count: number;
+      paging?: { next_cursor?: string | null };
+    } = await sendJson(
+      "POST",
+      `${VEGA_BASE}/resources/${encodeURIComponent(storage.resource_id)}/data`,
+      token,
+      cursor ? { paging: { cursor } } : {
+        output_fields: fields,
+        sort: fields.map((field) => ({ field, direction: "asc" })),
+        paging: { mode: "cursor", limit: 500 },
+        need_total: true,
+        ...(storage.state === "dataset" ? {} : { ignore_local_index: true }),
+      },
+      60000,
+      { "X-HTTP-Method-Override": "GET" },
+    );
+    total ??= page.total_count;
+    if (!Number.isSafeInteger(total) || total < 0 || page.total_count !== total) {
+      throw new Error("无法确认原数据总量或数据量已变化，已取消全量替换");
+    }
+    const entries = page.entries === null && total === 0 ? [] : page.entries;
+    cursor = page.paging?.next_cursor || undefined;
+    if (!Array.isArray(entries) || (cursor && !entries.length)) {
+      throw new Error("原数据分页异常，已取消全量替换");
+    }
+    for (const row of entries) {
+      const values = fields.map((field) => row[field]);
+      if (values.some((value) =>
+        !valuePresent(value) || typeof value === "object" ||
+        (typeof value === "number" && !Number.isSafeInteger(value))
+      )) {
+        throw new Error("原数据存在空主键或无法精确读取的主键，已取消全量替换");
+      }
+      const identity = JSON.stringify(values);
+      if (seen.has(identity)) throw new Error("原数据存在重复主键，已取消全量替换");
+      seen.add(identity);
+      rows.push(Object.fromEntries(keys.map((key, index) => [key, values[index]])));
+    }
+    if (rows.length > total) throw new Error("原数据量已变化，已取消全量替换");
+  } while (cursor);
+  if (rows.length !== total) throw new Error("原数据主键未完整读取，已取消全量替换");
+  return rows;
+}
+
 async function deleteObjectInstance(
   token: string,
   networkId: string,
@@ -1236,66 +1304,31 @@ async function deleteObjectInstance(
       }),
     },
   );
-  if (!res.ok && res.status !== 404) {
+  if (!res.ok) {
     const text = await res.text();
     throw new Error(`删除已有实例失败（HTTP ${res.status}）：${text.slice(0, 300)}`);
   }
-}
-
-function primaryKeyPropertyOf(mapping: ObjectMapping): string {
-  const field = mapping.fields.find(
-    (item) => item.sourceColumn === mapping.primaryKeyColumn,
-  );
-  return field?.propertyName || "id";
-}
-
-function primaryKeyPropertyOfObjectType(
-  objectType: PlatformObjectType,
-  mapping: ObjectMapping,
-): string {
-  const primaryKeys = Array.isArray(objectType.primary_keys)
-    ? objectType.primary_keys
-        .map((key) => String(key ?? "").trim())
-        .filter((key) => key.length > 0)
-    : [];
-  if (primaryKeys.length > 0) return primaryKeys[0];
-  const legacyPrimaryKey = String(objectType.primaryKey ?? "").trim();
-  return legacyPrimaryKey || primaryKeyPropertyOf(mapping);
 }
 
 async function writeTableInstance(
   token: string,
   networkId: string,
   objectTypeId: string,
-  mapping: ObjectMapping,
   doc: Record<string, unknown>,
   writeMode: ImportWriteMode,
-  resourceCreated = false,
-  keys: string[] = [primaryKeyPropertyOf(mapping)],
-  identityMode: "system" | "business" = "business",
+  keys: string[],
 ): Promise<void> {
+  const createOnly = missingTechnicalKey(keys, doc);
   const primaryKeyValues: Record<string, unknown> = {};
-  for (const key of keys) {
-    const generated = identityMode === "system" && keys.length === 1;
-    const value = generated ? doc.id : doc[key] ?? (keys.length === 1 ? doc.id : undefined);
-    if (value === undefined || value === null || value === "") {
-      throw new Error(`实例缺少主键属性 ${key}`);
+  if (!createOnly) {
+    for (const key of keys) {
+      if (!valuePresent(doc[key])) throw new Error(`实例缺少主键属性 ${key}`);
+      primaryKeyValues[key] = doc[key];
     }
-    primaryKeyValues[key] = value;
   }
-  const mappedProperties = Object.fromEntries(
-    mapping.fields
-      .filter((field) => field.propertyName)
-      .map((field) => [field.propertyName, doc[field.propertyName]]),
-  );
-  Object.assign(mappedProperties, primaryKeyValues);
   const endpoint = `${GATEWAY_BASE}/api/bkn-backend/v1/knowledge-networks/${encodeURIComponent(networkId)}/object-types/${encodeURIComponent(objectTypeId)}/instances`;
-  if (writeMode === "replace") {
-    if (!resourceCreated) {
-      await deleteObjectInstance(token, networkId, objectTypeId, primaryKeyValues);
-    }
-  } else {
-    const properties = { ...mappedProperties };
+  if (!createOnly && writeMode === "upsert") {
+    const properties = { ...doc };
     for (const key of keys) delete properties[key];
     const update = await fetch(endpoint, {
       method: "PATCH",
@@ -1315,7 +1348,7 @@ async function writeTableInstance(
   const create = await fetch(endpoint, {
     method: "POST",
     headers: { ...authHeaders(token), "content-type": "application/json" },
-    body: JSON.stringify({ branch: "main", properties: mappedProperties }),
+    body: JSON.stringify({ branch: "main", properties: doc }),
   });
   if (!create.ok) {
     const text = await create.text();
@@ -1380,15 +1413,12 @@ export async function suggestMappingByProfile(
     const properties = Array.isArray(raw.data_properties)
       ? (raw.data_properties as Array<Record<string, unknown>>)
       : [];
-    const primaryKeys = Array.isArray(raw.primary_keys)
-      ? (raw.primary_keys as unknown[])
-      : [];
+    const primaryKeys = objectKeys(full);
     detailed.push({
       id: objectType.id,
       name: objectType.name,
-      primaryKeys: primaryKeys.map(String),
-      primaryKey:
-        primaryKeys.length > 0 ? String(primaryKeys[0] ?? "") : undefined,
+      primaryKeys,
+      primaryKey: primaryKeys[0],
       properties: properties.map((property) => ({
         name: String(property.name ?? ""),
         displayName: String(property.display_name ?? property.name ?? ""),
@@ -1406,11 +1436,6 @@ export async function suggestMappingByProfile(
         "",
       )
       .replace(/[\s_\-:：]/g, "");
-  const looseKey = (value: string) =>
-    normalized(value).replace(
-      /提取|原文|文本|吨|数量|条|代码|说明|路径|时间|日期|名称|号/g,
-      "",
-    );
   const columns = profile.fields;
   const semanticHint = normalized(
     `${profile.dataset.name} ${profile.dataset.targetTable}`,
@@ -1435,43 +1460,33 @@ export async function suggestMappingByProfile(
     const fields: FieldMapping[] = [];
     const usedColumns = new Set<string>();
     for (const property of candidate.properties) {
-      const exact = columns.find(
+      // Never fill an absent field from an unrelated column by position or substring.
+      const match = columns.find(
         (field) =>
           !usedColumns.has(field.name) &&
-          (normalized(field.name) === normalized(property.name) ||
-            normalized(field.name) === normalized(property.displayName)),
+          normalized(field.name) === normalized(property.name),
+      ) ?? columns.find(
+        (field) =>
+          !usedColumns.has(field.name) &&
+          normalized(field.name) === normalized(property.displayName) &&
+          !candidate.properties.some((other) => normalized(other.name) === normalized(field.name)),
       );
-      const propKey = looseKey(property.displayName);
-      const fuzzy =
-        exact ??
-        columns.find((field) => {
-          if (usedColumns.has(field.name)) return false;
-          const columnKey = looseKey(field.name);
-          if (!columnKey) return false;
-          if (columnKey === propKey) return true;
-          if (propKey.length < 3) return false;
-          return propKey.includes(columnKey) || columnKey.includes(propKey);
-        });
-      const match = exact ?? fuzzy;
       if (!match) continue;
       usedColumns.add(match.name);
       fields.push({
         sourceColumn: match.name,
         propertyName: property.name,
-        type:
-          match.type === "number"
-            ? "number"
-            : match.type === "datetime"
-              ? "datetime"
-              : match.type === "boolean"
-                ? "boolean"
-                : "string",
+        type: /^(string|keyword|text)$/i.test(property.type)
+          ? "string"
+          : match.type === "number" || match.type === "datetime" || match.type === "boolean"
+            ? match.type
+            : "string",
       });
     }
     const matchesPrimaryKey =
       Boolean(candidate.primaryKey) &&
       fields.some((field) => field.propertyName === candidate.primaryKey);
-    if (fields.length >= 2) {
+    if (fields.length >= 2 || (options.allowFallback && matchesPrimaryKey)) {
       const semanticScore = Math.max(
         0,
         ...candidateAliases(candidate.id, candidate.name)
@@ -1551,105 +1566,17 @@ export async function suggestMappingByProfile(
   const picked = selectSuggestedMappingCandidates(distinctCandidates, 8);
 
   if (picked.length === 0) {
-    if (!options.allowFallback) {
-      warnings.push(
-        "该工作表未匹配到对象类型，请手动选择字段映射或跳过此工作表",
-      );
-      return {
-        profile,
-        objectTypes: detailed,
-        mapping: { routingMode: "single" as const, objects: [] },
-        warnings,
-      };
-    }
-    const fallback = detailed[0];
-    if (!fallback) {
-      return {
-        profile,
-        objectTypes: detailed,
-        mapping: { routingMode: "single" as const, objects: [] },
-        warnings: ["目标知识网络没有对象类型"],
-      };
-    }
-    const fields: FieldMapping[] = [];
-    for (const field of columns.slice(
-      0,
-      Math.min(columns.length, fallback.properties.length),
-    )) {
-      const property = fallback.properties[fields.length];
-      if (!property) break;
-      fields.push({
-        sourceColumn: field.name,
-        propertyName: property.name,
-        type:
-          field.type === "number"
-            ? "number"
-            : field.type === "datetime"
-              ? "datetime"
-              : "string",
-      });
-    }
-    const primaryKeyColumn =
-      profile.fields.find(
-        (field) =>
-          /(^id$|_id$|_code$|编号|编码|代码)/i.test(field.name) &&
-          field.distinctCount === profile.sampled,
-      )?.name ??
-      profile.fields.find(
-        (field) =>
-          field.distinctCount === profile.sampled &&
-          field.type !== "datetime" &&
-          field.type !== "number",
-      )?.name;
-    warnings.push("字段名与本体属性差异较大，已按顺序兜底映射，请人工确认");
-    return {
-      profile,
-      objectTypes: detailed,
-      mapping: {
-        routingMode: "single" as const,
-        objects: [
-          {
-            objectTypeId: fallback.id,
-            objectTypeName: fallback.name,
-            primaryKeyColumn,
-            fields,
-          },
-        ],
-      },
-      warnings,
-    };
+    warnings.push(detailed.length
+      ? "该工作表未匹配到对象类型，请手动选择字段映射或跳过此工作表"
+      : "目标知识网络没有对象类型");
   }
 
-  const objects: ObjectMapping[] = picked.map(({ objectType, fields }) => {
-    const declaredKey = objectType.primaryKey
-      ? fields.find((field) => field.propertyName === objectType.primaryKey)
-      : undefined;
-    const businessKey = fields.find((field) =>
-      /(_id$|_code$|_no$|^id$|^code$|^no$)/i.test(field.propertyName),
-    );
-    const headerKey = fields.find((field) =>
-      /(^id$|_id$|^code$|_code$|_no$|编号|编码|代码|序号)/i.test(
-        field.sourceColumn,
-      ),
-    );
-    const uniqueColumn = columns.find(
-      (field) =>
-        field.distinctCount === profile.sampled &&
-        field.distinctCount > 0 &&
-        field.type !== "datetime" &&
-        field.type !== "number",
-    )?.name;
-    return {
-      objectTypeId: objectType.id,
-      objectTypeName: objectType.name,
-      primaryKeyColumn:
-        declaredKey?.sourceColumn ??
-        businessKey?.sourceColumn ??
-        headerKey?.sourceColumn ??
-        uniqueColumn,
-      fields,
-    };
-  });
+  const objects: ObjectMapping[] = picked.map(({ objectType, fields }) => ({
+    objectTypeId: objectType.id,
+    objectTypeName: objectType.name,
+    primaryKeyColumn: fields.find((field) => field.propertyName === objectType.primaryKey)?.sourceColumn,
+    fields,
+  }));
   if (picked.length > 1) {
     warnings.push(
       "数据中匹配到 " +
@@ -1671,6 +1598,7 @@ export async function suggestMappingByProfile(
 }
 
 type ImportSource = {
+  resourceId?: string;
   datasetId?: string;
   sourceLabel: string;
   sourceKind?: "file" | "dataset" | "table";
@@ -1755,15 +1683,13 @@ async function runImport(
   options: ImportOptions = {},
 ): Promise<ImportReport> {
   const startedAt = new Date();
-  const identityMode = mapping.identityMode ?? "business";
-  const requestedUpsert = options.writeMode === "upsert";
+  const writeMode: ImportWriteMode = options.writeMode === "replace" ? "replace" : "upsert";
   const watermarkField = options.watermark?.field;
   const lastImport = watermarkField
     ? findLastImport(networkId, source.sourceLabel)
     : undefined;
   const watermarkValue =
     options.watermark?.value || lastImport?.watermark?.value || "";
-  const writeMode: ImportWriteMode = requestedUpsert ? "upsert" : "replace";
   const watermark = watermarkField
     ? { field: watermarkField, value: watermarkValue }
     : undefined;
@@ -1794,9 +1720,6 @@ async function runImport(
     mappingSummary: mapping.objects.map((objectMapping) => ({
       objectTypeId: objectMapping.objectTypeId,
       objectTypeName: objectMapping.objectTypeName,
-      primaryKeyProperty: objectMapping.fields.find(
-        (field) => field.sourceColumn === objectMapping.primaryKeyColumn,
-      )?.propertyName,
       fields: objectMapping.fields.map((field) => ({
         sourceColumn: field.sourceColumn,
         propertyName: field.propertyName,
@@ -1805,6 +1728,9 @@ async function runImport(
     })),
   };
   try {
+    if (writeMode === "replace" && items.length > MAX_RECORDS) {
+      throw new Error(`源数据超过 ${MAX_RECORDS} 行导入上限，已取消全量替换`);
+    }
     const objectTypes = await Promise.all(
       Array.from(new Set(mapping.objects.map((item) => item.objectTypeId))).map(
         (objectTypeId) => getObjectType(token, networkId, objectTypeId),
@@ -1815,8 +1741,11 @@ async function runImport(
       throw new Error(`字段映射无效：${mappingErrors.slice(0, 5).join("；")}`);
     }
     const modelKeys = new Map<string, string[]>(objectTypes.map((item) => [
-      item.id, Array.isArray(item.primary_keys) ? item.primary_keys.map(String) : [],
+      item.id, objectKeys(item),
     ]));
+    for (const summary of report.mappingSummary ?? []) {
+      summary.primaryKeyProperty = modelKeys.get(summary.objectTypeId)?.[0];
+    }
     const transformed = transformRecords(filtered, mapping, modelKeys);
     report.issues = transformed.issues.slice(0, 200);
     report.routing = {
@@ -1827,12 +1756,29 @@ async function runImport(
       skippedReasons: transformed.stats.skippedReasons,
       deduped: transformed.stats.deduped ?? 0,
     };
-    if (requestedUpsert && !watermarkValue) {
+    if (writeMode === "upsert" && watermarkField && !watermarkValue) {
       report.issues.push({
         row: 0,
         message: "未提供水位，本次按主键更新或新增实例",
       });
     }
+    if (writeMode === "replace") {
+      if (transformed.stats.skipped || transformed.issues.length) {
+        throw new Error("存在无法导入的数据行，已取消全量替换。请检查主键值及字段映射。");
+      }
+      if (!mapping.objects.length || mapping.objects.some((item) => !transformed.documents[item.objectTypeId]?.length)) {
+        throw new Error("部分目标对象类没有可导入的数据，已取消全量替换");
+      }
+    }
+    const plans: Array<{
+      entry: ImportReport["objects"][number];
+      objectMapping: ObjectMapping;
+      docs: Array<Record<string, unknown>>;
+      keys: string[];
+      resourceId: string;
+      oldKeys?: InstanceKey[];
+    }> = [];
+    const resources = new Set<string>();
     for (const objectMapping of mapping.objects) {
       const entry: ImportReport["objects"][number] = {
         objectTypeId: objectMapping.objectTypeId,
@@ -1861,18 +1807,66 @@ async function runImport(
         entry.storageKind = storage.state === "dataset" ? "dataset" : "table";
         entry.resourceCreated = storage.created;
         entry.bound = true;
-        const keys = storage.primary_keys?.length
-          ? storage.primary_keys
-          : [primaryKeyPropertyOfObjectType(target, objectMapping)];
-        const concurrency = 4;
+        const declared = modelKeys.get(target.id) ?? [];
+        const keys = storage.primary_keys?.length ? storage.primary_keys : declared;
+        if (!keys.length) throw new Error("对象类缺少可用主键，请检查存储配置");
+        if (
+          declared.length &&
+          (keys.length !== declared.length || !declared.every((key) => keys.includes(key)))
+        ) {
+          throw new Error("主键配置已变化，请刷新字段映射后重试");
+        }
+        let oldKeys: InstanceKey[] | undefined;
+        if (writeMode === "replace") {
+          if (source.resourceId === storage.resource_id || resources.has(storage.resource_id)) {
+            throw new Error("导入源和目标资源相同或多个目标共用同一资源，不能全量替换");
+          }
+          resources.add(storage.resource_id);
+          if (target.data_source?.id && target.data_source.id !== storage.resource_id) {
+            throw new Error("资源绑定已变化，请刷新后重新导入");
+          }
+          if (docs.some((doc) => !missingTechnicalKey(keys, doc) && keys.some((key) => !valuePresent(doc[key])))) {
+            throw new Error("待导入的数据缺少主键，已取消全量替换");
+          }
+          const current = await replacementTarget(token, networkId, target.id, storage.resource_id, keys);
+          oldKeys = await readReplacementKeys(token, current, storage, keys);
+        }
+        plans.push({ entry, objectMapping, docs, keys, resourceId: storage.resource_id, oldKeys });
+      } catch (error) {
+        entry.failed = docs.length;
+        entry.error = error instanceof Error ? error.message : String(error);
+      }
+    }
+
+    // Validate every selected target before the first destructive operation.
+    const blocked = writeMode === "replace" && report.objects.some((item) => item.error);
+    const concurrency = 4;
+    for (const { entry, objectMapping, docs, keys, resourceId, oldKeys } of plans) {
+      if (blocked) {
+        entry.failed = docs.length;
+        entry.error = "其他目标对象类未通过全量替换检查，未操作此对象类";
+        continue;
+      }
+      try {
+        if (oldKeys) {
+          await replacementTarget(token, networkId, entry.objectTypeId, resourceId, keys);
+          entry.deleted = 0;
+          for (let index = 0; index < oldKeys.length; index += concurrency) {
+            const results = await Promise.allSettled(
+              oldKeys.slice(index, index + concurrency).map((key) =>
+                deleteObjectInstance(token, networkId, entry.objectTypeId, key),
+              ),
+            );
+            entry.deleted += results.filter((result) => result.status === "fulfilled").length;
+            const failure = results.find((result) => result.status === "rejected");
+            if (failure?.status === "rejected") throw failure.reason;
+          }
+        }
         for (let index = 0; index < docs.length; index += concurrency) {
           const chunk = docs.slice(index, index + concurrency);
           const results = await Promise.allSettled(
             chunk.map((doc) =>
-              writeTableInstance(
-                token, networkId, target.id, objectMapping, doc, writeMode,
-                storage.created, keys, identityMode,
-              ),
+              writeTableInstance(token, networkId, entry.objectTypeId, doc, writeMode, keys),
             ),
           );
           results.forEach((result) => {
@@ -1949,6 +1943,7 @@ export async function importDataset(
   options: ImportOptions = {},
 ): Promise<ImportReport> {
   const collected = await collectDatasetRecords(token, spaceId, dataset.id, {
+    requireComplete: options.writeMode === "replace",
     sheetName: options.sheetName,
     tableId: options.tableId,
   });
@@ -2301,6 +2296,7 @@ export async function importMergedSheets(
   const tables = await Promise.all(
     sheets.map((sheet) =>
       collectDatasetRecords(token, spaceId, sheet.datasetId, {
+        requireComplete: options.writeMode === "replace",
         sheetName: sheet.sheetName,
         tableId: sheet.tableId,
       }).then((records) => records.map(stripInternal)),
@@ -2384,7 +2380,7 @@ export async function importFileRecords(
   mapping: ImportMapping,
   options: ImportOptions = {},
 ): Promise<ImportReport> {
-  const tables = await extractRecords(fileName, buffer, MAX_RECORDS);
+  const tables = await extractRecords(fileName, buffer, options.writeMode === "replace" ? MAX_RECORDS + 1 : MAX_RECORDS);
   const first = tables
     .filter((table) => table.records.length > 0)
     .sort(
@@ -2986,9 +2982,10 @@ export async function fetchTableRows(
   let offset = 0;
   while (rows.length < maxRows) {
     const limit = Math.min(pageSize, maxRows - rows.length);
+    // Vega applies the paging offset and limit around the SQL itself.
     const page = await runRawQuery(
       token,
-      `SELECT * FROM ${tablePlaceholder(resourceId)} LIMIT ${limit} OFFSET ${offset}`,
+      `SELECT * FROM ${tablePlaceholder(resourceId)}`,
       limit,
       offset,
     );
@@ -3069,7 +3066,11 @@ export async function importTableRecords(
   mapping: ImportMapping,
   options: ImportOptions = {},
 ): Promise<ImportReport> {
-  const rows = await fetchTableRows(token, resourceId);
+  const rows = await fetchTableRows(token, resourceId, options.writeMode === "replace" ? MAX_RECORDS + 1 : MAX_RECORDS);
+  if (options.writeMode === "replace" && rows.length <= MAX_RECORDS) {
+    const total = await countTableRows(token, resourceId);
+    if (total !== rows.length) throw new Error("源表数据未完整读取或行数已变化，已取消全量替换");
+  }
   return runImport(
     token,
     networkId,
@@ -3079,6 +3080,7 @@ export async function importTableRecords(
       datasetId: `${catalogId}:${tableName}`,
       sourceLabel: `数据库表 ${tableName}`,
       sourceKind: "table",
+      resourceId,
       sourceName: tableName,
     },
     options,

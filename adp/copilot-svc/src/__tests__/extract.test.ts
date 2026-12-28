@@ -1,9 +1,40 @@
 import { zipSync, strToU8 } from "fflate";
 import { describe, expect, it } from "vitest";
 
-import { extractDocument, SUPPORTED_EXTENSIONS } from "../extract.js";
+import { extractDocument, extractRecords, extractTables, SUPPORTED_EXTENSIONS } from "../extract.js";
 
 const toBuffer = (text: string): Buffer => Buffer.from(text, "utf8");
+
+describe("delimited file encoding", () => {
+  it.each(["\uFEFF", ""])("preserves UTF-8 customer fields and leading zeros with prefix %j", async (prefix) => {
+    const data = toBuffer(prefix + 'level,customer_id,customer_name,status\r\n黄金,000123,"客户,甲",正常\r\n');
+    const [table] = await extractRecords("客户.csv", data);
+    expect(table.headers).toEqual(["level", "customer_id", "customer_name", "status"]);
+    expect(table.records).toEqual([
+      { level: "黄金", customer_id: "000123", customer_name: "客户,甲", status: "正常" },
+    ]);
+    const [sample] = await extractTables("客户.csv", data);
+    expect(sample.headers).toEqual(table.headers);
+    expect(sample.samples[0]).toEqual(["黄金", "000123", "客户,甲", "正常"]);
+  });
+
+  it("reads UTF-16 TSV exported by Excel", async () => {
+    const data = Buffer.from("\uFEFF编号\t状态\r\n0001\t冻结\r\n", "utf16le");
+    const [table] = await extractRecords("客户.tsv", data);
+    expect(table.records).toEqual([{ 编号: "0001", 状态: "冻结" }]);
+  });
+
+  it("reads GBK CSV without a BOM", async () => {
+    const data = Buffer.concat([toBuffer("id,status\n001,"), Buffer.from("d5fdb3a3", "hex")]);
+    const [table] = await extractRecords("客户.csv", data);
+    expect(table.records).toEqual([{ id: "001", status: "正常" }]);
+  });
+
+  it("rejects malformed UTF-8 instead of guessing another encoding after a BOM", async () => {
+    const data = Buffer.concat([toBuffer("\uFEFFid,status\n001,"), Buffer.from("d5fdb3a3", "hex")]);
+    await expect(extractRecords("客户.csv", data)).rejects.toThrow("UTF-8");
+  });
+});
 
 describe("extractDocument", () => {
   it("passes csv text through", async () => {
