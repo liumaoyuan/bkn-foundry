@@ -77,9 +77,11 @@ import {
 import { listPlatformModels, type PlatformModel } from "../platform-model.js";
 import {
   collectDatasetRecords,
+  fetchReportGraphRecordPage,
   fetchDatasetRecords,
   importDataset,
   importFileRecords,
+  importReportGraph,
   importTableRecords,
   listConnectionTables,
   listDataConnections,
@@ -87,6 +89,7 @@ import {
   listDataDatasets,
   listDatasetTables,
   listDataSpaces,
+  listReportGraphs,
   listImportHistory,
   listDatasetSheets,
   profileDataset,
@@ -102,8 +105,10 @@ import {
   ensureRelationMapping,
   resolveDatasetTableId,
   watermarkCandidates,
+  REPORT_GRAPH_RECORD_LABELS,
   type ImportMapping,
   type ImportOptions,
+  type ReportGraphRecordType,
 } from "../data-import.js";
 import {
   addInstanceRelations,
@@ -509,6 +514,16 @@ export async function copilotRoutes(app: FastifyInstance) {
     return typeof query.spaceId === "string" && query.spaceId.length > 0
       ? query.spaceId
       : "default";
+  };
+  const readReportGraphRecordType = (
+    value: unknown,
+  ): ReportGraphRecordType | null => {
+    const normalized = String(value ?? "").trim().toLowerCase();
+    return normalized === "entity" ||
+      normalized === "assertion" ||
+      normalized === "event"
+      ? normalized
+      : null;
   };
 
   app.get("/data/spaces", async (request, reply) => {
@@ -1278,6 +1293,179 @@ export async function copilotRoutes(app: FastifyInstance) {
       ...extra,
     };
   };
+
+  app.get("/data/report-graphs", async (request, reply) => {
+    const token = readToken(
+      request as unknown as { headers: Record<string, unknown> },
+    );
+    if (!token)
+      return reply
+        .code(401)
+        .send({ ok: false, error: "需要登录平台后才能读取报文图谱" });
+    try {
+      return {
+        ok: true,
+        reportGraphs: await listReportGraphs(token, readSpaceId(request)),
+      };
+    } catch (error) {
+      return reply.code(502).send({ ok: false, error: dataImportError(error) });
+    }
+  });
+
+  app.post("/data/report-graph/preview", async (request, reply) => {
+    const token = readToken(
+      request as unknown as { headers: Record<string, unknown> },
+    );
+    if (!token)
+      return reply
+        .code(401)
+        .send({ ok: false, error: "需要登录平台后才能预览报文图谱" });
+    const body = (request.body ?? {}) as {
+      spaceId?: string;
+      networkId?: string;
+      graphId?: string;
+      recordType?: string;
+      mapping?: ImportMapping;
+      allowFallback?: boolean;
+    };
+    const spaceId = String(body.spaceId ?? "").trim() || "default";
+    const networkId = String(body.networkId ?? "").trim();
+    const graphId = String(body.graphId ?? "").trim();
+    const recordType = readReportGraphRecordType(body.recordType);
+    if (!networkId || !graphId || !recordType) {
+      return reply.code(400).send({
+        ok: false,
+        error: "缺少 networkId / graphId / recordType",
+      });
+    }
+    try {
+      const graphs = await listReportGraphs(token, spaceId);
+      const graph = graphs.find((item) => item.id === graphId);
+      if (!graph) {
+        return reply.code(404).send({ ok: false, error: "报文图谱库不存在" });
+      }
+      const page = await fetchReportGraphRecordPage(
+        token,
+        spaceId,
+        graphId,
+        recordType,
+        1,
+        200,
+      );
+      const sampledItems = page.items.slice(0, 50);
+      const recordLabel = REPORT_GRAPH_RECORD_LABELS[recordType];
+      const dataset = {
+        id: `report_graph:${graph.id}:${recordType}`,
+        name: `${graph.name} · ${recordLabel}`,
+        dataType: `report_graph_${recordType}`,
+        description: graph.description || "报文图谱抽取结果",
+        recordCount: page.total,
+        targetTable: recordLabel,
+      };
+      const profile = {
+        dataset,
+        total: page.total,
+        sampled: sampledItems.length,
+        fields: profileRecords(sampledItems),
+      };
+      const suggestion = await suggestMappingByProfile(
+        token,
+        networkId,
+        profile,
+        { allowFallback: body.allowFallback === true },
+      );
+      const resolvedMapping =
+        body.mapping && body.mapping.objects.length > 0
+          ? body.mapping
+          : suggestion.mapping;
+      const transformed = transformRecords(sampledItems, resolvedMapping);
+      return {
+        ok: true,
+        dataset,
+        mapping: resolvedMapping,
+        objectTypes: suggestion.objectTypes,
+        sourceFields: profile.fields,
+        warnings:
+          resolvedMapping === suggestion.mapping ? suggestion.warnings : [],
+        rows: sampledItems,
+        watermarkCandidates: watermarkCandidates(profile),
+        lastImport: findLastImport(
+          networkId,
+          `报文图谱「${graph.name}」·${recordLabel}`,
+        ),
+        stats: transformed.stats,
+        documents: Object.fromEntries(
+          Object.entries(transformed.documents).map(([key, docs]) => [
+            key,
+            docs.slice(0, 10),
+          ]),
+        ),
+        issues: transformed.issues.slice(0, 50),
+      };
+    } catch (error) {
+      return reply.code(502).send({ ok: false, error: dataImportError(error) });
+    }
+  });
+
+  app.post("/data/report-graph/import", async (request, reply) => {
+    const token = readToken(
+      request as unknown as { headers: Record<string, unknown> },
+    );
+    if (!token)
+      return reply
+        .code(401)
+        .send({ ok: false, error: "需要登录平台后才能导入报文图谱" });
+    const body = (request.body ?? {}) as {
+      spaceId?: string;
+      networkId?: string;
+      graphId?: string;
+      recordType?: string;
+      mapping?: ImportMapping;
+      writeMode?: string;
+      watermarkField?: string;
+      watermarkValue?: string;
+      sheetName?: string;
+      excludeIndexes?: unknown;
+      overrides?: unknown;
+    };
+    const spaceId = String(body.spaceId ?? "").trim() || "default";
+    const networkId = String(body.networkId ?? "").trim();
+    const graphId = String(body.graphId ?? "").trim();
+    const recordType = readReportGraphRecordType(body.recordType);
+    const mapping = body.mapping;
+    if (
+      !networkId ||
+      !graphId ||
+      !recordType ||
+      !mapping ||
+      !Array.isArray(mapping.objects) ||
+      mapping.objects.length === 0
+    ) {
+      return reply.code(400).send({
+        ok: false,
+        error: "缺少 networkId / graphId / recordType / mapping",
+      });
+    }
+    try {
+      const graphs = await listReportGraphs(token, spaceId);
+      const graph = graphs.find((item) => item.id === graphId);
+      if (!graph) {
+        return reply.code(404).send({ ok: false, error: "报文图谱库不存在" });
+      }
+      const report = await importReportGraph(
+        token,
+        spaceId,
+        graph,
+        recordType,
+        networkId,
+        mapping,
+        readImportOptions(body),
+      );
+      return { ok: report.ok, report };
+    } catch (error) {
+      return reply.code(502).send({ ok: false, error: dataImportError(error) });
+    }
+  });
 
   app.post("/data/file/preview", async (request, reply) => {
     const token = readToken(
