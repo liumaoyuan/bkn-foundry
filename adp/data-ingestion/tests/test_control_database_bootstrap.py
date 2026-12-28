@@ -350,6 +350,132 @@ class ControlDatabaseBootstrapTest(unittest.TestCase):
                         ).one(),
                         ("默认图谱", 1),
                     )
+                    self.assertEqual(
+                        connection.execute(
+                            text(
+                                "SELECT current_version_number "
+                                "FROM report_graph_collection "
+                                "WHERE space_id = 'space-1'"
+                            )
+                        ).scalar_one(),
+                        0,
+                    )
+                    self.assertEqual(
+                        connection.execute(
+                            text(
+                                "SELECT COUNT(*) "
+                                "FROM report_graph_collection_version "
+                                "WHERE space_id = 'space-1'"
+                            )
+                        ).scalar_one(),
+                        0,
+                    )
+            finally:
+                engine.dispose()
+
+    def test_report_graph_collection_migration_drops_creation_version(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            engine = create_engine(
+                f"sqlite+pysqlite:///{(Path(temporary) / 'space.db').as_posix()}"
+            )
+            try:
+                Base.metadata.tables["report_graph_collection"].create(engine)
+                Base.metadata.tables["report_graph_collection_version"].create(
+                    engine
+                )
+                with engine.begin() as connection:
+                    connection.execute(
+                        text(
+                            "INSERT INTO report_graph_collection "
+                            "(id, space_id, name, name_normalized, description, "
+                            "status, lifecycle_status, current_version_number, "
+                            "is_default, created_by, deleted_by, delete_reason, "
+                            "created_at, updated_at) "
+                            "VALUES ('legacy-graph', 'space-1', '旧图谱', '旧图谱', '', "
+                            "'active', 'active', 2, FALSE, 'tester', '', '', "
+                            "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                        )
+                    )
+                    connection.execute(
+                        text(
+                            "INSERT INTO report_graph_collection "
+                            "(id, space_id, name, name_normalized, description, "
+                            "status, lifecycle_status, current_version_number, "
+                            "is_default, created_by, deleted_by, delete_reason, "
+                            "created_at, updated_at) "
+                            "VALUES ('empty-graph', 'space-1', '空图谱', '空图谱', '', "
+                            "'active', 'active', 1, FALSE, 'tester', '', '', "
+                            "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                        )
+                    )
+                    connection.execute(
+                        text(
+                            "INSERT INTO report_graph_collection_version "
+                            "(id, space_id, graph_id, version_number, operation_type, "
+                            "lifecycle_status, reason, actor, snapshot_json, created_at) "
+                            "VALUES "
+                            "('version-create', 'space-1', 'legacy-graph', 1, "
+                            "'create_collection', 'active', '', 'tester', '{}', "
+                            "CURRENT_TIMESTAMP), "
+                            "('version-ingest', 'space-1', 'legacy-graph', 2, "
+                            "'ingest_report', 'active', '入库报文', 'tester', '{}', "
+                            "CURRENT_TIMESTAMP)"
+                        )
+                    )
+                    connection.execute(
+                        text(
+                            "INSERT INTO report_graph_collection_version "
+                            "(id, space_id, graph_id, version_number, operation_type, "
+                            "lifecycle_status, reason, actor, snapshot_json, created_at) "
+                            "VALUES ('version-empty', 'space-1', 'empty-graph', 1, "
+                            "'create_collection', 'active', '', 'tester', '{}', "
+                            "CURRENT_TIMESTAMP)"
+                        )
+                    )
+
+                _ensure_report_graph_columns(engine)
+
+                with engine.connect() as connection:
+                    self.assertEqual(
+                        connection.execute(
+                            text(
+                                "SELECT current_version_number "
+                                "FROM report_graph_collection "
+                                "WHERE id = 'legacy-graph'"
+                            )
+                        ).scalar_one(),
+                        1,
+                    )
+                    rows = connection.execute(
+                        text(
+                            "SELECT version_number, operation_type "
+                            "FROM report_graph_collection_version "
+                            "WHERE graph_id = 'legacy-graph'"
+                        )
+                    ).all()
+                    self.assertEqual(rows, [(1, "ingest_report")])
+                    self.assertEqual(
+                        connection.execute(
+                            text(
+                                "SELECT current_version_number "
+                                "FROM report_graph_collection "
+                                "WHERE id = 'empty-graph'"
+                            )
+                        ).scalar_one(),
+                        0,
+                    )
+                    self.assertEqual(
+                        connection.execute(
+                            text(
+                                "SELECT COUNT(*) "
+                                "FROM report_graph_collection_version "
+                                "WHERE graph_id = 'empty-graph'"
+                            )
+                        ).scalar_one(),
+                        0,
+                    )
             finally:
                 engine.dispose()
 

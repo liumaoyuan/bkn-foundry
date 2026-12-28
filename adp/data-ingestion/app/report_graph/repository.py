@@ -756,7 +756,7 @@ def _graph_collection_snapshot(collection: ReportGraphCollection) -> dict[str, A
         "description": collection.description or "",
         "status": collection.status or "active",
         "lifecycle_status": collection.lifecycle_status or "active",
-        "current_version_number": int(collection.current_version_number or 1),
+        "current_version_number": int(collection.current_version_number or 0),
         "is_default": bool(collection.is_default),
         "created_by": collection.created_by or "",
         "deleted_at": _dt(collection.deleted_at),
@@ -780,7 +780,7 @@ def _record_graph_collection_version(
     version = ReportGraphCollectionVersion(
         space_id=collection.space_id,
         graph_id=collection.id,
-        version_number=int(collection.current_version_number or 1),
+        version_number=int(collection.current_version_number or 0),
         operation_type=operation_type,
         lifecycle_status=collection.lifecycle_status or "active",
         reason=reason.strip(),
@@ -800,7 +800,7 @@ def _bump_graph_collection_version(
     actor: str,
     details: dict[str, Any] | None = None,
 ) -> int:
-    collection.current_version_number = int(collection.current_version_number or 1) + 1
+    collection.current_version_number = int(collection.current_version_number or 0) + 1
     _record_graph_collection_version(
         db,
         collection=collection,
@@ -834,7 +834,7 @@ def ensure_default_graph_collection(
         description="系统默认图谱库",
         status="active",
         lifecycle_status="active",
-        current_version_number=1,
+        current_version_number=0,
         is_default=not bool(
             db.scalar(
                 select(func.count(ReportGraphCollection.id)).where(
@@ -848,13 +848,6 @@ def ensure_default_graph_collection(
     )
     db.add(collection)
     db.flush()
-    _record_graph_collection_version(
-        db,
-        collection=collection,
-        operation_type="create_collection",
-        reason="系统初始化默认图谱库",
-        actor="system",
-    )
     db.commit()
     db.refresh(collection)
     return collection
@@ -906,7 +899,7 @@ def list_graph_collections(
             "description": collection.description,
             "status": collection.status,
             "lifecycle_status": collection.lifecycle_status or "active",
-            "current_version_number": int(collection.current_version_number or 1),
+            "current_version_number": int(collection.current_version_number or 0),
             "is_default": collection.is_default,
             "report_count": int(counts.get(collection.id, 0)),
             "created_by": collection.created_by,
@@ -953,20 +946,13 @@ def create_graph_collection(
         description=description.strip(),
         status="active",
         lifecycle_status="active",
-        current_version_number=1,
+        current_version_number=0,
         is_default=False,
         created_by=viewer.subject,
     )
     try:
         db.add(collection)
         db.flush()
-        _record_graph_collection_version(
-            db,
-            collection=collection,
-            operation_type="create_collection",
-            reason=description.strip(),
-            actor=viewer.subject,
-        )
         audit(
             db,
             space_id=space_id,
@@ -988,7 +974,7 @@ def create_graph_collection(
         "description": collection.description,
         "status": collection.status,
         "lifecycle_status": collection.lifecycle_status or "active",
-        "current_version_number": int(collection.current_version_number or 1),
+        "current_version_number": int(collection.current_version_number or 0),
         "is_default": collection.is_default,
         "report_count": 0,
         "created_by": collection.created_by,
@@ -1064,7 +1050,7 @@ def soft_delete_graph_collection(
     collection.deleted_at = now
     collection.deleted_by = viewer.subject
     collection.delete_reason = normalized_reason
-    collection.current_version_number = int(collection.current_version_number or 1) + 1
+    collection.current_version_number = int(collection.current_version_number or 0) + 1
     _record_graph_collection_version(
         db,
         collection=collection,
@@ -1093,7 +1079,7 @@ def soft_delete_graph_collection(
         "name": collection.name,
         "mode": "soft",
         "lifecycle_status": "deleted",
-        "current_version_number": int(collection.current_version_number or 1),
+        "current_version_number": int(collection.current_version_number or 0),
         "deleted_at": _dt(collection.deleted_at),
     }
 
@@ -1119,7 +1105,7 @@ def restore_graph_collection(
     collection.deleted_at = None
     collection.deleted_by = ""
     collection.delete_reason = ""
-    collection.current_version_number = int(collection.current_version_number or 1) + 1
+    collection.current_version_number = int(collection.current_version_number or 0) + 1
     _record_graph_collection_version(
         db,
         collection=collection,
@@ -1146,7 +1132,7 @@ def restore_graph_collection(
         "restored_graph_id": graph_id,
         "name": collection.name,
         "lifecycle_status": "active",
-        "current_version_number": int(collection.current_version_number or 1),
+        "current_version_number": int(collection.current_version_number or 0),
     }
 
 

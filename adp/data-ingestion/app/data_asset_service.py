@@ -337,7 +337,7 @@ def list_data_assets(
                     detail_path=(f"/report-graph?space={space_id}&graph={asset_id}"),
                     can_delete=bool(row.can_delete),
                     can_restore=bool(row.can_restore),
-                    current_version_number=int(row.current_version_number or 1),
+                    current_version_number=int(row.current_version_number or 0),
                     metrics=DataAssetMetrics(
                         reports=report_counts.get(asset_id, 0),
                         entities=entity_counts.get(asset_id, 0),

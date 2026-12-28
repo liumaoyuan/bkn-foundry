@@ -19,7 +19,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import Response
-from sqlalchemy import func, inspect, or_, select
+from sqlalchemy import case, func, inspect, or_, select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -464,6 +464,201 @@ def _version_group_error(runs: list[IngestionRun]) -> str:
     return "；".join(messages)
 
 
+def _parse_version_time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (
+        parsed.replace(tzinfo=UTC)
+        if parsed.tzinfo is None
+        else parsed.astimezone(UTC)
+    )
+
+
+def _empty_report_graph_versions(
+    *,
+    page: int,
+    page_size: int,
+) -> dict[str, Any]:
+    return {
+        "items": [],
+        "total": 0,
+        "page": page,
+        "page_size": page_size,
+        "stats": {
+            "datasets_with_versions": 0,
+            "graph_libraries_with_versions": 0,
+            "graph_versions": 0,
+            "current_versions": 0,
+            "history_versions": 0,
+            "duplicate_skips": 0,
+            "latest_updated_at": None,
+        },
+    }
+
+
+def _list_report_graph_versions(
+    db: Session,
+    *,
+    space_id: str,
+    graph_id: str,
+    scope: str,
+    source_type: str,
+    operation_type: str,
+    started_after: datetime | None,
+    started_before: datetime | None,
+    page: int,
+    page_size: int,
+) -> dict[str, Any]:
+    if source_type not in {"", "report_graph"}:
+        return _empty_report_graph_versions(page=page, page_size=page_size)
+    if scope in {"failed", "duplicate"}:
+        return _empty_report_graph_versions(page=page, page_size=page_size)
+
+    version = ReportGraphCollectionVersion
+    collection = ReportGraphCollection
+    conditions = [
+        version.space_id == space_id,
+        collection.space_id == space_id,
+        version.operation_type != "create_collection",
+    ]
+    if graph_id:
+        conditions.append(version.graph_id == graph_id)
+    if operation_type:
+        conditions.append(
+            func.lower(version.operation_type) == operation_type
+        )
+    if scope == "current":
+        conditions.append(
+            version.version_number == collection.current_version_number
+        )
+    elif scope == "history":
+        conditions.append(
+            version.version_number != collection.current_version_number
+        )
+    if started_after is not None:
+        conditions.append(version.created_at >= started_after)
+    if started_before is not None:
+        conditions.append(version.created_at <= started_before)
+
+    is_current = case(
+        (
+            version.version_number == collection.current_version_number,
+            1,
+        ),
+        else_=0,
+    )
+    join_condition = collection.id == version.graph_id
+    stats_row = db.execute(
+        select(
+            func.count(version.id),
+            func.count(func.distinct(version.graph_id)),
+            func.coalesce(func.sum(is_current), 0),
+            func.max(version.created_at),
+        )
+        .select_from(version)
+        .join(collection, join_condition)
+        .where(*conditions)
+    ).one()
+    total = int(stats_row[0] or 0)
+    graph_asset_count = int(stats_row[1] or 0)
+    current_count = int(stats_row[2] or 0)
+    latest = stats_row[3]
+    rows = db.execute(
+        select(
+            version.id,
+            version.space_id,
+            version.graph_id,
+            version.version_number,
+            version.operation_type,
+            version.lifecycle_status,
+            version.reason,
+            version.actor,
+            version.snapshot_json,
+            version.created_at,
+            collection.name.label("collection_name"),
+            collection.lifecycle_status.label("collection_lifecycle_status"),
+            collection.is_default.label("collection_is_default"),
+            is_current.label("is_current"),
+        )
+        .select_from(version)
+        .join(collection, join_condition)
+        .where(*conditions)
+        .order_by(version.created_at.desc(), version.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+    items = [
+        {
+            "id": f"graph:{row.id}",
+            "run_id": row.id,
+            "asset_type": "report_graph_collection",
+            "dataset_id": "",
+            "dataset_name": row.collection_name,
+            "graph_id": row.graph_id,
+            "table_id": "",
+            "table_name": "",
+            "status": "success",
+            "version_number": int(row.version_number or 0),
+            "dataset_version_number": int(row.version_number or 0),
+            "is_current": bool(row.is_current),
+            "resource_key": f"report_graph:{row.graph_id}",
+            "member_key": row.id,
+            "template_code": "report_graph_collection",
+            "pipeline_signature": "report_graph_collection",
+            "original_name": row.reason or row.collection_name,
+            "source_object": row.operation_type,
+            "file_names": [],
+            "file_count": 0,
+            "source_type": "report_graph",
+            "inserted_count": 0,
+            "updated_count": 0,
+            "duplicate_count": 0,
+            "deleted_count": 0,
+            "error_count": 0,
+            "operation_type": row.operation_type,
+            "change_reason": row.reason or "",
+            "snapshot": row.snapshot_json or {},
+            "snapshot_record_count": 0,
+            "can_restore": (
+                row.operation_type == "delete_collection"
+                and row.collection_lifecycle_status == "deleted"
+                and not bool(row.collection_is_default)
+            ),
+            "restored_from_run_id": "",
+            "restore_mode": "",
+            "raw_snapshot_path": "",
+            "raw_snapshot_status": "",
+            "created_at": row.created_at,
+            "started_at": row.created_at,
+            "finished_at": row.created_at,
+            "error_message": "",
+            "run_ids": [row.id],
+            "actor": row.actor or "",
+            "lifecycle_status": row.lifecycle_status,
+        }
+        for row in rows
+    ]
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "stats": {
+            "datasets_with_versions": graph_asset_count,
+            "graph_libraries_with_versions": graph_asset_count,
+            "graph_versions": total,
+            "current_versions": current_count,
+            "history_versions": total - current_count,
+            "duplicate_skips": 0,
+            "latest_updated_at": latest,
+        },
+    }
+
+
 def _page_table_records(
     db: Session,
     *,
@@ -593,6 +788,7 @@ def list_versions(
     table_id: Annotated[str | None, Query()] = None,
     asset_type: Annotated[str | None, Query()] = None,
     graph_id: Annotated[str | None, Query()] = None,
+    group_by: Annotated[str | None, Query()] = None,
     scope: Annotated[str | None, Query()] = None,
     source_type: Annotated[str | None, Query()] = None,
     operation_type: Annotated[str | None, Query()] = None,
@@ -606,13 +802,38 @@ def list_versions(
     normalized_asset_type = str(asset_type or "").strip().casefold()
     if normalized_asset_type not in {"", "dataset", "report_graph"}:
         raise HTTPException(status_code=400, detail="不支持的版本资产类型")
+    normalized_group_by = str(group_by or "").strip().casefold()
+    if normalized_group_by not in {"", "dataset"}:
+        raise HTTPException(status_code=400, detail="不支持的版本分组方式")
+    if normalized_group_by == "dataset" and normalized_asset_type != "dataset":
+        raise HTTPException(
+            status_code=400,
+            detail="数据集分组分页仅支持数据资产版本",
+        )
     normalized_graph_id = str(graph_id or "").strip()
     normalized_operation = str(operation_type or "").strip().casefold()
+    normalized_scope = str(scope or "").strip().casefold()
+    normalized_source = str(source_type or "").strip().casefold()
+    lower = _parse_version_time(started_after)
+    upper = _parse_version_time(started_before)
+    if normalized_asset_type == "report_graph":
+        return _list_report_graph_versions(
+            db,
+            space_id=space_id,
+            graph_id=normalized_graph_id,
+            scope=normalized_scope,
+            source_type=normalized_source,
+            operation_type=normalized_operation,
+            started_after=lower,
+            started_before=upper,
+            page=page,
+            page_size=page_size,
+        )
     graph_only = normalized_asset_type == "report_graph" or bool(normalized_graph_id)
     dataset_only = normalized_asset_type == "dataset"
-    # Version management groups lightweight run metadata by dataset in the
-    # browser. Loading full IngestionRun rows (large JSON payloads and long
-    # text) for thousands of runs makes this endpoint unusably slow.
+    # The grouped mode only serializes runs that belong to the requested
+    # dataset page. It avoids transferring thousands of hidden rows while the
+    # browser is displaying at most a few dozen dataset groups.
     runs = []
     if not graph_only:
         statement = select(
@@ -655,22 +876,6 @@ def list_versions(
         runs = list(db.execute(statement).all())
     groups = [] if graph_only else _group_version_runs(runs)
 
-    def parse_time(value: str | None) -> datetime | None:
-        if not value:
-            return None
-        try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        return (
-            parsed.replace(tzinfo=UTC)
-            if parsed.tzinfo is None
-            else parsed.astimezone(UTC)
-        )
-
-    lower = parse_time(started_after)
-    upper = parse_time(started_before)
-
     def source_kind(run: IngestionRun) -> str:
         context = dict(run.source_context or {})
         raw = str(context.get("source_kind") or context.get("kind") or "").casefold()
@@ -691,9 +896,6 @@ def list_versions(
         if raw in {"agent", "agent_batch"} or context.get("agent_session_id"):
             return "agent"
         return "upload"
-
-    normalized_scope = str(scope or "").strip().casefold()
-    normalized_source = str(source_type or "").strip().casefold()
 
     def group_is_current(group: dict[str, Any]) -> bool:
         return any(bool(item.is_current) for item in group["runs"])
@@ -735,6 +937,51 @@ def list_versions(
         if matches(group)
     ]
     offset = (page - 1) * page_size
+    selected_groups = filtered
+    group_total: int | None = None
+    if normalized_group_by == "dataset":
+        metadata: dict[str, dict[str, Any]] = {}
+        for group in filtered:
+            dataset_key = str(group["representative"].dataset_id or "")
+            group_runs = sorted(
+                group["runs"],
+                key=lambda item: (item.created_at, item.id),
+            )
+            created_at = str(group_runs[0].created_at or "")
+            current = metadata.get(dataset_key)
+            if current is None:
+                metadata[dataset_key] = {
+                    "latest_at": created_at,
+                }
+            elif created_at > current["latest_at"]:
+                current["latest_at"] = created_at
+        dataset_names = dict(
+            db.execute(
+                select(Dataset.id, Dataset.name).where(
+                    Dataset.id.in_(metadata)
+                )
+            ).all()
+        ) if metadata else {}
+        ordered_dataset_ids = sorted(
+            metadata,
+            key=lambda dataset_key: str(
+                dataset_names.get(dataset_key) or dataset_key
+            ).casefold(),
+        )
+        ordered_dataset_ids.sort(
+            key=lambda dataset_key: str(metadata[dataset_key]["latest_at"]),
+            reverse=True,
+        )
+        group_total = len(ordered_dataset_ids)
+        selected_dataset_ids = set(
+            ordered_dataset_ids[offset : offset + page_size]
+        )
+        selected_groups = [
+            group
+            for group in filtered
+            if str(group["representative"].dataset_id or "")
+            in selected_dataset_ids
+        ]
     duplicate_skips = 0 if graph_only else sum(
         int(run.duplicate_count or 0) for run in runs
     )
@@ -748,7 +995,7 @@ def list_versions(
         )
     )
     all_items: list[dict[str, Any]] = []
-    for group in filtered:
+    for group in selected_groups:
         run = group["representative"]
         group_runs = sorted(
             group["runs"],
@@ -852,6 +1099,8 @@ def list_versions(
             ).all()
         )
         for version in graph_versions:
+            if version.operation_type == "create_collection":
+                continue
             collection = collection_by_id.get(version.graph_id)
             if collection is None:
                 continue
@@ -863,7 +1112,7 @@ def list_versions(
             ):
                 continue
             is_current = int(version.version_number or 0) == int(
-                collection.current_version_number or 1
+                collection.current_version_number or 0
             )
             created = version.created_at
             if normalized_scope == "current" and not is_current:
@@ -944,7 +1193,11 @@ def list_versions(
         ),
         reverse=True,
     )
-    page_items = all_items[offset : offset + page_size]
+    page_items = (
+        all_items
+        if normalized_group_by == "dataset"
+        else all_items[offset : offset + page_size]
+    )
     page_dataset_items = [
         item
         for item in page_items
@@ -1026,9 +1279,10 @@ def list_versions(
         )
         + graph_history_count
     )
-    return {
+    total_versions = len(filtered) + graph_version_count
+    response = {
         "items": page_items,
-        "total": len(all_items),
+        "total": total_versions,
         "page": page,
         "page_size": page_size,
         "stats": {
@@ -1048,6 +1302,9 @@ def list_versions(
             "latest_updated_at": latest,
         },
     }
+    if group_total is not None:
+        response["group_total"] = group_total
+    return response
 
 
 @router.post("/datasets/{dataset_id}/table-match-preview")

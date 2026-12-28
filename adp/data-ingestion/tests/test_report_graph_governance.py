@@ -697,7 +697,7 @@ class ReportGraphGovernanceTest(unittest.TestCase):
                     ReportGraphCollection.id == "default",
                 )
             )
-            version_before_retry = int(before_retry.current_version_number or 1)
+            version_before_retry = int(before_retry.current_version_number or 0)
             still_failed = retry_extraction_run(
                 self.db,
                 run_id=created.run.id,

@@ -113,7 +113,7 @@ class ReportGraphCollection(Base, TimestampMixin):
         default="active",
         index=True,
     )
-    current_version_number: Mapped[int] = mapped_column(Integer, default=1)
+    current_version_number: Mapped[int] = mapped_column(Integer, default=0)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     created_by: Mapped[str] = mapped_column(String(128), default="")
     deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), index=True)

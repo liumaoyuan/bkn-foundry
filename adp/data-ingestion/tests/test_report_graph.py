@@ -556,6 +556,61 @@ class ReportGraphTest(unittest.TestCase):
         self.assertIn(result.run.status, {"success", "success_with_warnings"})
         self.assertTrue(result.report.current_version_id)
 
+    def test_graph_collection_version_starts_at_first_ingest_result(self) -> None:
+        collection = create_graph_collection(
+            self.db,
+            space_id=SPACE_ID,
+            viewer=VIEWER,
+            name="首入库版本测试图谱",
+        )
+        graph_id = collection["id"]
+        self.assertEqual(collection["current_version_number"], 0)
+        self.assertEqual(
+            list(
+                self.db.scalars(
+                    select(ReportGraphCollectionVersion).where(
+                        ReportGraphCollectionVersion.space_id == SPACE_ID,
+                        ReportGraphCollectionVersion.graph_id == graph_id,
+                    )
+                ).all()
+            ),
+            [],
+        )
+
+        self.ingest(
+            graph_id=graph_id,
+            content=SAMPLE_TEXT + b"\nfirst graph version",
+            filename="first-version.txt",
+        )
+        self.db.expire_all()
+        collection_row = self.db.get(ReportGraphCollection, graph_id)
+        self.assertIsNotNone(collection_row)
+        assert collection_row is not None
+        self.assertEqual(collection_row.current_version_number, 1)
+        versions = list(
+            self.db.scalars(
+                select(ReportGraphCollectionVersion)
+                .where(
+                    ReportGraphCollectionVersion.space_id == SPACE_ID,
+                    ReportGraphCollectionVersion.graph_id == graph_id,
+                )
+                .order_by(ReportGraphCollectionVersion.version_number.asc())
+            ).all()
+        )
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(versions[0].version_number, 1)
+        self.assertEqual(versions[0].operation_type, "ingest_report")
+
+        self.ingest(
+            graph_id=graph_id,
+            content=SAMPLE_TEXT + b"\nsecond graph version",
+            filename="second-version.txt",
+        )
+        self.db.expire_all()
+        collection_row = self.db.get(ReportGraphCollection, graph_id)
+        assert collection_row is not None
+        self.assertEqual(collection_row.current_version_number, 2)
+
     def test_no_data_image_finishes_with_warning_instead_of_failed(self) -> None:
         parsed = ParsedDocument(
             text="",
@@ -4225,7 +4280,7 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(versions.status_code, 200, versions.text)
         self.assertEqual(
             [item["operation_type"] for item in versions.json()[:3]],
-            ["delete_collection", "ingest_report", "create_collection"],
+            ["delete_collection", "ingest_report"],
         )
 
         restored = client.post(
@@ -4409,7 +4464,7 @@ class ReportGraphTest(unittest.TestCase):
         self.assertEqual(versions.status_code, 200, versions.text)
         operations = [item["operation_type"] for item in versions.json()]
         self.assertEqual(
-            operations[:8],
+            operations[:7],
             [
                 "manual_entity_delete",
                 "manual_assertion_delete",
@@ -4418,13 +4473,12 @@ class ReportGraphTest(unittest.TestCase):
                 "manual_entity_update",
                 "manual_entity_create",
                 "manual_entity_create",
-                "create_collection",
             ],
         )
 
         graph_list = client.get("/api/report-graph/graph-collections").json()
         graph_row = next(item for item in graph_list if item["id"] == graph_id)
-        self.assertEqual(graph_row["current_version_number"], 8)
+        self.assertEqual(graph_row["current_version_number"], 7)
         self.assertEqual(graph_row["report_count"], 0)
         reports = client.get(
             "/api/report-graph/reports",
@@ -4551,7 +4605,7 @@ class ReportGraphTest(unittest.TestCase):
             reason="删除整条聚合连线",
         )
         self.assertEqual(result["deleted_count"], 2)
-        self.assertEqual(result["current_version_number"], 6)
+        self.assertEqual(result["current_version_number"], 5)
         self.db.expire_all()
         for assertion_id in (first["id"], second["id"]):
             assertion = self.db.get(Assertion, assertion_id)
