@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
@@ -58,7 +59,11 @@ func planObjectResourceChange(before, after *interfaces.ObjectType, confirmation
 	}
 	change := &interfaces.ObjectResourceChange{Network: after.KNID, Object: after.OTID, Version: confirmation.ResourceVersion}
 	if before.OTName != after.OTName {
-		change.Name = &after.OTName
+		next := after.OTName
+		if strings.HasSuffix(before.DataSource.Name, "_"+before.OTName) {
+			next = strings.TrimSuffix(before.DataSource.Name, before.OTName) + after.OTName
+		}
+		change.Name = &next
 	}
 	if before.Comment != after.Comment {
 		change.Description = &after.Comment
@@ -151,6 +156,9 @@ func (ots *objectTypeService) confirmResourceSync(ctx context.Context, tx *sql.T
 	}
 	if err != nil || status != http.StatusOK {
 		return rest.NewHTTPError(ctx, http.StatusBadGateway, berrors.BknBackend_ObjectType_InternalError).WithErrorDetails("resource synchronization failed; check the source table and permissions before retrying")
+	}
+	if change.Name != nil {
+		after.DataSource.Name = *change.Name
 	}
 	return nil
 }

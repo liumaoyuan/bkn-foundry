@@ -38,6 +38,26 @@ const mapping: ImportMapping = {
 };
 
 describe("transformRecords row routing", () => {
+  it("keeps fractional seconds when normalizing imported timestamps", () => {
+    const result = transformRecords(
+      [
+        { recorded_at: "2026-12-18T00:00:00.000Z" },
+        { recorded_at: "2026/12/18 00:00:00.123Z" },
+        { recorded_at: "2026.12.18 08:00:00.456+08:00" },
+      ],
+      { objects: [{
+        objectTypeId: "customer",
+        objectTypeName: "客户",
+        fields: [{ sourceColumn: "recorded_at", propertyName: "recorded_at", type: "datetime" }],
+      }] },
+    );
+    expect(result.documents.customer).toEqual([
+      { recorded_at: "2026-12-18T00:00:00.000Z" },
+      { recorded_at: "2026-12-18T00:00:00.123Z" },
+      { recorded_at: "2026-12-18T00:00:00.456Z" },
+    ]);
+  });
+
   it("routes each row to a single object type instead of writing all types", () => {
     const rows = [
       { ship_id: "S1", ship_class: "驱逐舰" },
@@ -194,70 +214,66 @@ describe("transformRecords row routing", () => {
     expect(result.stats.deduped).toBe(1);
   });
 
-  it("generates a stable system identity without a business primary key", () => {
+  it("keeps mapped order keys and does not repurpose id, even with legacy options", () => {
     const result = transformRecords(
       [
-        {
-          __stable_record_id: "stable-1",
-          ship_class: "驱逐舰",
-        },
+        { __stable_record_id: "a", 订单编号: "0012", id: "old", note: "旧值" },
+        { __stable_record_id: "b", 订单编号: "0012", id: "other", note: " " },
+        { __stable_record_id: "b", 订单编号: "0013", id: "", note: "新值" },
+        { __stable_record_id: "c", 订单编号: "", id: "not-an-order-key" },
       ],
       {
         identityMode: "system",
-        objects: [
-          {
-            objectTypeId: "ship",
-            objectTypeName: "舰艇",
-            fields: [
-              {
-                sourceColumn: "ship_class",
-                propertyName: "ship_class",
-                type: "string",
-              },
-            ],
-          },
-        ],
+        objects: [{
+          objectTypeId: "order",
+          objectTypeName: "订单",
+          fields: [
+            { sourceColumn: "订单编号", propertyName: "order_id", type: "string" },
+            { sourceColumn: "id", propertyName: "id", type: "string" },
+            { sourceColumn: "note", propertyName: "note", type: "string" },
+          ],
+        }],
       },
+      new Map([["order", ["order_id"]]]),
     );
 
-    expect(result.documents.ship[0]?.id).toBe("auto_stable-1");
+    expect(result.documents.order).toEqual([
+      { order_id: "0012", id: "other", note: null },
+      { order_id: "0013", id: null, note: "新值" },
+    ]);
+    expect(result.stats).toMatchObject({ deduped: 1, skipped: 1 });
+    expect(result.issues[0]).toMatchObject({ row: 4, field: "order_id" });
   });
 
-  it("generates the same system identity for equivalent file rows", () => {
-    const mapping: ImportMapping = {
-      identityMode: "system",
-      objects: [
-        {
-          objectTypeId: "ship",
-          objectTypeName: "舰艇",
+  it("leaves technical IDs to BKN without collapsing unkeyed rows", () => {
+    const result = transformRecords(
+      [{ count: 0, enabled: false }, { count: 1, enabled: " " }],
+      {
+        objects: [{
+          objectTypeId: "item",
+          objectTypeName: "明细",
           fields: [
-            {
-              sourceColumn: "ship_class",
-              propertyName: "ship_class",
-              type: "string",
-            },
-            {
-              sourceColumn: "status",
-              propertyName: "status",
-              type: "string",
-            },
+            { sourceColumn: "count", propertyName: "count", type: "number" },
+            { sourceColumn: "enabled", propertyName: "enabled", type: "boolean" },
           ],
-        },
-      ],
-    };
-    const first = transformRecords(
-      [{ ship_class: "驱逐舰", status: "正常" }],
-      mapping,
-    );
-    const second = transformRecords(
-      [{ status: "正常", ship_class: "驱逐舰" }],
-      mapping,
+        }],
+      },
+      new Map([["item", ["bkn_instance_id"]]]),
     );
 
-    expect(first.documents.ship[0]?.id).toBe(
-      second.documents.ship[0]?.id,
+    expect(result.documents.item).toEqual([
+      { count: 0, enabled: false },
+      { count: 1, enabled: null },
+    ]);
+  });
+
+  it("does not synthesize an id column from a different business key", () => {
+    const result = transformRecords(
+      [{ ship_id: "S1", ship_class: "货船" }],
+      { objects: [mapping.objects[0]] },
+      new Map([["ship", ["ship_id"]]]),
     );
-    expect(String(first.documents.ship[0]?.id)).toMatch(/^auto_[0-9a-f]{24}$/);
+    expect(result.documents.ship).toEqual([{ ship_id: "S1", ship_class: "货船" }]);
   });
 
   it("writes fixed context values without requiring a source column", () => {
@@ -404,7 +420,7 @@ describe("validateImportMapping", () => {
     expect(errors).toContain("对象类型 设备 必须映射主键属性 device_code");
   });
 
-  it("accepts system identities without mapping a configured business key", () => {
+  it("requires the mapped business key even for legacy system mode", () => {
     const errors = validateImportMapping(
       {
         identityMode: "system",
@@ -425,7 +441,7 @@ describe("validateImportMapping", () => {
       objectTypes,
       [{ name: "一号设备" }],
     );
-    expect(errors).toEqual([]);
+    expect(errors).toContain("对象类型 设备 必须映射主键属性 device_code");
   });
 
   it("accepts fixed context mappings that have no source column", () => {

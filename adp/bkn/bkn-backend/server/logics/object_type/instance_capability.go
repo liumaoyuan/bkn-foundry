@@ -133,7 +133,25 @@ func (ots *objectTypeService) storeInstanceCapability(key string, capability *In
 
 func (ots *objectTypeService) buildInstanceCapability(ctx context.Context,
 	objectType *interfaces.ObjectType) (*InstanceCapability, error) {
+	var resource *interfaces.VegaResource
+	if source := objectType.DataSource; source != nil && strings.TrimSpace(source.ID) != "" && source.Type == interfaces.DATA_SOURCE_TYPE_RESOURCE {
+		var err error
+		resource, err = ots.vbs.GetResourceByID(ctx, source.ID)
+		if err != nil {
+			var statusErr *interfaces.VegaStatusError
+			if errors.As(err, &statusErr) && statusErr.HTTPStatus == http.StatusForbidden {
+				return nil, vegaForbiddenHTTPError(ctx, statusErr)
+			}
+			return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
+				berrors.BknBackend_ObjectType_InternalError).WithErrorDetails(err.Error())
+		}
+	}
+	return InstanceCapabilityForResource(ctx, objectType, resource)
+}
 
+// InstanceCapabilityForResource applies the same key and mapping rules to
+// import preflight and live writes, without populating the capability cache.
+func InstanceCapabilityForResource(ctx context.Context, objectType *interfaces.ObjectType, resource *interfaces.VegaResource) (*InstanceCapability, error) {
 	objectTypeName := objectType.OTName
 	if objectTypeName == "" {
 		objectTypeName = objectType.OTID
@@ -154,15 +172,6 @@ func (ots *objectTypeService) buildInstanceCapability(ctx context.Context,
 			map[string]any{"objectType": objectTypeName, "type": sourceType})
 	}
 
-	resource, err := ots.vbs.GetResourceByID(ctx, dataSource.ID)
-	if err != nil {
-		var statusErr *interfaces.VegaStatusError
-		if errors.As(err, &statusErr) && statusErr.HTTPStatus == http.StatusForbidden {
-			return nil, vegaForbiddenHTTPError(ctx, statusErr)
-		}
-		return nil, rest.NewHTTPError(ctx, http.StatusInternalServerError,
-			berrors.BknBackend_ObjectType_InternalError).WithErrorDetails(err.Error())
-	}
 	if resource == nil {
 		return nil, invalid("ResourceNotFound",
 			map[string]any{"objectType": objectTypeName, "resource": dataSource.ID})

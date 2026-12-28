@@ -1259,7 +1259,29 @@ func (ots *objectTypeService) updateObjectType(ctx context.Context, tx *sql.Tx,
 		}()
 	}
 
+	if binding, bind := ms.Binding(ctx); bind {
+		syncConceptGroupRelations = false
+		access, ok := ots.ota.(bindingAccess)
+		if !ok || before == nil || objectType.DataSource == nil || (before.DataSource != nil && before.DataSource.ID != "") {
+			err = ms.Problem(ctx, "protected_binding")
+			return err
+		}
+		version, lockErr := access.LockObjectVersion(ctx, tx, before)
+		if lockErr != nil || binding.Version != version {
+			err = ms.Problem(ctx, "request_conflict")
+			return err
+		}
+		if binding.Created {
+			if err = ms.QueueBinding(ctx, tx, objectType); err != nil {
+				return err
+			}
+		}
+	}
 	if confirmation != nil {
+		if ms.Request(ctx) != "" {
+			// A managed direct relation only appends reference fields.
+			syncConceptGroupRelations = false
+		}
 		if err = ots.confirmResourceSync(ctx, tx, before, objectType, confirmation); err != nil {
 			return err
 		}

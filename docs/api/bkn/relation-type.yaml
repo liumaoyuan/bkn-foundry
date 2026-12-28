@@ -1458,6 +1458,10 @@ components:
             - indirect
             - filtered_cross_join
           type: string
+        reference_side:
+          description: In a managed network, when creating a direct relation without mapping rules, choose which endpoint stores the reference. The source is the default.
+          type: string
+          enum: [source, target]
         mapping_rules:
           oneOf:
             - $ref: "#/components/schemas/DirectMappingRules"

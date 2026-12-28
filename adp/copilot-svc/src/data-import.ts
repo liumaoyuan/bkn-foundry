@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
@@ -15,9 +14,9 @@ import {
 
 /**
  * 数据导入（知识网络「导入数据」功能）：
- * - 数据源：平台「数据入库」产出的数据集（tabular/document，记录为 JSON payload）
+ * - 数据源：Excel / CSV 文件、数据集、数据库表
  * - 处理：字段画像 -> 映射到本体对象类型/属性 -> 类型转换/校验 -> 生成实例文档
- * - 落地：在平台创建 dataset 资源（catalog_id = data-ingestion）-> 写入文档 -> 绑定对象类型 data_source
+ * - 落地：由 BKN 检查或准备存储，按模型主键调用实例接口
  */
 
 const DATA_BASE = (
@@ -30,9 +29,6 @@ const HISTORY_PATH =
   process.env.COPILOT_IMPORT_HISTORY_PATH ??
   resolve(process.cwd(), "data", "data-imports.json");
 const MAX_RECORDS = Number(process.env.COPILOT_IMPORT_MAX_RECORDS ?? 20000);
-const DATASET_CATALOG_ID =
-  process.env.COPILOT_DATASET_CATALOG_ID ?? "copilot_import_catalog";
-
 export type DataSpace = {
   id: string;
   name: string;
@@ -107,15 +103,10 @@ export type ObjectMapping = {
   fields: FieldMapping[];
 };
 
-/**
- * Resolves the physical field used by an object property when binding an
- * imported resource. A generated table uses the single business primary key
- * as its physical key, while the object model may also expose a synthetic
- * `id` property.
- */
 export type ImportRoutingMode = "single" | "project";
 
 export type ImportMapping = {
+  /** @deprecated Accepted from older clients only. Mapped values always take precedence. */
   identityMode?: "system" | "business";
   /**
    * single: one source row writes to at most one object type.
@@ -196,6 +187,7 @@ export type ImportReport = {
     resourceName?: string;
     storageKind?: ImportTargetKind;
     resourceCreated?: boolean;
+    deleted?: number;
     written: number;
     failed: number;
     bound: boolean;
@@ -266,13 +258,14 @@ async function sendJson<T>(
   token: string,
   body: unknown,
   timeoutMs = 60000,
+  extraHeaders: Record<string, string> = {},
 ): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       method,
-      headers: { ...authHeaders(token), "content-type": "application/json" },
+      headers: { ...authHeaders(token), "content-type": "application/json", ...extraHeaders },
       body: JSON.stringify(body),
       signal: controller.signal,
     });
@@ -475,6 +468,7 @@ export async function fetchReportGraphRecordPage(
   recordType: ReportGraphRecordType,
   page = 1,
   pageSize = 200,
+  requireTotal = false,
 ): Promise<{ total: number; items: Array<Record<string, unknown>> }> {
   const endpoint = REPORT_GRAPH_ENDPOINTS[recordType];
   if (!endpoint) throw new Error("不支持的报文图谱记录类型");
@@ -493,6 +487,9 @@ export async function fetchReportGraphRecordPage(
       "x-data-ingestion-graph": graphId,
     },
   );
+  if (requireTotal && !Number.isSafeInteger(raw.total)) {
+    throw new Error("无法确认报文图谱记录总数，已取消全量替换");
+  }
   const entries = Array.isArray(raw.entries) ? raw.entries : [];
   return {
     total: Number(raw.total ?? entries.length),
@@ -508,8 +505,10 @@ export async function collectReportGraphRecords(
   graphId: string,
   recordType: ReportGraphRecordType,
   maxRecords = MAX_RECORDS,
+  requireComplete = false,
 ): Promise<Array<Record<string, unknown>>> {
   const collected: Array<Record<string, unknown>> = [];
+  let total: number | undefined;
   for (let page = 1; page <= 100; page += 1) {
     const chunk = await fetchReportGraphRecordPage(
       token,
@@ -518,11 +517,19 @@ export async function collectReportGraphRecords(
       recordType,
       page,
       200,
+      requireComplete,
     );
+    total ??= chunk.total;
+    if (requireComplete && (chunk.total !== total || total > maxRecords)) {
+      throw new Error("报文图谱记录数已变化或超出导入上限，已取消全量替换");
+    }
     if (chunk.items.length === 0) break;
     collected.push(...chunk.items);
     if (collected.length >= maxRecords) break;
     if (chunk.total > 0 && page * 200 >= chunk.total) break;
+  }
+  if (requireComplete && collected.length !== total) {
+    throw new Error("报文图谱记录未完整读取，已取消全量替换");
   }
   return collected.slice(0, maxRecords);
 }
@@ -715,10 +722,12 @@ export async function collectDatasetRecords(
   token: string,
   spaceId: string,
   datasetId: string,
-  options: { sheetName?: string; tableId?: string; maxRecords?: number } = {},
+  options: { sheetName?: string; tableId?: string; maxRecords?: number; requireComplete?: boolean } = {},
 ): Promise<Array<Record<string, unknown>>> {
   const limit = options.maxRecords ?? MAX_RECORDS;
   const collected: Array<Record<string, unknown>> = [];
+  let scanned = 0;
+  let total: number | undefined;
   for (let page = 1; page <= 100; page += 1) {
     const chunk = await fetchDatasetRecords(
       token,
@@ -728,10 +737,18 @@ export async function collectDatasetRecords(
       200,
       options.tableId,
     );
+    total ??= chunk.total;
+    if (options.requireComplete && total !== chunk.total) {
+      throw new Error("数据集行数已变化，已取消全量替换");
+    }
+    scanned += chunk.items.length;
     if (chunk.items.length === 0) break;
     collected.push(...filterRecordsBySheet(chunk.items, options.sheetName));
     if (collected.length >= limit) break;
     if (chunk.total > 0 && page * 200 >= chunk.total) break;
+  }
+  if (options.requireComplete && (scanned !== total || collected.length > limit)) {
+    throw new Error("数据集未完整读取或超出导入上限，已取消全量替换");
   }
   return collected.slice(0, limit);
 }
@@ -877,7 +894,7 @@ export async function profileDataset(
 }
 
 function coerceValue(value: unknown, type: FieldMapping["type"]): unknown {
-  if (value === null || value === undefined || value === "") return null;
+  if (!valuePresent(value)) return null;
   switch (type) {
     case "number": {
       const parsed =
@@ -893,7 +910,10 @@ function coerceValue(value: unknown, type: FieldMapping["type"]): unknown {
     case "datetime": {
       const text = String(value).trim();
       if (!text) return null;
-      const normalized = text.replace(/[./]/g, "-").replace(" ", "T");
+      // Normalize date separators only. The dot before fractional seconds is significant.
+      const normalized = text
+        .replace(/^\d{4}[./]\d{1,2}[./]\d{1,2}/, (date) => date.replace(/[./]/g, "-"))
+        .replace(" ", "T");
       const parsed = new Date(normalized);
       return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
     }
@@ -923,32 +943,29 @@ function valuePresent(value: unknown): boolean {
   );
 }
 
-function generatedDocumentId(row: Record<string, unknown>): string {
-  const stableRecordId =
-    typeof row.__stable_record_id === "string"
-      ? row.__stable_record_id.trim()
-      : "";
-  if (stableRecordId) return `auto_${stableRecordId}`;
-  const digest = createHash("sha256")
-    .update(
-      JSON.stringify(
-        Object.fromEntries(
-          Object.entries(row)
-            .filter(([name]) => !name.startsWith("__"))
-            .sort(([left], [right]) => left.localeCompare(right)),
-        ),
-      ),
-    )
-    .digest("hex")
-    .slice(0, 24);
-  return `auto_${digest}`;
+// The BKN create endpoint alone can allocate a managed technical key.
+// A business key (including "id") must come from its own mapped field.
+function isTechnicalKey(keys: string[]): boolean {
+  return keys.length === 1 && /^bkn_instance_id_*$/.test(keys[0]);
+}
+
+function missingTechnicalKey(keys: string[], doc: Record<string, unknown>): boolean {
+  return isTechnicalKey(keys) && !valuePresent(doc[keys[0]]);
+}
+
+function objectKeys(objectType: PlatformObjectType): string[] {
+  const keys = Array.isArray(objectType.primary_keys)
+    ? objectType.primary_keys.map((key) => String(key ?? "").trim()).filter(Boolean)
+    : [];
+  const legacy = String(objectType.primaryKey ?? "").trim();
+  return keys.length === 0 && legacy ? [legacy] : keys;
 }
 
 export function transformRecords(
   items: Array<Record<string, unknown>>,
   mapping: ImportMapping,
+  modelKeys?: ReadonlyMap<string, string[]>,
 ): TransformResult {
-  const identityMode = mapping.identityMode ?? "business";
   const routingMode = mapping.routingMode ?? "single";
   const documents: Record<string, Array<Record<string, unknown>>> = {};
   const issues: TransformIssue[] = [];
@@ -960,7 +977,15 @@ export function transformRecords(
     skippedReasons[reason] = (skippedReasons[reason] ?? 0) + 1;
   };
 
+  const keysByType = new Map<string, string[]>();
   for (const objectMapping of mapping.objects) {
+    const mappedKey = objectMapping.fields.find(
+      (field) => field.sourceColumn === objectMapping.primaryKeyColumn,
+    )?.propertyName;
+    keysByType.set(
+      objectMapping.objectTypeId,
+      modelKeys?.get(objectMapping.objectTypeId) ?? (mappedKey ? [mappedKey] : []),
+    );
     documents[objectMapping.objectTypeId] =
       documents[objectMapping.objectTypeId] ?? [];
     byObjectType[objectMapping.objectTypeId] = 0;
@@ -1000,10 +1025,11 @@ export function transformRecords(
           exclusiveScore += 1;
         }
       }
-      const primaryKeyValue = objectMapping.primaryKeyColumn
-        ? row[objectMapping.primaryKeyColumn]
-        : undefined;
-      const hasPrimaryKey = valuePresent(primaryKeyValue);
+      const keys = keysByType.get(objectMapping.objectTypeId) ?? [];
+      const hasPrimaryKey = keys.length > 0 && keys.every((key) => {
+        const field = objectMapping.fields.find((f) => f.propertyName === key);
+        return field && valuePresent(field.fixedValue ?? row[field.sourceColumn]);
+      });
       // Two independent fields (or all fields when the object has only one)
       // are required before a mapping can claim a row in multi-object mode.
       const minimumEvidence = Math.max(
@@ -1075,23 +1101,16 @@ export function transformRecords(
           field.type,
         );
       }
-      const primaryKeyValue = objectMapping.primaryKeyColumn
-        ? row[objectMapping.primaryKeyColumn]
-        : undefined;
-      if (identityMode === "business" && objectMapping.primaryKeyColumn) {
-        if (!valuePresent(primaryKeyValue)) {
-          issues.push({
-            row: index + 1,
-            field: objectMapping.primaryKeyColumn,
-            message: multiMapping
-              ? `对象类 ${objectMapping.objectTypeName || objectMapping.objectTypeId} 缺少主键值，已跳过该对象写入`
-              : "缺少主键值，已跳过该行",
-          });
-          continue;
-        }
-        doc.id = String(primaryKeyValue);
-      } else {
-        doc.id = generatedDocumentId(row);
+      const keys = keysByType.get(objectMapping.objectTypeId) ?? [];
+      const missing = keys.filter((key) => !valuePresent(doc[key]));
+      if (missing.length && !missingTechnicalKey(keys, doc)) {
+        issues.push({
+          row: index + 1,
+          field: missing.join("、"),
+          message: "对象类 " + (objectMapping.objectTypeName || objectMapping.objectTypeId) +
+            " 缺少主键值 " + missing.join("、") + "，已跳过该行",
+        });
+        continue;
       }
       const bucket = documents[objectMapping.objectTypeId] ?? [];
       bucket.push(doc);
@@ -1100,19 +1119,19 @@ export function transformRecords(
     }
     if (emitted === 0) {
       skipped += 1;
-      noteSkip(
-        identityMode === "business"
-          ? "missing_primary_key"
-          : "no_object_match",
-      );
+      noteSkip("missing_primary_key");
     }
   });
 
   let deduped = 0;
   for (const objectTypeId of Object.keys(documents)) {
-    const seen = new Map<string, Record<string, unknown>>();
-    for (const doc of documents[objectTypeId]) {
-      const key = String(doc.id);
+    const seen = new Map<string | number, Record<string, unknown>>();
+    const keys = keysByType.get(objectTypeId) ?? [];
+    for (const [index, doc] of documents[objectTypeId].entries()) {
+      // Without a supplied identity, each row is an independent create.
+      const key = !keys.length || missingTechnicalKey(keys, doc)
+        ? index
+        : JSON.stringify(keys.map((name) => doc[name]));
       if (seen.has(key)) deduped += 1;
       seen.set(key, doc);
     }
@@ -1179,7 +1198,6 @@ export function validateImportMapping(
   objectTypes: PlatformObjectType[],
   items: Array<Record<string, unknown>>,
 ): string[] {
-  const identityMode = mapping.identityMode ?? "business";
   const routingMode = mapping.routingMode ?? "single";
   const objectTypeMap = new Map(objectTypes.map((item) => [item.id, item]));
   const sourceColumns = new Set(items.flatMap((item) => Object.keys(item)));
@@ -1263,29 +1281,13 @@ export function validateImportMapping(
       }
       targetProperties.add(field.propertyName);
     }
-    const primaryKeys = Array.isArray(objectType.primary_keys)
-      ? objectType.primary_keys.map(String)
-      : [];
-    const requiredPrimaryKey = primaryKeys[0];
-    if (identityMode === "business" && requiredPrimaryKey) {
-      const primaryField = objectMapping.fields.find(
-        (field) => field.propertyName === requiredPrimaryKey,
-      );
-      if (!primaryField) {
-        errors.push(
-          `对象类型 ${objectType.name || objectType.id} 必须映射主键属性 ${requiredPrimaryKey}`,
-        );
-      } else if (objectMapping.primaryKeyColumn !== primaryField.sourceColumn) {
-        errors.push(`主键列必须映射到属性 ${requiredPrimaryKey}`);
+    const primaryKeys = objectKeys(objectType);
+    if (isTechnicalKey(primaryKeys)) continue;
+    for (const key of primaryKeys) {
+      if (!targetProperties.has(key)) {
+        const label = primaryKeys.length > 1 ? "联合主键" : "主键";
+        errors.push(`对象类型 ${objectType.name || objectType.id} 必须映射${label}属性 ${key}`);
       }
-    } else if (
-      identityMode === "business" &&
-      objectMapping.primaryKeyColumn &&
-      !objectMapping.fields.some(
-        (field) => field.sourceColumn === objectMapping.primaryKeyColumn,
-      )
-    ) {
-      errors.push("主键列没有对应的目标属性映射");
     }
   }
   return [...new Set(errors)];
@@ -1306,11 +1308,12 @@ async function getObjectType(
   token: string,
   networkId: string,
   objectTypeId: string,
+  includeResourceUsage = false,
 ): Promise<PlatformObjectType> {
   const raw = await getJson<{ entries?: PlatformObjectType[] }>(
     `${GATEWAY_BASE}/api/bkn-backend/v1/knowledge-networks/${encodeURIComponent(
       networkId,
-    )}/object-types/${encodeURIComponent(objectTypeId)}`,
+    )}/object-types/${encodeURIComponent(objectTypeId)}${includeResourceUsage ? "?include_resource_usage=true" : ""}`,
     token,
   );
   const entry = Array.isArray(raw.entries) ? raw.entries[0] : undefined;
@@ -1346,292 +1349,6 @@ export function classifyImportTarget(
   if (resource.category === "table") return "table";
   if (resource.category === "dataset") return "dataset";
   return undefined;
-}
-
-async function readVegaResource(
-  token: string,
-  resourceId: string,
-): Promise<VegaResource | undefined> {
-  const res = await fetch(
-    `${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(resourceId)}`,
-    { headers: authHeaders(token) },
-  );
-  if (res.status === 404) return undefined;
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`读取数据资源失败（HTTP ${res.status}）：${text.slice(0, 300)}`);
-  }
-  const raw = (await res.json()) as unknown;
-  if (raw && typeof raw === "object") {
-    const record = raw as Record<string, unknown>;
-    const entry = record.entry ?? record.resource ?? record.data;
-    if (entry && typeof entry === "object") return entry as VegaResource;
-    if (Array.isArray(record.entries) && record.entries[0]) {
-      return record.entries[0] as VegaResource;
-    }
-    return record as VegaResource;
-  }
-  return undefined;
-}
-
-type ManagedStorageTarget = { catalogId: string; schema: string };
-
-async function readManagedStorageTarget(
-  token: string,
-): Promise<ManagedStorageTarget | undefined> {
-  const catalogId = process.env.COPILOT_MANAGED_STORAGE_CATALOG_ID?.trim();
-  const schema = process.env.COPILOT_MANAGED_STORAGE_SCHEMA?.trim();
-  if (catalogId && schema) return { catalogId, schema };
-  try {
-    const res = await fetch(
-      `${GATEWAY_BASE}/api/bkn-backend/v1/managed-storage/default`,
-      { headers: authHeaders(token) },
-    );
-    if (!res.ok) return undefined;
-    const raw = (await res.json()) as Record<string, unknown>;
-    const resolvedCatalog = String(raw.catalog_id ?? "").trim();
-    const resolvedSchema = String(raw.schema ?? "").trim();
-    if (!resolvedCatalog || !resolvedSchema) return undefined;
-    return { catalogId: resolvedCatalog, schema: resolvedSchema };
-  } catch {
-    return undefined;
-  }
-}
-
-async function readCatalogBuiltIn(
-  token: string,
-  catalogId: string,
-): Promise<boolean> {
-  const res = await fetch(
-    `${GATEWAY_BASE}/api/vega-backend/v1/catalogs/${encodeURIComponent(catalogId)}`,
-    {
-      headers: { authorization: `Bearer ${token}` },
-    },
-  );
-  if (!res.ok) return true;
-  const data = (await res.json()) as {
-    built_in?: boolean;
-    entry?: { built_in?: boolean };
-    entries?: Array<{ built_in?: boolean }>;
-  };
-  const entry = data.entry ?? data.entries?.[0];
-  return Boolean(data.built_in ?? entry?.built_in ?? false);
-}
-
-async function ensureImportCatalog(token: string): Promise<string> {
-  const catalogId = DATASET_CATALOG_ID;
-  const res = await fetch(
-    `${GATEWAY_BASE}/api/vega-backend/v1/catalogs/${encodeURIComponent(catalogId)}`,
-    {
-      headers: { authorization: `Bearer ${token}` },
-    },
-  );
-  if (res.ok) return catalogId;
-  if (res.status !== 404) {
-    const text = await res.text();
-    throw new Error(
-      `读取导入目录失败（HTTP ${res.status}）：${text.slice(0, 200)}`,
-    );
-  }
-  await sendJson(
-    "POST",
-    `${GATEWAY_BASE}/api/vega-backend/v1/catalogs`,
-    token,
-    {
-      id: catalogId,
-      name: catalogId,
-      tags: [],
-      description:
-        "智能构建「导入数据」使用的资源目录（非内置，供知识网络托管代理读取）",
-      enabled: true,
-      connector_type: "",
-      connector_config: {},
-    },
-    60000,
-  );
-  return catalogId;
-}
-
-function vegaFieldType(type?: string): string {
-  switch ((type ?? "").toLowerCase()) {
-    case "integer":
-    case "unsigned integer":
-      return "integer";
-    case "float":
-    case "number":
-    case "double":
-      return "float";
-    case "boolean":
-      return "boolean";
-    case "datetime":
-    case "timestamp":
-      return "datetime";
-    case "json":
-      return "json";
-    default:
-      return "string";
-  }
-}
-
-function extraSchemaFields(
-  fields: FieldMapping[],
-  objectType: PlatformObjectType,
-) {
-  // Keep every object property that is not supplied by the source mapping in
-  // the Vega schema.  The managed table may create a synthetic `id` column,
-  // but BKN still validates the object binding against schema_definition.
-  // Omitting it here makes the physical table and the resource metadata
-  // disagree and can surface as ObjectType.InvalidParameter during import.
-  const mapped = new Set(fields.map((field) => field.propertyName));
-  const usedColumns = new Set(mapped);
-  const usedDisplayNames = new Set<string>();
-  const result: Array<Record<string, unknown>> = [];
-  for (const property of objectType.data_properties ?? []) {
-    const column = property.name;
-    if (!column || usedColumns.has(column)) continue;
-    usedColumns.add(column);
-    let displayName = property.display_name ?? column;
-    if (usedDisplayNames.has(displayName)) displayName = column;
-    if (usedDisplayNames.has(displayName))
-      displayName = column + "_" + result.length;
-    usedDisplayNames.add(displayName);
-    result.push({
-      name: column,
-      display_name: displayName,
-      type: vegaFieldType(property.type),
-      description: property.comment ?? "",
-      original_name: column,
-      features: [],
-      attributes: {},
-    });
-  }
-  return result;
-}
-
-async function createDatasetResource(
-  token: string,
-  name: string,
-  description: string,
-  fields: FieldMapping[],
-  objectType: PlatformObjectType,
-): Promise<VegaResource> {
-  const catalogId = await ensureImportCatalog(token);
-  const catalogBuiltIn = await readCatalogBuiltIn(token, catalogId);
-  const body = {
-    catalog_id: catalogId,
-    built_in: catalogBuiltIn,
-    category: "dataset",
-    name,
-    description,
-    enabled: true,
-    status: "active",
-    schema_definition: (() => {
-      const seen = new Set<string>();
-      const list: Array<Record<string, unknown>> = [];
-      const push = (
-        name: string,
-        displayName: string,
-        type: string,
-        originalName: string,
-      ) => {
-        const key = name.trim();
-        if (!key || seen.has(key)) return;
-        seen.add(key);
-        list.push({
-          name: key,
-          display_name: displayName || key,
-          type,
-          description: "",
-          original_name: originalName,
-          features: [],
-          attributes: {},
-        });
-      };
-      push("id", "ID", "string", "id");
-      for (const field of fields) {
-        push(
-          field.propertyName,
-          field.propertyName,
-          field.type === "number"
-            ? "float"
-            : field.type === "datetime"
-              ? "datetime"
-              : field.type === "boolean"
-                ? "boolean"
-                : "string",
-          field.sourceColumn,
-        );
-      }
-      for (const extra of extraSchemaFields(fields, objectType)) {
-        push(
-          String((extra as Record<string, unknown>).name ?? ""),
-          String((extra as Record<string, unknown>).display_name ?? ""),
-          String((extra as Record<string, unknown>).type ?? "string"),
-          String((extra as Record<string, unknown>).original_name ?? ""),
-        );
-      }
-      return list;
-    })(),
-  };
-  return sendJson<VegaResource>(
-    "POST",
-    `${GATEWAY_BASE}/api/vega-backend/v1/resources`,
-    token,
-    body,
-    60000,
-  );
-}
-
-function importSchemaDefinition(
-  fields: FieldMapping[],
-  objectType: PlatformObjectType,
-  primaryKeyProperty = "id",
-): Array<Record<string, unknown>> {
-  const seen = new Set<string>();
-  const list: Array<Record<string, unknown>> = [];
-  const push = (
-    name: string,
-    displayName: string,
-    type: string,
-    originalName: string,
-  ) => {
-    const key = name.trim();
-    if (!key || seen.has(key)) return;
-    seen.add(key);
-    list.push({
-      name: key,
-      display_name: displayName || key,
-      type,
-      description: "",
-      original_name: originalName,
-      features: [],
-      attributes: {},
-    });
-  };
-  push(primaryKeyProperty, primaryKeyProperty, "string", primaryKeyProperty);
-  for (const field of fields) {
-    push(
-      field.propertyName,
-      field.propertyName,
-      field.type === "number"
-        ? "float"
-        : field.type === "datetime"
-          ? "datetime"
-          : field.type === "boolean"
-            ? "boolean"
-            : "string",
-      field.sourceColumn,
-    );
-  }
-  for (const extra of extraSchemaFields(fields, objectType)) {
-    push(
-      String((extra as Record<string, unknown>).name ?? ""),
-      String((extra as Record<string, unknown>).display_name ?? ""),
-      String((extra as Record<string, unknown>).type ?? "string"),
-      String((extra as Record<string, unknown>).original_name ?? ""),
-    );
-  }
-  return list;
 }
 
 function schemaFieldNames(resource: VegaResource): Set<string> {
@@ -1676,139 +1393,144 @@ export function importResourceNeedsSchemaRepair(
   return primaryKeys.length === 0 || !primaryKeys.includes(primaryKeyProperty);
 }
 
-async function repairImportedTableResource(
-  token: string,
-  networkId: string,
-  resource: VegaResource,
-  objectType: PlatformObjectType,
-  fields: FieldMapping[],
-  primaryKeyProperty: string,
-): Promise<VegaResource> {
-  if (!resource.id || !resource.name || !importResourceNeedsSchemaRepair(resource, objectType, primaryKeyProperty)) {
-    return resource;
-  }
-  const importPrefix = `${networkId}_${objectType.id}_import_`.toLowerCase();
-  if (!resource.name.toLowerCase().startsWith(importPrefix)) return resource;
-  const updateTime = Number(resource.update_time ?? 0);
-  if (!Number.isFinite(updateTime) || updateTime <= 0) {
-    throw new Error("导入资源元数据缺少更新时间，无法自动修复，请重新选择数据源后导入");
-  }
-  const primaryKeys = [primaryKeyProperty];
-  const sourceMetadata = {
-    ...(resource.source_metadata ?? {}),
-    primary_keys: primaryKeys,
+type ImportStorage = {
+  state: string;
+  resource_id: string;
+  resource_name: string;
+  created: boolean;
+  primary_keys: string[];
+  missing_fields?: string[];
+  conflicts?: string[];
+};
+
+export function usableImportStorage(storage: ImportStorage): ImportStorage {
+  const reason: Record<string, string> = {
+    table_unavailable: "原物理表不存在或不可访问，请检查数据库权限或恢复原表",
+    missing_resource: "绑定资源不存在，请先恢复原资源",
+    not_writable: "当前绑定不是可写的表资源，已保留原绑定",
+    protected_binding: "资源归属或物理表标识不一致",
+    missing_fields: "物理表缺少字段",
+    schema_conflict: "物理表字段或主键与模型不一致",
   };
-  const indexConfig = {
-    ...(resource.index_config ?? {}),
-    primary_key_fields: primaryKeys,
-    incremental_fields: Array.isArray(resource.index_config?.incremental_fields)
-      ? resource.index_config.incremental_fields
-      : ["bkn_updated_at"],
-  };
-  await sendJson(
-    "PUT",
-    `${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(resource.id)}`,
-    token,
-    {
-      id: resource.id,
-      catalog_id: resource.catalog_id,
-      name: resource.name,
-      tags: resource.tags ?? [],
-      description: resource.description ?? "",
-      category: "table",
-      enabled: resource.enabled !== false,
-      status: resource.status ?? "active",
-      schema: resource.schema ?? "",
-      source_identifier: resource.source_identifier ?? resource.name,
-      source_metadata: sourceMetadata,
-      schema_definition: importSchemaDefinition(fields, objectType, primaryKeyProperty),
-      index_config: indexConfig,
-      expected_update_time: updateTime,
-    },
-    60000,
-  );
-  const repaired = await readVegaResource(token, resource.id);
-  if (!repaired) throw new Error("导入资源修复后无法重新读取资源");
-  return repaired;
+  if (!storage.resource_id || !["ready", "external", "dataset"].includes(storage.state)) {
+    const fields = [...(storage.missing_fields ?? []), ...(storage.conflicts ?? [])];
+    const message = reason[storage.state] ?? "存储检查未通过，请查看对象类存储详情";
+    throw new Error(fields.length ? message + "：" + fields.join("、") : message);
+  }
+  return storage;
 }
 
-async function createTableResource(
-  token: string,
-  networkId: string,
-  objectType: PlatformObjectType,
-  name: string,
-  description: string,
-  fields: FieldMapping[],
-  primaryKeyProperty?: string,
-): Promise<VegaResource> {
-  const target = await readManagedStorageTarget(token);
-  if (!target) {
-    throw new Error(
-      "没有可用的托管存储配置，无法自动创建物理表。请先配置托管存储目录和 schema。",
-    );
+async function ensureImportStorage(token: string, networkId: string, objectId: string) {
+  const path = `${GATEWAY_BASE}/api/bkn-backend/v1/managed-storage/networks/${encodeURIComponent(networkId)}/storage/object/${encodeURIComponent(objectId)}?operation=ensure`;
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { ...authHeaders(token), "content-type": "application/json" },
+    body: "{}",
+    signal: AbortSignal.timeout(60000),
+  });
+  if (!res.ok) {
+    const error = (await res.json().catch(() => ({}))) as {
+      error_details?: { managed_storage?: string };
+    };
+    const messages: Record<string, string> = {
+      missing_default: "请先在知识网络列表配置默认存储。",
+      protected_binding: "无法验证资源归属，请检查原绑定或共享情况。",
+      catalog_forbidden: "没有目标连接的资源管理权限。",
+      request_conflict: "另一个存储操作尚未完成，请检查存储详情后重试。",
+      create_table_failed: "建表失败，请检查数据库连接、建表权限和字段类型。",
+      storage_unavailable: "无法检查存储，请检查服务和数据库连接。",
+    };
+    throw new Error(messages[error.error_details?.managed_storage ?? ""] ??
+      `无法准备导入存储（HTTP ${res.status}），请检查对象类存储详情和操作权限。`);
   }
-  const schemaDefinition = importSchemaDefinition(
-    fields,
-    objectType,
-    primaryKeyProperty,
-  );
-  const primaryKeys = primaryKeyProperty ? [primaryKeyProperty] : ["id"];
-  return sendJson<VegaResource>(
-    "POST",
-    `${GATEWAY_BASE}/api/vega-backend/v1/resources`,
-    token,
-    {
-      catalog_id: target.catalogId,
-      name,
-      description,
-      category: "table",
-      enabled: true,
-      status: "active",
-      schema: target.schema,
-      auto_create_table: true,
-      managed_clock: "bkn_updated_at",
-      object_owner: { kn_id: networkId, object_type_id: objectType.id },
-      source_metadata: { primary_keys: primaryKeys },
-      index_config: {
-        primary_key_fields: primaryKeys,
-        incremental_fields: ["bkn_updated_at"],
-      },
-      schema_definition: schemaDefinition,
-    },
-    60000,
-  );
+  return usableImportStorage((await res.json()) as ImportStorage);
 }
 
-async function deleteDocumentsByKeys(
+type InstanceKey = Record<string, unknown>;
+
+async function replacementTarget(
   token: string,
+  networkId: string,
+  objectId: string,
   resourceId: string,
-  ids: string[],
-): Promise<void> {
-  const unique = Array.from(
-    new Set(ids.map((id) => id.trim()).filter(Boolean)),
-  );
-  if (unique.length === 0) return;
-  for (let index = 0; index < unique.length; index += 100) {
-    const chunk = unique.slice(index, index + 100);
-    const url = `${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(resourceId)}/data`;
-    const res = await fetch(url, {
-      method: "POST",
-      headers: {
-        ...authHeaders(token),
-        "content-type": "application/json",
-        "x-http-method-override": "DELETE",
-      },
-      body: JSON.stringify({
-        filter_condition: { field: "id", operation: "in", value: chunk },
-      }),
-    });
-    if (!res.ok && res.status !== 404 && res.status !== 204) {
-      const text = await res.text();
-      throw new Error(
-        `按主键清理旧文档失败（HTTP ${res.status}）：${text.slice(0, 300)}`,
-      );
-    }
+  keys: string[],
+): Promise<PlatformObjectType> {
+  const current = await getObjectType(token, networkId, objectId, true);
+  const currentKeys = objectKeys(current);
+  if (
+    current.id !== objectId || current.data_source?.id !== resourceId ||
+    currentKeys.length !== keys.length || !keys.every((key) => currentKeys.includes(key))
+  ) {
+    throw new Error("资源绑定或主键已变化，请刷新后重新导入");
   }
+  if (current.resource_shared !== false) {
+    throw new Error("资源已被其他对象类共用或无法确认独占使用，请改用增量更新");
+  }
+  return current;
+}
+
+// Read every old key before deleting anything. Paging while deleting can
+// skip rows, and incoming keys alone cannot identify rows absent from the file.
+async function readReplacementKeys(
+  token: string,
+  target: PlatformObjectType,
+  storage: ImportStorage,
+  keys: string[],
+): Promise<InstanceKey[]> {
+  const fields = keys.map((key) => {
+    const property = target.data_properties?.find((item) => item.name === key);
+    return property?.mapped_field?.name?.trim() || key;
+  });
+  if (new Set(fields).size !== keys.length) throw new Error("主键字段映射重复，无法全量替换");
+  const rows: InstanceKey[] = [];
+  const seen = new Set<string>();
+  let total: number | undefined;
+  let cursor: string | undefined;
+  do {
+    const page: {
+      entries: Array<Record<string, unknown>> | null;
+      total_count: number;
+      paging?: { next_cursor?: string | null };
+    } = await sendJson(
+      "POST",
+      `${VEGA_BASE}/resources/${encodeURIComponent(storage.resource_id)}/data`,
+      token,
+      cursor ? { paging: { cursor } } : {
+        output_fields: fields,
+        sort: fields.map((field) => ({ field, direction: "asc" })),
+        paging: { mode: "cursor", limit: 500 },
+        need_total: true,
+        ...(storage.state === "dataset" ? {} : { ignore_local_index: true }),
+      },
+      60000,
+      { "X-HTTP-Method-Override": "GET" },
+    );
+    total ??= page.total_count;
+    if (!Number.isSafeInteger(total) || total < 0 || page.total_count !== total) {
+      throw new Error("无法确认原数据总量或数据量已变化，已取消全量替换");
+    }
+    const entries = page.entries === null && total === 0 ? [] : page.entries;
+    cursor = page.paging?.next_cursor || undefined;
+    if (!Array.isArray(entries) || (cursor && !entries.length)) {
+      throw new Error("原数据分页异常，已取消全量替换");
+    }
+    for (const row of entries) {
+      const values = fields.map((field) => row[field]);
+      if (values.some((value) =>
+        !valuePresent(value) || typeof value === "object" ||
+        (typeof value === "number" && !Number.isSafeInteger(value))
+      )) {
+        throw new Error("原数据存在空主键或无法精确读取的主键，已取消全量替换");
+      }
+      const identity = JSON.stringify(values);
+      if (seen.has(identity)) throw new Error("原数据存在重复主键，已取消全量替换");
+      seen.add(identity);
+      rows.push(Object.fromEntries(keys.map((key, index) => [key, values[index]])));
+    }
+    if (rows.length > total) throw new Error("原数据量已变化，已取消全量替换");
+  } while (cursor);
+  if (rows.length !== total) throw new Error("原数据主键未完整读取，已取消全量替换");
+  return rows;
 }
 
 async function deleteObjectInstance(
@@ -1828,73 +1550,32 @@ async function deleteObjectInstance(
       }),
     },
   );
-  if (!res.ok && res.status !== 404) {
+  if (!res.ok) {
     const text = await res.text();
     throw new Error(`删除已有实例失败（HTTP ${res.status}）：${text.slice(0, 300)}`);
   }
-}
-
-function primaryKeyPropertyOf(mapping: ObjectMapping): string {
-  const field = mapping.fields.find(
-    (item) => item.sourceColumn === mapping.primaryKeyColumn,
-  );
-  return field?.propertyName || "id";
-}
-
-function primaryKeyPropertyOfObjectType(
-  objectType: PlatformObjectType,
-  mapping: ObjectMapping,
-): string {
-  const primaryKeys = Array.isArray(objectType.primary_keys)
-    ? objectType.primary_keys
-        .map((key) => String(key ?? "").trim())
-        .filter((key) => key.length > 0)
-    : [];
-  if (primaryKeys.length > 0) return primaryKeys[0];
-  const legacyPrimaryKey = String(objectType.primaryKey ?? "").trim();
-  return legacyPrimaryKey || primaryKeyPropertyOf(mapping);
 }
 
 async function writeTableInstance(
   token: string,
   networkId: string,
   objectTypeId: string,
-  mapping: ObjectMapping,
   doc: Record<string, unknown>,
   writeMode: ImportWriteMode,
-  resourceCreated = false,
-  primaryKeyPropertyOverride?: string,
-  identityMode: "system" | "business" = "business",
+  keys: string[],
 ): Promise<void> {
-  const primaryKeyProperty =
-    primaryKeyPropertyOverride || primaryKeyPropertyOf(mapping);
-  const primaryKeyValue =
-    identityMode === "system"
-      ? doc.id
-      : doc[primaryKeyProperty] ?? doc.id;
-  if (primaryKeyValue === undefined || primaryKeyValue === null || primaryKeyValue === "") {
-    throw new Error(`实例缺少主键属性 ${primaryKeyProperty}`);
-  }
-  const primaryKeyValues = { [primaryKeyProperty]: primaryKeyValue };
-  const mappedProperties = Object.fromEntries(
-    mapping.fields
-      .filter((field) => field.propertyName)
-      .map((field) => [field.propertyName, doc[field.propertyName]]),
-  );
-  // The platform still validates the object type's configured primary key in
-  // system-identity mode. Use the generated stable id as that property value,
-  // while leaving any source business-key column available as a normal field.
-  if (identityMode === "system" || mappedProperties[primaryKeyProperty] === undefined) {
-    mappedProperties[primaryKeyProperty] = primaryKeyValue;
+  const createOnly = missingTechnicalKey(keys, doc);
+  const primaryKeyValues: Record<string, unknown> = {};
+  if (!createOnly) {
+    for (const key of keys) {
+      if (!valuePresent(doc[key])) throw new Error(`实例缺少主键属性 ${key}`);
+      primaryKeyValues[key] = doc[key];
+    }
   }
   const endpoint = `${GATEWAY_BASE}/api/bkn-backend/v1/knowledge-networks/${encodeURIComponent(networkId)}/object-types/${encodeURIComponent(objectTypeId)}/instances`;
-  if (writeMode === "replace") {
-    if (!resourceCreated) {
-      await deleteObjectInstance(token, networkId, objectTypeId, primaryKeyValues);
-    }
-  } else {
-    const properties = { ...mappedProperties };
-    delete properties[primaryKeyProperty];
+  if (!createOnly && writeMode === "upsert") {
+    const properties = { ...doc };
+    for (const key of keys) delete properties[key];
     const update = await fetch(endpoint, {
       method: "PATCH",
       headers: { ...authHeaders(token), "content-type": "application/json" },
@@ -1913,72 +1594,12 @@ async function writeTableInstance(
   const create = await fetch(endpoint, {
     method: "POST",
     headers: { ...authHeaders(token), "content-type": "application/json" },
-    body: JSON.stringify({ branch: "main", properties: mappedProperties }),
+    body: JSON.stringify({ branch: "main", properties: doc }),
   });
   if (!create.ok) {
     const text = await create.text();
     throw new Error(`写入实例失败（HTTP ${create.status}）：${text.slice(0, 300)}`);
   }
-}
-
-async function writeDocument(
-  token: string,
-  resourceId: string,
-  doc: Record<string, unknown>,
-): Promise<void> {
-  const url = `${GATEWAY_BASE}/api/vega-backend/v1/resources/${encodeURIComponent(resourceId)}/data`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      ...authHeaders(token),
-      "content-type": "application/json",
-      "x-http-method-override": "POST",
-    },
-    body: JSON.stringify(doc),
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(
-      `写入文档失败（HTTP ${res.status}）：${text.slice(0, 300)}`,
-    );
-  }
-}
-
-async function bindObjectType(
-  token: string,
-  networkId: string,
-  objectType: PlatformObjectType,
-  resource: VegaResource,
-  fields: FieldMapping[],
-): Promise<void> {
-  const fieldTypes = new Map(
-    fields.map((field) => [field.propertyName, field.type]),
-  );
-  const properties = Array.isArray(objectType.data_properties)
-    ? objectType.data_properties
-    : [];
-  const nextProperties = properties.map((property) => ({
-    ...property,
-    mapped_field: {
-      name: property.name,
-      type: property.type ?? fieldTypes.get(property.name) ?? "string",
-      display_name: property.display_name ?? property.name,
-    },
-  }));
-  const payload = {
-    ...objectType,
-    data_properties: nextProperties,
-    data_source: { type: "resource", id: resource.id, name: resource.name },
-  };
-  await sendJson(
-    "PUT",
-    `${GATEWAY_BASE}/api/bkn-backend/v1/knowledge-networks/${encodeURIComponent(networkId)}/object-types/${encodeURIComponent(
-      objectType.id,
-    )}`,
-    token,
-    payload,
-    60000,
-  );
 }
 
 export async function suggestMapping(
@@ -2029,6 +1650,7 @@ export async function suggestMappingByProfile(
     id: string;
     name: string;
     primaryKey?: string;
+    primaryKeys: string[];
     properties: Array<{ name: string; displayName: string; type: string }>;
   }> = [];
   for (const objectType of objectTypes) {
@@ -2037,14 +1659,12 @@ export async function suggestMappingByProfile(
     const properties = Array.isArray(raw.data_properties)
       ? (raw.data_properties as Array<Record<string, unknown>>)
       : [];
-    const primaryKeys = Array.isArray(raw.primary_keys)
-      ? (raw.primary_keys as unknown[])
-      : [];
+    const primaryKeys = objectKeys(full);
     detailed.push({
       id: objectType.id,
       name: objectType.name,
-      primaryKey:
-        primaryKeys.length > 0 ? String(primaryKeys[0] ?? "") : undefined,
+      primaryKeys,
+      primaryKey: primaryKeys[0],
       properties: properties.map((property) => ({
         name: String(property.name ?? ""),
         displayName: String(property.display_name ?? property.name ?? ""),
@@ -2062,11 +1682,6 @@ export async function suggestMappingByProfile(
         "",
       )
       .replace(/[\s_\-:：]/g, "");
-  const looseKey = (value: string) =>
-    normalized(value).replace(
-      /提取|原文|文本|吨|数量|条|代码|说明|路径|时间|日期|名称|号/g,
-      "",
-    );
   const columns = profile.fields;
   const semanticHint = normalized(
     `${profile.dataset.name} ${profile.dataset.targetTable}`,
@@ -2091,43 +1706,33 @@ export async function suggestMappingByProfile(
     const fields: FieldMapping[] = [];
     const usedColumns = new Set<string>();
     for (const property of candidate.properties) {
-      const exact = columns.find(
+      // Never fill an absent field from an unrelated column by position or substring.
+      const match = columns.find(
         (field) =>
           !usedColumns.has(field.name) &&
-          (normalized(field.name) === normalized(property.name) ||
-            normalized(field.name) === normalized(property.displayName)),
+          normalized(field.name) === normalized(property.name),
+      ) ?? columns.find(
+        (field) =>
+          !usedColumns.has(field.name) &&
+          normalized(field.name) === normalized(property.displayName) &&
+          !candidate.properties.some((other) => normalized(other.name) === normalized(field.name)),
       );
-      const propKey = looseKey(property.displayName);
-      const fuzzy =
-        exact ??
-        columns.find((field) => {
-          if (usedColumns.has(field.name)) return false;
-          const columnKey = looseKey(field.name);
-          if (!columnKey) return false;
-          if (columnKey === propKey) return true;
-          if (propKey.length < 3) return false;
-          return propKey.includes(columnKey) || columnKey.includes(propKey);
-        });
-      const match = exact ?? fuzzy;
       if (!match) continue;
       usedColumns.add(match.name);
       fields.push({
         sourceColumn: match.name,
         propertyName: property.name,
-        type:
-          match.type === "number"
-            ? "number"
-            : match.type === "datetime"
-              ? "datetime"
-              : match.type === "boolean"
-                ? "boolean"
-                : "string",
+        type: /^(string|keyword|text)$/i.test(property.type)
+          ? "string"
+          : match.type === "number" || match.type === "datetime" || match.type === "boolean"
+            ? match.type
+            : "string",
       });
     }
     const matchesPrimaryKey =
       Boolean(candidate.primaryKey) &&
       fields.some((field) => field.propertyName === candidate.primaryKey);
-    if (fields.length >= 2) {
+    if (fields.length >= 2 || (options.allowFallback && matchesPrimaryKey)) {
       const semanticScore = Math.max(
         0,
         ...candidateAliases(candidate.id, candidate.name)
@@ -2207,105 +1812,17 @@ export async function suggestMappingByProfile(
   const picked = selectSuggestedMappingCandidates(distinctCandidates, 8);
 
   if (picked.length === 0) {
-    if (!options.allowFallback) {
-      warnings.push(
-        "该工作表未匹配到对象类型，请手动选择字段映射或跳过此工作表",
-      );
-      return {
-        profile,
-        objectTypes: detailed,
-        mapping: { routingMode: "single" as const, objects: [] },
-        warnings,
-      };
-    }
-    const fallback = detailed[0];
-    if (!fallback) {
-      return {
-        profile,
-        objectTypes: detailed,
-        mapping: { routingMode: "single" as const, objects: [] },
-        warnings: ["目标知识网络没有对象类型"],
-      };
-    }
-    const fields: FieldMapping[] = [];
-    for (const field of columns.slice(
-      0,
-      Math.min(columns.length, fallback.properties.length),
-    )) {
-      const property = fallback.properties[fields.length];
-      if (!property) break;
-      fields.push({
-        sourceColumn: field.name,
-        propertyName: property.name,
-        type:
-          field.type === "number"
-            ? "number"
-            : field.type === "datetime"
-              ? "datetime"
-              : "string",
-      });
-    }
-    const primaryKeyColumn =
-      profile.fields.find(
-        (field) =>
-          /(^id$|_id$|_code$|编号|编码|代码)/i.test(field.name) &&
-          field.distinctCount === profile.sampled,
-      )?.name ??
-      profile.fields.find(
-        (field) =>
-          field.distinctCount === profile.sampled &&
-          field.type !== "datetime" &&
-          field.type !== "number",
-      )?.name;
-    warnings.push("字段名与本体属性差异较大，已按顺序兜底映射，请人工确认");
-    return {
-      profile,
-      objectTypes: detailed,
-      mapping: {
-        routingMode: "single" as const,
-        objects: [
-          {
-            objectTypeId: fallback.id,
-            objectTypeName: fallback.name,
-            primaryKeyColumn,
-            fields,
-          },
-        ],
-      },
-      warnings,
-    };
+    warnings.push(detailed.length
+      ? "该工作表未匹配到对象类型，请手动选择字段映射或跳过此工作表"
+      : "目标知识网络没有对象类型");
   }
 
-  const objects: ObjectMapping[] = picked.map(({ objectType, fields }) => {
-    const declaredKey = objectType.primaryKey
-      ? fields.find((field) => field.propertyName === objectType.primaryKey)
-      : undefined;
-    const businessKey = fields.find((field) =>
-      /(_id$|_code$|_no$|^id$|^code$|^no$)/i.test(field.propertyName),
-    );
-    const headerKey = fields.find((field) =>
-      /(^id$|_id$|^code$|_code$|_no$|编号|编码|代码|序号)/i.test(
-        field.sourceColumn,
-      ),
-    );
-    const uniqueColumn = columns.find(
-      (field) =>
-        field.distinctCount === profile.sampled &&
-        field.distinctCount > 0 &&
-        field.type !== "datetime" &&
-        field.type !== "number",
-    )?.name;
-    return {
-      objectTypeId: objectType.id,
-      objectTypeName: objectType.name,
-      primaryKeyColumn:
-        declaredKey?.sourceColumn ??
-        businessKey?.sourceColumn ??
-        headerKey?.sourceColumn ??
-        uniqueColumn,
-      fields,
-    };
-  });
+  const objects: ObjectMapping[] = picked.map(({ objectType, fields }) => ({
+    objectTypeId: objectType.id,
+    objectTypeName: objectType.name,
+    primaryKeyColumn: fields.find((field) => field.propertyName === objectType.primaryKey)?.sourceColumn,
+    fields,
+  }));
   if (picked.length > 1) {
     warnings.push(
       "数据中匹配到 " +
@@ -2327,6 +1844,7 @@ export async function suggestMappingByProfile(
 }
 
 type ImportSource = {
+  resourceId?: string;
   datasetId?: string;
   sourceLabel: string;
   sourceKind?: "file" | "dataset" | "table" | "report_graph";
@@ -2411,15 +1929,13 @@ async function runImport(
   options: ImportOptions = {},
 ): Promise<ImportReport> {
   const startedAt = new Date();
-  const identityMode = mapping.identityMode ?? "business";
-  const requestedUpsert = options.writeMode === "upsert";
+  const writeMode: ImportWriteMode = options.writeMode === "replace" ? "replace" : "upsert";
   const watermarkField = options.watermark?.field;
   const lastImport = watermarkField
     ? findLastImport(networkId, source.sourceLabel)
     : undefined;
   const watermarkValue =
     options.watermark?.value || lastImport?.watermark?.value || "";
-  const writeMode: ImportWriteMode = requestedUpsert ? "upsert" : "replace";
   const watermark = watermarkField
     ? { field: watermarkField, value: watermarkValue }
     : undefined;
@@ -2450,9 +1966,6 @@ async function runImport(
     mappingSummary: mapping.objects.map((objectMapping) => ({
       objectTypeId: objectMapping.objectTypeId,
       objectTypeName: objectMapping.objectTypeName,
-      primaryKeyProperty: objectMapping.fields.find(
-        (field) => field.sourceColumn === objectMapping.primaryKeyColumn,
-      )?.propertyName,
       fields: objectMapping.fields.map((field) => ({
         sourceColumn: field.sourceColumn,
         propertyName: field.propertyName,
@@ -2461,6 +1974,9 @@ async function runImport(
     })),
   };
   try {
+    if (writeMode === "replace" && items.length > MAX_RECORDS) {
+      throw new Error(`源数据超过 ${MAX_RECORDS} 行导入上限，已取消全量替换`);
+    }
     const objectTypes = await Promise.all(
       Array.from(new Set(mapping.objects.map((item) => item.objectTypeId))).map(
         (objectTypeId) => getObjectType(token, networkId, objectTypeId),
@@ -2470,7 +1986,13 @@ async function runImport(
     if (mappingErrors.length > 0) {
       throw new Error(`字段映射无效：${mappingErrors.slice(0, 5).join("；")}`);
     }
-    const transformed = transformRecords(filtered, mapping);
+    const modelKeys = new Map<string, string[]>(objectTypes.map((item) => [
+      item.id, objectKeys(item),
+    ]));
+    for (const summary of report.mappingSummary ?? []) {
+      summary.primaryKeyProperty = modelKeys.get(summary.objectTypeId)?.[0];
+    }
+    const transformed = transformRecords(filtered, mapping, modelKeys);
     report.issues = transformed.issues.slice(0, 200);
     report.routing = {
       total: filtered.length,
@@ -2480,17 +2002,29 @@ async function runImport(
       skippedReasons: transformed.stats.skippedReasons,
       deduped: transformed.stats.deduped ?? 0,
     };
-    if (requestedUpsert && !watermarkValue) {
+    if (writeMode === "upsert" && watermarkField && !watermarkValue) {
       report.issues.push({
         row: 0,
-        message: "未提供水位：本次按主键 upsert（删除同主键旧文档后写入）",
+        message: "未提供水位，本次按主键更新或新增实例",
       });
     }
-    // The object type's current data_source is authoritative. Import history is
-    // append-only and can contain stale or deleted resource ids; using it here
-    // made replace/upsert operate on an old resource while the real one stayed
-    // bound and accumulated or lost data unpredictably.
-    const boundResources = boundResourceIdsByObjectType(objectTypes);
+    if (writeMode === "replace") {
+      if (transformed.stats.skipped || transformed.issues.length) {
+        throw new Error("存在无法导入的数据行，已取消全量替换。请检查主键值及字段映射。");
+      }
+      if (!mapping.objects.length || mapping.objects.some((item) => !transformed.documents[item.objectTypeId]?.length)) {
+        throw new Error("部分目标对象类没有可导入的数据，已取消全量替换");
+      }
+    }
+    const plans: Array<{
+      entry: ImportReport["objects"][number];
+      objectMapping: ObjectMapping;
+      docs: Array<Record<string, unknown>>;
+      keys: string[];
+      resourceId: string;
+      oldKeys?: InstanceKey[];
+    }> = [];
+    const resources = new Set<string>();
     for (const objectMapping of mapping.objects) {
       const entry: ImportReport["objects"][number] = {
         objectTypeId: objectMapping.objectTypeId,
@@ -2509,88 +2043,76 @@ async function runImport(
         continue;
       }
       try {
-        const previousId = boundResources.get(objectMapping.objectTypeId);
-        const previousResource = previousId
-          ? await readVegaResource(token, previousId)
-          : undefined;
-        const previousKind = classifyImportTarget(previousResource);
-        const fullObjectType = await getObjectType(
-          token,
-          networkId,
-          objectMapping.objectTypeId,
-        );
-        let resource: VegaResource;
-        let resourceKind: ImportTargetKind;
-        let resourceCreated = false;
-        if (previousResource?.id && previousKind === "table") {
-          // A bound physical table is authoritative. Import only its rows and
-          // never delete or replace the resource metadata.
-          resource = await repairImportedTableResource(
-            token,
-            networkId,
-            previousResource,
-            fullObjectType,
-            objectMapping.fields,
-            primaryKeyPropertyOfObjectType(fullObjectType, objectMapping),
-          );
-          resourceKind = "table";
-        } else {
-          const resourceName =
-            `${networkId}_${objectMapping.objectTypeId}_import_${Date.now()}`.toLowerCase();
-          resource = await createTableResource(
-            token,
-            networkId,
-            fullObjectType,
-            resourceName,
-            `由「导入数据」从${source.sourceLabel}生成`,
-            objectMapping.fields,
-            primaryKeyPropertyOfObjectType(fullObjectType, objectMapping),
-          );
-          resourceKind = "table";
-          resourceCreated = true;
+        // Ensure once per populated model. BKN owns binding, physical storage
+        // and index scheduling. Never PUT a copy of a stale model after writes.
+        const target = objectTypes.find((item) => item.id === objectMapping.objectTypeId);
+        if (!target) throw new Error("对象类不存在");
+        const storage = await ensureImportStorage(token, networkId, target.id);
+        entry.resourceId = storage.resource_id;
+        entry.resourceName = storage.resource_name || storage.resource_id;
+        entry.storageKind = storage.state === "dataset" ? "dataset" : "table";
+        entry.resourceCreated = storage.created;
+        entry.bound = true;
+        const declared = modelKeys.get(target.id) ?? [];
+        const keys = storage.primary_keys?.length ? storage.primary_keys : declared;
+        if (!keys.length) throw new Error("对象类缺少可用主键，请检查存储配置");
+        if (
+          declared.length &&
+          (keys.length !== declared.length || !declared.every((key) => keys.includes(key)))
+        ) {
+          throw new Error("主键配置已变化，请刷新字段映射后重试");
         }
-        entry.resourceId = resource.id;
-        entry.resourceName = resource.name ?? String(resource.id ?? "");
-        entry.storageKind = resourceKind;
-        entry.resourceCreated = resourceCreated;
-        if (!resource.id) throw new Error("创建数据资源失败：未返回资源 ID");
-        const target = objectTypes.find(
-          (item) => item.id === objectMapping.objectTypeId,
-        );
-        if (resourceCreated && target) {
-          await bindObjectType(
-            token,
-            networkId,
-            fullObjectType,
-            resource,
-            objectMapping.fields,
-          );
-          entry.bound = true;
+        let oldKeys: InstanceKey[] | undefined;
+        if (writeMode === "replace") {
+          if (source.resourceId === storage.resource_id || resources.has(storage.resource_id)) {
+            throw new Error("导入源和目标资源相同或多个目标共用同一资源，不能全量替换");
+          }
+          resources.add(storage.resource_id);
+          if (target.data_source?.id && target.data_source.id !== storage.resource_id) {
+            throw new Error("资源绑定已变化，请刷新后重新导入");
+          }
+          if (docs.some((doc) => !missingTechnicalKey(keys, doc) && keys.some((key) => !valuePresent(doc[key])))) {
+            throw new Error("待导入的数据缺少主键，已取消全量替换");
+          }
+          const current = await replacementTarget(token, networkId, target.id, storage.resource_id, keys);
+          oldKeys = await readReplacementKeys(token, current, storage, keys);
         }
-        if (resourceKind === "dataset" && writeMode === "upsert") {
-          const ids = docs
-            .map((doc) => String(doc.id ?? ""))
-            .filter((id) => id.length > 0);
-          await deleteDocumentsByKeys(token, resource.id, ids);
+        plans.push({ entry, objectMapping, docs, keys, resourceId: storage.resource_id, oldKeys });
+      } catch (error) {
+        entry.failed = docs.length;
+        entry.error = error instanceof Error ? error.message : String(error);
+      }
+    }
+
+    // Validate every selected target before the first destructive operation.
+    const blocked = writeMode === "replace" && report.objects.some((item) => item.error);
+    const concurrency = 4;
+    for (const { entry, objectMapping, docs, keys, resourceId, oldKeys } of plans) {
+      if (blocked) {
+        entry.failed = docs.length;
+        entry.error = "其他目标对象类未通过全量替换检查，未操作此对象类";
+        continue;
+      }
+      try {
+        if (oldKeys) {
+          await replacementTarget(token, networkId, entry.objectTypeId, resourceId, keys);
+          entry.deleted = 0;
+          for (let index = 0; index < oldKeys.length; index += concurrency) {
+            const results = await Promise.allSettled(
+              oldKeys.slice(index, index + concurrency).map((key) =>
+                deleteObjectInstance(token, networkId, entry.objectTypeId, key),
+              ),
+            );
+            entry.deleted += results.filter((result) => result.status === "fulfilled").length;
+            const failure = results.find((result) => result.status === "rejected");
+            if (failure?.status === "rejected") throw failure.reason;
+          }
         }
-        const concurrency = 4;
         for (let index = 0; index < docs.length; index += concurrency) {
           const chunk = docs.slice(index, index + concurrency);
           const results = await Promise.allSettled(
             chunk.map((doc) =>
-              resourceKind === "table"
-                ? writeTableInstance(
-                    token,
-                    networkId,
-                    objectMapping.objectTypeId,
-                    objectMapping,
-                    doc,
-                    writeMode,
-                    resourceCreated,
-                    primaryKeyPropertyOfObjectType(fullObjectType, objectMapping),
-                    identityMode,
-                  )
-                : writeDocument(token, resource.id as string, doc),
+              writeTableInstance(token, networkId, entry.objectTypeId, doc, writeMode, keys),
             ),
           );
           results.forEach((result) => {
@@ -2607,25 +2129,15 @@ async function runImport(
             }
           });
         }
-        if (writeMode === "upsert" && watermark) {
+        if (!entry.failed && writeMode === "upsert" && watermark) {
           entry.watermark = computeObjectWatermark(
             docs,
             objectMapping,
             watermark.field,
           );
         }
-        if (target && !entry.bound) {
-          const full = await getObjectType(token, networkId, target.id);
-          await bindObjectType(
-            token,
-            networkId,
-            full,
-            resource,
-            objectMapping.fields,
-          );
-          entry.bound = true;
-        }
       } catch (error) {
+        entry.failed = docs.length - entry.written;
         entry.error = error instanceof Error ? error.message : String(error);
       }
     }
@@ -2639,7 +2151,7 @@ async function runImport(
         .filter((item): item is string => Boolean(item));
       report.watermark = {
         field: watermark.field,
-        value: maxWatermark(values) || watermark.value,
+        value: report.ok ? maxWatermark(values) || watermark.value : watermark.value,
       };
     }
     if (report.ok) {
@@ -2677,6 +2189,7 @@ export async function importDataset(
   options: ImportOptions = {},
 ): Promise<ImportReport> {
   const collected = await collectDatasetRecords(token, spaceId, dataset.id, {
+    requireComplete: options.writeMode === "replace",
     sheetName: options.sheetName,
     tableId: options.tableId,
   });
@@ -2718,6 +2231,8 @@ export async function importReportGraph(
     spaceId,
     graph.id,
     recordType,
+    MAX_RECORDS,
+    options.writeMode === "replace",
   );
   const recordLabel = REPORT_GRAPH_RECORD_LABELS[recordType];
   return runImport(
@@ -3060,6 +2575,7 @@ export async function importMergedSheets(
   const tables = await Promise.all(
     sheets.map((sheet) =>
       collectDatasetRecords(token, spaceId, sheet.datasetId, {
+        requireComplete: options.writeMode === "replace",
         sheetName: sheet.sheetName,
         tableId: sheet.tableId,
       }).then((records) => records.map(stripInternal)),
@@ -3143,7 +2659,7 @@ export async function importFileRecords(
   mapping: ImportMapping,
   options: ImportOptions = {},
 ): Promise<ImportReport> {
-  const tables = await extractRecords(fileName, buffer, MAX_RECORDS);
+  const tables = await extractRecords(fileName, buffer, options.writeMode === "replace" ? MAX_RECORDS + 1 : MAX_RECORDS);
   const first = tables
     .filter((table) => table.records.length > 0)
     .sort(
@@ -3745,9 +3261,10 @@ export async function fetchTableRows(
   let offset = 0;
   while (rows.length < maxRows) {
     const limit = Math.min(pageSize, maxRows - rows.length);
+    // Vega applies the paging offset and limit around the SQL itself.
     const page = await runRawQuery(
       token,
-      `SELECT * FROM ${tablePlaceholder(resourceId)} LIMIT ${limit} OFFSET ${offset}`,
+      `SELECT * FROM ${tablePlaceholder(resourceId)}`,
       limit,
       offset,
     );
@@ -3800,7 +3317,10 @@ export async function previewTable(
   const suggestion = await suggestMappingByProfile(token, networkId, profile);
   const resolvedMapping =
     mapping && mapping.objects.length > 0 ? mapping : suggestion.mapping;
-  const transformed = transformRecords(rows.slice(0, 50), resolvedMapping);
+  const transformed = transformRecords(
+    rows.slice(0, 50), resolvedMapping,
+    new Map(suggestion.objectTypes.map((item) => [item.id, item.primaryKeys])),
+  );
   return {
     tableName,
     rows: total,
@@ -3825,7 +3345,11 @@ export async function importTableRecords(
   mapping: ImportMapping,
   options: ImportOptions = {},
 ): Promise<ImportReport> {
-  const rows = await fetchTableRows(token, resourceId);
+  const rows = await fetchTableRows(token, resourceId, options.writeMode === "replace" ? MAX_RECORDS + 1 : MAX_RECORDS);
+  if (options.writeMode === "replace" && rows.length <= MAX_RECORDS) {
+    const total = await countTableRows(token, resourceId);
+    if (total !== rows.length) throw new Error("源表数据未完整读取或行数已变化，已取消全量替换");
+  }
   return runImport(
     token,
     networkId,
@@ -3835,6 +3359,7 @@ export async function importTableRecords(
       datasetId: `${catalogId}:${tableName}`,
       sourceLabel: `数据库表 ${tableName}`,
       sourceKind: "table",
+      resourceId,
       sourceName: tableName,
     },
     options,

@@ -428,7 +428,11 @@ func (r *restHandler) ListActionTypes(c *gin.Context, visitor hydra.Visitor) {
 			rest.ReplyError(c, listErr.(*rest.HTTPError))
 			return
 		}
-		actions := rule.FixedActions(objects)
+		actions, catalogErr := rule.NetworkFixedActions(ctx, knID, branch, objects)
+		if catalogErr != nil {
+			rest.ReplyError(c, catalogErr.(*rest.HTTPError))
+			return
+		}
 		rest.ReplyOK(c, http.StatusOK, gin.H{"entries": actions, "total_count": len(actions)})
 		return
 	}

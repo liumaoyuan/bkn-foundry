@@ -164,7 +164,7 @@ func validateRuleConditionShape(ctx context.Context, cfg *interfaces.RuleConditi
 		}
 		if strings.TrimSpace(cfg.ObjectTypeID) != "" || strings.TrimSpace(cfg.RelationTypeID) != "" ||
 			strings.TrimSpace(cfg.RelationDirection) != "" || strings.TrimSpace(cfg.Field) != "" ||
-			cfg.Value != nil || strings.TrimSpace(cfg.ValueFrom) != "" {
+			cfg.Value != nil || cfg.CompareProperty != nil || strings.TrimSpace(cfg.ValueFrom) != "" {
 			return invalid("ConditionGroupInvalid", nil)
 		}
 		for _, sub := range cfg.SubConds {
@@ -189,7 +189,11 @@ func validateRuleConditionShape(ctx context.Context, cfg *interfaces.RuleConditi
 		return invalid("ConditionEmpty", nil)
 	}
 	valueFrom := strings.TrimSpace(cfg.ValueFrom)
-	if valueFrom != "" && valueFrom != cond.ValueFrom_Const {
+	if cfg.ValueFrom == interfaces.RULE_CONDITION_VALUE_PROPERTY {
+		if cfg.CompareProperty == nil || cfg.Value != nil || cfg.RelationTypeID != "" {
+			return invalid("ConditionPropertyInvalid", nil)
+		}
+	} else if cfg.CompareProperty != nil || (valueFrom != "" && valueFrom != cond.ValueFrom_Const) {
 		return invalid("ActionValueSourceInvalid", nil)
 	}
 	relationTypeID := strings.TrimSpace(cfg.RelationTypeID)
@@ -293,6 +297,11 @@ func validateRuleAction(ctx context.Context, action *interfaces.RuleAction) erro
 				return invalid("ActionParameterDuplicated", map[string]any{"name": entry.Name})
 			}
 			parameters[entry.Name] = struct{}{}
+			if entry.Value != nil && entry.Value.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_AUTO_ID &&
+				strings.HasPrefix(action.ActionTypeID, "builtin:create_instance:") {
+				// The service validates the actual type and key against the target schema.
+				continue
+			}
 			if entry.Value != nil && entry.Value.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_BRANCH_INSTANCE &&
 				action.ActionTypeID == "builtin:create_relation_instance" && (entry.Name == "source_instance" || entry.Name == "target_instance") &&
 				entry.Value.Scope != nil && entry.Value.Scope.ObjectTypeID != "" {

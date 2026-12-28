@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/rest"
@@ -22,6 +23,8 @@ type physicalTableRef struct {
 	catalogID string
 	schema    string
 	table     string
+	comment   string
+	names     []string
 }
 
 // autoPhysicalTableName derives the system-owned physical table name from a
@@ -31,9 +34,42 @@ func autoPhysicalTableName(resourceID string) string {
 	return "res_" + strings.ReplaceAll(strings.ToLower(resourceID), "-", "")
 }
 
+var (
+	invalidTableCode = regexp.MustCompile("[^a-z0-9]+")
+	generatedModelID = regexp.MustCompile("^(ot_|rt_)?[a-f0-9]{32}$")
+	regexpResourceKey = regexp.MustCompile("^[0-9a-f]{32}$")
+)
+
+// Derive every allowed identifier from server-owned metadata. UUIDv7's low
+// bits vary even for tables provisioned in the same millisecond.
+func physicalTableNames(id, owner string) []string {
+	if owner == "" {
+		return []string{autoPhysicalTableName(id)}
+	}
+	prefix, fallback := "o_", "object"
+	if strings.HasPrefix(owner, "relation:") {
+		prefix, fallback = "r_", "relation"
+		owner = strings.TrimPrefix(owner, "relation:")
+	}
+	code := strings.Trim(invalidTableCode.ReplaceAllString(strings.ToLower(owner), "_"), "_")
+	if code == "" || generatedModelID.MatchString(strings.ReplaceAll(strings.ToLower(owner), "-", "")) {
+		code = fallback
+	}
+	key := strings.ReplaceAll(strings.ToLower(id), "-", "")
+	if !regexpResourceKey.MatchString(key) {
+		return nil
+	}
+	names := make([]string, 0, 4)
+	for _, size := range []int{12, 16, 24, 32} {
+		stem := strings.TrimRight(code[:min(len(code), 63-len(prefix)-1-size)], "_")
+		names = append(names, prefix+stem+"_"+key[len(key)-size:])
+	}
+	return names
+}
+
 // createPhysicalTable creates the source table and returns the dialect-quoted
 // source identifier stored on the resource.
-func (rs *resourceService) createPhysicalTable(ctx context.Context, ref physicalTableRef,
+func (rs *resourceService) createPhysicalTable(ctx context.Context, ref *physicalTableRef,
 	properties []*interfaces.Property, primaryKeys []string) (string, error) {
 	catalog, err := rs.cs.InternalGetByID(ctx, ref.catalogID, true)
 	if err != nil {
@@ -74,7 +110,21 @@ func (rs *resourceService) createPhysicalTable(ctx context.Context, ref physical
 			verrors.VegaBackend_Resource_TableCreate_Unsupported).
 			WithErrorDetails(fmt.Sprintf("connector %s does not support table creation", catalog.ConnectorType))
 	}
-	if err := ddlConnector.CreateTable(ctx, ref.schema, ref.table, properties, primaryKeys); err != nil {
+	if len(ref.names) == 0 {
+		return "", unsupportedResourceUpdateError(ctx, "missing physical table identifier")
+	}
+	for _, name := range ref.names {
+		ref.table = name
+		if creator, ok := connector.(interfaces.ObjectTableCreator); ok && ref.comment != "" {
+			err = creator.CreateObjectTable(ctx, ref.schema, name, properties, primaryKeys, ref.comment)
+		} else {
+			err = ddlConnector.CreateTable(ctx, ref.schema, name, properties, primaryKeys)
+		}
+		if !errors.Is(err, interfaces.ErrTableExists) {
+			break
+		}
+	}
+	if err != nil {
 		var unsupported *interfaces.UnsupportedOperationError
 		if errors.As(err, &unsupported) {
 			return "", rest.NewHTTPError(ctx, http.StatusBadRequest,
@@ -240,9 +290,9 @@ func (rs *resourceService) extendObjectTable(ctx context.Context, resource *inte
 	if !ok {
 		return unsupportedResourceUpdateError(ctx, "connector does not support adding columns")
 	}
-	table := autoPhysicalTableName(resource.ID)
-	identifier := ddl.BuildSourceIdentifier(&interfaces.TableMeta{Database: resource.Schema, Schema: resource.Schema, Name: table})
-	if identifier != resource.SourceIdentifier {
+	owner, _ := resource.SourceMetadata[ownerObject].(string)
+	table := ownedTableName(resource, owner, ddl)
+	if table == "" {
 		return unsupportedResourceUpdateError(ctx, "physical table identifier changed")
 	}
 	if err := connector.Connect(ctx); err != nil {
@@ -252,6 +302,17 @@ func (rs *resourceService) extendObjectTable(ctx context.Context, resource *inte
 		return tableSourceError(ctx, "add object columns", err)
 	}
 	return nil
+}
+
+func ownedTableName(resource *interfaces.Resource, owner string, ddl objectTableExtender) string {
+	names := append(physicalTableNames(resource.ID, owner), autoPhysicalTableName(resource.ID))
+	for _, name := range names {
+		identifier := ddl.BuildSourceIdentifier(&interfaces.TableMeta{Database: resource.Schema, Schema: resource.Schema, Name: name})
+		if identifier == resource.SourceIdentifier {
+			return name
+		}
+	}
+	return ""
 }
 
 // BKN creates object tables from logical types. The first discovery supplies

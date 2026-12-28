@@ -11,7 +11,28 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+
+	i "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 )
+
+func (vba *vegaBackendAccess) InspectStorage(ctx context.Context, id, kn, owner string, repair bool) (*i.StorageCheck, int, error) {
+	headers, err := vba.buildUserHeaders(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	path := vba.baseUrl + "/resources/" + url.PathEscape(id) + "/object-storage"
+	status, body, err := vba.httpClient.PostNoUnmarshal(ctx, path, headers, map[string]any{
+		"kn_id": kn, "object_type_id": owner, "repair": repair,
+	})
+	if err != nil || status != 200 {
+		return nil, status, err
+	}
+	var result i.StorageCheck
+	if err = json.Unmarshal(body, &result); err != nil || result.State == "" {
+		return nil, status, fmt.Errorf("invalid storage check result")
+	}
+	return &result, status, nil
+}
 
 func (vba *vegaBackendAccess) ManagedCatalog(ctx context.Context, id, schema string) bool {
 	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/,") {

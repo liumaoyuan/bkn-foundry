@@ -6,6 +6,7 @@ package driveradapters
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -28,6 +29,8 @@ func (r *restHandler) registerManaged(api *gin.RouterGroup) {
 	g.POST("/archives", r.UploadBKN)
 	g.POST("/networks/:kn_id/object-types", r.verifyJsonContentType(), r.CreateObjectTypesByEx)
 	g.POST("/networks/:kn_id/relation-types", r.verifyJsonContentType(), r.CreateRelationTypesByEx)
+	g.GET("/networks/:kn_id/storage/:kind/:model", r.modelStorage)
+	g.POST("/networks/:kn_id/storage/:kind/:model", r.modelStorage)
 }
 
 func managedRoute(c *gin.Context) bool { return strings.Contains(c.FullPath(), "/managed-storage/") }
@@ -119,6 +122,58 @@ func (r *restHandler) storageSettings(c *gin.Context) {
 	rest.ReplyOK(c, http.StatusOK, result)
 }
 
+// Preserve explicit bindings and the original API for non-managed networks.
+// A fixed action and a normal external create use the same provisioning path.
+func autoProvision(ctx context.Context, kn, branch, mode string, objects []*i.ObjectType, relations []*i.RelationType) (bool, error) {
+	if mode != i.ImportMode_Normal {
+		return false, nil
+	}
+	create, bound := false, false
+	for _, o := range objects {
+		if o.DataSource != nil && o.DataSource.ID != "" {
+			bound = true
+		} else {
+			create = true
+		}
+	}
+	for _, r := range relations {
+		if r.Type == i.RELATION_TYPE_DIRECT {
+			empty := r.MappingRules == nil
+			switch mappings := r.MappingRules.(type) {
+			case []any:
+				empty = len(mappings) == 0
+			case []i.Mapping:
+				empty = len(mappings) == 0
+			}
+			create = create || empty || r.ReferenceSide != ""
+		}
+		if r.Type != i.RELATION_TYPE_INDIRECT {
+			continue
+		}
+		var mapping i.InDirectMapping
+		raw, err := json.Marshal(r.MappingRules)
+		if err != nil || json.Unmarshal(raw, &mapping) != nil {
+			return false, ms.Problem(ctx, "invalid_mapping")
+		}
+		if mapping.BackingDataSource != nil && mapping.BackingDataSource.ID != "" {
+			bound = true
+		} else {
+			create = true
+		}
+	}
+	if !create {
+		return false, nil
+	}
+	target, err := ms.Network(ctx, kn, branch)
+	if err != nil || target.Generation == "" {
+		return false, err
+	}
+	if bound {
+		return false, ms.Problem(ctx, "mixed_bindings")
+	}
+	return true, nil
+}
+
 func (r *restHandler) prepareManagedChild(ctx context.Context, kn, branch string, objects []*i.ObjectType, relations []*i.RelationType) error {
 	ps := permission.NewPermissionService(r.appSetting)
 	if err := ps.CheckPermission(ctx, i.PermissionResource{Type: i.RESOURCE_TYPE_KN, ID: kn}, []string{i.OPERATION_TYPE_MODIFY}); err != nil {
@@ -132,6 +187,7 @@ func (r *restHandler) prepareManagedChild(ctx context.Context, kn, branch string
 		return ms.Problem(ctx, "not_managed")
 	}
 	var existing []*i.ObjectType
+	endpoints := map[string]*i.ObjectType{}
 	for _, o := range objects {
 		if o.OTID == "" {
 			o.OTID = ms.ModelID(ctx, "ot", o.OTName)
@@ -157,6 +213,9 @@ func (r *restHandler) prepareManagedChild(ctx context.Context, kn, branch string
 			if id == "" {
 				return ms.Problem(ctx, "missing_endpoint")
 			}
+			if endpoints[id] != nil {
+				continue
+			}
 			if e := ps.CheckPermission(ctx, i.KNChildPermissionResource(i.RESOURCE_TYPE_OBJECT_TYPE, kn, id), []string{i.OPERATION_TYPE_VIEW_DETAIL}); e != nil {
 				return e
 			}
@@ -165,6 +224,17 @@ func (r *restHandler) prepareManagedChild(ctx context.Context, kn, branch string
 				return ms.Problem(ctx, "missing_endpoint")
 			}
 			existing = append(existing, o)
+			endpoints[id] = o
+		}
+		if rel.Type == i.RELATION_TYPE_DIRECT {
+			mappings, _ := rel.MappingRules.([]i.Mapping)
+			if len(mappings) == 0 {
+				err := r.prepareDirectReference(ctx, rel, endpoints[rel.SourceObjectTypeID], endpoints[rel.TargetObjectTypeID])
+				if err != nil {
+					return err
+				}
+			}
+			rel.ReferenceSide = ""
 		}
 	}
 	return ms.Provision(ctx, kn, branch, t, objects, existing, relations)

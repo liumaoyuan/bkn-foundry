@@ -21,9 +21,12 @@ import (
 )
 
 type Target struct {
-	Catalog    string `json:"catalog_id"`
-	Schema     string `json:"schema"`
-	Generation string `json:"-"`
+	Catalog     string `json:"catalog_id"`
+	Schema      string `json:"schema"`
+	Generation  string `json:"-"`
+	NetworkName string `json:"-"`
+	Created     int64  `json:"-"`
+	Creating    bool   `json:"-"`
 }
 
 type requestKey struct{}
@@ -99,7 +102,7 @@ func Network(ctx context.Context, kn, branch string) (Target, error) {
 		return Target{}, nil
 	}
 	var t Target
-	err := logics.DB.QueryRowContext(ctx, "SELECT n.f_catalog,n.f_schema,n.f_generation"+currentNetwork+"WHERE n.f_kn=? AND n.f_branch=?", kn, branch).Scan(&t.Catalog, &t.Schema, &t.Generation)
+	err := logics.DB.QueryRowContext(ctx, "SELECT n.f_catalog,n.f_schema,n.f_generation,k.f_name,n.f_created"+currentNetwork+"WHERE n.f_kn=? AND n.f_branch=?", kn, branch).Scan(&t.Catalog, &t.Schema, &t.Generation, &t.NetworkName, &t.Created)
 	if errors.Is(err, sql.ErrNoRows) || missingTable(err) {
 		return Target{}, nil
 	}

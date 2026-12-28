@@ -8,6 +8,7 @@ package rule
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -105,9 +106,8 @@ func (ts *ruleTriggerService) ListRuleRunLogs(ctx context.Context,
 	return list, total, nil
 }
 
-// ProcessInstanceTrigger runs every enabled rule whose branch subject is the written object type
-// against the written instance. Per-rule failures are recorded in run logs and do not fail the
-// trigger; only an infrastructure error returns one and makes the outbox worker retry.
+// ProcessInstanceTrigger dispatches writes to enabled rules and initial evaluations to their
+// exact target. Per-rule failures go to run logs. Only infrastructure failures cause retries.
 func (ts *ruleTriggerService) ProcessInstanceTrigger(ctx context.Context,
 	event *interfaces.RuleTriggerEvent) error {
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "ProcessInstanceTrigger")
@@ -134,17 +134,29 @@ func (ts *ruleTriggerService) ProcessInstanceTrigger(ctx context.Context,
 			return cleanupErr
 		}
 	}
-	rules, err := ts.ra.ListRules(ctx, interfaces.RuleDefinitionsQueryParams{
-		KNID:   event.KNID,
-		Branch: event.Branch,
-		Status: interfaces.RULE_STATUS_ENABLED,
-	})
+	var rules []*interfaces.RuleDefinition
+	var err error
+	if event.Event == interfaces.RULE_TRIGGER_EVENT_EXISTING {
+		if event.Target == nil || event.Target.RuleID == "" {
+			return fmt.Errorf("missing target for existing instance trigger")
+		}
+		rules, err = ts.ra.GetRulesByIDs(ctx, event.KNID, event.Branch, []string{event.Target.RuleID})
+	} else {
+		rules, err = ts.ra.ListRules(ctx, interfaces.RuleDefinitionsQueryParams{
+			KNID:   event.KNID,
+			Branch: event.Branch,
+			Status: interfaces.RULE_STATUS_ENABLED,
+		})
+	}
 	if err != nil {
 		span.SetStatus(codes.Error, "List rules failed")
 		return err
 	}
 
 	for _, rule := range rules {
+		if event.Event == interfaces.RULE_TRIGGER_EVENT_EXISTING && !matchesInitialRule(rule, event.Target) {
+			continue
+		}
 		branchIndex := ruleBranchIndexForObjectType(rule, event.ObjectTypeID)
 		if branchIndex < 0 || isDeleteRule(rule) != (event.Event == interfaces.RULE_TRIGGER_EVENT_DELETE) {
 			continue
@@ -199,6 +211,9 @@ func (ts *ruleTriggerService) createRunningRunLog(ctx context.Context,
 		AccountType:   event.Account.Type,
 		CreateTime:    now,
 		UpdateTime:    now,
+	}
+	if event.Event == interfaces.RULE_TRIGGER_EVENT_EXISTING {
+		runLog.TriggerSource = "rule_creation"
 	}
 	maxDepth := common.DefaultRuleTriggerMaxDepth
 	if ts.appSetting != nil && ts.appSetting.ServerSetting.RuleTriggerMaxDepth > 0 {

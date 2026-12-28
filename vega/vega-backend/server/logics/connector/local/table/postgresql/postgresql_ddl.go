@@ -38,6 +38,11 @@ var postgresqlColumnTypes = map[string]string{
 // CreateTable creates a physical table from the resource schema definition.
 func (c *PostgresqlConnector) CreateTable(ctx context.Context, schema, table string,
 	properties []*interfaces.Property, primaryKeys []string) error {
+	return c.CreateObjectTable(ctx, schema, table, properties, primaryKeys, "")
+}
+
+func (c *PostgresqlConnector) CreateObjectTable(ctx context.Context, schema, table string,
+	properties []*interfaces.Property, primaryKeys []string, comment string) error {
 	if strings.TrimSpace(schema) == "" || strings.TrimSpace(table) == "" {
 		return errors.New("schema and table are required")
 	}
@@ -99,10 +104,44 @@ func (c *PostgresqlConnector) CreateTable(ctx context.Context, schema, table str
 
 	identifier := pgQuoteIdent(schema) + "." + pgQuoteIdent(table)
 	statement := fmt.Sprintf("CREATE TABLE %s (%s)", identifier, strings.Join(columns, ", "))
+	if comment != "" {
+		return c.annotatedDDL(ctx, statement, identifier, comment, properties)
+	}
 	if _, err := c.db.ExecContext(ctx, statement); err != nil {
 		return postgresqlSourceForbiddenError("create table", err)
 	}
 	return nil
+}
+
+func (c *PostgresqlConnector) annotatedDDL(ctx context.Context, statement, identifier, comment string, fields []*interfaces.Property) error {
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, statement); err != nil {
+		var cause *pq.Error
+		if comment != "" && errors.As(err, &cause) && cause.Code == "42P07" {
+			return interfaces.ErrTableExists
+		}
+		return postgresqlSourceForbiddenError("object table DDL", err)
+	}
+	if comment != "" {
+		if _, err = tx.ExecContext(ctx, "COMMENT ON TABLE "+identifier+" IS "+pq.QuoteLiteral(comment)); err != nil {
+			return postgresqlSourceForbiddenError("table comment", err)
+		}
+	}
+	for _, field := range fields {
+		name := field.OriginalName
+		if name == "" {
+			name = field.Name
+		}
+		query := "COMMENT ON COLUMN " + identifier + "." + pgQuoteIdent(name) + " IS " + pq.QuoteLiteral(interfaces.ObjectColumnComment(field))
+		if _, err = tx.ExecContext(ctx, query); err != nil {
+			return postgresqlSourceForbiddenError("column comment", err)
+		}
+	}
+	return tx.Commit()
 }
 
 // DropTable removes a table created as part of a failed resource creation.
@@ -164,6 +203,7 @@ func (c *PostgresqlConnector) AddObjectColumns(ctx context.Context, schema, tabl
 		return errors.New("physical table not found")
 	}
 	var clauses []string
+	var additions []*interfaces.Property
 	for _, field := range fields {
 		typ, ok := postgresqlColumnTypes[field.Type]
 		if !ok || field.Name == "" || len(field.Name) > 63 || strings.ContainsRune(field.Name, 0) {
@@ -176,13 +216,11 @@ func (c *PostgresqlConnector) AddObjectColumns(ctx context.Context, schema, tabl
 			continue
 		}
 		clauses = append(clauses, "ADD COLUMN "+pgQuoteIdent(field.Name)+" "+typ+" NULL")
+		additions = append(additions, field)
 	}
 	if len(clauses) == 0 {
 		return nil
 	}
-	statement := "ALTER TABLE " + pgQuoteIdent(schema) + "." + pgQuoteIdent(table) + " " + strings.Join(clauses, ", ")
-	if _, err = c.db.ExecContext(ctx, statement); err != nil {
-		return postgresqlSourceForbiddenError("add columns", err)
-	}
-	return nil
+	identifier := pgQuoteIdent(schema) + "." + pgQuoteIdent(table)
+	return c.annotatedDDL(ctx, "ALTER TABLE "+identifier+" "+strings.Join(clauses, ", "), identifier, "", additions)
 }

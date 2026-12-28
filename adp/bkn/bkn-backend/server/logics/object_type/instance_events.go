@@ -73,7 +73,7 @@ func collectTransitionFields(c *interfaces.RuleCondition, properties map[string]
 	if c == nil {
 		return
 	}
-	if p := properties[c.Field]; p != nil {
+	if p := properties[c.Field]; p != nil && c.RelationTypeID == "" {
 		fields[c.Field] = instancePropertySourceField(p, c.Field)
 	}
 	for _, child := range c.SubConds {

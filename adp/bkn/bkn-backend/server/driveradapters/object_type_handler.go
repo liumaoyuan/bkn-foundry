@@ -175,7 +175,12 @@ func (r *restHandler) CreateObjectTypes(c *gin.Context, visitor hydra.Visitor) {
 	}
 
 	// Validate model names in the request body.
-	if managedRoute(c) {
+	auto, provisionErr := autoProvision(ctx, knID, branch, mode, objectTypes, nil)
+	if provisionErr != nil {
+		rest.ReplyError(c, provisionErr)
+		return
+	}
+	if managedRoute(c) || auto {
 		ctx = managedContext(ctx, c)
 		mode = interfaces.ImportMode_Normal
 		if e := ValidateObjectTypes(ctx, knID, objectTypes, false); e != nil {

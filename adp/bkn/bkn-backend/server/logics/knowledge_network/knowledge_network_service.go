@@ -306,6 +306,8 @@ func (kns *knowledgeNetworkService) CreateKN(ctx context.Context, kn *interfaces
 			return "", err
 		}
 		storage.Generation = request
+		storage.NetworkName = kn.KNName
+		storage.Creating = true
 		if err = ms.Provision(ctx, kn.KNID, kn.Branch, storage, importPlan.ObjectTypes, nil, importPlan.RelationTypes); err != nil {
 			return "", err
 		}

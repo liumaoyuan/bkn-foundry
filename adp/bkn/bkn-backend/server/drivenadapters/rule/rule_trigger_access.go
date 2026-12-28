@@ -65,26 +65,35 @@ var ruleRunLogColumns = []string{
 }
 
 func (a *ruleTriggerAccess) Enqueue(ctx context.Context, event *interfaces.RuleTriggerEvent) error {
+	return a.EnqueueBatch(ctx, nil, []*interfaces.RuleTriggerEvent{event})
+}
+
+func (a *ruleTriggerAccess) EnqueueBatch(ctx context.Context, tx *sql.Tx, events []*interfaces.RuleTriggerEvent) error {
 	_, span := oteltrace.StartNamedClientSpan(ctx, "EnqueueRuleTrigger")
 	defer span.End()
 
-	identity, err := encodeInstancePayload(event)
-	if err != nil {
-		span.SetStatus(codes.Error, "Encode instance identity failed")
-		return err
-	}
-	sqlStr, vals, err := sq.Insert(RULE_TRIGGER_OUTBOX_TABLE_NAME).
-		Columns(ruleTriggerEventColumns...).
-		Values(event.ChainID, event.ParentRunID, event.Depth,
+	builder := sq.Insert(RULE_TRIGGER_OUTBOX_TABLE_NAME).Columns(ruleTriggerEventColumns...)
+	for _, event := range events {
+		identity, err := encodeInstancePayload(event)
+		if err != nil {
+			span.SetStatus(codes.Error, "Encode instance identity failed")
+			return err
+		}
+		builder = builder.Values(event.ChainID, event.ParentRunID, event.Depth,
 			event.ID, event.KNID, event.Branch, event.ObjectTypeID, event.Event, string(identity),
 			event.Account.ID, event.Account.Type, interfaces.RULE_TRIGGER_STATUS_PENDING, 0,
-			event.CreateTime, "", int64(0), "", event.CreateTime, event.UpdateTime).
-		ToSql()
+			event.CreateTime, "", int64(0), "", event.CreateTime, event.UpdateTime)
+	}
+	sqlStr, vals, err := builder.ToSql()
 	if err != nil {
 		span.SetStatus(codes.Error, "Build sql failed")
 		return err
 	}
-	if _, err = a.db.ExecContext(ctx, sqlStr, vals...); err != nil {
+	exec := a.db.ExecContext
+	if tx != nil {
+		exec = tx.ExecContext
+	}
+	if _, err = exec(ctx, sqlStr, vals...); err != nil {
 		span.SetStatus(codes.Error, "Insert data failed")
 		return err
 	}
@@ -490,13 +499,17 @@ ELSE 'succeeded' END FROM t_rule_trigger_outbox WHERE f_chain_id = ? OR f_id = ?
 // Create and legacy update payloads are bare primary keys. A snapshot has
 // nested keys, which cannot collide with a scalar primary key of the same name.
 type instanceSnapshot struct {
-	CleanupOnly bool           `json:"cleanup_only,omitempty"`
-	Keys        map[string]any `json:"primary_key_values"`
-	Before      map[string]any `json:"before"`
-	Changes     map[string]any `json:"changes,omitempty"`
+	Target      *interfaces.RuleTriggerTarget `json:"target,omitempty"`
+	CleanupOnly bool                          `json:"cleanup_only,omitempty"`
+	Keys        map[string]any                `json:"primary_key_values"`
+	Before      map[string]any                `json:"before,omitempty"`
+	Changes     map[string]any                `json:"changes,omitempty"`
 }
 
 func encodeInstancePayload(e *interfaces.RuleTriggerEvent) ([]byte, error) {
+	if e.Event == interfaces.RULE_TRIGGER_EVENT_EXISTING {
+		return json.Marshal(instanceSnapshot{Keys: e.InstanceIdentity, Target: e.Target})
+	}
 	if e.Event == interfaces.RULE_TRIGGER_EVENT_DELETE || (e.Event == interfaces.RULE_TRIGGER_EVENT_UPDATE && len(e.Changes) > 0) {
 		return json.Marshal(instanceSnapshot{
 			Keys: e.InstanceIdentity, Before: e.Before, Changes: e.Changes, CleanupOnly: e.CleanupOnly,
@@ -508,7 +521,7 @@ func encodeInstancePayload(e *interfaces.RuleTriggerEvent) ([]byte, error) {
 func decodeInstancePayload(data []byte, e *interfaces.RuleTriggerEvent) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
-	if e.Event != interfaces.RULE_TRIGGER_EVENT_DELETE {
+	if e.Event != interfaces.RULE_TRIGGER_EVENT_DELETE && e.Event != interfaces.RULE_TRIGGER_EVENT_EXISTING {
 		if err := decoder.Decode(&e.InstanceIdentity); err != nil {
 			return err
 		}
@@ -525,5 +538,8 @@ func decodeInstancePayload(data []byte, e *interfaces.RuleTriggerEvent) error {
 		return err
 	}
 	e.InstanceIdentity, e.Before, e.CleanupOnly = payload.Keys, payload.Before, payload.CleanupOnly
+	if e.Event == interfaces.RULE_TRIGGER_EVENT_EXISTING {
+		e.Target = payload.Target
+	}
 	return nil
 }

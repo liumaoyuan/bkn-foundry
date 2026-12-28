@@ -32,6 +32,7 @@ type column struct {
 
 type table struct {
 	kind, model, name, owner string
+	description              string
 	columns                  []column
 	keys                     []string
 	source                   *i.ResourceInfo
@@ -57,7 +58,7 @@ func field(o *i.ObjectType, name string) *i.DataProperty {
 	return nil
 }
 
-func objectTable(ctx context.Context, o *i.ObjectType) (table, error) {
+func ensureObjectKeys(o *i.ObjectType) {
 	if len(o.PrimaryKeys) == 0 {
 		key := "bkn_instance_id"
 		for field(o, key) != nil {
@@ -69,7 +70,11 @@ func objectTable(ctx context.Context, o *i.ObjectType) (table, error) {
 	if o.DisplayKey == "" {
 		o.DisplayKey = o.PrimaryKeys[0]
 	}
-	t := table{kind: "object", model: o.OTID, name: o.OTName, owner: o.OTID, keys: o.PrimaryKeys}
+}
+
+func objectTable(ctx context.Context, o *i.ObjectType) (table, error) {
+	ensureObjectKeys(o)
+	t := table{kind: "object", model: o.OTID, name: o.OTName, owner: o.OTID, keys: o.PrimaryKeys, description: o.Comment}
 	for _, p := range o.DataProperties {
 		if p == nil {
 			return t, Problem(ctx, "invalid_field")
@@ -90,6 +95,7 @@ func relationTable(ctx context.Context, r *i.RelationType, objects map[string]*i
 	if a == nil || b == nil {
 		return t, Problem(ctx, "missing_endpoint")
 	}
+	t.description = a.OTName + " → " + b.OTName
 	var original i.InDirectMapping
 	if r.MappingRules != nil {
 		data, err := json.Marshal(r.MappingRules)
@@ -120,9 +126,11 @@ func relationTable(ctx context.Context, r *i.RelationType, objects map[string]*i
 			if p == nil {
 				return t, Problem(ctx, "invalid_mapping")
 			}
-			name := fmt.Sprintf("endpoint_%d_%d", side, n)
+			name := bridgeKey(o, k, side, n, t.keys)
 			t.keys = append(t.keys, name)
-			t.columns = append(t.columns, column{name, name, name, p.Type, o.OTName + " " + p.DisplayName})
+			// Labels must stay unique for self joins and identical endpoint keys.
+			endpoint := []string{"起点", "终点"}[side]
+			t.columns = append(t.columns, column{name, name, name, p.Type, strings.TrimSpace(endpoint + " " + o.OTName + " " + p.DisplayName)})
 			prop := i.SimpleProperty{Name: k, DisplayName: p.DisplayName}
 			bridge := i.SimpleProperty{Name: name, DisplayName: name}
 			if side == 0 {
@@ -135,6 +143,37 @@ func relationTable(ctx context.Context, r *i.RelationType, objects map[string]*i
 	t.source = m.BackingDataSource
 	r.MappingRules = m
 	return t, nil
+}
+
+func bridgeKey(o *i.ObjectType, key string, side, n int, used []string) string {
+	name := key
+	if key == "id" || strings.TrimRight(key, "_") == "bkn_instance_id" {
+		name = o.OTID + "_id"
+	}
+	if name == "" || len(name) > 64 || strings.ContainsAny(name, "-. ") {
+		name = fmt.Sprintf("endpoint_%d_%d", side, n)
+	}
+	for suffix := 0; ; suffix++ {
+		found := false
+		for _, prior := range used {
+			if strings.EqualFold(prior, name) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return name
+		}
+		name = fmt.Sprintf("endpoint_%d_%d", side, n+suffix)
+	}
+}
+
+func ResourceName(network, model string) string {
+	if network == "" {
+		return model
+	}
+	name := []rune(network + "_" + model)
+	return string(name[:min(len(name), 255)])
 }
 
 func (t table) payload(ctx context.Context, kn string, target Target) (map[string]any, error) {
@@ -171,10 +210,23 @@ func (t table) payload(ctx context.Context, kn string, target Target) (map[strin
 		clock += "_"
 	}
 	columns := append(t.columns, column{clock, clock, clock, "datetime", "Managed change cursor"})
+	network := target.NetworkName
+	if network == "" {
+		network = kn
+	}
+	label := "对象类"
+	if t.kind == "relation" {
+		label = "关系类"
+	}
+	comment := network + "｜" + label + "：" + t.name
+	if t.description != "" {
+		comment += "｜" + t.description
+	}
+	t.source.Name = ResourceName(network, t.name)
 	return map[string]any{
-		"category": "table", "catalog_id": target.Catalog, "schema": target.Schema, "name": t.name,
+		"category": "table", "catalog_id": target.Catalog, "schema": target.Schema, "name": t.source.Name,
 		"enabled": true, "status": "active", "auto_create_table": true, "managed_clock": clock,
-		"object_owner":      map[string]string{"kn_id": kn, "object_type_id": t.owner},
+		"object_owner":      map[string]string{"kn_id": kn, "object_type_id": t.owner, "table_comment": comment},
 		"schema_definition": columns, "source_metadata": map[string]any{"primary_keys": t.keys},
 		"index_config": map[string]any{"primary_key_fields": t.keys, "incremental_fields": []string{clock}},
 	}, nil
@@ -190,6 +242,27 @@ func Provision(ctx context.Context, kn, branch string, target Target, objects, e
 	byID := map[string]*i.ObjectType{}
 	for _, o := range existing {
 		byID[o.OTID] = o
+	}
+	if target.Creating {
+		// A fresh network can include the reference in the initial CREATE TABLE.
+		for _, o := range objects {
+			ensureObjectKeys(o)
+			byID[o.OTID] = o
+		}
+		for _, r := range relations {
+			if r.Type != i.RELATION_TYPE_DIRECT {
+				continue
+			}
+			raw, err := json.Marshal(r.MappingRules)
+			if err != nil || (string(raw) != "null" && string(raw) != "[]") {
+				continue
+			}
+			owner, fields, err := PlanDirectReference(ctx, r, byID[r.SourceObjectTypeID], byID[r.TargetObjectTypeID])
+			if err != nil {
+				return err
+			}
+			owner.DataProperties = append(owner.DataProperties, fields...)
+		}
 	}
 	var tables []table
 	for _, o := range objects {
@@ -251,9 +324,7 @@ func reserve(ctx context.Context, kn, branch string, target Target, t table, pay
 	body, _ := json.Marshal(payload)
 	hash := fmt.Sprintf("%x", sha256.Sum256(body))
 	args := []any{Request(ctx), t.kind, t.model, target.Generation, kn, branch, a.ID, a.Type, hash}
-	_, err := logics.DB.ExecContext(ctx, `INSERT INTO t_bkn_storage_item
-	(f_request,f_kind,f_model,f_generation,f_kn,f_branch,f_actor,f_actor_type,f_plan,f_state)
-	VALUES(?,?,?,?,?,?,?,?,?,'creating')`, args...)
+	err := claimTable(ctx, kn, branch, target, t, args)
 	const match = " WHERE f_request=? AND f_kind=? AND f_model=? AND f_generation=? AND f_kn=? AND f_branch=? AND f_actor=? AND f_actor_type=? AND f_plan=?"
 	if err != nil {
 		var id string

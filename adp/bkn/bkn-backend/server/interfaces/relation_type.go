@@ -33,6 +33,7 @@ type RelationTypeWithKeyField struct {
 
 // knowledge_network
 type RelationType struct {
+	ReferenceSide string `json:"reference_side,omitempty" mapstructure:"-"`
 	RelationTypeWithKeyField `mapstructure:",squash"`
 	CommonInfo               `mapstructure:",squash"`
 	KNID                     string           `json:"kn_id" mapstructure:"kn_id"`
