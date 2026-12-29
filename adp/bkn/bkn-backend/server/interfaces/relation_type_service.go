@@ -11,8 +11,20 @@ import (
 	"database/sql"
 )
 
+type RelationLink struct {
+	Source map[string]any `json:"source,omitempty"`
+	Target map[string]any `json:"target,omitempty"`
+}
+
+type RelationLinkRequest struct {
+	RelationLink
+	Offset int `json:"offset,omitempty"`
+	Limit  int `json:"limit,omitempty"`
+}
+
 //go:generate mockgen -source ../interfaces/relation_type_service.go -destination ../interfaces/mock/mock_relation_type_service.go
 type RelationTypeService interface {
+	InstanceLinks(ctx context.Context, knID, branch, rtID, action string, req RelationLinkRequest) ([]RelationLink, error)
 	CheckRelationTypeExistByID(ctx context.Context, knID string, branch string, rtID string) (string, bool, error)
 	CreateRelationTypes(ctx context.Context, tx *sql.Tx, relationTypes []*RelationType, mode string, validateDependency bool) ([]string, error)
 	ListRelationTypes(ctx context.Context, query RelationTypesQueryParams) ([]*RelationType, int, error)
