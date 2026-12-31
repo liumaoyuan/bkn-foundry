@@ -34,6 +34,7 @@ from app.report_graph.rules import (
     resolve_rule_profile,
     rule_catalog,
     rule_template_package,
+    validate_rule_selection_for_input,
 )
 from app.report_graph.security import Viewer
 from app.report_graph.service import process_extraction_run
@@ -43,6 +44,7 @@ from app.report_graph.structured_rules import (
     compile_structured_rule,
     structured_rule_metadata,
 )
+from app.report_graph.unified_rules import compile_unified_rule
 
 
 SPACE_ID = "rule-mode-space"
@@ -360,17 +362,174 @@ class ReportExtractionRuleModesTest(unittest.TestCase):
                     self.assertTrue(package["guide"].strip())
                     self.assertIsInstance(package["json_schema"], dict)
                     self.assertTrue(package["sample"]["filename"])
-                    if mode == RULE_MODE_AGENT:
-                        compile_agent_rule(
+                    if category != "derivation":
+                        compiled = compile_unified_rule(
                             package["content"],
                             file_name=package["filename"],
                         )
-                    elif category == "document":
-                        compile_structured_rule(package["content"])
+                        self.assertEqual(compiled.document.rule_mode, mode)
+                        self.assertEqual(compiled.document.target_category, category)
+                    elif mode == RULE_MODE_AGENT:
+                        compile_agent_rule(package["content"], file_name=package["filename"])
                     elif category == "derivation":
                         compile_derivation_rule(package["content"])
+            if mode == RULE_MODE_AGENT:
+                for category in categories[:-1]:
+                    package = rule_template_package(
+                        category,
+                        mode=mode,
+                        rule_format="md",
+                    )
+                    self.assertEqual(package["rule_format"], "natural_language")
+                    self.assertTrue(package["content"].strip())
+            else:
+                with self.assertRaises(ValueError):
+                    rule_template_package(
+                        "document",
+                        mode=mode,
+                        rule_format="md",
+                    )
+
+    def test_unified_v2_templates_upload_for_both_modes_and_all_extraction_categories(self) -> None:
+        client = self.graph_client()
+        categories = (
+            "document",
+            "shooting_bulletin",
+            "annotated_image",
+            "spreadsheet_table",
+        )
+        for mode in (RULE_MODE_AGENT, RULE_MODE_NO_AGENT):
+            for category in categories:
+                for rule_format in ("yaml", "json"):
+                    package = rule_template_package(
+                        category,
+                        mode=mode,
+                        rule_format=rule_format,
+                    )
+                    response = client.post(
+                        "/api/report-graph/rules",
+                        data={
+                            "rule_mode": mode,
+                            "target_category": category,
+                        },
+                        files=[
+                            (
+                                "file",
+                                (
+                                    package["filename"],
+                                    package["content"].encode("utf-8"),
+                                    "application/json"
+                                    if rule_format == "json"
+                                    else "application/yaml",
+                                ),
+                            )
+                        ],
+                    )
+                    self.assertEqual(response.status_code, 201, response.text)
+                    body = response.json()
+                    self.assertEqual(body["rule_mode"], mode)
+                    self.assertEqual(body["metadata"]["target_category"], category)
+                    self.assertEqual(
+                        body["metadata"]["source_template_format"],
+                        "report-extraction-rule-v2",
+                    )
+                    self.assertTrue(body["applicable_file_types"])
+                    selection = resolve_rule_profile(
+                        self.db,
+                        space_id=SPACE_ID,
+                        profile_id=body["id"],
+                        mode=mode,
+                    )
+                    if mode == RULE_MODE_AGENT:
+                        compiled = compile_agent_rule(
+                            selection.content,
+                            file_name="unified-agent.json",
+                        )
+                    elif category == "document":
+                        compiled = compile_structured_rule(
+                            selection.content,
+                            file_name="unified-document.json",
+                        )
                     else:
-                        compile_adapter_rule(package["content"])
+                        compiled = compile_adapter_rule(
+                            selection.content,
+                            file_name="unified-adapter.json",
+                        )
+                    self.assertEqual(compiled.checksum, selection.checksum)
+
+    def test_agent_natural_language_upload_records_and_validates_target_category(self) -> None:
+        client = self.graph_client()
+        response = client.post(
+            "/api/report-graph/rules",
+            data={
+                "rule_mode": RULE_MODE_AGENT,
+                "target_category": "annotated_image",
+            },
+            files=[
+                (
+                    "file",
+                    (
+                        "image-rule.md",
+                        "只识别图片中的舰号和标注框，并保留 OCR 证据。".encode("utf-8"),
+                        "text/markdown",
+                    ),
+                )
+            ],
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        body = response.json()
+        self.assertEqual(body["rule_format"], "natural_language")
+        self.assertEqual(body["metadata"]["target_category"], "annotated_image")
+        self.assertIn("jpg", body["applicable_file_types"])
+        selection = resolve_rule_profile(
+            self.db,
+            space_id=SPACE_ID,
+            profile_id=body["id"],
+            mode=RULE_MODE_AGENT,
+        )
+        validate_rule_selection_for_input(
+            selection,
+            filename="annotated.png",
+        )
+        with self.assertRaises(ValueError):
+            validate_rule_selection_for_input(
+                selection,
+                filename="report.txt",
+            )
+
+    def test_no_agent_upload_rejects_natural_language_document(self) -> None:
+        client = self.graph_client()
+        response = client.post(
+            "/api/report-graph/rules",
+            data={"rule_mode": RULE_MODE_NO_AGENT},
+            files=[
+                (
+                    "file",
+                    (
+                        "rule.md",
+                        "用自然语言描述抽取要求。".encode("utf-8"),
+                        "text/markdown",
+                    ),
+                )
+            ],
+        )
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("Agent", response.json()["detail"])
+
+    def test_agent_markdown_template_endpoint_is_downloadable(self) -> None:
+        client = self.graph_client()
+        response = client.get(
+            "/api/report-graph/rule-packages/shooting_bulletin",
+            params={"mode": RULE_MODE_AGENT, "rule_format": "md"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["rule_format"], "natural_language")
+        self.assertTrue(body["filename"].endswith(".md"))
+        self.assertTrue(body["content"].strip())
+        self.assertEqual(body["recommended_name"], "业务场景_射击公告抽取规则_用途_v1")
+        self.assertIn("fill_steps", body)
+        self.assertIn("expected_result", body)
 
     def test_table_type_is_required_and_mapping_draft_preview_and_save_work(self) -> None:
         client = self.asset_client()

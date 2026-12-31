@@ -132,6 +132,9 @@ class DataAssetApiTest(unittest.TestCase):
             },
         )
         self.db.add(extraction)
+        # This fixture represents an existing report extraction result. Creation
+        # itself starts at version 0; the first completed result creates v1.
+        collection.current_version_number = 1
         self.db.commit()
 
     def tearDown(self) -> None:
