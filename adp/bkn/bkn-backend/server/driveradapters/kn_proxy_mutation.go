@@ -9,6 +9,7 @@ import (
 	"database/sql"
 
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
+	ms "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/managed_storage"
 )
 
 func (r *restHandler) publishKNChildMutation(ctx context.Context, changes *interfaces.KN, mergeMode string,
@@ -144,18 +145,44 @@ func (r *restHandler) deleteActionTypes(ctx context.Context, knID, branch string
 // Rule model changes use normal create semantics. Never overwrite an existing type on a retry.
 func (r *restHandler) CreateActionObjectType(ctx context.Context, ot *interfaces.ObjectType) error {
 	entries := []*interfaces.ObjectType{ot}
+	auto, err := autoProvision(ctx, ot.KNID, ot.Branch, interfaces.ImportMode_Normal, entries, nil)
+	if err != nil {
+		return err
+	}
+	if auto {
+		ctx = ms.WithRequest(ctx, ms.NewRequest(""))
+		if err := ValidateObjectTypes(ctx, ot.KNID, entries, false); err != nil {
+			return err
+		}
+		if err := r.prepareManagedChild(ctx, ot.KNID, ot.Branch, entries, nil); err != nil {
+			return err
+		}
+	}
 	if err := ValidateObjectTypes(ctx, ot.KNID, entries, true); err != nil {
 		return err
 	}
-	_, err := r.createObjectTypes(ctx, ot.KNID, ot.Branch, entries, interfaces.ImportMode_Normal, true)
+	_, err = r.createObjectTypes(ctx, ot.KNID, ot.Branch, entries, interfaces.ImportMode_Normal, true)
 	return err
 }
 
 func (r *restHandler) CreateActionRelationType(ctx context.Context, rt *interfaces.RelationType) error {
 	entries := []*interfaces.RelationType{rt}
+	auto, err := autoProvision(ctx, rt.KNID, rt.Branch, interfaces.ImportMode_Normal, nil, entries)
+	if err != nil {
+		return err
+	}
+	if auto {
+		ctx = ms.WithRequest(ctx, ms.NewRequest(""))
+		if err := ValidateRelationTypes(ctx, rt.KNID, entries, false); err != nil {
+			return err
+		}
+		if err := r.prepareManagedChild(ctx, rt.KNID, rt.Branch, nil, entries); err != nil {
+			return err
+		}
+	}
 	if err := ValidateRelationTypes(ctx, rt.KNID, entries, true); err != nil {
 		return err
 	}
-	_, err := r.createRelationTypes(ctx, rt.KNID, rt.Branch, entries, interfaces.ImportMode_Normal, true)
+	_, err = r.createRelationTypes(ctx, rt.KNID, rt.Branch, entries, interfaces.ImportMode_Normal, true)
 	return err
 }

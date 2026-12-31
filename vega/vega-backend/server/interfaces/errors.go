@@ -11,6 +11,9 @@ import (
 	"fmt"
 )
 
+// ErrTableExists permits retrying only a confirmed name collision.
+var ErrTableExists = errors.New("physical table already exists")
+
 // SourceForbiddenError reports that a source account lacks the privilege an
 // operation needs, or cannot connect with its configured credentials. Connectors
 // return this error so callers can choose the appropriate 403 response.

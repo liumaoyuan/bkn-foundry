@@ -128,6 +128,13 @@ func AutoKey(ctx context.Context, o *i.ObjectType, key string) bool {
 		return false
 	}
 	id, err := owned(ctx, nil, o.KNID, o.Branch, "object", o.OTID)
+	if err == nil && id == "" && logics.DB != nil {
+		// Standalone imports have an object journal but do not convert the
+		// rest of a legacy network into managed models.
+		err = logics.DB.QueryRowContext(ctx, `SELECT f_resource FROM t_bkn_storage_item
+			WHERE f_kn=? AND f_branch=? AND f_kind='object' AND f_model=? AND f_resource=?
+			AND f_state IN ('pending','leased','building','ready','failed')`, o.KNID, o.Branch, o.OTID, o.DataSource.ID).Scan(&id)
+	}
 	return err == nil && id != "" && id == o.DataSource.ID
 }
 

@@ -33,7 +33,7 @@ paths:
         - { name: chain_id, in: query, schema: { type: string } }
         - { name: rule_id, in: query, schema: { type: string } }
         - { name: object_type_id, in: query, schema: { type: string } }
-        - { name: trigger_event, in: query, schema: { type: string, enum: [create, update, delete, manual] } }
+        - { name: trigger_event, in: query, schema: { type: string, enum: [create, update, delete, manual, existing] } }
         - { name: status, in: query, schema: { type: string } }
         - { name: offset, in: query, schema: { type: integer, minimum: 0 } }
         - { name: limit, in: query, schema: { type: integer } }
@@ -74,7 +74,16 @@ paths:
       tags:
         - Rule
       summary: Create rules in batch
-      description: Creates one or more rules. Requires an application/json content type.
+      description: |
+        Creates one or more rules. Requires an application/json content type.
+        With trigger_existing enabled, the server snapshots primary keys from each
+        distinct branch subject's available local index and queues an evaluation
+        per unique instance in the same transaction as the rule. Scan or queue
+        failure rolls back creation. The worker evaluates current values after
+        commit and executes only the new rule's first matching branch, including
+        only_on_enter branches. Subsequent writes can trigger other rules.
+        Pending evaluations are skipped if the definition changes or is disabled.
+        Results appear in rule run logs with trigger_event=existing.
       operationId: createRules
       security:
         - OAuth2: []
@@ -119,6 +128,12 @@ paths:
                   properties:
                     id:
                       type: string
+                    existing_queued:
+                      type: integer
+                      minimum: 0
+                      description: Number of instances queued when trigger_existing is true. Matches are determined later.
+        "503":
+          description: Initial execution was requested but the rule trigger worker is disabled.
         "400":
           description: Invalid parameters
           content:
@@ -646,6 +661,13 @@ components:
       required:
         - entries
       properties:
+        trigger_existing:
+          type: boolean
+          default: false
+          description: |
+            Run each newly created rule once on existing instances. This request-only
+            option requires normal import mode and enabled non-delete rules. Each
+            subject needs a readable local index and valid primary keys.
         entries:
           type: array
           minItems: 1
@@ -705,7 +727,10 @@ components:
             condition from false to true. A continuously matching branch is logged as skipped
             and does not fall through. Matching creations and manual runs are unaffected.
             Supports scalar constant comparisons, numeric ordering, existence and null checks
-            on the subject with and/or groups. Incompatible with delete and related subjects.
+            on the subject with and/or groups. Also supports one comparison to a related
+            numeric operand AND optional related exist checks. In this case both sides
+            of the subject edit use the same current related total. Only changes to the
+            left field can trigger a transition. Incompatible with delete.
         trigger_event:
           type: string
           enum: [delete]
@@ -791,14 +816,19 @@ components:
       properties:
         kind:
           type: string
-          enum: [const, instance_property, branch_instance]
+          enum: [const, instance_property, branch_instance, auto_id]
+          description: >-
+            auto_id is allowed only for the sole string primary key of builtin:create_instance.
+            Omit value, property and scope. A preview displays {{auto_id}} and execution
+            generates a new UUIDv7 for each creation. Explicit key mappings are unchanged.
         value:
           description: Non-null constant for const.
         property:
           type: string
           description: |
-            Use a field from the current branch conditions. Same-subject updates and deletes
-            may also bind each key parameter to the corresponding subject key.
+            Use any declared data property of the branch subject or of an instance
+            matched by a direct relation condition in this branch. The property itself
+            does not need to appear in a condition. Each parameter has its own source.
         scope:
           type: object
           description: |
@@ -1082,8 +1112,8 @@ components:
         object type one hop away from the subject:
         - forward: the subject is the relation source and the leaf object type is the target.
         - backward: the subject is the relation target and the leaf object type is the source.
-        Relations are never inferred; non-direct relations and chains longer than one hop are
-        rejected.
+        A numeric subject leaf with value_from=property may use a separate right operand
+        with up to two explicit direct hops. This does not extend action source scopes.
       properties:
         object_type_id:
           type: string
@@ -1115,7 +1145,50 @@ components:
             $ref: "#/components/schemas/Condition"
         value_from:
           type: string
-          description: Only const (or empty) is accepted.
+          enum: ["", const, property]
+          description: Defaults to const. For property omit value and supply compare_property.
+        compare_property:
+          type: object
+          required: [field, aggregate]
+          description: >-
+            Numeric right operand for ==, !=, >, >=, < and <= on a subject field.
+            Matching uses distinct endpoint instances per subject. Missing or ambiguous
+            single values and incomplete totals do not match. Delete triggers
+            cannot use a property operand.
+          properties:
+            field: { type: string }
+            aggregate:
+              type: string
+              enum: [single, sum]
+              description: single requires one result. sum requires a nonempty path.
+            path:
+              type: array
+              maxItems: 2
+              description: Ordered direct hops. An empty path addresses the subject itself.
+              items:
+                type: object
+                required: [object_type_id, relation_type_id, relation_direction]
+                properties:
+                  object_type_id: { type: string }
+                  relation_type_id: { type: string }
+                  relation_direction: { type: string, enum: [forward, backward] }
+            group_by:
+              type: array
+              minItems: 1
+              maxItems: 8
+              items: { type: string }
+              description: For sum only. Use together with latest_by to select one snapshot per group.
+            latest_by:
+              type: string
+              description: Timestamp on the endpoint. Conflicting values tied at the latest time do not match.
+          example:
+            field: available_quantity
+            aggregate: sum
+            group_by: [warehouse_id]
+            latest_by: snapshot_time
+            path:
+              - { object_type_id: product, relation_type_id: order_line_refers_to_product, relation_direction: forward }
+              - { object_type_id: inventory, relation_type_id: product_has_inventory, relation_direction: forward }
         value:
           description: Type is not fixed
     RuleExecuteRequest:

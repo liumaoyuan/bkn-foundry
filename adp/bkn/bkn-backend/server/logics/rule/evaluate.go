@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -34,6 +35,7 @@ import (
 // resolve to the same instances the trial run previewed. They are never serialised.
 type ruleInstanceResult struct {
 	skipTransition   bool
+	comparisonLimits map[*interfaces.RuleCondition]*big.Rat
 	InstanceID       string
 	PrimaryKeyValues map[string]any
 	Display          string
@@ -228,6 +230,11 @@ func ruleRunNeedsSetEvaluation(rule *interfaces.RuleDefinition, objectTypeID str
 		}
 		if ruleConditionHasAssociatedLeaf(branch.Condition) {
 			return true
+		}
+		for _, leaf := range collectRuleConditionLeaves(branch.Condition) {
+			if leaf.CompareProperty != nil {
+				return true
+			}
 		}
 		for _, action := range branch.ActionList() {
 			if ruleActionUpdatesRelatedTarget(action) {
@@ -630,6 +637,10 @@ func renderRuleActionTemplate(template string, source map[string]any,
 // A scalar input cannot select an arbitrary related instance when several witnesses match.
 func resolveBranchActionValue(value *interfaces.RuleActionValueSource, source map[string]any,
 	mapping map[string]string, witnesses map[string]map[string]*ruleRelatedInstance, keys map[string]any) (any, string) {
+	if value != nil && value.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_AUTO_ID {
+		// Previews are read-only. The execution path generates the real ID.
+		return "{{auto_id}}", ""
+	}
 	if value != nil && value.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_BRANCH_INSTANCE {
 		if value.Scope == nil {
 			return nil, "missing instance scope"

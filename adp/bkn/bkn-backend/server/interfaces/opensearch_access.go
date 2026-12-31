@@ -50,6 +50,9 @@ type OpenSearchAccess interface {
 	// SearchData searches data in the specified index.
 	SearchData(ctx context.Context, indexName string, query any) ([]Hit, error)
 
+	// ScanFields streams selected fields from a single index snapshot.
+	ScanFields(ctx context.Context, indexName string, fields []string, visit func([]Hit) error) error
+
 	// DeleteData deletes data by index name and document ID.
 	DeleteData(ctx context.Context, indexName string, docID string) error
 

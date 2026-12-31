@@ -56,7 +56,8 @@ func (r *restHandler) CreateRules(c *gin.Context, visitor hydra.Visitor) {
 	}
 
 	var requestData struct {
-		Entries []*interfaces.RuleDefinition `json:"entries"`
+		Entries         []*interfaces.RuleDefinition `json:"entries"`
+		TriggerExisting bool                         `json:"trigger_existing"`
 	}
 	if err := c.ShouldBindJSON(&requestData); err != nil {
 		httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
@@ -74,8 +75,18 @@ func (r *restHandler) CreateRules(c *gin.Context, visitor hydra.Visitor) {
 	}
 
 	for _, rule := range requestData.Entries {
+		if rule == nil {
+			httpErr := rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+				WithErrorDetails(ruleInvalidDetail(ctx, "RequestBindingFailed", nil))
+			oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+			rest.ReplyError(c, httpErr)
+			return
+		}
 		rule.KNID = knID
 		rule.Branch = branch
+		if requestData.TriggerExisting {
+			rule.InitialRun = &interfaces.RuleInitialRun{}
+		}
 	}
 	if err := ValidateRules(ctx, knID, requestData.Entries); err != nil {
 		httpErr := err.(*rest.HTTPError)
@@ -93,8 +104,12 @@ func (r *restHandler) CreateRules(c *gin.Context, visitor hydra.Visitor) {
 	}
 
 	result := make([]any, 0, len(ids))
-	for _, id := range ids {
-		result = append(result, map[string]any{"id": id})
+	for i, id := range ids {
+		entry := map[string]any{"id": id}
+		if requestData.TriggerExisting {
+			entry["existing_queued"] = requestData.Entries[i].InitialRun.Queued
+		}
+		result = append(result, entry)
 	}
 	oteltrace.AddHttpAttrs4Ok(span, http.StatusCreated)
 	rest.ReplyOK(c, http.StatusCreated, result)

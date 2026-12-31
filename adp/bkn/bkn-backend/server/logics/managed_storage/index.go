@@ -112,7 +112,7 @@ func step(parent context.Context) bool {
 			return false
 		}
 		r, e := logics.VBA.GetResourceByID(context.WithValue(ctx, i.ACCOUNT_INFO_KEY, j.actor), j.resource)
-		if e == nil && r != nil && (r.LocalIndexStatus == "stale" || r.LocalIndexStatus == "unavailable") {
+		if e == nil && (r == nil || r.LocalIndexStatus == "stale" || r.LocalIndexStatus == "unavailable") {
 			_, _ = logics.DB.ExecContext(ctx, "UPDATE t_bkn_storage_item SET f_state='pending',f_task='',f_next=0,f_attempts=0 WHERE f_resource=? AND f_next=? AND f_state='ready'", j.resource, next)
 		}
 		return true

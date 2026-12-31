@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/go-sql-driver/mysql"
+
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 )
 
@@ -36,6 +38,17 @@ var mariadbColumnTypes = map[string]string{
 // CreateTable creates a physical table from the resource schema definition.
 func (c *MariaDBConnector) CreateTable(ctx context.Context, schema, table string,
 	properties []*interfaces.Property, primaryKeys []string) error {
+	return c.CreateObjectTable(ctx, schema, table, properties, primaryKeys, "")
+}
+
+// DDL comments cannot use value placeholders. Doubling both characters
+// keeps quotes delimited even when NO_BACKSLASH_ESCAPES is enabled.
+func mariaComment(text string) string {
+	return " COMMENT '" + strings.NewReplacer("\\", "\\\\", "'", "''").Replace(text) + "'"
+}
+
+func (c *MariaDBConnector) CreateObjectTable(ctx context.Context, schema, table string,
+	properties []*interfaces.Property, primaryKeys []string, comment string) error {
 	if strings.TrimSpace(schema) == "" || strings.TrimSpace(table) == "" {
 		return errors.New("schema and table are required")
 	}
@@ -72,6 +85,9 @@ func (c *MariaDBConnector) CreateTable(ctx context.Context, schema, table string
 		if property.ManagedClock {
 			columnType += " NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"
 		}
+		if comment != "" {
+			columnType += mariaComment(interfaces.ObjectColumnComment(property))
+		}
 		columns = append(columns, fmt.Sprintf("%s %s", mariadbQuoteIdent(name), columnType))
 	}
 	if len(columns) == 0 {
@@ -103,7 +119,14 @@ func (c *MariaDBConnector) CreateTable(ctx context.Context, schema, table string
 
 	identifier := mariadbQuoteIdent(schema) + "." + mariadbQuoteIdent(table)
 	statement := fmt.Sprintf("CREATE TABLE %s (%s)", identifier, strings.Join(columns, ", "))
+	if comment != "" {
+		statement += mariaComment(comment)
+	}
 	if _, err := c.db.ExecContext(ctx, statement); err != nil {
+		var cause *mysql.MySQLError
+		if errors.As(err, &cause) && cause.Number == 1050 {
+			return interfaces.ErrTableExists
+		}
 		return sourceForbiddenError("create table", err)
 	}
 	return nil
@@ -168,7 +191,7 @@ func (c *MariaDBConnector) AddObjectColumns(ctx context.Context, schema, table s
 			}
 			continue
 		}
-		clauses = append(clauses, "ADD COLUMN "+mariadbQuoteIdent(field.Name)+" "+typ+" NULL")
+		clauses = append(clauses, "ADD COLUMN "+mariadbQuoteIdent(field.Name)+" "+typ+" NULL"+mariaComment(interfaces.ObjectColumnComment(field)))
 	}
 	if len(clauses) == 0 {
 		return nil

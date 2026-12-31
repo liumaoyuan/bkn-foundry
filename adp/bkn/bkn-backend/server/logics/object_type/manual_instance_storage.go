@@ -23,6 +23,7 @@ import (
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces/data_type"
+	ms "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/managed_storage"
 )
 
 const manualInstanceResourceNamePrefix = "实例存储 · "
@@ -67,6 +68,15 @@ func (ots *objectTypeService) ensureManualInstanceDataSource(ctx context.Context
 		return nil
 	}
 
+	// An unbound managed object may have lost its binding. Never replace its
+	// physical table with a different dataset during an instance write.
+	target, err := ms.Network(ctx, knID, branch)
+	if err != nil {
+		return err
+	}
+	if target.Generation != "" {
+		return ms.Problem(ctx, "missing_resource")
+	}
 	if err := ots.ensureManualInstanceCatalog(ctx); err != nil {
 		return err
 	}

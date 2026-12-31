@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"reflect"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -323,6 +322,7 @@ func (rs *ruleService) validateRuleActionReferences(ctx context.Context, knID st
 			return err
 		}
 
+		leaves := collectRuleConditionLeaves(branchDef.Condition)
 		for _, action := range branchDef.ActionList() {
 			if op, _ := fixedOperation(action.ActionTypeID); op != "" {
 				schema, resolveErr := rs.resolveFixedAction(ctx, knID, branch, action, cache)
@@ -335,29 +335,35 @@ func (rs *ruleService) validateRuleActionReferences(ctx context.Context, knID st
 						types[p.Name] = p.Type
 					}
 				}
-				leaves := collectRuleConditionLeaves(branchDef.Condition)
 				for _, entry := range action.Parameters {
 					source := entry.Value
+					if source.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_AUTO_ID {
+						// resolveFixedAction only accepts generated string keys on creates.
+						continue
+					}
 					if source.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_BRANCH_INSTANCE {
 						if !branchHasInstance(leaves, branchDef.ObjectTypeID, source.Scope) {
 							return invalid("FixedEndpointInvalid", map[string]any{"name": entry.Name})
 						}
 						continue
 					}
-					if source.Kind == interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY {
-						// A same-object update or delete may bind its own key without a key predicate.
-						boundKey := (op == updateInstance || op == deleteInstance) && schema.ObjectTypeID == branchDef.ObjectTypeID &&
-							source.Scope == nil && source.Property == entry.Name && slices.Contains(objectType.PrimaryKeys, entry.Name)
-						if !boundKey && !branchHasActionProperty(leaves, branchDef.ObjectTypeID, source) {
+					// Conditions select instances. Each input can read any declared data property
+					// of the subject or of a matching instance on that exact relation path.
+					sourceProperties := properties
+					if scope := source.Scope; scope != nil {
+						if source.Kind != interfaces.RULE_ACTION_VALUE_SOURCE_INSTANCE_PROPERTY {
+							return invalid("ActionValueSourceInvalid", nil)
+						}
+						if scope.IsSubject() || !branchHasInstance(leaves, branchDef.ObjectTypeID, scope) {
 							return invalid("ActionBranchFieldInvalid", map[string]any{"property": source.Property})
 						}
-						// Every condition field was checked against its own object type above.
-						continue
+						related, loadErr := rs.loadRuleObjectType(ctx, knID, branch, scope.ObjectTypeID, cache)
+						if loadErr != nil {
+							return loadErr
+						}
+						sourceProperties = ruleObjectTypeProperties(related)
 					}
-					if source.Scope != nil {
-						return invalid("ActionValueSourceInvalid", nil)
-					}
-					if err = validateRuleActionValue(ctx, source, properties, nil, types[entry.Name]); err != nil {
+					if err = validateRuleActionValue(ctx, source, sourceProperties, nil, types[entry.Name]); err != nil {
 						return err
 					}
 				}
@@ -469,6 +475,11 @@ func (rs *ruleService) validateRuleConditionReferences(ctx context.Context, knID
 			})
 		}
 		if scope.IsSubject() {
+			if leaf.CompareProperty != nil {
+				if err := rs.validatePropertyOperand(ctx, knID, branch, leaf, objectType, cache); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 
@@ -790,6 +801,17 @@ func (rs *ruleService) CreateRules(ctx context.Context, tx *sql.Tx,
 			return nil, err
 		}
 
+		if rule.InitialRun != nil {
+			if mode != interfaces.ImportMode_Normal || model != nil || isDeleteRule(rule) || rule.Status != interfaces.RULE_STATUS_ENABLED {
+				return nil, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Rule_InvalidParameter).
+					WithErrorDetails(ruleInvalidParameterDetail(ctx, "InitialRunInvalid", nil))
+			}
+			if rs.triggers == nil {
+				return nil, rest.NewHTTPError(ctx, http.StatusServiceUnavailable, berrors.BknBackend_Rule_InternalError).
+					WithErrorDetails(ruleInvalidParameterDetail(ctx, "InitialRunUnavailable", nil))
+			}
+		}
+
 		ruleID, idErr := permission.PrepareKNChildResourceID(ctx, rule.RuleID)
 		if idErr != nil {
 			return nil, idErr
@@ -867,7 +889,11 @@ func (rs *ruleService) CreateRules(ctx context.Context, tx *sql.Tx,
 					otellog.LogError(ctx, "CreateRules transaction rollback failed", rollbackErr)
 				}
 			} else if commitErr := tx.Commit(); commitErr != nil {
+				span.SetStatus(codes.Error, "Commit rule creation failed")
 				otellog.LogError(ctx, "CreateRules transaction commit failed", commitErr)
+				ids = nil
+				err = rest.NewHTTPError(ctx, http.StatusInternalServerError,
+					berrors.BknBackend_Rule_InternalError).WithErrorDetails(commitErr.Error())
 			}
 		}()
 	}
@@ -900,6 +926,11 @@ func (rs *ruleService) CreateRules(ctx context.Context, tx *sql.Tx,
 
 	ids = make([]string, 0, len(createList)+len(overwriteList))
 	for _, rule := range createList {
+		if rule.InitialRun != nil {
+			if err = rs.enqueueExisting(ctx, tx, rule, validationCache); err != nil {
+				return nil, err
+			}
+		}
 		ids = append(ids, rule.RuleID)
 	}
 	for _, rule := range overwriteList {
@@ -1055,6 +1086,9 @@ func (rs *ruleService) DeleteRulesByIDs(ctx context.Context, tx *sql.Tx, knID st
 }
 
 func validTransitionCondition(condition *interfaces.RuleCondition) bool {
+	if propertyTransitionLeaf(condition) != nil {
+		return true
+	}
 	if !validSnapshotCondition(condition) {
 		return false
 	}

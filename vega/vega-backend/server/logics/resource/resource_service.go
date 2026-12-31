@@ -247,12 +247,23 @@ func (rs *resourceService) Create(ctx context.Context, req *interfaces.ResourceR
 		tableRef = &physicalTableRef{
 			catalogID: req.CatalogID,
 			schema:    strings.TrimSpace(req.Schema),
-			table:     autoPhysicalTableName(id),
+			names:     physicalTableNames(id, ""),
+		}
+		if owner := req.ObjectOwner; owner != nil {
+			tableRef.names = physicalTableNames(id, owner.Object)
+			tableRef.comment = interfaces.TableCommentText(owner.Comment, 2048)
+			if tableRef.comment == "" {
+				label := "对象类"
+				if strings.HasPrefix(owner.Object, "relation:") {
+					label = "关系类"
+				}
+				tableRef.comment = interfaces.TableCommentText(owner.Network+"｜"+label+"："+req.Name+"｜"+req.Description, 2048)
+			}
 		}
 		primaryKeys, _ := interfaces.ResolvePrimaryKeyFields(&interfaces.Resource{
 			IndexConfig: req.IndexConfig, SourceMetadata: req.SourceMetadata,
 		})
-		sourceIdentifier, err := rs.createPhysicalTable(ctx, *tableRef, req.SchemaDefinition, primaryKeys)
+		sourceIdentifier, err := rs.createPhysicalTable(ctx, tableRef, req.SchemaDefinition, primaryKeys)
 		if err != nil {
 			return nil, err
 		}

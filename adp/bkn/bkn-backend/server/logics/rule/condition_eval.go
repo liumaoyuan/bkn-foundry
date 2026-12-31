@@ -42,9 +42,8 @@ func (result *ruleEvalResult) addWitness(subjectID string, scopeKey string,
 	result.witnesses[subjectID][scopeKey][instance.InstanceID] = instance
 }
 
-// ruleConditionEvaluator evaluates a scoped condition tree. Every leaf truth value comes from an
-// OpenSearch query, so field mapping, arrays, null handling and analyzers keep their existing
-// semantics; memory only combines the resulting sets and witnesses.
+// Constant predicates use OpenSearch. Numeric field comparisons use the same indexed
+// instances and relation joins, evaluated separately from constant query partitions.
 type ruleConditionEvaluator struct {
 	service           *ruleService
 	ctx               context.Context
@@ -81,6 +80,9 @@ func (evaluator *ruleConditionEvaluator) evaluate(cfg *interfaces.RuleCondition)
 		return nil, evaluator.resolver.invalid("BranchConditionRequired", nil)
 	}
 	if !cfg.IsGroup() {
+		if cfg.CompareProperty != nil {
+			return evaluator.evaluatePropertyComparison(cfg)
+		}
 		return evaluator.evaluateScope(ruleScopeOf(cfg), cfg)
 	}
 
@@ -111,14 +113,15 @@ func flattenRuleGroup(cfg *interfaces.RuleCondition, operation string) []*interf
 // on the same related object must be satisfied by one instance.
 func (evaluator *ruleConditionEvaluator) evaluateAnd(children []*interfaces.RuleCondition) (*ruleEvalResult, error) {
 	leavesByScope := map[string]*interfaces.RuleCondition{}
-	scopeOrder := make([]string, 0)
+	scopeOrder := make([]interfaces.RuleScope, 0)
 	groupChildren := make([]*interfaces.RuleCondition, 0)
 	for _, child := range children {
-		if child.IsGroup() {
+		if child.IsGroup() || child.CompareProperty != nil {
 			groupChildren = append(groupChildren, child)
 			continue
 		}
-		key := ruleScopeOf(child).Key()
+		scope := ruleScopeOf(child)
+		key := scope.Key()
 		if existing, exists := leavesByScope[key]; exists {
 			leavesByScope[key] = &interfaces.RuleCondition{
 				Operation: cond.OperationAnd,
@@ -127,13 +130,13 @@ func (evaluator *ruleConditionEvaluator) evaluateAnd(children []*interfaces.Rule
 			continue
 		}
 		leavesByScope[key] = child
-		scopeOrder = append(scopeOrder, key)
+		scopeOrder = append(scopeOrder, scope)
 	}
 
 	results := make([]*ruleEvalResult, 0, len(scopeOrder)+len(groupChildren))
-	for _, key := range scopeOrder {
-		leaf := leavesByScope[key]
-		result, err := evaluator.evaluateScope(ruleScopeOf(leaf), leaf)
+	for _, scope := range scopeOrder {
+		// A synthetic AND node has no scope. Keep the original related path.
+		result, err := evaluator.evaluateScope(scope, leavesByScope[scope.Key()])
 		if err != nil {
 			return nil, err
 		}

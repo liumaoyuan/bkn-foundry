@@ -573,6 +573,25 @@ func readResourceDiscoverStrategy(c *gin.Context) (string, error) {
 	return request.Strategy, nil
 }
 
+func (r *restHandler) InspectObjectStorageByIn(c *gin.Context) {
+	ctx, span := oteltrace.StartServerSpan(c)
+	defer span.End()
+	caller := visitor.GenerateVisitor(c)
+	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)})
+	var probe interfaces.StorageProbe
+	service, ok := r.rs.(interfaces.StorageInspector)
+	if !ok || caller.ID == "" || common.BindPreciseJSON(c.Request.Body, &probe) != nil || probe.Network == "" || probe.Object == "" {
+		rest.ReplyError(c, rest.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody))
+		return
+	}
+	report, err := service.InspectObjectStorage(ctx, c.Param("id"), probe)
+	if err != nil {
+		rest.ReplyError(c, httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InternalError))
+		return
+	}
+	rest.ReplyOK(c, http.StatusOK, report)
+}
+
 // SyncObjectTableByIn accepts a constrained change set from the object service.
 func (r *restHandler) SyncObjectTableByIn(c *gin.Context) {
 	ctx, span := oteltrace.StartServerSpan(c)

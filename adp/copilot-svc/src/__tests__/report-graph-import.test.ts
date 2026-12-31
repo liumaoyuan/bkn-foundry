@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  collectReportGraphRecords,
   fetchReportGraphRecordPage,
   listReportGraphs,
   normalizeReportGraphRecord,
@@ -52,6 +53,15 @@ describe("report graph data import", () => {
       profileRecords([record]).find((field) => field.name === "time_raw_text")
         ?.type,
     ).toBe("string");
+  });
+
+  it("rejects a partial report graph before replacing existing instances", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+      Response.json({ total: 2, entries: [{ id: "event-1" }] }),
+    ));
+    await expect(
+      collectReportGraphRecords("token", "space-1", "graph-1", "event", 200, true),
+    ).rejects.toThrow("报文图谱记录未完整读取");
   });
 
   it("lists graph libraries and reads graph-scoped records", async () => {

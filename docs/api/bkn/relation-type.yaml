@@ -18,6 +18,54 @@ info:
 security:
   - OAuth2: []
 paths:
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/relation-instances/{relation_id}/{action}:
+    post:
+      summary: 查询、建立或解除中间表关联
+      description: |
+        query 按关联列排序和分页，可以按任一端完整的映射值筛选。只返回映射属性。
+        link 和 unlink 必须提供两端完整的映射值，后端按关系定义定位中间表，
+        校验端点唯一存在，并要求映射列共同构成表的完整主键。
+        两端对象和关系类均须有 query_data 权限，连接属性须完全可读，
+        仅支持两端无行过滤限制的用户。写入另需关系类 modify 及资源 data_write 权限。
+        每次请求处理一对实例，批量操作逐条提交。
+      parameters:
+        - { name: kn_id, in: path, required: true, schema: { type: string } }
+        - { name: relation_id, in: path, required: true, schema: { type: string } }
+        - name: action
+          in: path
+          required: true
+          schema: { type: string, enum: [query, link, unlink] }
+        - { name: branch, in: query, schema: { type: string, default: main } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/InstanceLink'
+                - type: object
+                  properties:
+                    offset: { type: integer, minimum: 0, default: 0 }
+                    limit: { type: integer, minimum: 0, maximum: 500, default: 100 }
+            example:
+              source: { order_id: ORD029 }
+              target: { product_id: P001 }
+      responses:
+        '200':
+          description: 查询结果或写入成功后的空列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items: { $ref: '#/components/schemas/InstanceLink' }
+        '400': { description: 请求格式、端点或映射无效，或无法安全写入中间表 }
+        '403': { description: 权限不足 }
+        '404': { description: 网络或关系类不存在 }
+        '409': { description: 关联已存在或写入冲突 }
+        '502': { description: 数据源服务调用失败 }
   /api/bkn-backend/v1/knowledge-networks/{kn_id}/relation-types:
     get:
       parameters:
@@ -917,6 +965,17 @@ components:
     OAuth2:
       $ref: '../_shared/auth.yaml#/components/securitySchemes/OAuth2'
   schemas:
+    InstanceLink:
+      type: object
+      properties:
+        source:
+          type: object
+          description: 起点对象的映射属性值
+          additionalProperties: true
+        target:
+          type: object
+          description: 终点对象的映射属性值
+          additionalProperties: true
     BasicInfo:
       description: Basic resource information containing an ID and name
       required:
@@ -1458,6 +1517,10 @@ components:
             - indirect
             - filtered_cross_join
           type: string
+        reference_side:
+          description: In a managed network, when creating a direct relation without mapping rules, choose which endpoint stores the reference. The source is the default.
+          type: string
+          enum: [source, target]
         mapping_rules:
           oneOf:
             - $ref: "#/components/schemas/DirectMappingRules"

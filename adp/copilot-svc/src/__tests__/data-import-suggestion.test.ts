@@ -38,6 +38,40 @@ function mockObjectTypes(
 }
 
 describe("data import mapping suggestions", () => {
+  it("matches order_id by name and never guesses missing identifiers from other columns", async () => {
+    mockObjectTypes([{
+      id: "order",
+      name: "订单",
+      primary_keys: ["order_id"],
+      data_properties: [
+        { name: "id", display_name: "ID", type: "string" },
+        { name: "order_id", display_name: "订单编号", type: "string" },
+        { name: "status", display_name: "状态", type: "string" },
+      ],
+    }]);
+    const profile: DatasetProfile = {
+      dataset: {
+        id: "orders", name: "订单", dataType: "tabular",
+        description: "", recordCount: 1, targetTable: "orders",
+      },
+      total: 1,
+      sampled: 1,
+      fields: [
+        { name: "order_id", type: "number", distinctCount: 1, nullRate: 0, samples: ["0001"] },
+        { name: "status", type: "string", distinctCount: 1, nullRate: 0, samples: ["已付款"] },
+      ],
+    };
+    const result = await suggestMappingByProfile("token", "kn", profile);
+    expect(result.mapping.objects[0]?.primaryKeyColumn).toBe("order_id");
+    expect(result.mapping.objects[0]?.fields).toEqual([
+      { sourceColumn: "order_id", propertyName: "order_id", type: "string" },
+      { sourceColumn: "status", propertyName: "status", type: "string" },
+    ]);
+    profile.fields[0].name = "其他订单编号";
+    const missing = await suggestMappingByProfile("token", "kn", profile, { allowFallback: true });
+    expect(missing.mapping.objects).toEqual([]);
+  });
+
   it("does not force unrelated fields into the first object type for batch previews", async () => {
     globalThis.fetch = vi.fn(async (input) => {
       const url = String(input);

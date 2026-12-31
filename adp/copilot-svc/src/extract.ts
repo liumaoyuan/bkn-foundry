@@ -59,6 +59,24 @@ const truncate = (text: string): string =>
 
 const stripBom = (text: string): string => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 
+// SheetJS 0.18 decodes a UTF-8 BOM twice when given a buffer and codepage 65001.
+// Decode text once here, leaving identifiers and quoted fields to the CSV reader.
+function decodeDelimitedText(buffer: Buffer): string {
+  // Only try legacy Windows encodings when there is no explicit BOM.
+  let encodings = ["utf-8", "gb18030"];
+  if (buffer[0] === 0xff && buffer[1] === 0xfe) encodings = ["utf-16le"];
+  else if (buffer[0] === 0xfe && buffer[1] === 0xff) encodings = ["utf-16be"];
+  else if (buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) encodings = ["utf-8"];
+  for (const encoding of encodings) {
+    try {
+      return new TextDecoder(encoding, { fatal: true }).decode(buffer);
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+    }
+  }
+  throw new Error("文件编码无法识别或内容已损坏，请另存为 UTF-8 后重新导入。");
+}
+
 async function extractDocx(buffer: Buffer): Promise<string> {
   const mammoth = await import("mammoth");
   const result = await mammoth.extractRawText({ buffer });
@@ -264,6 +282,8 @@ export async function extractDocument(fileName: string, buffer: Buffer): Promise
     text = await extractPdf(buffer);
   } else if (extension === ".xlsx" || extension === ".xls") {
     text = await extractSpreadsheet(buffer);
+  } else if (extension === ".csv" || extension === ".tsv") {
+    text = decodeDelimitedText(buffer);
   } else if (extension === ".pptx") {
     text = extractPptx(buffer);
   } else if (extension === ".sql") {
@@ -419,6 +439,15 @@ export type ExtractedRecords = {
   health?: ExtractHealth[];
 };
 
+async function readTableWorkbook(buffer: Buffer, delimited: boolean) {
+  const { read, utils } = await import("xlsx");
+  // CSV identifiers such as 000123 must survive parsing until the target type is known.
+  const workbook = delimited
+    ? read(decodeDelimitedText(buffer), { type: "string", raw: true })
+    : read(buffer, { type: "buffer" });
+  return { workbook, utils };
+}
+
 /**
  * 抽出表格类文件的全部数据行（用于「导入数据」按本体写入）。
  * 只取第一张有数据的 sheet；非表格文件返回空数组。
@@ -431,8 +460,7 @@ export async function extractRecords(
   const extension = extname(fileName).toLowerCase();
   if (!TABLE_EXTENSIONS.has(extension)) return [];
 
-  const { read, utils } = await import("xlsx");
-  const workbook = read(buffer, { type: "buffer" });
+  const { workbook, utils } = await readTableWorkbook(buffer, extension === ".csv" || extension === ".tsv");
   const result: ExtractedRecords[] = [];
 
   for (const sheetName of workbook.SheetNames) {
@@ -477,8 +505,7 @@ export async function extractTables(fileName: string, buffer: Buffer): Promise<E
   const isDelimited = extension === ".csv" || extension === ".tsv";
   const delimitedTableName = basename(fileName, extension).trim();
 
-  const { read, utils } = await import("xlsx");
-  const workbook = read(buffer, { type: "buffer" });
+  const { workbook, utils } = await readTableWorkbook(buffer, isDelimited);
   const tables: ExtractedTable[] = [];
 
   for (const sheetName of workbook.SheetNames) {
