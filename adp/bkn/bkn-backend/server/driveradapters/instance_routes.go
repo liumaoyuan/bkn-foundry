@@ -40,6 +40,12 @@ func (r *restHandler) registerInstanceRoutes(group *gin.RouterGroup, internal bo
 			}
 		}
 	}
+	links := "/knowledge-networks/:kn_id/relation-instances/:relation_id"
+	for _, action := range []string{"query", "link", "unlink"} {
+		group.POST(links+"/"+action, r.verifyJsonContentType(), wrap(func(c *gin.Context, actor hydra.Visitor) {
+			r.relationLinks(c, actor, action)
+		}))
+	}
 	group.POST(path, r.verifyJsonContentType(), wrap(r.CreateObjectInstance))
 	group.PATCH(path, r.verifyJsonContentType(), wrap(r.UpdateObjectInstanceProperties))
 	deletePath := plural
@@ -53,6 +59,28 @@ func (r *restHandler) registerInstanceRoutes(group *gin.RouterGroup, internal bo
 			r.instanceBatch(c, actor, action)
 		}))
 	}
+}
+
+func (r *restHandler) relationLinks(c *gin.Context, actor hydra.Visitor, action string) {
+	ctx, span := oteltrace.StartServerSpan(c)
+	defer span.End()
+	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, interfaces.AccountInfo{ID: actor.ID, Type: string(actor.Type)})
+	knID, branch := c.Param("kn_id"), instanceBranch(c, "")
+	if !checkKNExists(ctx, c, span, r.kns, knID, branch) {
+		return
+	}
+	var req interfaces.RelationLinkRequest
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
+	if !decodeObjectInstanceBody(ctx, c, &req) {
+		rest.ReplyError(c, rest.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_RelationType_InvalidParameter))
+		return
+	}
+	items, err := r.rts.InstanceLinks(ctx, knID, branch, c.Param("relation_id"), action, req)
+	if err != nil {
+		rest.ReplyError(c, err)
+		return
+	}
+	rest.ReplyOK(c, http.StatusOK, gin.H{"entries": items})
 }
 
 func (r *restHandler) instanceEditorSchema(c *gin.Context, actor hydra.Visitor) {

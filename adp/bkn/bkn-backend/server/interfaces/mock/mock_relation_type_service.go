@@ -116,6 +116,19 @@ func (mr *MockRelationTypeServiceMockRecorder) GetRelationTypeIDsByKnID(ctx, knI
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetRelationTypeIDsByKnID", reflect.TypeOf((*MockRelationTypeService)(nil).GetRelationTypeIDsByKnID), ctx, knID, branch)
 }
 
+func (m *MockRelationTypeService) InstanceLinks(ctx context.Context, knID, branch, rtID, action string, req interfaces.RelationLinkRequest) ([]interfaces.RelationLink, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "InstanceLinks", ctx, knID, branch, rtID, action, req)
+	ret0, _ := ret[0].([]interfaces.RelationLink)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+func (mr *MockRelationTypeServiceMockRecorder) InstanceLinks(ctx, knID, branch, rtID, action, req any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InstanceLinks", reflect.TypeOf((*MockRelationTypeService)(nil).InstanceLinks), ctx, knID, branch, rtID, action, req)
+}
+
 // GetRelationTypesByIDs mocks base method.
 func (m *MockRelationTypeService) GetRelationTypesByIDs(ctx context.Context, knID, branch string, rtIDs []string) ([]*interfaces.RelationType, error) {
 	m.ctrl.T.Helper()
