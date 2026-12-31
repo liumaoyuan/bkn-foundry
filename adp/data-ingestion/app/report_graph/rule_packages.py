@@ -10,13 +10,11 @@ from typing import Any, Literal
 
 import yaml
 
-from .adapter_rules import AdapterRuleDocument, adapter_rule_example
+from .adapter_rules import adapter_rule_example
 from .agent_rules import AgentRuleDocument
 from .derivation import DerivationRuleDocument, derivation_rule_example
-from .structured_rules import (
-    STRUCTURED_RULE_EXAMPLE_YAML,
-    StructuredRuleDocument,
-)
+from .structured_rules import STRUCTURED_RULE_EXAMPLE_YAML
+from .unified_rules import UNIFIED_RULE_FORMAT, UnifiedRuleDocument
 
 
 RulePackageCategory = Literal[
@@ -114,6 +112,14 @@ _AGENT_INSTRUCTIONS: dict[str, str] = {
         "只用于动态推导，不用于普通报文导入。仅依据已发布的关系和事件生成独立"
         "推导状态，必须与抽取关系分开保存并保留输入事实版本与解释。"
     ),
+}
+
+_EXPECTED_RESULTS: dict[str, str] = {
+    "document": "应识别规则中声明的实体、关系和事件，并为每条结论保留原文证据。",
+    "shooting_bulletin": "应识别公告编号、时间、射击区域、坐标及事件，并保留对应表格行证据。",
+    "annotated_image": "应保留舰号、标注框、OCR 文本和框文关联证据，无法确认的内容进入复核。",
+    "spreadsheet_table": "应按确认的列映射生成实体、事件和关系，并输出去重及跳过行统计。",
+    "derivation": "应仅依据已发布事实生成独立推导状态，不生成普通上传报文抽取关系。",
 }
 
 _SAMPLE_FILES: dict[str, dict[str, str]] = {
@@ -253,28 +259,126 @@ def _agent_template_document(category: str) -> dict[str, Any]:
     }
 
 
+def _yaml_with_header(content: str, header: str) -> str:
+    return header + content
+
+
+def _unified_template_document(category: str, mode: str) -> dict[str, Any]:
+    spec = _CATEGORY_BY_KEY[category]
+    table_type = (
+        category if category in {"shooting_bulletin", "spreadsheet_table"} else None
+    )
+    if mode == "agent":
+        legacy = _agent_template_document(category)
+        return {
+            "schema_version": "2",
+            "kind": "report_extraction_rule",
+            "name": legacy["name"],
+            "description": legacy["description"],
+            "rule_mode": "agent",
+            "target_category": category,
+            "table_type": table_type,
+            "agent": {
+                "instructions": legacy["instructions"],
+                "guardrails": legacy["guardrails"],
+            },
+        }
+    legacy = json.loads(_no_agent_template(category, "json")["content"])
+    no_agent = {
+        key: value
+        for key, value in legacy.items()
+        if key not in {"schema_version", "kind", "name", "description", "rule_mode"}
+    }
+    return {
+        "schema_version": "2",
+        "kind": "report_extraction_rule",
+        "name": legacy.get("name") or f"{spec['name']}（无 Agent）",
+        "description": legacy.get("description") or spec["description"],
+        "rule_mode": "no_agent",
+        "target_category": category,
+        "table_type": table_type,
+        "no_agent": no_agent,
+    }
+
+
+def _agent_natural_template(category: str) -> str:
+    spec = _CATEGORY_BY_KEY[category]
+    file_types = " / ".join(spec["file_types"])
+    instructions = _AGENT_INSTRUCTIONS[category]
+    return f"""\
+# {spec['name']}自然语言模板
+
+> 适用文件：{file_types}
+> 使用方式：修改下面的规则名称和抽取要求，上传后在抽取页面选择本规则。上传不会自动生效。
+
+## 规则名称
+
+{spec['name']}（示例名称，可修改）
+
+## 抽取目标
+
+{instructions}
+
+## 需要抽取的内容
+
+- 实体：填写需要识别的对象、名称、类型和别名。
+- 关系：填写关系方向、主体、客体和原文动作示例。
+- 事件：填写事件类型、触发词、参与方、地点和时间要求。
+- 属性：填写舰号、型号、坐标、公告编号等需要保留的字段。
+
+## 排除或禁止事项
+
+- 不猜测原文没有明确给出的名称、国家、坐标或时间。
+- 不把准备、计划、可能或传闻表述当成确定事实。
+- 低置信度、证据不足或互相冲突的内容进入人工审核。
+
+## 证据要求
+
+- 每条实体、关系、事件和时间都必须保留原文片段及页码、段落或字符位置。
+- 表格文件保留对应行和列；图片保留标注框、OCR 文本及关联证据。
+
+## 示例
+
+{_SAMPLE_FILES[category]['content'] if _SAMPLE_FILES[category]['encoding'] == 'utf-8' else '带标注图片样例请查看模板包中的样例文件。'}
+"""
+
+
+def _agent_natural_guide(category: str) -> str:
+    spec = _CATEGORY_BY_KEY[category]
+    return f"""\
+# Agent {spec['name']}自然语言模板说明
+
+- 规则名称建议：`业务场景_{spec['name']}_用途_v版本`。
+- 文件名建议：`业务场景-{category.replace('_', '-')}-用途-v版本.md`。
+- 适用文件：{" / ".join(spec["file_types"])}。
+- 修改规则名称、抽取目标、需要抽取的内容、排除项和证据要求即可。
+- 这是给模型阅读的自然语言规则，不需要填写 YAML/JSON 字段。
+- 上传时需要选择本规则的目标文件类型；一份规则只用于一个类型。
+- 上传后不会自动生效，必须回到抽取页面明确选择。
+"""
+
+
 def _agent_yaml(document: dict[str, Any]) -> str:
     return (
-        "# Agent 规则 YAML 模板\n"
-        "# 仅供 Agent 模式使用；上传后不会自动生效，必须在本次任务中明确选择。\n"
+        "# 统一规则 YAML 模板（Agent）\n"
+        "# 上传后不会自动生效，必须在本次任务中明确选择。\n"
         + yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
     )
 
 
 def _json_schema_for(category: str, mode: str) -> dict[str, Any]:
-    if mode == "agent":
-        schema = AgentRuleDocument.model_json_schema()
-    elif category == "document":
-        schema = StructuredRuleDocument.model_json_schema()
-    elif category == "derivation":
-        schema = DerivationRuleDocument.model_json_schema()
+    if category == "derivation":
+        if mode == "agent":
+            schema = AgentRuleDocument.model_json_schema()
+        else:
+            schema = DerivationRuleDocument.model_json_schema()
     else:
-        schema = AdapterRuleDocument.model_json_schema()
+        schema = UnifiedRuleDocument.model_json_schema()
     schema = dict(schema)
     schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
     schema["title"] = (
         f"{'Agent' if mode == 'agent' else '无 Agent'} "
-        f"{_CATEGORY_BY_KEY[category]['name']}规则"
+        f"{_CATEGORY_BY_KEY[category]['name']}统一规则"
     )
     return schema
 
@@ -301,23 +405,37 @@ def _no_agent_template(category: str, rule_format: str) -> dict[str, str]:
 
 
 def _mode_guide(category: str, mode: str) -> str:
-    if mode == "no_agent":
+    if category == "derivation":
         return _NO_AGENT_GUIDES[category]
     spec = _CATEGORY_BY_KEY[category]
+    mode_label = "Agent" if mode == "agent" else "无 Agent"
+    block_name = "agent" if mode == "agent" else "no_agent"
+    execution_hint = (
+        "- `agent.instructions`：必填，填写自然语言抽取要求。\n"
+        "- `agent.guardrails`：可选，填写输出和安全限制。"
+        if mode == "agent"
+        else "- `no_agent`：填写当前文件类型对应的结构化代码配置，"
+        "例如实体规则、列映射或适配器参数。\n"
+        "- `no_agent.application_mode`：`extend` 表示扩展内置规则，"
+        "`replace` 表示替换内置业务规则。"
+    )
     return f"""\
-# Agent {spec['name']}字段说明
+# {mode_label} {spec['name']}统一规则填写说明
 
-- `schema_version`：必填，固定为 `"1"`。
-- `kind`：必填，固定为 `agent_rule`。
-- `name`：必填，规则名称。
-- `rule_mode`：必填，固定为 `agent`。
-- `target_category`：本模板固定为 `{category}`，不允许跨类别使用。
-- `table_type`：射击公告/通用军事表格必须与用户当前明确选择一致；普通文档、图片、动态推导为空。
-- `instructions`：必填，自然语言执行说明；必须保留原文证据，不得编造事实。
-- `guardrails`：可选，安全与执行约束列表。
-
-Agent 只能读取 Agent 规则库；如果同一规则要在无 Agent 模式使用，必须通过
-“复制发布到另一模式”生成独立版本。模板上传后不会自动生效，本次任务必须显式选择。
+- 规则名称建议：`业务场景_{spec['name']}_用途_v版本`。
+- 文件名建议：`业务场景-{category.replace('_', '-')}-用途-v版本.yaml`；JSON 使用 `.json`。
+- `schema_version`：必填，固定为 `"2"`。
+- `kind`：必填，固定为 `report_extraction_rule`。
+- `name`：必填，使用中文业务名称，便于在抽取页面识别。
+- `description`：可选，说明规则用途和适用范围。
+- `rule_mode`：必填，本模板固定为 `{mode}`。
+- `target_category`：必填，本模板固定为 `{category}`，不能用于其他文件类型。
+- `table_type`：射击公告和通用军事表格必须与 `{category}` 相同；其他类型留空。
+- `{block_name}`：必填，并且只能填写当前模式执行块。
+{execution_hint}
+- 上传后不会自动生效；必须回到抽取页面，在对应文件类型中明确选择。
+- 一份规则只作用于一个文件类型；通用军事表格必须提供列映射。
+- 规则禁止脚本、外部请求和不受支持的正则。
 """
 
 
@@ -331,24 +449,48 @@ def rule_package(
         raise ValueError(f"不支持的规则模板类别：{category}")
     if mode not in {"agent", "no_agent"}:
         raise ValueError("规则模式必须是 agent 或 no_agent")
-    if rule_format not in {"yaml", "json"}:
-        raise ValueError("规则模板格式必须是 yaml 或 json")
+    if rule_format not in {"yaml", "json", "md"}:
+        raise ValueError("规则模板格式必须是 yaml、json 或 md")
+    if rule_format == "md" and (mode != "agent" or category == "derivation"):
+        raise ValueError("Markdown 自然语言模板仅适用于 Agent 普通抽取类型")
     spec = _CATEGORY_BY_KEY[category]
-    if mode == "agent":
-        document = _agent_template_document(category)
+    if category == "derivation":
+        if mode == "agent":
+            document = _agent_template_document(category)
+            if rule_format == "json":
+                filename = "agent-derivation-rule.example.json"
+                content = json.dumps(document, ensure_ascii=False, indent=2)
+            else:
+                filename = "agent-derivation-rule.example.yaml"
+                content = _agent_yaml(document)
+            resolved_rule_format = "agent-v1"
+        else:
+            example = _no_agent_template(category, "json" if rule_format == "json" else "yaml")
+            filename = example["filename"]
+            content = example["content"]
+            resolved_rule_format = example["rule_format"]
+    elif rule_format == "md":
+        filename = f"agent-{category.replace('_', '-')}-template.md"
+        content = _agent_natural_template(category)
+        resolved_rule_format = "natural_language"
+    else:
+        document = _unified_template_document(category, mode)
+        prefix = "agent" if mode == "agent" else "no-agent"
         if rule_format == "json":
-            filename = f"agent-{category.replace('_', '-')}-rule.example.json"
+            filename = f"{prefix}-{category.replace('_', '-')}-rule-template.json"
             content = json.dumps(document, ensure_ascii=False, indent=2)
         else:
-            filename = f"agent-{category.replace('_', '-')}-rule.example.yaml"
-            content = _agent_yaml(document)
-        resolved_rule_format = "agent-v1"
-    else:
-        example = _no_agent_template(category, rule_format)
-        filename = example["filename"]
-        content = example["content"]
-        resolved_rule_format = example["rule_format"]
-    suffix = "json" if rule_format == "json" else "yaml"
+            filename = f"{prefix}-{category.replace('_', '-')}-rule-template.yaml"
+            content = _yaml_with_header(
+                yaml.safe_dump(document, allow_unicode=True, sort_keys=False),
+                (
+                    "# Agent 与无 Agent 统一规则 YAML 模板\n"
+                    "# 上传后不会自动生效，必须在本次任务中明确选择。\n"
+                ),
+            )
+        resolved_rule_format = UNIFIED_RULE_FORMAT
+    suffix = "json" if rule_format == "json" else "md" if rule_format == "md" else "yaml"
+    recommended_name = f"业务场景_{spec['name']}_用途_v1"
     return {
         "key": category,
         "category": category,
@@ -363,10 +505,27 @@ def rule_package(
         "filename": filename,
         "content": content,
         "guide_filename": f"{category}-{mode}-guide.md",
-        "guide": _mode_guide(category, mode),
+        "guide": (
+            _agent_natural_guide(category)
+            if rule_format == "md"
+            else _mode_guide(category, mode)
+        ),
         "schema_filename": f"{category}-{mode}-schema.{suffix}",
-        "json_schema": _json_schema_for(category, mode),
+        "json_schema": {} if rule_format == "md" else _json_schema_for(category, mode),
         "sample": dict(_SAMPLE_FILES[category]),
+        "recommended_name": recommended_name,
+        "file_name_example": filename,
+        "fill_steps": [
+            "先下载模板，保留文件类型和目标范围，不要改成其他类型。",
+            f"将规则名称改为“业务场景_{spec['name']}_用途_v版本”，便于在抽取页面识别。",
+            "按页面说明修改执行内容，并保持字段格式不变。",
+            "上传后在抽取页面选择本规则；上传本身不会自动启用。",
+        ],
+        "expected_result": _EXPECTED_RESULTS[category],
+        "download_formats": (
+            ["md", "yaml", "json"] if mode == "agent" and category != "derivation"
+            else ["yaml", "json"]
+        ),
     }
 
 
@@ -382,9 +541,14 @@ def rule_templates_payload(mode: str = "") -> list[dict[str, Any]]:
                 "mode": current_mode,
                 "rule_mode": current_mode,
                 "rule_format": (
-                    "agent-v1"
-                    if current_mode == "agent"
-                    else str(category["rule_format"])
+                    str(category["rule_format"])
+                    if category["category"] == "derivation"
+                    else UNIFIED_RULE_FORMAT
+                ),
+                "primary_format": (
+                    "md"
+                    if current_mode == "agent" and category["category"] != "derivation"
+                    else "yaml"
                 ),
             }
             items.append(item)

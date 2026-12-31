@@ -1226,6 +1226,14 @@ class ReportGraphGovernanceTest(unittest.TestCase):
             save_patch,
             read_patch,
             patch(
+                "app.main.load_pipeline_template",
+                return_value=SimpleNamespace(
+                    name="报文图谱",
+                    steps=REPORT_GRAPH_PIPELINE_TEMPLATE["steps"],
+                    supported_types=["txt", "pdf", "document"],
+                ),
+            ),
+            patch(
                 "app.ingestion_service.load_pipeline_template",
                 return_value=SimpleNamespace(
                     name="报文图谱",

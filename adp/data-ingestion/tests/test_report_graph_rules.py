@@ -39,6 +39,7 @@ from app.report_graph.structured_rules import (
     STRUCTURED_RULE_EXAMPLE_YAML,
     compile_structured_rule,
 )
+from app.report_graph.unified_rules import compile_unified_rule
 from app.report_graph.warning_policy import (
     report_status_for_warnings,
     serialize_warning_details,
@@ -306,9 +307,15 @@ class ReportGraphRulesTest(unittest.TestCase):
         self.assertEqual(template.status_code, 200, template.text)
         template_body = template.json()
         self.assertTrue(template_body["filename"].endswith(".yaml"))
-        pack = compile_structured_rule(
+        unified = compile_unified_rule(
             template_body["content"],
             file_name=template_body["filename"],
+        )
+        self.assertEqual(unified.document.rule_mode, "no_agent")
+        self.assertEqual(unified.document.target_category, "document")
+        pack = compile_structured_rule(
+            unified.internal_content,
+            file_name="unified-internal.json",
         )
         self.assertEqual(pack.application_mode, "extend")
         self.assertGreaterEqual(len(pack.entity_rules), 2)
@@ -319,10 +326,11 @@ class ReportGraphRulesTest(unittest.TestCase):
         self.assertEqual(json_template.status_code, 200, json_template.text)
         json_template_body = json_template.json()
         self.assertTrue(json_template_body["filename"].endswith(".json"))
-        compile_structured_rule(
+        json_unified = compile_unified_rule(
             json_template_body["content"],
             file_name=json_template_body["filename"],
         )
+        self.assertEqual(json_unified.document.rule_mode, "no_agent")
 
         response = client.post(
             "/api/report-graph/rules",

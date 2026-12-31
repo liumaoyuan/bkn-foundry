@@ -43,6 +43,7 @@ from .structured_rules import (
     parse_structured_rule_document,
     structured_rule_metadata,
 )
+from .unified_rules import CATEGORY_FILE_TYPES, normalize_target_category
 
 
 DEFAULT_RULE_VERSION = "report-graph-default-rules-v5"
@@ -348,8 +349,16 @@ def rule_profile_payload(
                 "spreadsheet_table": ["csv", "xlsx", "xlsm", "zip"],
                 "derivation": [],
             }.get(category, [])
-        elif rule_format in {"structured-v1", "natural_language"}:
+        elif rule_format == STRUCTURED_RULE_FORMAT:
             applicable_file_types = ["txt", "md", "docx", "pdf", "zip"]
+        elif rule_format == "natural_language":
+            try:
+                target_category = normalize_target_category(
+                    str(metadata.get("target_category") or "document")
+                )
+            except ValueError:
+                target_category = "document"
+            applicable_file_types = list(CATEGORY_FILE_TYPES[target_category])
         else:
             applicable_file_types = []
     return {
@@ -922,6 +931,39 @@ def validate_rule_selection_for_input(
             raise ValueError(
                 "普通文档结构化规则仅适用于 TXT、MD、DOCX、PDF "
                 "或同类型文档 ZIP"
+            )
+        return
+    if selection.rule_format == "natural_language":
+        target_category = normalize_target_category(
+            str(selection.metadata.get("target_category") or "document")
+        )
+        if target_category == "document":
+            compatible = (
+                suffix in DOCUMENT_SUFFIXES
+                or (suffix == ".zip" and archive_group == "document_group")
+            )
+            expected = "普通文档或同类型文档 ZIP"
+        elif target_category in {"shooting_bulletin", "spreadsheet_table"}:
+            compatible = (
+                suffix in TABULAR_SUFFIXES
+                or (suffix == ".zip" and archive_group == "tabular_group")
+            )
+            expected = "CSV、XLSX、XLSM 或同类型表格 ZIP"
+            if resolved_table_type and resolved_table_type != target_category:
+                raise ValueError(
+                    f"Agent 自然语言规则目标类型为 {target_category}，"
+                    f"与用户选择的表格类型 {resolved_table_type} 不一致"
+                )
+        else:
+            compatible = (
+                suffix in IMAGE_SUFFIXES
+                or (suffix == ".zip" and archive_group == "media_group")
+            )
+            expected = "带标注图片或同类型图片 ZIP"
+        if not compatible:
+            raise ValueError(
+                f"Agent 自然语言规则仅适用于 {expected}，"
+                f"不适用于当前文件 {filename}"
             )
         return
     if selection.rule_format != ADAPTER_RULE_FORMAT:

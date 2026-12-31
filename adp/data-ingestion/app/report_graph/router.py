@@ -217,6 +217,13 @@ from .structured_rules import (
     parse_structured_rule_document,
     structured_rule_metadata,
 )
+from .unified_rules import (
+    CATEGORY_ADAPTERS,
+    CATEGORY_FILE_TYPES,
+    compile_unified_rule,
+    looks_like_unified_rule,
+    normalize_target_category,
+)
 from .extractor import (
     ExtractionBundle,
     RuleBasedExtractor,
@@ -1226,6 +1233,7 @@ async def upload_rule(
     source_rule_profile_id: Annotated[str, Form()] = "",
     rule_mode: Annotated[str, Form()] = "",
     table_type: Annotated[str, Form()] = "",
+    target_category: Annotated[str, Form()] = "",
     header_fingerprint: Annotated[str, Form()] = "",
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -1243,11 +1251,48 @@ async def upload_rule(
             normalize_rule_mode(rule_mode) if rule_mode.strip() else ""
         )
         resolved_table_type = normalize_table_type(table_type)
+        normalized_target_category = normalize_target_category(
+            target_category,
+            allow_empty=True,
+        )
         normalized_fingerprint = header_fingerprint.strip()[:128]
+        is_unified = structured_upload and looks_like_unified_rule(content)
         is_adapter = structured_upload and looks_like_adapter_rule(content)
         is_derivation = structured_upload and looks_like_derivation_rule(content)
         is_agent_rule = structured_upload and looks_like_agent_rule(content)
-        if is_adapter:
+        if is_unified:
+            if confirmed_adapter_draft:
+                raise ValueError("统一 v2 模板不能标记为旧版自然语言适配器草稿")
+            compiled_unified = compile_unified_rule(content, file_name=filename)
+            resolved_mode = compiled_unified.document.rule_mode
+            if requested_mode and requested_mode != resolved_mode:
+                raise ValueError(
+                    f"规则文件声明的模式为 {resolved_mode}，"
+                    f"与当前上传模式 {requested_mode} 不一致"
+                )
+            if normalized_target_category and (
+                normalized_target_category != compiled_unified.document.target_category
+            ):
+                raise ValueError(
+                    f"规则文件目标类型为 {compiled_unified.document.target_category}，"
+                    f"与当前上传类型 {normalized_target_category} 不一致"
+                )
+            declared_table_type = compiled_unified.document.table_type or ""
+            if resolved_table_type and resolved_table_type != declared_table_type:
+                raise ValueError(
+                    f"规则文件的表格类型为 {declared_table_type or '空'}，"
+                    f"与当前选择 {resolved_table_type} 不一致"
+                )
+            resolved_table_type = declared_table_type
+            stored_content = compiled_unified.internal_content
+            stored_name = compiled_unified.document.name
+            media_type = "application/json"
+            metadata = {
+                **compiled_unified.metadata,
+                "header_fingerprint": normalized_fingerprint,
+                "target_category": compiled_unified.document.target_category,
+            }
+        elif is_adapter:
             compiled_adapter = compile_adapter_rule(content, file_name=filename)
             content_mode = compiled_adapter.document.rule_mode or ""
             inferred_mode = content_mode or (
@@ -1366,11 +1411,21 @@ async def upload_rule(
             if requested_mode and requested_mode != RULE_MODE_AGENT:
                 raise ValueError("自然语言规则只能保存在 Agent 规则库")
             resolved_mode = RULE_MODE_AGENT
-            if resolved_table_type:
-                raise ValueError("自然语言规则不能单独声明表格类型")
+            resolved_category = normalized_target_category or resolved_table_type or "document"
+            if resolved_category not in CATEGORY_FILE_TYPES:
+                raise ValueError("Agent 自然语言规则的目标文件类型无效")
+            if resolved_category in {"shooting_bulletin", "spreadsheet_table"}:
+                if resolved_table_type and resolved_table_type != resolved_category:
+                    raise ValueError(
+                        f"自然语言规则目标类型为 {resolved_category}，"
+                        f"与当前表格类型 {resolved_table_type} 不一致"
+                    )
+                resolved_table_type = resolved_category
+            elif resolved_table_type:
+                raise ValueError("普通文档或图片自然语言规则不能声明表格类型")
             parsed = await run_upload_parse(parse_report_file, filename, content)
             stored_content = parsed.text
-            stored_name = name
+            stored_name = name.strip() or Path(filename).stem
             media_type = (
                 parsed.media_type
                 or mimetypes.guess_type(filename)[0]
@@ -1383,6 +1438,10 @@ async def upload_rule(
                 "rule_mode": RULE_MODE_AGENT,
                 "rule_modes": [RULE_MODE_AGENT],
                 "application_mode": "model_prompt",
+                "target_category": resolved_category,
+                "adapter": CATEGORY_ADAPTERS[resolved_category],
+                "table_type": resolved_table_type,
+                "applicable_file_types": list(CATEGORY_FILE_TYPES[resolved_category]),
             }
         profile = create_rule_profile(
             db,
@@ -1393,7 +1452,9 @@ async def upload_rule(
             content=stored_content,
             created_by=viewer_from_request(request).subject,
             metadata_json=metadata,
-            active=is_derivation or is_adapter,
+            active=is_derivation or is_adapter or (
+                is_unified and metadata.get("rule_format") == "adapter-v1"
+            ),
         )
         audit(
             db,
@@ -1419,14 +1480,17 @@ async def upload_rule(
 
 @router.get("/rules/template")
 def structured_rule_template(
-    rule_format: Annotated[str, Query(pattern="^(yaml|json)$")] = "yaml",
+    rule_format: Annotated[str, Query(pattern="^(yaml|json|md)$")] = "yaml",
     mode: Annotated[str, Query(pattern="^(agent|no_agent)?$")] = "",
 ) -> dict[str, Any]:
-    return rule_template_package(
-        "document",
-        mode=normalize_rule_mode(mode, default=RULE_MODE_NO_AGENT),
-        rule_format=rule_format,
-    )
+    try:
+        return rule_template_package(
+            "document",
+            mode=normalize_rule_mode(mode, default=RULE_MODE_NO_AGENT),
+            rule_format=rule_format,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 
 @router.get("/derivation-rules/template")
@@ -1447,21 +1511,24 @@ def adapter_rules_template(
         str,
         Query(pattern="^(shooting_bulletin|annotated_image|spreadsheet_table)$"),
     ] = "shooting_bulletin",
-    rule_format: Annotated[str, Query(pattern="^(yaml|json)$")] = "yaml",
+    rule_format: Annotated[str, Query(pattern="^(yaml|json|md)$")] = "yaml",
     mode: Annotated[str, Query(pattern="^(agent|no_agent)?$")] = "",
 ) -> dict[str, Any]:
-    return rule_template_package(
-        adapter,
-        mode=normalize_rule_mode(mode, default=RULE_MODE_NO_AGENT),
-        rule_format=rule_format,
-    )
+    try:
+        return rule_template_package(
+            adapter,
+            mode=normalize_rule_mode(mode, default=RULE_MODE_NO_AGENT),
+            rule_format=rule_format,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 
 @router.get("/rule-packages/{category}")
 def rule_package_route(
     category: str,
     mode: Annotated[str, Query(pattern="^(agent|no_agent)$")] = RULE_MODE_NO_AGENT,
-    rule_format: Annotated[str, Query(pattern="^(yaml|json)$")] = "yaml",
+    rule_format: Annotated[str, Query(pattern="^(yaml|json|md)$")] = "yaml",
 ) -> dict[str, Any]:
     try:
         return rule_template_package(
